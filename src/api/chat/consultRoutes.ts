@@ -8,6 +8,8 @@ import type { RouteContext } from '../routeContext.js';
 const IdList = z.array(z.string()).max(500);
 /** PUT /v1/agents/:id/peers (HB-0814): the agents it may consult, and those it may ask to act. */
 const SetPeers = z.object({ peerIds: IdList, allowActions: IdList.optional() });
+/** PUT /v1/agents/:id/peers/:peerId (HB-1582): what the one link lets the peer do, each said, none taken as false. */
+const SetLink = z.object({ allowActions: z.boolean(), asksBack: z.boolean() });
 /** POST /v1/agent-peers/mesh (HB-0814): the selection, and whether to connect or disconnect it. */
 const Mesh = z.object({ agentIds: z.array(z.string()), connect: z.boolean() });
 /**
@@ -20,7 +22,8 @@ const ConsultBody = z.object({ text: z.unknown().optional() });
 /**
  * The agent-to-agent consult and its peers: the routes (HB-0808 step 13).
  * The owner sets which agents an agent may consult (GET and PUT
- * /v1/agents/:id/peers, POST /v1/agent-peers/mesh); the caller agent holds
+ * /v1/agents/:id/peers, PUT and DELETE /v1/agents/:id/peers/:peerId for one
+ * link, POST /v1/agent-peers/mesh); the caller agent holds
  * a call token and hits POST /v1/agents/:id/message, which runs a turn on
  * the peer and returns its reply. Same-owner only, grant-gated,
  * depth-limited: the rules are the consult service's (`ctx.consults`,
@@ -54,6 +57,35 @@ export function registerConsultRoutes(app: FastifyInstance, ctx: RouteContext): 
       return peers.set(agent, ownerIdOf(req), body.data.peerIds, body.data.allowActions);
     },
   );
+
+  /**
+   * One link, from the agent's sheet (HB-1582): this agent may ask the peer
+   * (and ask it to act, `allowActions`), and the peer may ask it back
+   * (`asksBack`), leaving every other grant of both. Answers the agent's view
+   * as it is now, who needs a rebuild, and a note when one of them is asleep.
+   */
+  app.put<{ Params: { id: string; peerId: string } }>('/v1/agents/:id/peers/:peerId', async (req, reply) => {
+    const agent = ownedAgent(req, req.params.id);
+    if (!agent) return reply.code(404).send({ error: 'Not found' });
+    const body = SetLink.safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: 'Send allowActions and asksBack, each true or false.' });
+    const peer = ownedAgent(req, req.params.peerId);
+    if (!peer) return reply.code(404).send({ error: 'That agent was not found.' });
+    const r = await peers.setLink(agent, ownerIdOf(req), peer, body.data);
+    if (!r.ok) return reply.code(r.status).send({ error: r.error });
+    return r.body;
+  });
+
+  /** The link between the agent and the peer taken away, both directions (HB-1582); every other grant of both left. */
+  app.delete<{ Params: { id: string; peerId: string } }>('/v1/agents/:id/peers/:peerId', async (req, reply) => {
+    const agent = ownedAgent(req, req.params.id);
+    if (!agent) return reply.code(404).send({ error: 'Not found' });
+    const peer = ownedAgent(req, req.params.peerId);
+    if (!peer) return reply.code(404).send({ error: 'That agent was not found.' });
+    const r = peers.removeLink(agent, ownerIdOf(req), peer);
+    if (!r.ok) return reply.code(r.status).send({ error: r.error });
+    return r.body;
+  });
 
   /**
    * Connect (or disconnect) a whole selection of agents to EACH OTHER in one go:

@@ -255,9 +255,10 @@ function sharingPage() {
 }
 function sharingForget() {
   sharingEpoch++; sharePeopleFor = null; v2AccessCache = null; members = {};
-  peersLoadedFor = null; peersCurrent = null; $('peerSaveBtn').disabled = true;
+  peersLoadedFor = null; peersCurrent = null; peerCandidates = []; $('peerApplyBtn').disabled = true;
+  $('peerActs').checked = false; $('peerAsksBack').checked = false;
   sendOpening = null; sendAgentId = null; inboxShares = []; inboxNext = null; inboxTotal = 0; updateInboxBadge(0);
-  for (const id of ['tgMemberList', 'tgKnownPeople', 'tgSharePerson', 'agentPeerList', 'v2Access', 'accessMapOut', 'sendScan', 'accountEmails', 'inboxBody']) { const el = $(id); if (el) el.textContent = ''; }
+  for (const id of ['tgMemberList', 'tgKnownPeople', 'tgSharePerson', 'agentPeerList', 'peerPick', 'v2Access', 'accessMapOut', 'sendScan', 'accountEmails', 'inboxBody']) { const el = $(id); if (el) el.textContent = ''; }
   for (const id of ['sendToEmail', 'sendMessage']) $(id).value = '';
   for (const dlg of [sendAgentDlg, inboxDlg]) if (dlg.open) dlg.close();
   $('tgShareRow').hidden = true;

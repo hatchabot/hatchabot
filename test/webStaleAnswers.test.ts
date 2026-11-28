@@ -82,7 +82,7 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     api: async (url: string, init?: { method?: string; body?: Record<string, unknown> }) => { calls.push({ url, ...init }); return {}; },
     confirm: () => true, prompt: () => '', toast: noop, refresh: async () => {},
     editDlg: { open: false, close: () => closed.push('edit') }, v2AgentDlg: { open: false }, v2AgentId: null, editParamsFills: 0, inviteDlg: { open: false, showModal() { this.open = true; } }, proposalsDlg: { showModal: noop },
-    peersLoadedFor: null, peersCurrent: null, sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
+    peersLoadedFor: null, peersCurrent: null, peerCandidates: [], sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
     esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, ago: () => 'just now',
     sourceOptionLabel: (p: { name: string }) => p.name, localClashWarning: () => '', confirmRebuild: () => true,
     showEditTab: noop, populateImagePicker: async () => {}, embedModeText: () => '', renderSetupValues: noop, renderBotWho: noop,
@@ -99,9 +99,27 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
   // Whose forms an answer is drawn in, and where it is said: the page's own helpers (forAgent, agentPrefix, and the saves, reads and fills
   // built on it), and the forms' shared buttons, held by a press and given back to its own agent's forms (HB-1484).
   for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'inviteCurrent', 'sharingRead', 'sharingPage', ...names]) vm.runInContext(source(n), c);
-  for (const n of ['sheetPresses', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS', 'HANDLE_LINK', 'HANDLE_MAX']) vm.runInContext(constant(n), c);
+  for (const n of ['sheetPresses', 'sheetListSaves', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS', 'HANDLE_LINK', 'HANDLE_MAX']) vm.runInContext(constant(n), c);
   vm.runInContext("const v2Find = id => agents.find(a => a.id === id); const v2Mine = a => !a.role || a.role === 'owner';", c);
   return { c: c as Record<string, any>, $, calls, closed };
+}
+
+/** The agents-it-can-ask section's own functions (HB-1582): Apply, its drawing and its rebuild offer. */
+const PEER_FNS = ['loadPeers', 'savePeers', 'removePeer', 'peerSend', 'drawPeers', 'pickPeer', 'peerButtons', 'peerTickWords', 'peerRebuilds'];
+/** A PUT's answer: a1's list with a2 in it, and a1 to be rebuilt. Agents are the invented household's. */
+const LINKED = {
+  candidates: [{ id: 'a2', name: 'Soccer Schedule', granted: true, allowActions: false, asksBack: false, asleep: false, stopped: false }],
+  needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }],
+};
+/** The section's functions in a page of their own, a1's list read (`peersLoadedFor`), with `extra` as its globals. */
+function peerPage(extra: Record<string, unknown> = {}) {
+  return page(PEER_FNS, { peersLoadedFor: 'a1', ...extra });
+}
+/** a1's list read (its sharing read current), a2 picked in the add row, both ticks off and Apply on. */
+function peerPicked(peers: ReturnType<typeof page>) {
+  peers.c.peerCandidates = LINKED.candidates.map((c) => ({ ...c, granted: false }));
+  peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+  peers.$('peerPick').value = 'a2'; peers.$('peerActs').checked = false; peers.$('peerAsksBack').checked = false; peers.$('peerApplyBtn').disabled = false;
 }
 
 describe('the AI tab: one press acts on the agent it was pressed for (audit #047, #050)', () => {
@@ -128,57 +146,267 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     expect(pin.calls.map((x) => x.url)).toEqual(['/v1/agents/a1', '/v1/agents/a1/rebuild']);
 
     const toasts: string[] = [], asked: string[] = [];
-    const peers = page(['savePeers'], { peersLoadedFor: 'a1', toast: (t: string) => toasts.push(t), document: { querySelectorAll: (sel: string) => sel === '.peerCb:checked' ? [{ dataset: { id: 'a2' } }] : [] } });
-    peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
     peers.c.confirm = (q: string) => { asked.push(q); return true; };
     let put = gate();
     peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'PUT' ? put.p : {}; };
-    const p2 = peers.c.savePeers(); peers.c.editAgentId = 'a2'; put.open({}); await p2;
-    // Was: saved, and nothing asked or said: the grant waited for a rebuild nobody was offered (HB-1486).
-    expect(peers.calls.map((x) => [x.method, x.url])).toEqual([['PUT', '/v1/agents/a1/peers'], ['POST', '/v1/agents/a1/rebuild']]);
-    expect(peers.calls[0]!.body).toEqual({ peerIds: ['a2'], allowActions: [] });
-    expect(asked).toEqual([expect.stringMatching(/^Saved\. Rebuild "Homework Helper" now so it can consult 1 peer\?/)]);
-    expect(toasts).toEqual(['Homework Helper: Rebuilding so it can consult its peers…']);
+    peerPicked(peers);
+    const p2 = peers.c.savePeers(); peers.c.editAgentId = 'a2'; put.open(LINKED); await p2;
+    // Was: saved, and nothing asked or said: the grant waited for a rebuild nobody was offered (HB-1486). One link now (HB-1582).
+    expect(peers.calls.map((x) => [x.method, x.url])).toEqual([['PUT', '/v1/agents/a1/peers/a2'], ['POST', '/v1/agents/a1/rebuild']]);
+    expect(peers.calls[0]!.body).toEqual({ allowActions: false, asksBack: false });
+    expect(asked).toEqual([expect.stringMatching(/^Saved: Soccer Schedule answers Homework Helper's questions, one way\.\n\nRebuild "Homework Helper" now so it takes the change\?/)]);
+    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper…']);
     expect(peers.closed).toEqual([]); // B's sheet stays open
-    peers.c.editAgentId = 'a1'; peers.$('peerSaveBtn').disabled = false;
-    peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+    expect(peers.$('agentPeerList').innerHTML).toBe(''); // and A's list is not drawn in B's forms
+    peers.c.editAgentId = 'a1';
+    peerPicked(peers);
     await peers.c.savePeers();
     expect(asked).toHaveLength(2);
     expect(peers.calls.at(-1)!.url).toBe('/v1/agents/a1/rebuild');
+    expect(peers.$('agentPeerList').innerHTML).toMatch(/<b>Soccer Schedule<\/b>.*Answers questions only · one way/s); // on A's own forms: drawn from the answer
     // The session ended before the answer: nothing asked, said or sent after the save.
-    peers.$('peerSaveBtn').disabled = false; put = gate();
-    peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+    put = gate(); peerPicked(peers);
     const sent = peers.calls.length, said = toasts.length;
-    const p3 = peers.c.savePeers(); peers.c.pageSignedOut = true; put.open({}); await p3;
+    const p3 = peers.c.savePeers(); peers.c.pageSignedOut = true; put.open(LINKED); await p3;
     expect([peers.calls.slice(sent).map((x) => x.method), asked.length, toasts.length]).toEqual([['PUT'], 2, said]);
   });
 
   it('a late peer save: no rebuild offered for an agent deleted or no longer theirs, and nothing said once the rebuild answers to another person (HB-1486 review)', async () => {
     const toasts: string[] = [], asked: string[] = [];
-    const peers = page(['savePeers'], { peersLoadedFor: 'a1', toast: (t: string) => toasts.push(t), document: { querySelectorAll: (sel: string) => sel === '.peerCb:checked' ? [{ dataset: { id: 'a2' } }] : [] } });
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
     peers.c.confirm = (q: string) => { asked.push(q); return true; };
     let put = gate(), rebuild = gate();
     peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'PUT' ? put.p : rebuild.p; };
-    const press = async (meanwhile: () => void, answer = () => put.open({})) => {
-      peers.$('peerSaveBtn').disabled = false; put = gate(); rebuild = gate();
-      peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+    const press = async (meanwhile: () => void, answer = () => put.open(LINKED)) => {
+      put = gate(); rebuild = gate();
+      peerPicked(peers);
       const from = peers.calls.length;
       const pressed = peers.c.savePeers(); meanwhile(); answer(); await pressed;
       return peers.calls.slice(from).map((x) => `${x.method} ${x.url}`);
     };
+    const saved = "Saved: Soccer Schedule answers Homework Helper's questions, one way.";
     // No longer theirs (now shared with them as a member) while it saved: saved, no rebuild offered.
-    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents[0].role = 'member'; })).toEqual(['PUT /v1/agents/a1/peers']);
-    expect([asked, toasts]).toEqual([[], ['Homework Helper: Saved.']]);
+    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents[0].role = 'member'; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    expect([asked, toasts]).toEqual([[], [`Homework Helper: ${saved}`]]);
     // Deleted meanwhile: the same, by no name.
     peers.c.editAgentId = 'a1'; delete peers.c.agents[0].role;
-    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents = peers.c.agents.slice(1); })).toEqual(['PUT /v1/agents/a1/peers']);
-    expect([asked, toasts.at(-1)]).toEqual([[], 'The agent: Saved.']);
+    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents = peers.c.agents.slice(1); })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    expect([asked, toasts.at(-1)]).toEqual([[], `The agent: ${saved}`]);
     // Its rebuild answered after the session ended: rebuilt as asked, then nothing said and nothing closed.
     peers.c.editAgentId = 'a1'; peers.c.agents = AGENTS.map((a) => ({ ...a }));
     const said = toasts.length;
-    expect(await press(() => {}, () => { put.open({}); setTimeout(() => { peers.c.pageSignedOut = true; rebuild.open({}); }, 0); }))
-      .toEqual(['PUT /v1/agents/a1/peers', 'POST /v1/agents/a1/rebuild']);
+    expect(await press(() => {}, () => { put.open(LINKED); setTimeout(() => { peers.c.pageSignedOut = true; rebuild.open({}); }, 0); }))
+      .toEqual(['PUT /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild']);
     expect([asked.length, toasts.length, peers.closed]).toEqual([1, said, []]);
+  });
+
+  it('a link both ways offers both agents\' rebuilds by name; a sleeping one is said to take it at its next start (HB-1582)', async () => {
+    const toasts: string[] = [], asked: string[] = [];
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
+    peers.c.confirm = (q: string) => { asked.push(q); return true; };
+    const note = 'Soccer Schedule is asleep. A sleeping agent wakes for a message as it was; it takes this change at its next Start or Rebuild, and its card says its peers changed.';
+    const both = { candidates: LINKED.candidates.map((c) => ({ ...c, asksBack: true })), note,
+      needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'STOPPED' }] };
+    peers.c.api = async (url: string, init: Init) => {
+      peers.calls.push({ url, ...init });
+      return init.method === 'PUT' ? both : url === '/v1/agents/a2/rebuild' ? { rebuilding: false, atNextStart: true } : { rebuilding: true };
+    };
+    peerPicked(peers);
+    peers.$('peerAsksBack').checked = true;
+    await peers.c.savePeers();
+    expect(peers.calls.map((x) => [x.method, x.url, x.body])).toEqual([
+      ['PUT', '/v1/agents/a1/peers/a2', { allowActions: false, asksBack: true }],
+      ['POST', '/v1/agents/a1/rebuild', { stoppedWaits: true }], ['POST', '/v1/agents/a2/rebuild', { stoppedWaits: true }]]);
+    expect(asked).toEqual([expect.stringMatching(new RegExp(`^Saved: Soccer Schedule answers Homework Helper's questions, and can ask Homework Helper too\\.\\n\\nRebuild "Homework Helper" and "Soccer Schedule" now so both take the change\\?[^]*\\n\\n${note.replace(/[.?]/g, '\\$&')}$`))]);
+    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper… Soccer Schedule is not running, so it stays that way and takes the change at its next start.']);
+    expect(peers.$('agentPeerList').innerHTML).toMatch(/both ways: it can ask Homework Helper too/);
+  });
+
+  it('a rebuild refused for one agent is said under its name; the others are still rebuilt, the agents read again and the dialog closed (HB-1582 review)', async () => {
+    const toasts: string[] = [];
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
+    let refreshed = 0;
+    peers.c.refresh = async () => { refreshed++; };
+    const both = { candidates: LINKED.candidates.map((c) => ({ ...c, asksBack: true })),
+      needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] };
+    peers.c.api = async (url: string, init: Init) => {
+      peers.calls.push({ url, ...init });
+      if (init.method === 'PUT') return both;
+      if (url === '/v1/agents/a1/rebuild') throw Object.assign(new Error('Another operation is already running on this agent.'), { status: 409 });
+      return { rebuilding: true };
+    };
+    peerPicked(peers);
+    peers.$('peerAsksBack').checked = true;
+    await peers.c.savePeers();
+    // Was: the first refusal ended it, said by no name; Soccer Schedule never rebuilt, nothing read again, the dialog left open.
+    expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['PUT /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild', 'POST /v1/agents/a2/rebuild']);
+    expect(toasts).toEqual(['Homework Helper: Rebuilding Soccer Schedule… Homework Helper was not rebuilt now: another operation is already running on it. If its card still says peer changes need a rebuild once that ends, rebuild it.']);
+    expect([refreshed, peers.closed]).toEqual([1, ['edit']]);
+  });
+
+  it('an agent that cannot be rebuilt now (failed) is not offered one: said to take the change at its next rebuild or start (HB-1582 review)', async () => {
+    const toasts: string[] = [], asked: string[] = [];
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
+    peers.c.confirm = (q: string) => { asked.push(q); return true; };
+    const both = { candidates: LINKED.candidates.map((c) => ({ ...c, asksBack: true })),
+      needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'FAILED' }] };
+    peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'PUT' ? both : { rebuilding: true }; };
+    peerPicked(peers);
+    peers.$('peerAsksBack').checked = true;
+    await peers.c.savePeers();
+    // Was: offered, and refused ("Cannot rebuild while FAILED"), which ended the rest.
+    expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['PUT /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild']);
+    expect(asked).toEqual([expect.stringMatching(/\n\nRebuild "Homework Helper" now so it takes the change\?[^]*\n\nSoccer Schedule \(failed\) takes the change at its next rebuild or start\.$/)]);
+    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper… Soccer Schedule (failed) takes the change at its next rebuild or start.']);
+    // Only that one, and none offered: said with the save.
+    toasts.length = 0; asked.length = 0;
+    both.needRebuild = [{ id: 'a2', name: 'Soccer Schedule', state: 'FAILED' }];
+    peerPicked(peers);
+    await peers.c.savePeers();
+    expect([asked, toasts]).toEqual([[], ["Homework Helper: Saved: Soccer Schedule answers Homework Helper's questions, one way. Soccer Schedule (failed) takes the change at its next rebuild or start."]]);
+  });
+
+  it('while a change to the list is out, Apply and every × are off and a second press sends nothing; on again once it answered (HB-1582 review)', async () => {
+    const peers = peerPage();
+    const xs = [{ disabled: false }, { disabled: false }];
+    peers.$('agentPeerList').querySelectorAll = () => xs;
+    let del = gate();
+    peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'DELETE' ? del.p : {}; };
+    peerPicked(peers);
+    peers.c.peerCandidates = LINKED.candidates;
+    const first = peers.c.removePeer('a2', 'Soccer Schedule');
+    // Was: nothing held, so a second × (a double tap) sent a second DELETE, and both offered the same rebuilds.
+    expect([peers.$('peerApplyBtn').disabled, xs.map((x) => x.disabled)]).toEqual([true, [true, true]]);
+    await peers.c.removePeer('a2', 'Soccer Schedule');
+    peers.$('peerPick').value = 'a2';
+    await peers.c.savePeers();
+    expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['DELETE /v1/agents/a1/peers/a2']);
+    del.open({ candidates: [], needRebuild: [] }); await first;
+    expect([peers.$('peerApplyBtn').disabled, xs.map((x) => x.disabled)]).toEqual([false, [false, false]]);
+    // Its answer under another agent's forms: their Apply and ×s left as that agent has them.
+    del = gate();
+    const second = peers.c.removePeer('a2', 'Soccer Schedule');
+    peers.c.editAgentId = 'a2'; peers.c.sheetButton('peerApplyBtn', 'a2');
+    xs.forEach((x) => { x.disabled = false; });
+    del.open({ candidates: [], needRebuild: [] }); await second;
+    expect(xs.map((x) => x.disabled)).toEqual([false, false]);
+  });
+
+  it('two changes on two agents\' sheets each offer the rebuilds their own answer names, at once; one already running is said by name, with what to do (HB-1582 review)', async () => {
+    const toasts: string[] = [], asked: string[] = [];
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
+    peers.c.agents.push({ id: 'a3', name: 'Meal Planner', state: 'RUNNING' });
+    peers.c.confirm = (q: string) => { asked.push(q); return true; };
+    const put1 = gate(), put2 = gate();
+    let rebuilding = new Set<string>();
+    peers.c.api = async (url: string, init: Init) => {
+      peers.calls.push({ url, ...init });
+      if (url === '/v1/agents/a1/peers/a2') return put1.p;
+      if (url === '/v1/agents/a2/peers/a3') return put2.p;
+      const id = /\/v1\/agents\/([^/]+)\/rebuild$/.exec(url)?.[1] ?? '';
+      if (rebuilding.has(id)) throw Object.assign(new Error('Another operation is already running on this agent.'), { status: 409 });
+      rebuilding.add(id);
+      return { rebuilding: true };
+    };
+    // Homework Helper ↔ Soccer Schedule both ways, out; then Soccer Schedule's sheet: Meal Planner, one way, out too.
+    peerPicked(peers); peers.$('peerAsksBack').checked = true;
+    const p1 = peers.c.savePeers();
+    peers.c.editAgentId = 'a2'; peers.c.peersLoadedFor = 'a2'; peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a2');
+    peers.c.peerCandidates = [{ id: 'a3', name: 'Meal Planner', granted: false, allowActions: false, asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false }];
+    peers.$('peerPick').value = 'a3'; peers.$('peerAsksBack').checked = false; peers.$('peerApplyBtn').disabled = false;
+    const p2 = peers.c.savePeers();
+    put1.open({ candidates: [], needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] });
+    await p1;
+    // The first offers its own two, at once: nothing waits for the other change.
+    expect(asked).toEqual([expect.stringMatching(/\n\nRebuild "Homework Helper" and "Soccer Schedule" now so both take the change\?/)]);
+    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper and Soccer Schedule…']);
+    // The second names Soccer Schedule, whose rebuild the first started: refused, and said by name with what to do.
+    put2.open({ candidates: [], needRebuild: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] });
+    await p2;
+    expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['PUT /v1/agents/a1/peers/a2', 'PUT /v1/agents/a2/peers/a3',
+      'POST /v1/agents/a1/rebuild', 'POST /v1/agents/a2/rebuild', 'POST /v1/agents/a2/rebuild']);
+    expect(asked[1]).toMatch(/^Saved: Meal Planner answers Soccer Schedule's questions, one way\.\n\nRebuild "Soccer Schedule" now so it takes the change\?/);
+    expect(toasts[1]).toBe('Soccer Schedule: Soccer Schedule was not rebuilt now: another operation is already running on it. If its card still says peer changes need a rebuild once that ends, rebuild it.');
+    // Any other refusal keeps its own words.
+    rebuilding = new Set(); toasts.length = 0;
+    peers.c.api = async (url: string, init: Init) => {
+      peers.calls.push({ url, ...init });
+      if (init.method === 'PUT') return { candidates: [], needRebuild: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] };
+      throw Object.assign(new Error('Cannot rebuild while PROVISIONING'), { status: 409 });
+    };
+    peers.c.peerCandidates = [{ id: 'a3', name: 'Meal Planner', granted: false, allowActions: false, asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false }];
+    peers.$('peerPick').value = 'a3'; peers.$('peerApplyBtn').disabled = false;
+    await peers.c.savePeers();
+    expect(toasts).toEqual(['Soccer Schedule: Soccer Schedule was not rebuilt: Cannot rebuild while PROVISIONING.']);
+  });
+
+  it('acting the other way is shown, named in the × confirm, and asked about before Apply takes its asking away (HB-1582 review)', async () => {
+    const asked: string[] = [];
+    const peers = peerPage();
+    peers.c.confirm = (q: string) => { asked.push(q); return false; };
+    const soc = { ...LINKED.candidates[0]!, asksBack: true, asksBackActs: true, failed: false };
+    peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
+    peers.c.drawPeers('a1', [soc]);
+    // Was: "both ways: it can ask Homework Helper too", and nothing of its acting.
+    expect(peers.$('agentPeerList').innerHTML).toMatch(/Answers questions only · both ways: it can ask Homework Helper too, and have Homework Helper act on what it asks/);
+    peers.$('peerPick').value = 'a2';
+    peers.c.pickPeer();
+    expect([peers.$('peerAsksBack').checked, peers.$('peerAsksBackWords').textContent])
+      .toEqual([true, "Soccer Schedule can ask Homework Helper too, and have Homework Helper act on what it asks (set on Soccer Schedule's own sheet)."]);
+    await peers.c.removePeer('a2', 'Soccer Schedule');
+    expect(asked.at(-1)).toBe('Remove the link between "Homework Helper" and "Soccer Schedule"?\n\nHomework Helper stops asking Soccer Schedule; Soccer Schedule stops asking Homework Helper, and having it act.');
+    // Unticked and applied: asked first, and turned down, nothing sent; taken, sent.
+    peers.$('peerAsksBack').checked = false; peers.$('peerApplyBtn').disabled = false;
+    await peers.c.savePeers();
+    expect(asked.at(-1)).toBe('"Soccer Schedule" will no longer ask "Homework Helper", nor have it act on what it asks (set on Soccer Schedule\'s own sheet).\n\nContinue?');
+    expect(peers.calls).toEqual([]);
+    peers.c.confirm = (q: string) => { asked.push(q); return true; };
+    await peers.c.savePeers();
+    expect(peers.calls.map((x) => [x.method, x.url, x.body])).toEqual([['PUT', '/v1/agents/a1/peers/a2', { allowActions: false, asksBack: false }]]);
+    // Ticked, or with no acting the other way: nothing more asked.
+    const n = asked.length, sent = peers.calls.length;
+    peers.c.peerCandidates = [soc]; peers.$('peerPick').value = 'a2'; peers.$('peerAsksBack').checked = true;
+    await peers.c.savePeers();
+    peers.c.peerCandidates = [{ ...soc, asksBackActs: false }]; peers.$('peerPick').value = 'a2'; peers.$('peerAsksBack').checked = false;
+    await peers.c.savePeers();
+    expect([asked.length, peers.calls.slice(sent).map((x) => x.body)]).toEqual([n, [{ allowActions: false, asksBack: true }, { allowActions: false, asksBack: false }]]);
+  });
+
+  it('a failed Apply or × reads the list again, as it is now, unless another agent\'s sheet or another person\'s page is up by then (HB-1582 review)', async () => {
+    const toasts: string[] = [];
+    const peers = peerPage({ toast: (t: string) => toasts.push(t) });
+    // Saved, and its call token failed after: the answer is an error, and the link is there.
+    const saved = { peers: [], candidates: LINKED.candidates.map((c) => ({ ...c, failed: false, asksBackActs: false })) };
+    let put = gate();
+    peers.c.api = async (url: string, init: Init = {}) => { peers.calls.push({ url, ...init }); return init.method === 'PUT' || init.method === 'DELETE' ? put.p : saved; };
+    const press = async (meanwhile: () => void, fn = () => peers.c.savePeers()) => {
+      put = gate(); peerPicked(peers);
+      const from = peers.calls.length, pressed = fn();
+      meanwhile(); put.fail(Object.assign(new Error('Could not make a call token.'), { status: 500 })); await pressed;
+      return peers.calls.slice(from).map((x) => `${x.method ?? 'GET'} ${x.url}`);
+    };
+    // Was: the error only; the list still showed the link missing.
+    expect(await press(() => {})).toEqual(['PUT /v1/agents/a1/peers/a2', 'GET /v1/agents/a1/peers']);
+    expect([toasts.at(-1), peers.$('agentPeerList').innerHTML]).toEqual(['Homework Helper: Could not make a call token.', expect.stringMatching(/<b>Soccer Schedule<\/b>/)]);
+    peers.c.peerCandidates = saved.candidates;
+    expect(await press(() => {}, () => peers.c.removePeer('a2', 'Soccer Schedule'))).toEqual(['DELETE /v1/agents/a1/peers/a2', 'GET /v1/agents/a1/peers']);
+    // Another agent's sheet up by then, or the page signed out: nothing read.
+    expect(await press(() => { peers.c.editAgentId = 'a2'; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    peers.c.editAgentId = 'a1';
+    expect(await press(() => { peers.c.pageSignedOut = true; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+  });
+
+  it('the pick and the list say a failed agent answers once it runs again, apart from a stopped one, and list it last (HB-1582 review)', () => {
+    const peers = peerPage();
+    const agent = (id: string, name: string, o: Record<string, boolean> = {}) =>
+      ({ id, name, granted: false, allowActions: false, asksBack: false, asleep: false, stopped: false, failed: false, ...o });
+    peers.c.drawPeers('a1', [agent('a5', 'Budget Tracker', { failed: true, granted: true }), agent('a4', 'Meal Planner', { stopped: true }),
+      agent('a3', 'Garden Planner', { asleep: true }), agent('a2', 'Soccer Schedule')]);
+    expect(peers.$('peerPick').options.map((o) => o.value)).toEqual(['', 'a2', 'a3', 'a4', 'a5']);
+    expect(peers.$('peerPick').innerHTML).toMatch(/>Meal Planner \(stopped: answers once started\)</);
+    expect(peers.$('peerPick').innerHTML).toMatch(/>Budget Tracker \(failed: answers once it runs again\) — in the list</);
+    expect(peers.$('agentPeerList').innerHTML).toMatch(/Answers questions only · one way · failed: answers once it runs again/);
   });
 
   it('a Gmail test, a removal and a bot token answered once the page is not its person\'s: nothing said, nothing shown (HB-1486 review)', async () => {

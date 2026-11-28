@@ -269,10 +269,11 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     expect(pressed.status).toBe(1);
     expect(pressed.stderr).toMatch(/panels\.js:\d+: addCronJob holds a button \(sheetPress\) that no finally of its own gives back \(pressed\(…\), in no branch of it\)/);
   });
-  it('a hold given back only in a branch of its finally fails it: the old savePeers shape left the press counted (HB-1484)', () => {
-    const r = check('  finally { f.done(); } // on again only while its list is the one read (SHEET_BUTTONS)', '  finally { if (f.shown()) f.done(); }', { in: 'app/connections.js' });
+  it('a hold given back only in a branch of its finally fails it: the old savePeers shape (its request is peerSend now, HB-1582) left the press counted (HB-1484)', () => {
+    const r = check('  } finally { f.done(); f.draw(() => peerButtons(f.id)); } // on again only while its list is the one read (SHEET_BUTTONS)',
+      '  } finally { if (f.shown()) f.done(); f.draw(() => peerButtons(f.id)); }', { in: 'app/connections.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/connections\.js:\d+: savePeers holds a button \(\.hold\) that no finally of its own gives back \(f\.done\(\), in no branch of it\)/);
+    expect(r.stderr).toMatch(/connections\.js:\d+: peerSend holds a button \(\.hold\) that no finally of its own gives back \(f\.done\(\), in no branch of it\)/);
   });
   it('a list save no finally of its own ends fails it: its legacy × stayed refused until a reload (HB-1485)', () => {
     const r = check("    f.say(`${name} removed — Rebuild to apply it.`, 9000);\n    await refresh(false);\n  } catch (e) { f.fail(e); }\n  finally { f.done(); }",

@@ -118,6 +118,8 @@ export const COVERAGE: Record<string, string> = {
   'DELETE /v1/agents/:id/members/:userId': 'remove_member',
   'PUT /v1/agents/:id/peers': 'set_peers',
   'POST /v1/agent-peers/mesh': 'set_peers (one agent at a time)',
+  'PUT /v1/agents/:id/peers/:peerId': 'set_peers (the whole list; one link both ways is the agent sheet\'s Sharing → Other agents it can ask)',
+  'DELETE /v1/agents/:id/peers/:peerId': 'set_peers (the whole list without that agent; the link both ways is the agent sheet\'s ×)',
 
   // ---- agents: scheduled tasks ----
   'POST /v1/agents/:id/crons': 'add_cron',

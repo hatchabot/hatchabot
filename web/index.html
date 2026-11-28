@@ -302,6 +302,15 @@
     .phone-stack > .grow { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
     .phone-stack > button { flex: 1 1 auto; }
   }
+  /* The agents an agent can ask (Sharing, HB-1582): each tick a line of its own, its words beside its box and
+     wrapping on a phone, the box and a row's × big enough to tap. */
+  .peer-tick { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 0; font-size: 13.5px; color: var(--text); cursor: pointer; }
+  .peer-tick[hidden] { display: none; }
+  .peer-tick input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; }
+  .peer-tick > span { min-width: 0; overflow-wrap: anywhere; }
+  .peer-hint { margin: 2px 0 0 26px; }
+  .peer-x { flex: none; min-width: 36px; min-height: 36px; padding: 0 10px; font-size: 16px; }
+  .peer-apply { min-height: 36px; min-width: 96px; }
   .members { margin-top: 10px; font-size: 13px; color: var(--dim);
              display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .member { background: var(--panel-2); border: 1px solid var(--line);
@@ -1726,12 +1735,21 @@
       answers from its own memory and accounts.
       <details style="margin-top:4px"><summary style="cursor:pointer">How asking works</summary>
       <div style="margin-top:4px">It gets a <code>call-agent</code> tool; your agents only, all on this machine.
-      Grants are <b>one-way</b> — tick each agent in the other's tab for a conversation both ways, or use
-      <b>⚡ Bulk actions → Connect to each other</b>. Only the asking agent needs a rebuild.</div></details>
+      Pick an agent and press <b>Apply</b>: the link is saved at once, and can go both ways. Acting on what the other
+      asks goes one way only, and is set on the sheet of the agent that asks. A sleeping agent wakes when it is asked;
+      a stopped one answers once it is started. Only an agent that asks needs a rebuild. To link a whole selection,
+      use <b>⚡ Bulk actions → Connect to each other</b>.</div></details>
     </div>
-    <label>Can consult</label>
+    <label for="peerPick">Add an agent, or pick one in the list to change it</label>
+    <select id="peerPick" data-on-change="pickPeer"><option value="">Loading…</option></select>
+    <label class="peer-tick"
+           title="By default a question from another agent reaches it as untrusted input, which it answers but never acts on. Tick this and it may carry out what this agent asks — for a pair you drive on purpose, like a QA agent resetting the system it tests. It can never hand over credentials either way.">
+      <input type="checkbox" id="peerActs"> <span id="peerActsWords">The agent picked may act on what this agent asks — send mail, change files, run its tools — not only answer.</span></label>
+    <div class="sub peer-hint">Unticked, it only answers: a question reaches it as untrusted input. Tick it only for a pair you drive on purpose, like a QA agent resetting the system it tests. Credentials are never handed over either way.</div>
+    <label class="peer-tick" id="peerAsksBackRow"><input type="checkbox" id="peerAsksBack"> <span id="peerAsksBackWords">The agent picked can ask this agent too.</span></label>
+    <div style="margin-top:10px"><button id="peerApplyBtn" class="primary peer-apply" data-on-click="savePeers" disabled>Apply</button></div>
+    <label style="margin-top:16px">It can ask</label>
     <div id="agentPeerList" class="sub">Loading…</div>
-    <div style="margin-top:10px"><button id="peerSaveBtn" data-on-click="savePeers" disabled>Save</button></div>
   </section>
 
   <section id="paneEditConn" role="tabpanel" hidden>

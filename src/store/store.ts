@@ -5587,6 +5587,28 @@ export class Store {
     });
   }
 
+  /**
+   * One link between two agents, in one transaction (HB-1582; owner-validated upstream):
+   * `agentId` may ask `peerId` (and ask it to act when `allowActions`), and `peerId` may
+   * ask `agentId` back when `asksBack`. A reverse grant that stays keeps its own act flag
+   * (set from the peer's own sheet); one taken away takes it. Every other grant of both
+   * agents is left as it is.
+   */
+  setAgentPeerLink(agentId: string, peerId: string, allowActions: boolean, asksBack: boolean): void {
+    if (!agentId || !peerId || agentId === peerId) return;
+    this.transact(() => {
+      this.db.prepare(`INSERT INTO agent_peers (agent_id, peer_id, allow_actions) VALUES (?, ?, ?)
+        ON CONFLICT (agent_id, peer_id) DO UPDATE SET allow_actions = excluded.allow_actions`).run(agentId, peerId, allowActions ? 1 : 0);
+      if (asksBack) this.db.prepare(`INSERT OR IGNORE INTO agent_peers (agent_id, peer_id, allow_actions) VALUES (?, ?, 0)`).run(peerId, agentId);
+      else this.db.prepare(`DELETE FROM agent_peers WHERE agent_id = ? AND peer_id = ?`).run(peerId, agentId);
+    });
+  }
+
+  /** The link between two agents taken away, both directions and their act flags; every other grant left (HB-1582). */
+  removeAgentPeerLink(agentId: string, peerId: string): void {
+    this.db.prepare(`DELETE FROM agent_peers WHERE (agent_id = ? AND peer_id = ?) OR (agent_id = ? AND peer_id = ?)`).run(agentId, peerId, peerId, agentId);
+  }
+
   /** Peers this agent may ask to ACT, not merely to answer. */
   listAgentActionPeers(agentId: string): string[] {
     return (this.db.prepare(`SELECT peer_id FROM agent_peers WHERE agent_id = ? AND allow_actions = 1`).all(agentId) as any[]).map((r) => r.peer_id);

@@ -2,6 +2,15 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.194.0] — 2026-11-28
+
+### Added
+- `PUT /v1/agents/:id/peers/:peerId` (`{ allowActions, asksBack }`) and `DELETE /v1/agents/:id/peers/:peerId` set or remove one link between two of your agents, leaving their other links as they are; `GET /v1/agents/:id/peers` also says of each agent whether it can ask this one back (`asksBack`) and have it act on what it asks (`asksBackActs`), and whether it is asleep, stopped or failed. `PUT /v1/agents/:id/peers` (the whole list) and Bulk actions → Connect to each other are unchanged.
+
+### Changed
+- An agent's Sharing → Other agents it can ask is now one row to add an agent and a list below, made for a phone: pick one of your other agents (awake ones first; a sleeping one is marked "asleep, wakes when asked", a stopped one says it answers once started, and a failed one that it answers once it runs again), tick whether it may act on what this agent asks (send mail, change files, run its tools) and whether it can ask this agent too, and press Apply. The link is saved at once, and the list says of each agent in words what it may do, whether the link goes both ways, and whether the other agent may also have this one act on what it asks; picking an agent already in the list fills its ticks so Apply changes it, unticking "can ask this agent too" asks first when that would take away the other agent's acting, and its × takes the link away in both directions after saying what stops. While a change is being saved, Apply and the ×s wait for it; if it fails, the list is read again so it shows what was saved. The wall of two checkboxes per agent and its Save are gone.
+- After a link is applied or taken away, the offer to rebuild names each agent that needs it (both, for a link both ways). Each rebuild goes on its own, so one refused is said by that agent's name and the others still go ahead; when another operation is already running on it, you are told to rebuild it once that ends if its card still says peer changes need a rebuild. An agent that cannot be rebuilt just now (failed, or being set up) is not offered one and is said to take the change at its next rebuild or start, and a sleeping or stopped one takes it at its next start.
+
 ## [2.193.0] — 2026-11-27
 
 ### Security

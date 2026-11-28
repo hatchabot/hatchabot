@@ -1168,12 +1168,37 @@ read each other's replies. When they need to consult each other, connect them
 as **peers** (A2A) instead; that path is direct and doesn't go through the
 room.
 
+**Linking two agents.** In an agent's **Sharing → Other agents it can ask**,
+pick one of your other agents (awake ones first; a sleeping one is marked
+*asleep, wakes when asked*, since a question wakes it; a stopped one answers
+once it is started, and a failed one once it runs again), choose what it may do, and press
+**Apply**: the link is saved at once and the agent joins the list below, which
+says of each one in words what it may do and whether the link goes both ways.
+**It can ask this agent too** makes the link go both ways (it is ticked when
+the other agent can already ask this one). When the other agent may also have
+this one act on what it asks (set on its own sheet), the tick and the list say
+so, and unticking it asks first, since that acting goes too. Picking an agent already in the list
+fills the ticks with its link as it is, so Apply changes it; its **×** takes the
+link away in both directions, after saying what stops. While a change is being
+saved, Apply and the ×s wait for it; if it fails, the error is said and the list
+is read again, so it shows what was saved. Only an agent that asks
+needs a rebuild (its call-agent tool and list of agents to ask are put in then):
+after Apply or × the app offers to rebuild each one that needs it, by name (both,
+for a link both ways), and a sleeping or stopped one takes the change at its next
+start. One that cannot be rebuilt just now (failed, or being set up) is not offered
+one: it takes the change at its next rebuild or start. A rebuild refused for one
+agent is said by its name, and the others still go ahead. When another operation
+is already running on it (say a change on another agent's sheet just started its
+rebuild), look at its card once that ends: if it still says *peer changes need a
+rebuild*, rebuild it. **⚡ Bulk actions → Connect to each other** links a whole selection at once.
+
 **What a peer may do.** A consult is relayed as *untrusted* input: the peer
 answers from knowledge and is told not to act on it, because anything that can
 steer one agent — an injected email, a message from someone in its chat —
 would otherwise reach into another agent's mail, files and calendar. For a pair
 you drive on purpose (a QA agent resetting the system it tests), tick **may act
-on its requests** beside that peer in the **Peers** tab: one direction, both
+on what this agent asks** for that agent in the asking agent's **Sharing** tab:
+one direction (the other way is set from the other agent's own sheet), both
 agents yours, confirmed in the app, and recorded in the timeline. It never
 relaxes the rule against handing over credentials. A consult runs the peer's
 whole turn inside `HATCHABOT_A2A_TIMEOUT_MS` (120 s by default) — raise it for

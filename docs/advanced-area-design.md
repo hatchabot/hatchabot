@@ -17,7 +17,7 @@ from a new place.
 | Derived images (the recipes: Dockerfile lines), rebuild, log, delete | Settings → **Images** (second section) | `paneV2Derived` / `derivedSection`; `loadDerivedImages`, `askMgmtForImage` |
 | Pin one agent to an image | agent sheet → Advanced → *Runtime* (`imagePinRow`) | `saveImagePin` |
 | Runners (add, check, install image, drain), machine defaults, memory search | Settings → **Hosts** | `paneHosts`; `loadHosts`, `addHost` |
-| Agent-to-agent peers (same server only) | agent sheet → Sharing; Bulk actions → Connect to each other | `paneEditPeers`, `/v1/agent-peers/mesh` |
+| Agent-to-agent peers (same server only) | agent sheet → Sharing → Other agents it can ask (one link at a time); Bulk actions → Connect to each other | `paneEditPeers`, `/v1/agents/:id/peers/:peerId`, `/v1/agent-peers/mesh` |
 | The account menu | Inbox, Usage, Resources, Setup guide, Help, Report — none of the above | — |
 | The Hatchabot agent's tools | `list_images`, `get_image_log`, `list_base_images`, `build_base_candidate`, `try_base_candidate`, `build_image`, `rebuild_image`, `remove_image`, `delete_base_image`, `pin_image`; its action cards link to Settings with `openAiDlg('images')`. Rehost and other servers are app-only (`src/mgmt/coverage.ts`). | `src/mgmt/tools.ts`, `src/mgmt/restTools.ts` |
 

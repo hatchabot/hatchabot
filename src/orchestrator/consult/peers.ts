@@ -9,7 +9,25 @@ export interface PeersView {
   peers: PeerCandidate[];
   candidates: PeerCandidate[];
 }
-export interface PeerCandidate { id: string; name: string; granted: boolean; allowActions: boolean }
+/**
+ * An agent this one could ask: whether it may (`granted`), may ask it to act
+ * (`allowActions`), and whether it may ask this one back (`asksBack`) and have
+ * this one act on what it asks (`asksBackActs`, set on its own sheet: shown
+ * here so taking its asking away says what goes with it, review); and,
+ * for the picker (HB-1582), whether it is asleep (a consult wakes it),
+ * stopped otherwise (a consult is refused until it is started), or failed (a
+ * consult is refused until it runs again: started is not enough, review).
+ */
+export interface PeerCandidate { id: string; name: string; granted: boolean; allowActions: boolean; asksBack: boolean; asksBackActs: boolean; asleep: boolean; stopped: boolean; failed: boolean }
+
+/** Who needs a rebuild after a change to the grants: the asking side installs (or removes) the call-agent tool then. */
+export type NeedsRebuild = Array<{ id: string; name: string; state: Agent['state'] }>;
+
+/** What a change to one link answers (HB-1582): the agent's view as it is now, who needs a rebuild, and a note when one of them is asleep. */
+export interface LinkResult extends PeersView {
+  needRebuild: NeedsRebuild;
+  note?: string;
+}
 
 /** What a mesh did: the counts, who needs a rebuild, who was asleep, and who was left out and why. */
 export interface MeshResult {
@@ -17,14 +35,15 @@ export interface MeshResult {
   agents: number;
   changed: number;
   grants: number;
-  needRebuild: Array<{ id: string; name: string; state: Agent['state'] }>;
+  needRebuild: NeedsRebuild;
   note?: string;
   skipped: Array<{ name: string; reason: string }>;
 }
 
 /**
  * Which agents may consult which (HB-0808 step 13): the owner's grants, one
- * agent's at a time or a whole selection to each other, and the call token
+ * agent's at a time, one link between two (HB-1582), or a whole selection
+ * to each other, and the call token
  * an agent with a grant holds. Same owner only; never the Hatchabot agent,
  * nor a copy that moved away or is gone.
  *
@@ -39,6 +58,22 @@ export interface Peers {
    * a call token minted when any is granted. Answers the grants kept.
    */
   set(agent: Agent, ownerId: string, peerIds: string[], allowActions: string[] | undefined): Promise<{ peers: string[] }>;
+  /**
+   * Set the one link from this agent to `peer` (the agent sheet's Apply, HB-1582):
+   * this agent may ask it, and ask it to act when `allowActions`; `asksBack`
+   * gives the peer the grant to ask this agent back (true) or takes it and its
+   * act flag away (false). A reverse grant that stays keeps its own act flag.
+   * Every other grant of both is left. A peer, or an agent, that cannot be in
+   * a link (another owner's, itself, the Hatchabot agent, archived, moved
+   * away or deleted) is refused with why; nothing is dropped silently.
+   */
+  setLink(agent: Agent, ownerId: string, peer: Agent, link: { allowActions: boolean; asksBack: boolean }): Promise<Answer<LinkResult>>;
+  /**
+   * Take the link between this agent and `peer` away, in both directions with
+   * their act flags (the list's ×, HB-1582). Every other grant of both is left.
+   * Any agent of the owner's but itself: taking a grant away never gives one.
+   */
+  removeLink(agent: Agent, ownerId: string, peer: Agent): Answer<LinkResult>;
   /**
    * Connect (or disconnect) a selection of the owner's agents to each other.
    * `agents` are the owner's own, as the route found them.
@@ -90,16 +125,95 @@ export function createPeers(deps: PeersDeps): Peers {
     return callTokenMints.run(agentId, run);
   };
 
+  /** Sleeping: stopped with its volume kept; a consult wakes it (ensureAwake). */
+  const isAsleep = (a: Agent): boolean => a.state === 'STOPPED' && !!a.hibernatedAt;
+  /** Stopped, and not asleep: a consult is refused ("That agent is not running.") until it is started. */
+  const isStopped = (a: Agent): boolean => a.state === 'STOPPED' && !a.hibernatedAt;
+
   const view: Peers['view'] = (agent, ownerId) => {
     const granted = new Set(store.listAgentPeers(agent.id));
     const mayAct = new Set(store.listAgentActionPeers(agent.id));
+    // Who may ask this agent, and whether to have it act: the grants the other way.
+    const callers = new Map(store.listAgentCallers(agent.id).map((c) => [c.agentId, c.actions]));
     const candidates = store
       .listAgents(ownerId)
       // Not the manager (its conversation is the owner's), nor a copy that
       // moved away or is gone (night review, 2026-09-28).
       .filter((a) => a.id !== agent.id && a.state !== 'ARCHIVED' && a.state !== 'DELETED' && !a.ops && !a.migratedTo)
-      .map((a) => ({ id: a.id, name: a.name, granted: granted.has(a.id), allowActions: mayAct.has(a.id) }));
+      .map((a) => ({
+        id: a.id, name: a.name, granted: granted.has(a.id), allowActions: mayAct.has(a.id),
+        asksBack: callers.has(a.id), asksBackActs: callers.get(a.id) === true, asleep: isAsleep(a), stopped: isStopped(a), failed: a.state === 'FAILED',
+      }));
     return { peers: candidates.filter((c) => c.granted), candidates };
+  };
+
+  /**
+   * Which of `ids` need a rebuild for their peers now (the agent list's one
+   * query for the owner, peersNotInstalled's rule: peersCsv), as they are
+   * now, after any wait: one deleted, or being deleted, meanwhile needs
+   * nothing, and is not named.
+   */
+  const rebuildsAmong = (ownerId: string, ids: string[]): Agent[] => {
+    const pending = store.agentsWithPeersPending(ownerId);
+    const now = new Map(store.listAgents(ownerId).map((a) => [a.id, a]));
+    return ids.flatMap((id) => (pending.has(id) && now.has(id) && !agentGone(id) ? [now.get(id)!] : []));
+  };
+  /**
+   * A sleeping agent wakes for a message as it was, at once: the change waits
+   * for its next Start or Rebuild (HB-0465). Said, not left to guess.
+   */
+  const asleepNote = (needRebuild: Agent[]): { note?: string } => {
+    const asleep = needRebuild.filter(isAsleep);
+    return asleep.length ? {
+      note: `${asleep.map((a) => a.name).join(', ')} ${asleep.length > 1 ? 'are' : 'is'} asleep. A sleeping agent wakes for a message as it was; it takes this change at its next Start or Rebuild, and its card says its peers changed.`,
+    } : {};
+  };
+  const rebuildList = (agents: Agent[]): NeedsRebuild => agents.map((a) => ({ id: a.id, name: a.name, state: a.state }));
+  /** What a change to one link answers: the agent's view now, which of the two need a rebuild, and the note on a sleeping one. */
+  const linkResult = (agent: Agent, ownerId: string, peerId: string): LinkResult => {
+    const needRebuild = rebuildsAmong(ownerId, [agent.id, peerId]);
+    return { ...view(store.getAgent(agent.id) ?? agent, ownerId), needRebuild: rebuildList(needRebuild), ...asleepNote(needRebuild) };
+  };
+  /** Why an agent cannot be in a link (the rules of `set` and `mesh`), in words; nothing when it can. */
+  const notLinkable = (a: Agent): string | undefined =>
+    a.state === 'ARCHIVED' ? `"${a.name}" is archived: restore it first.`
+      : a.state === 'DELETED' || a.migratedTo || agentGone(a.id) ? `"${a.name}" has moved away or is deleted.`
+        : undefined;
+
+  const setLink: Peers['setLink'] = async (agent, ownerId, peer, { allowActions, asksBack }) => {
+    // Both as they are now, the owner's own: never a cross-owner grant.
+    const me = store.getAgent(agent.id), them = store.getAgent(peer.id);
+    if (!me || !them || me.ownerId !== ownerId || them.ownerId !== ownerId) return refused(404, 'That agent was not found.');
+    if (me.id === them.id) return refused(400, 'An agent is not linked to itself.');
+    // The manager's conversation is the owner's: no peer may put words in it (night review).
+    if (them.ops) return refused(400, 'The Hatchabot agent cannot be consulted by other agents.');
+    const why = notLinkable(me) ?? notLinkable(them);
+    if (why) return refused(400, why);
+    if (asksBack && me.ops) return refused(400, 'The Hatchabot agent cannot be consulted by other agents, so nothing can ask it back.');
+    store.setAgentPeerLink(me.id, them.id, allowActions, asksBack);
+    if (allowActions) {
+      deps.warn(
+        { agentId: me.id, peers: [them.id], ownerId },
+        'a2a.actions_authorized — this agent may ask these peers to act, not just answer',
+      );
+    }
+    // A call token for each side that holds a grant now, each asked again
+    // after the wait before it: one deleted or handed on meanwhile (its
+    // delete scrubbed its grants and token) gets none, and no grant is
+    // written after a wait, so nothing is put back for it (HB-0965).
+    for (const [caller, callee] of [[me.id, them.id], [them.id, me.id]] as const) {
+      if (stillTheirs(caller, ownerId) && store.agentMayCall(caller, callee)) await ensureAgentCallToken(caller, ownerId);
+    }
+    return said(linkResult(me, ownerId, them.id));
+  };
+
+  const removeLink: Peers['removeLink'] = (agent, ownerId, peer) => {
+    if (agent.ownerId !== ownerId || peer.ownerId !== ownerId) return refused(404, 'That agent was not found.');
+    if (agent.id === peer.id) return refused(400, 'An agent is not linked to itself.');
+    // Taking a grant away never gives one: any of the owner's agents, as a
+    // disconnect takes the grants of one archived or moved (HB-0965).
+    store.removeAgentPeerLink(agent.id, peer.id);
+    return said(linkResult(agent, ownerId, peer.id));
   };
 
   const set: Peers['set'] = async (agent, ownerId, wanted, wantedActions) => {
@@ -174,27 +288,18 @@ export function createPeers(deps: PeersDeps): Peers {
       // grants back to this one still in place (HB-1127).
       if (connect && next.length && member) await ensureAgentCallToken(a.id, ownerId);
     }
-    // The agent list's one query for the owner, peersNotInstalled's rule
-    // (peersCsv), and the members as they are now, after the token awaits.
-    const pending = store.agentsWithPeersPending(ownerId);
-    const now = new Map(store.listAgents(ownerId).map((a) => [a.id, a]));
-    // One deleted, or being deleted, meanwhile needs nothing, and is not named.
-    const needRebuild = members.flatMap((a) => (pending.has(a.id) && now.has(a.id) && !agentGone(a.id) ? [now.get(a.id)!] : []));
-    // A sleeping agent wakes for a message as it was, at once: the change
-    // waits for its next Start or Rebuild (HB-0465). Said, not left to guess.
-    const asleep = needRebuild.filter((a) => a.state === 'STOPPED' && a.hibernatedAt);
+    // The members as they are now, after the token awaits.
+    const needRebuild = rebuildsAmong(ownerId, members.map((a) => a.id));
     return said({
       connected: connect,
       agents: members.length,
       changed,
       grants: connect ? members.length * (members.length - 1) : 0,
-      needRebuild: needRebuild.map((a) => ({ id: a.id, name: a.name, state: a.state })),
-      ...(asleep.length ? {
-        note: `${asleep.map((a) => a.name).join(', ')} ${asleep.length > 1 ? 'are' : 'is'} asleep. A sleeping agent wakes for a message as it was; it takes this change at its next Start or Rebuild, and its card says its peers changed.`,
-      } : {}),
+      needRebuild: rebuildList(needRebuild),
+      ...asleepNote(needRebuild),
       skipped,
     });
   };
 
-  return { view, set, mesh, ensureCallToken: ensureAgentCallToken };
+  return { view, set, setLink, removeLink, mesh, ensureCallToken: ensureAgentCallToken };
 }

@@ -296,67 +296,180 @@ function showEditTab(name) {
   if (name === 'peers' && editAgentId) void loadPeers();
 }
 
-let peersLoadedFor = null, peersCurrent = null; // Save is armed only after the current list loaded
+/**
+ * Sharing → Other agents it can ask (HB-1582): one add row (a pick of the person's other agents, a tick for
+ * acting on what this agent asks, one for asking it back, and Apply) and the list of the agents it can ask, each
+ * with its ×. Each change is one link, saved at once (PUT or DELETE /v1/agents/:id/peers/:peerId), and the list is
+ * drawn again from its answer. The list read, as everything here, is a sharing read (sheetRead of the list's
+ * element): Apply and × act only on a list that is the one read for the agent whose forms these are.
+ */
+let peersLoadedFor = null, peersCurrent = null, peerCandidates = []; // Apply and × are armed only after the current list loaded
+/** The add row's ticks in words, with both agents' names once one is picked. */
+function peerTickWords(id, c) {
+  const me = v2Find(id)?.name || 'this agent', it = c ? c.name : 'The agent picked';
+  $('peerActsWords').textContent = `${it} may act on what ${me} asks — send mail, change files, run its tools — not only answer.`;
+  // What the other agent's own sheet lets it have this one do, said: unticking takes it too (HB-1582 review).
+  $('peerAsksBackWords').textContent = `${it} can ask ${me} too${c?.asksBackActs ? `, and have ${me} act on what it asks (set on ${c.name}'s own sheet)` : ''}.`;
+}
+/**
+ * The section as `candidates` (a read's answer, or a change's) has it, for agent `id`: the pick (each agent once,
+ * those in the list marked), its ticks off until a pick, and the list of the agents it can ask, each in words.
+ * Only in a handle's fill, which refuses an answer for forms no longer its agent's.
+ */
+function drawPeers(id, candidates) {
+  peerCandidates = candidates;
+  const me = v2Find(id)?.name || 'this agent';
+  const state = (c) => (c.asleep ? ' (asleep, wakes when asked)' : c.stopped ? ' (stopped: answers once started)'
+    : c.failed ? ' (failed: answers once it runs again)' : '');
+  // Awake first, then asleep (a question wakes it), then stopped (none is answered until it is started), then failed
+  // (none until it runs again: started is not enough, HB-1582 review).
+  const order = (c) => (c.asleep ? 1 : c.stopped ? 2 : c.failed ? 3 : 0);
+  $('peerPick').innerHTML = `<option value="">${candidates.length ? 'Pick one of your agents…' : 'No other agents yet'}</option>`
+    + [...candidates].sort((a, b) => order(a) - order(b))
+      .map(c => `<option value="${esc(c.id)}">${esc(c.name + state(c) + (c.granted ? ' — in the list' : ''))}</option>`).join('');
+  $('peerActs').checked = false; $('peerAsksBack').checked = false;
+  // Nothing asks the Hatchabot agent: its own sheet has no tick for being asked back.
+  $('peerAsksBackRow').hidden = !!v2Find(id)?.ops;
+  peerTickWords(id, null);
+  const mine = candidates.filter(c => c.granted);
+  $('agentPeerList').innerHTML = mine.length
+    ? mine.map(c => `<div class="pair"><span class="grow"><b>${esc(c.name)}</b><br><span class="sub">${
+        esc(`${c.allowActions ? `Acts on what ${me} asks` : 'Answers questions only'} · ${c.asksBack ? `both ways: it can ask ${me} too${c.asksBackActs ? `, and have ${me} act on what it asks` : ''}` : 'one way'}${c.asleep ? ' · asleep, wakes when asked' : c.stopped ? ' · stopped: answers once started' : c.failed ? ' · failed: answers once it runs again' : ''}`)
+      }</span></span><button class="danger peer-x" aria-label="${esc(`Remove the link with ${c.name}`)}" title="Remove the link" ${onAction('click', 'removePeer', [`${c.id}`, `${c.name}`])}>×</button></div>`).join('')
+    : `<span>${candidates.length ? 'None yet: pick one above and press Apply.' : 'No other agents to ask yet.'}</span>`;
+  peerButtons(id); // on, unless a change to its list is out (HB-1484)
+}
+/**
+ * Apply as agent `id` has it (SHEET_BUTTONS, and its presses: Apply's and ×'s, peerSend), and every row's × with
+ * it: while a change to its list is out, no second one is sent (HB-1582 review).
+ */
+function peerButtons(id) {
+  sheetButton('peerApplyBtn', id);
+  const off = $('peerApplyBtn').disabled;
+  for (const x of $('agentPeerList').querySelectorAll('.peer-x')) x.disabled = off;
+}
 async function loadPeers() {
   const el = $('agentPeerList'), r = sheetRead(el);
-  el.innerHTML = 'Loading…'; peersLoadedFor = null; peersCurrent = null; $('peerSaveBtn').disabled = true;
+  sheetFill(['paneEditPeers'], () => {
+    el.innerHTML = 'Loading…'; $('peerPick').innerHTML = '<option value="">Loading…</option>';
+    $('peerActs').checked = false; $('peerAsksBack').checked = false;
+  });
+  peersLoadedFor = null; peersCurrent = null; peerCandidates = []; sheetButton('peerApplyBtn', r.id);
   try {
     const { candidates } = await api(`/v1/agents/${r.id}/peers`);
-    r.fill([el], () => {
-      peersLoadedFor = r.id; peersCurrent = r.mine; sheetButton('peerSaveBtn', r.id); // on, unless its own Save is out (HB-1484)
-      el.innerHTML = candidates.length
-        ? candidates.map(c => `<label class="pair" style="padding:3px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
-            <input type="checkbox" class="peerCb" data-id="${esc(c.id)}"${c.granted ? ' checked' : ''} style="width:auto;flex:none">
-            <span class="grow">${esc(c.name)}</span>
-            <label class="sub" style="display:flex;align-items:center;gap:4px;font-weight:400"
-                   title="By default a consult is relayed as untrusted input the peer answers but never acts on. Tick this and it may carry out what this agent asks — for a pair you drive on purpose, like a QA agent resetting the system it tests. It can never hand over credentials either way.">
-              <input type="checkbox" class="peerAct" data-id="${esc(c.id)}"${c.allowActions ? ' checked' : ''} style="width:auto;flex:none"> may act on its requests
-            </label></label>`).join('')
-        : '<span>No other agents to consult yet.</span>';
-    });
-  } catch (e) { r.draw(() => { el.innerHTML = esc(e.message); }); }
+    r.fill(['paneEditPeers'], () => { peersLoadedFor = r.id; peersCurrent = r.mine; drawPeers(r.id, candidates ?? []); });
+  } catch (e) {
+    r.fill(['paneEditPeers'], () => { el.innerHTML = esc(e.message); $('peerPick').innerHTML = '<option value="">Could not read your agents</option>'; });
+  }
 }
+/** A pick in the add row: its ticks as its link is (both off for an agent not in the list), in words with both names. */
+function pickPeer() {
+  const id = editAgentId, c = peersLoadedFor === id ? peerCandidates.find(x => x.id === $('peerPick').value) : undefined;
+  // As filled, not an edit: the link as it is. Ticked "can ask this agent too" when it already can, in the list or not.
+  sheetFill(['peerActs', 'peerAsksBack'], () => { $('peerActs').checked = !!c?.allowActions; $('peerAsksBack').checked = !!c?.asksBack; });
+  peerTickWords(id, c);
+}
+/**
+ * Apply: the link to the agent picked, saved at once as its ticks say, and the list drawn again from the answer.
+ * Saved however late: said, with its agent's name under another agent's sheet, and its rebuilds offered
+ * (peerRebuilds), as on its own sheet (HB-1486); nothing once the page is another person's or signed out.
+ */
 async function savePeers() {
-  const f = sheetSave('agentPeerList'); // the agent saved is the one rebuilt (audit #047)
-  // Never PUT from an unloaded/failed list: that would silently revoke every grant.
+  const f = sheetSave(); // the agent saved is the one rebuilt (audit #047); its answer draws the section again
+  // Never from an unloaded or failed list: its ticks would not be the link as it is.
   if (peersLoadedFor !== f.id || !peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
-  if ($('peerSaveBtn').disabled) return;
-  // The list it was pressed on, still the one read (its handle's mine, a sharing read: loadPeers); the page still its person's.
-  const current = peersCurrent, page = sharingPage();
-  const ids = [...document.querySelectorAll('.peerCb:checked')].map(cb => cb.dataset.id);
-  const acts = [...document.querySelectorAll('.peerAct:checked')].map(cb => cb.dataset.id).filter(id => ids.includes(id));
-  if (acts.length && !confirm(
-    `This agent will be allowed to ask ${acts.length} peer${acts.length > 1 ? 's' : ''} to ACT — send mail, change files, ` +
-    `run their tools — not just answer questions.\n\nOnly do this for agents you drive on purpose. Anything that can steer ` +
-    `THIS agent (an injected email, a message from someone in its chat) can then reach into ${acts.length > 1 ? 'them' : 'it'}.\n\nContinue?`)) return;
-  f.hold('peerSaveBtn');
+  if ($('peerApplyBtn').disabled) return; // or a change to its list still out (peerSend)
+  const peer = peerCandidates.find(c => c.id === $('peerPick').value);
+  if (!peer) { f.say('Pick one of your agents first.'); return; }
+  const page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
+  const allowActions = $('peerActs').checked, asksBack = !$('peerAsksBackRow').hidden && $('peerAsksBack').checked;
+  if (allowActions && !confirm(
+    `"${me}" will be allowed to ask "${peer.name}" to ACT — send mail, change files, run its tools — not just answer ` +
+    `questions.\n\nOnly do this for agents you drive on purpose. Anything that can steer "${me}" (an injected email, a ` +
+    `message from someone in its chat) can then reach into "${peer.name}".\n\nContinue?`)) return;
+  // Its asking back taken away takes the acting its own sheet gave it: said first (HB-1582 review).
+  if (!asksBack && peer.asksBack && peer.asksBackActs && !confirm(
+    `"${peer.name}" will no longer ask "${me}", nor have it act on what it asks (set on ${peer.name}'s own sheet).\n\nContinue?`)) return;
+  await peerSend(f, page, peer.id, { method: 'PUT', body: { allowActions, asksBack } },
+    `Saved: ${peer.name} ${allowActions ? `acts on what ${me} asks` : `answers ${me}'s questions`}${asksBack ? `, and can ask ${me} too` : ', one way'}.`);
+}
+/** ×: the link with that agent taken away, both ways, after a confirm saying what stops; then as Apply. */
+async function removePeer(peerId, name) {
+  const f = sheetSave();
+  if (peersLoadedFor !== f.id || !peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
+  if ($('peerApplyBtn').disabled) return; // a change to its list still out: its ×s are off with Apply (peerSend)
+  const c = peerCandidates.find(x => x.id === peerId), page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
+  const stops = [`${me} stops asking ${name}${c?.allowActions ? ', and having it act' : ''}`].concat(c?.asksBack ? [`${name} stops asking ${me}${c.asksBackActs ? ', and having it act' : ''}`] : []);
+  if (!confirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`)) return;
+  await peerSend(f, page, peerId, { method: 'DELETE' }, `Removed: ${stops.join('; ')}.`);
+}
+/**
+ * Apply's and ×'s request, with the handle `f` and `page` they took at the press: the list held (Apply and every ×
+ * off for its agent) while it is out, so no second change to it is sent meanwhile (HB-1582 review); the list drawn
+ * again from its answer, or read again after a failure; and the rebuilds its answer names offered (peerRebuilds).
+ */
+async function peerSend(f, page, peerId, req, saved) {
+  f.redraws('peers');
+  f.hold('peerApplyBtn'); peerButtons(f.id);
   try {
-    await api(`/v1/agents/${f.id}/peers`, { method: 'PUT', body: { peerIds: ids, allowActions: acts } });
-    // Saved, however late: said (with its name under another agent's sheet), and its rebuild offered, as on its own
-    // sheet (HB-1486). It said nothing once its list was not the one read, and the grant waited for a rebuild unasked.
+    const r = await api(`/v1/agents/${f.id}/peers/${encodeURIComponent(peerId)}`, req);
     if (!page()) return;
-    if (current()) f.saved();
-    // The call-agent tool + peer manifest are installed on rebuild, so offer it: only for an agent still listed as
-    // the person's own (one deleted meanwhile, or no longer theirs, is not theirs to rebuild; HB-1486 review).
-    const a = v2Find(f.id);
-    if (ids.length && (!a || !v2Mine(a))) {
-      f.say('Saved.');
-    } else if (ids.length) {
-      const name = a.name || 'this agent';
-      if (confirm(`Saved. Rebuild "${name}" now so it can consult ${ids.length} peer${ids.length > 1 ? 's' : ''}?\n\nThe call-agent tool is installed on rebuild (memory kept, briefly offline). Without a rebuild the grant is saved but the agent can't call them yet.`)) {
-        const r = await api(`/v1/agents/${f.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
-        if (!page()) return; // the page another person's while it answered: nothing said, nothing closed
-        f.say(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it can consult them from its next start.' : 'Rebuilding so it can consult its peers…');
-        f.draw(() => editDlg.close());
-      } else {
-        f.say('Saved — Rebuild this agent before it can consult them.', 8000);
-      }
-    } else {
-      f.say('Saved — no peers.');
-    }
+    f.fill(['paneEditPeers'], () => drawPeers(f.id, r.candidates ?? []));
+    await peerRebuilds(f, page, r, saved);
     await refresh(false);
-  } catch (e) { if (page()) f.fail(e); }
-  finally { f.done(); } // on again only while its list is the one read (SHEET_BUTTONS)
+  } catch (e) {
+    if (!page()) return;
+    f.fail(e);
+    // A link can be saved and still fail after (its call token not made): its list read again, as it is now, while
+    // the forms are still its agent's (HB-1582 review).
+    await f.draw(() => loadPeers());
+  } finally { f.done(); f.draw(() => peerButtons(f.id)); } // on again only while its list is the one read (SHEET_BUTTONS)
+}
+/**
+ * After a link changed: each agent its answer says needs a rebuild for it (both, for a link both ways: the asking
+ * side's call-agent tool and list of agents to ask are put in then) that is still listed as the person's own is
+ * offered one, by name; one deleted meanwhile, or no longer theirs, is not theirs to rebuild (HB-1486 review). Only
+ * a running or stopped one (asleep too) can be rebuilt, as the rebuild route has it: any other (failed, being set up)
+ * is said to take the change at its next rebuild or start. A stopped or sleeping one stays so and takes it at its next
+ * start. Each rebuild is its own: one refused (busy, no container) is said by its agent's name and the others are
+ * still sent (HB-1582 review). Each change offers what its own answer names, at once. Said through the press's handle `f`; nothing said or sent once the page is another
+ * person's or signed out (`page`).
+ */
+async function peerRebuilds(f, page, r, saved) {
+  const mine = (r.needRebuild ?? []).filter(a => { const x = v2Find(a.id); return x && v2Mine(x); });
+  const due = mine.filter(a => a.state === 'RUNNING' || a.state === 'STOPPED'), waits = mine.filter(a => !due.includes(a));
+  const and = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]);
+  const words = { FAILED: 'failed', PROVISIONING: 'being set up', REBUILDING: 'being rebuilt' };
+  const later = waits.length ? `${and(waits.map(a => `${a.name} (${words[a.state] ?? String(a.state).toLowerCase()})`))} ${
+    waits.length > 1 ? 'take' : 'takes'} the change at ${waits.length > 1 ? 'their' : 'its'} next rebuild or start.` : '';
+  const note = r.note ? ` ${r.note}` : '';
+  if (!due.length) { f.say([saved, later, r.note].filter(Boolean).join(' '), note || later ? 12000 : undefined); return; }
+  const names = due.map(a => a.name), list = and(names.map(n => `"${n}"`));
+  const take = due.length > 1 ? 'both take' : 'it takes';
+  if (!confirm(`${saved}\n\nRebuild ${list} now so ${take} the change? The list of agents an agent can ask, and its call-agent tool, are put in at a rebuild (memory kept, briefly offline). Without one a new link can't be used yet; one taken away is refused already.${later ? `\n\n${later}` : ''}${r.note ? `\n\n${r.note}` : ''}`)) {
+    f.say(`${saved} Rebuild ${and(names)} for it to take effect.${later ? ` ${later}` : ''}${note}`, 9000);
+    return;
+  }
+  const now = [], asleep = [], refused = [];
+  for (const a of due) {
+    if (!page()) return; // the page another person's meanwhile: nothing more sent
+    try {
+      const b = await api(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
+      (b?.atNextStart ? asleep : now).push(a.name);
+    } catch (e) {
+      // Busy: a change on another agent's sheet may have started its rebuild just now (rare: a quick switch of sheets).
+      // Its card says "peer changes need a rebuild" while its peers are not the ones put in (peersPending).
+      refused.push(e.status === 409 && /another operation is already running/i.test(String(e.message))
+        ? `${a.name} was not rebuilt now: another operation is already running on it. If its card still says peer changes need a rebuild once that ends, rebuild it.`
+        : `${a.name} was not rebuilt: ${e.status === 404 ? 'it has no container to rebuild, so it takes the change at its next start' : String(e.message).replace(/\.$/, '')}.`);
+    }
+  }
+  if (!page()) return; // the page another person's while it answered: nothing said, nothing closed
+  f.say([now.length ? `Rebuilding ${and(now)}…` : '',
+    asleep.length ? `${and(asleep)} ${asleep.length > 1 ? 'are' : 'is'} not running, so ${asleep.length > 1 ? 'they stay' : 'it stays'} that way and ${asleep.length > 1 ? 'take' : 'takes'} the change at ${asleep.length > 1 ? 'their' : 'its'} next start.` : '',
+    ...refused, later]
+    .filter(Boolean).join(' '), refused.length ? 15000 : 9000);
+  f.draw(() => editDlg.close());
 }
 
 async function renderConnections() {
@@ -1104,8 +1217,8 @@ const SHEET_BUTTONS = {
   editSaveBtn: (id) => editLoaded?.agentId !== id,
   // No account left to attach, or the list still loading.
   connAttachBtn: () => !$('connAttachPick').value,
-  // Its list of peers not loaded, or read again since: a save from it would revoke every grant.
-  peerSaveBtn: (id) => peersLoadedFor !== id || !peersCurrent?.(),
+  // Its list of agents to ask not loaded, or read again since: its ticks would not be a link as it is (HB-1582).
+  peerApplyBtn: (id) => peersLoadedFor !== id || !peersCurrent?.(),
   // Nobody of this agent's to share it with read, or that read not the latest (loadWebChatPeople, HB-1489).
   tgShareBtn: (id) => sharePeopleFor?.id !== id || !sharePeopleFor.current(),
 };

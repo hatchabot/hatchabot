@@ -104,13 +104,15 @@ machine, survives restarts and rebuilds, and is yours to read and edit.
 - **Give it your Google account** — ⚙ Settings → Connections (Gmail, Calendar, Drive, Sheets). Per agent, with a "no send" option: sending is switched off in the agent's mail tool (a tool setting, not a Google permission — don't rely on it against someone determined).
 - **Give it data** — the agent's **Data** tab: a read-only folder, a writable one, or a git repo it commits to.
 - **Schedule it** — the agent's **Schedule** tab: a morning briefing, an inbox poll, a weekly digest.
-- **Let agents consult each other** — the agent's **Sharing** tab. A consult is
+- **Let agents consult each other** — the agent's **Sharing** tab → **Other
+  agents it can ask**: pick one of your other agents, tick **can ask this agent
+  too** for a link both ways, and press **Apply**. A consult is
   relayed as *untrusted* input by default: the peer answers from knowledge but
   is told not to act on it, because anything that can steer one agent (an
   injected email, a message from someone in its chat) would otherwise reach
   into another agent's mail, files and calendar. For a pair you drive on
-  purpose — a QA agent resetting the system it tests — tick **may act on its
-  requests** next to that peer; it asks you to confirm, and it never relaxes
+  purpose — a QA agent resetting the system it tests — tick **may act on what
+  this agent asks** for that agent; it asks you to confirm, and it never relaxes
   the rule against handing over credentials. Long jobs need
   `HATCHABOT_A2A_TIMEOUT_MS` raised from its 120 s default.
 - **Keep it cheap** — **Classes** (⚙ → AI sources) put simple agents on a cheaper model and demanding ones on the best, in one place.

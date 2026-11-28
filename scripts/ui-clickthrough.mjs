@@ -3768,7 +3768,7 @@ const SCENARIOS = String.raw`(() => {
     },
     peerGrantsStayCurrent: async () => {
       const realFetch = window.fetch, pending = [];
-      const answer = (resolve, granted) => resolve(new Response(JSON.stringify({ candidates: [{ id: 'a2', name: 'Soccer Schedule', granted, allowActions: granted }] })));
+      const answer = (resolve, granted) => resolve(new Response(JSON.stringify({ candidates: [{ id: 'a2', name: 'Soccer Schedule', granted, allowActions: granted, asksBack: granted }] })));
       window.fetch = (input, init) => /\/a1\/peers$/.test(String(input)) && (!init?.method || init.method === 'GET')
         ? new Promise(resolve => pending.push(resolve)) : realFetch(input, init);
       try {
@@ -3777,7 +3777,10 @@ const SCENARIOS = String.raw`(() => {
         const loading = loadPeers(); await until(() => pending.length);
         pending.splice(0).forEach(resolve => answer(resolve, false)); await loading;
         older.forEach(resolve => answer(resolve, true)); await sleep(0); await sleep(0);
-        ok('an older read cannot restore revoked peer action grants', !$('agentPeerList').querySelector('.peerCb').checked && !$('agentPeerList').querySelector('.peerAct').checked);
+        // The list as the newer read has it (no link), its pick unmarked, and the link's ticks off when picked (HB-1582).
+        $('peerPick').value = 'a2'; $('peerPick').dispatchEvent(new Event('change', { bubbles: true }));
+        ok('an older read cannot restore revoked peer action grants',
+          !$('agentPeerList').querySelector('.pair') && !$('peerPick').textContent.includes('in the list') && !$('peerActs').checked && !$('peerAsksBack').checked);
       } finally { pending.forEach(resolve => answer(resolve, false)); window.fetch = realFetch; v2Close(); }
     },
     memberReopenPromptStaysCurrent: async () => {
@@ -12385,6 +12388,8 @@ const SCENARIOS = String.raw`(() => {
     const A = 'Homework Helper: ';
     // A second AI source, so B's source menu can be changed and not applied: its model button's lock (audit #050, HB-1484).
     const SECOND_SOURCE = { id: 'p-two', name: 'Second source', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-5-5', models: [] };
+    // A link applied (HB-1582): A's list as it is then, and A to be rebuilt for it.
+    const PEER_LINKED = { candidates: [{ id: 'a4', name: 'Meal Planner', granted: true, allowActions: false, asksBack: false }], needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }] };
     // tab: where it is pressed (and B is opened); prep: A's forms made ready, what it returns handed to press; req: the request
     // held; answer: what it answers when it works (else the stub's); said / failed: the toast once it works / is refused
     // (failed by default A's name and the refusal; null: nothing is said today); forB: B's own rows; draft: a box typed in (or a tick changed) on B;
@@ -12432,10 +12437,12 @@ const SCENARIOS = String.raw`(() => {
       // name, as the folder and search tests (HB-1486; it said nothing).
       { fn: 'testAgentGmail', tab: 'knowledge', prep: () => $('connList').querySelector('button[data-on-click="testAgentGmail"]'), req: ['POST', '/v1/agents/a1/connections/calendar%40example.org/test'],
         answer: { ok: true, detail: 'Inbox reachable.' }, press: (btn) => testAgentGmail(btn, 'calendar@example.org', 0), said: A + '✓ Inbox reachable.', failed: A + '⚠ Made-up refusal' },
-      // Peers saved after another agent's list was read: said with A's name, and A's rebuild offered and (confirmed) sent
-      // (HB-1486; it said nothing, and offered no rebuild). sheetPeerSaveLateOffersItsRebuild has the rest.
-      { fn: 'savePeers', tab: 'sharing', prep: async () => { await until(() => peersLoadedFor === 'a1' && $('agentPeerList').querySelector('.peerCb')); $('agentPeerList').querySelector('.peerCb[data-id="a4"]').checked = true; },
-        req: ['PUT', '/v1/agents/a1/peers'], sent: { peerIds: ['a4'], allowActions: [] }, press: () => savePeers(), said: A + 'Rebuilding so it can consult its peers…', btn: 'peerSaveBtn' },
+      // A link applied after another agent's list was read: said with A's name, and A's rebuild offered and (confirmed) sent
+      // (HB-1486; it said nothing, and offered no rebuild). sheetPeerSaveLateOffersItsRebuild has the rest; one link (HB-1582).
+      { fn: 'savePeers', tab: 'sharing', prep: async () => { await until(() => peersLoadedFor === 'a1' && $('peerPick').querySelector('option[value="a4"]')); pick('peerPick', 'a4'); },
+        req: ['PUT', '/v1/agents/a1/peers/a4'], sent: { allowActions: false, asksBack: false }, answer: PEER_LINKED, press: () => savePeers(), said: A + 'Rebuilding Homework Helper…', btn: 'peerApplyBtn' },
+      { fn: 'removePeer', tab: 'sharing', prep: () => until(() => peersLoadedFor === 'a1'), req: ['DELETE', '/v1/agents/a1/peers/a4'], answer: { candidates: [{ id: 'a4', name: 'Meal Planner', granted: false }], needRebuild: [] },
+        press: () => removePeer('a4', 'Meal Planner'), said: A + 'Removed: Homework Helper stops asking Meal Planner.' },
       { fn: 'setWebChat', tab: 'sharing', req: ['PUT', '/v1/agents/a1/members/u-made-up/web-chat'], press: () => setWebChat('a1', 'u-made-up', 'Sam Example', false), said: A + 'Web chat is off for Sam Example.' },
       // A member's Remove (HB-1487): said with A's name (HB-1486; it had none).
       { fn: 'kick', tab: 'sharing', req: ['DELETE', '/v1/agents/a1/members/u-made-up'], press: () => kick('a1', 'u-made-up', 'Sam Example'), said: A + 'Sam Example removed' },
@@ -12487,6 +12494,7 @@ const SCENARIOS = String.raw`(() => {
       addCronJob: 'the Schedule form: its agent is cronAgentId, asked after the answer (scheduleSaveThenSwitch, scheduleFormAndTestsStayWithTheirAgent)',
       editCronJob: 'the Schedule form, filled at the press from the task listed; its timer only puts the cursor in it',
       goSetupValues: "a notice's button: opens the agent's sheet and, once its setup values show, scrolls to them; it sends and draws nothing",
+      peerSend: "Apply's and ×'s request, with the handle and page they take at the press: raced in their rows (savePeers, removePeer)",
     };
     const covered = () => {
       const { saves, reads, touchers } = window.__sheetStarters;
@@ -12673,8 +12681,9 @@ const SCENARIOS = String.raw`(() => {
           answer: { state: 'STOPPED', dataSources: [] }, press: () => addGitSource() },
         { btn: 'connAttachBtn', tab: 'knowledge', prep: async () => { await until(() => $('connAttachPick').querySelector('option[value="c-made-up"]')); pick('connAttachPick', 'c-made-up'); },
           req: (id) => ['POST', agent(id) + '/connections/attach'], press: () => attachConnection() },
-        { btn: 'peerSaveBtn', tab: 'sharing', prep: async (id) => { await until(() => peersLoadedFor === id && $('agentPeerList').querySelector('.peerCb')); $('agentPeerList').querySelector('.peerCb').checked = true; },
-          req: (id) => ['PUT', agent(id) + '/peers'], press: () => savePeers() },
+        // One link applied (HB-1582): A's list has Meal Planner, B's Budget Tracker.
+        { btn: 'peerApplyBtn', tab: 'sharing', prep: async (id) => { const peer = id === 'a1' ? 'a4' : 'a8'; await until(() => peersLoadedFor === id && $('peerPick').querySelector('option[value="' + peer + '"]')); pick('peerPick', peer); },
+          req: (id) => ['PUT', agent(id) + '/peers/' + (id === 'a1' ? 'a4' : 'a8')], press: () => savePeers() },
         // Web chat shared with someone on this Hatchabot (HB-1489).
         { btn: 'tgShareBtn', tab: 'sharing', prep: async (id) => { await until(() => sharePeopleFor?.id === id && !$('tgShareRow').hidden); pick('tgSharePerson', 'acct-robin'); },
           req: (id) => ['POST', agent(id) + '/web-chat/people'], answer: { shared: true }, press: () => shareWebChatWith() },
@@ -17148,10 +17157,10 @@ const SCENARIOS = String.raw`(() => {
       }
     },
     sheetPeerSaveLateOffersItsRebuild: async () => {
-      // HB-1486: A's peers saved, answered after B's sheet opened: A's rebuild is offered by A's name, and what follows is said
-      // with A's name: turned down, "Saved — Rebuild this agent before it can consult them."; taken, A rebuilt (not B) and B's
-      // sheet left open. It said nothing and offered no rebuild. Once the session ended before the answer: nothing asked, said
-      // or sent. Made-up peers.
+      // HB-1486: A's link applied (one link, HB-1582), answered after B's sheet opened: A's rebuild is offered by A's name, and
+      // what follows is said with A's name: turned down, "… Rebuild Homework Helper for it to take effect."; taken, A rebuilt
+      // (not B) and B's sheet left open. It said nothing and offered no rebuild. Once the session ended before the answer:
+      // nothing asked, said or sent. Made-up peers.
       const { opened, calm, tidy } = sheetRace;
       const h = auditHold();
       const was = { away: pagePersonAway, out: pageSignedOut, cleared: pageCleared, enrol: window.__sfEnrolShown };
@@ -17162,9 +17171,10 @@ const SCENARIOS = String.raw`(() => {
       try {
         for (const how of ['turned down', 'taken', 'signed out']) {
           await opened('a1', 'sharing');
-          const tick = await until(() => peersLoadedFor === 'a1' && $('agentPeerList').querySelector('.peerCb[data-id="a4"]'));
-          tick.checked = true;
-          h.once(/^\/v1\/agents\/a1\/peers$/, 'PUT');
+          await until(() => peersLoadedFor === 'a1' && $('peerPick').querySelector('option[value="a4"]'));
+          $('peerPick').value = 'a4'; $('peerPick').dispatchEvent(new Event('change', { bubbles: true }));
+          h.once(/^\/v1\/agents\/a1\/peers\/a4$/, 'PUT');
+          window.__answer = { 'PUT /v1/agents/a1/peers/a4': [{ body: { candidates: [{ id: 'a4', name: 'Meal Planner', granted: true }], needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }] } }] };
           window.__confirmAnswer = how === 'taken'; window.__confirms = [];
           const saving = savePeers();
           await until(() => h.held.length === 1);
@@ -17178,9 +17188,9 @@ const SCENARIOS = String.raw`(() => {
             eq(how + ': nothing asked, said or sent', [window.__confirms, $('toast').textContent, rebuilds], [[], '', []]);
           } else {
             ok(how + ': its rebuild offered by its name: ' + window.__confirms.join(' | '),
-              window.__confirms.length === 1 && window.__confirms[0].startsWith('Saved. Rebuild "Homework Helper" now so it can consult 1 peer?'));
+              window.__confirms.length === 1 && window.__confirms[0].startsWith('Saved: Meal Planner answers Homework Helper\'s questions, one way.\n\nRebuild "Homework Helper" now so it takes the change?'));
             eq(how + ': said with its name', $('toast').textContent, how === 'taken'
-              ? 'Homework Helper: Rebuilding so it can consult its peers…' : 'Homework Helper: Saved — Rebuild this agent before it can consult them.');
+              ? 'Homework Helper: Rebuilding Homework Helper…' : 'Homework Helper: Saved: Meal Planner answers Homework Helper\'s questions, one way. Rebuild Homework Helper for it to take effect.');
             eq(how + ': rebuilt only when taken, and only A', rebuilds, how === 'taken' ? ['/v1/agents/a1/rebuild'] : []);
             eq(how + ": B's sheet still open, and B's", [v2AgentDlg.open, v2AgentId, editAgentId], [true, 'a2', 'a2']);
           }
@@ -17392,6 +17402,130 @@ const SCENARIOS = String.raw`(() => {
         const outside = [...$('skillDetail').querySelectorAll('button,pre')].filter(el => { const r = el.getBoundingClientRect(); return r.width && (r.left < 0 || r.right > innerWidth); });
         ok('skill instructions and all actions fit the phone', outside.length === 0);
       } finally { delete window.__override[path]; delete window.__override[file]; v2Close(); }
+    },
+    phonePeersPickApplyRemove: async () => {
+      // HB-1582, the owner's design on a phone: Sharing → Other agents it can ask is one add row (a pick of the agents it can
+      // ask: awake ones first, then asleep, then stopped, then failed, those in the list marked; a tick for acting on what this agent
+      // asks, one for asking it back; Apply) and the list below, each row in words with its ×. Picking one fills its ticks
+      // with its link as it is; Apply saves that one link and offers both agents' rebuilds by name; × takes the link away
+      // both ways after saying what stops. All of it inside the phone's width. Made-up links between the deck's agents.
+      const path = '/v1/agents/a1/peers';
+      const cand = (id, name, more) => Object.assign({ id, name, granted: false, allowActions: false, asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false }, more || {});
+      const list = [cand('a11', 'Grocery Runner', { failed: true }), cand('a2', 'Soccer Schedule', { asksBack: true, asksBackActs: true }), cand('a4', 'Meal Planner', { granted: true, allowActions: true }),
+        cand('a8', 'Budget Tracker', { asleep: true }), cand('a9', 'Stock Watcher'), cand('a10', 'Tax Filing', { stopped: true })];
+      const view = (cands, needRebuild) => ({ peers: cands.filter((c) => c.granted), candidates: cands, needRebuild });
+      const both = [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }];
+      window.__override[path] = view(list);
+      const rows = () => [...$('agentPeerList').querySelectorAll('.pair')].map((r) => r.querySelector('b').textContent + ': ' + r.querySelector('.sub').textContent);
+      const pick = (id) => { $('peerPick').value = id; $('peerPick').dispatchEvent(new Event('change', { bubbles: true })); };
+      const fits = (what) => {
+        const out = [...$('paneEditPeers').querySelectorAll('select, input, button, label, .pair')]
+          .filter((el) => { const r = el.getBoundingClientRect(); return r.width && (r.left < 0 || r.right > innerWidth + 1); });
+        ok(what + ': the section fits the phone: ' + out.map((el) => el.id || el.className).join(', ') + ' / ' + document.documentElement.scrollWidth,
+          !out.length && document.documentElement.scrollWidth <= innerWidth);
+      };
+      const sentSince = (mark) => window.__calls.slice(mark).filter((c) => c.method !== 'GET');
+      const realFetch = window.fetch;
+      try {
+        ok('a phone-wide window: ' + innerWidth, innerWidth <= 420);
+        openV2Agent('a1', 'sharing');
+        await until(() => peersLoadedFor === 'a1' && $('v2Pane').contains($('paneEditPeers')) && $('peerPick').options.length > 1);
+        eq('awake first, then asleep, then stopped, then failed; the one in the list marked', [...$('peerPick').options].map((o) => o.textContent),
+          ['Pick one of your agents…', 'Soccer Schedule', 'Meal Planner — in the list', 'Stock Watcher', 'Budget Tracker (asleep, wakes when asked)', 'Tax Filing (stopped: answers once started)',
+            'Grocery Runner (failed: answers once it runs again)']);
+        eq('its list says in words what each may do', rows(), ['Meal Planner: Acts on what Homework Helper asks · one way']);
+        eq('its × names the agent', $('agentPeerList').querySelector('.pair button').getAttribute('aria-label'), 'Remove the link with Meal Planner');
+        const big = (el) => { const r = el.getBoundingClientRect(); return r.height >= 32 && r.width >= 32; };
+        ok('the pick, Apply and × are big enough to tap', [$('peerPick'), $('peerApplyBtn'), $('agentPeerList').querySelector('.pair button')].every(big));
+        fits('as read');
+        // An agent in the list: its ticks as its link is, in words with both names.
+        pick('a4');
+        eq('Meal Planner picked: its link as it is', [$('peerActs').checked, $('peerAsksBack').checked], [true, false]);
+        eq('the ticks say so with both names', [$('peerActsWords').textContent, $('peerAsksBackWords').textContent],
+          ['Meal Planner may act on what Homework Helper asks — send mail, change files, run its tools — not only answer.', 'Meal Planner can ask Homework Helper too.']);
+        // One not in the list that already asks this agent: "can ask this agent too" ticked.
+        pick('a2');
+        eq('Soccer Schedule picked: it can ask this one already', [$('peerActs').checked, $('peerAsksBack').checked], [false, true]);
+        eq('and its tick says the acting its own sheet gave it (HB-1582 review)', $('peerAsksBackWords').textContent,
+          "Soccer Schedule can ask Homework Helper too, and have Homework Helper act on what it asks (set on Soccer Schedule's own sheet).");
+        fits('picked');
+        // Apply: the one link saved at once, the list drawn again from the answer, both agents' rebuilds offered by name.
+        const linked = list.map((c) => (c.id === 'a2' ? Object.assign({}, c, { granted: true }) : c));
+        window.__answer = { 'PUT /v1/agents/a1/peers/a2': [{ body: view(linked, both) }] };
+        window.__confirmAnswer = true; window.__confirms = [];
+        let mark = window.__calls.length;
+        $('peerApplyBtn').click();
+        await until(() => sentSince(mark).filter((c) => /\/rebuild$/.test(c.path)).length === 2);
+        await sleep(100);
+        eq('one link sent, then both rebuilt', sentSince(mark).map((c) => [c.method, c.path, c.body]), [
+          ['PUT', '/v1/agents/a1/peers/a2', { allowActions: false, asksBack: true }],
+          ['POST', '/v1/agents/a1/rebuild', { stoppedWaits: true }], ['POST', '/v1/agents/a2/rebuild', { stoppedWaits: true }]]);
+        ok('the rebuild offer names both: ' + window.__confirms.join(' | '),
+          window.__confirms.length === 1 && window.__confirms[0].startsWith("Saved: Soccer Schedule answers Homework Helper's questions, and can ask Homework Helper too.\n\nRebuild \"Homework Helper\" and \"Soccer Schedule\" now so both take the change?"));
+        eq('said', $('toast').textContent, 'Rebuilding Homework Helper and Soccer Schedule…');
+        eq('the list drawn again from the answer', rows(),
+          ['Soccer Schedule: Answers questions only · both ways: it can ask Homework Helper too, and have Homework Helper act on what it asks', 'Meal Planner: Acts on what Homework Helper asks · one way']);
+        eq('the add row empty again', [$('peerPick').value, $('peerActs').checked, $('peerAsksBack').checked], ['', false, false]);
+        fits('applied');
+        // Acting is asked about first, about the one agent; turned down, nothing is sent.
+        pick('a9'); $('peerActs').checked = true;
+        window.__confirmAnswer = false; window.__confirms = [];
+        mark = window.__calls.length;
+        $('peerApplyBtn').click(); await sleep(100);
+        ok('asked before acting is granted: ' + window.__confirms.join(' | '), window.__confirms.length === 1
+          && window.__confirms[0].startsWith('"Homework Helper" will be allowed to ask "Stock Watcher" to ACT — send mail, change files, run its tools — not just answer questions.'));
+        eq('turned down: nothing sent', sentSince(mark), []);
+        // ×: the link taken away both ways, after a confirm saying what stops; both rebuilds offered by name.
+        const unlinked = linked.map((c) => (c.id === 'a2' ? Object.assign({}, c, { granted: false, asksBack: false, asksBackActs: false }) : c));
+        window.__answer = { 'DELETE /v1/agents/a1/peers/a2': [{ body: view(unlinked, both) }] };
+        window.__confirmAnswer = true; window.__confirms = [];
+        mark = window.__calls.length;
+        // Its DELETE held: while it is out, Apply and every × are off, so a second tap sends nothing (HB-1582 review).
+        let release = null;
+        window.fetch = (input, init = {}) => {
+          if ((init.method || 'GET') !== 'DELETE') return realFetch(input, init);
+          window.fetch = realFetch;
+          return new Promise((r) => { release = () => r(realFetch(input, init)); });
+        };
+        $('agentPeerList').querySelector('button[aria-label="Remove the link with Soccer Schedule"]').click();
+        await until(() => release);
+        const held = () => [$('peerApplyBtn').disabled, ...[...$('agentPeerList').querySelectorAll('.peer-x')].map((x) => x.disabled)];
+        eq('while its × is out: Apply and both ×s off', held(), [true, true, true]);
+        $('agentPeerList').querySelector('button[aria-label="Remove the link with Meal Planner"]').click(); await sleep(50);
+        eq('a second × meanwhile asks and sends nothing', [window.__confirms.length, sentSince(mark).length], [1, 0]);
+        release();
+        await until(() => sentSince(mark).filter((c) => /\/rebuild$/.test(c.path)).length === 2);
+        await sleep(100);
+        eq('on again once it answered', held(), [false, false]);
+        eq('× says what stops', window.__confirms[0],
+          'Remove the link between "Homework Helper" and "Soccer Schedule"?\n\nHomework Helper stops asking Soccer Schedule; Soccer Schedule stops asking Homework Helper, and having it act.');
+        ok('then both rebuilds offered by name: ' + window.__confirms[1], window.__confirms.length === 2 && window.__confirms[1].includes('Rebuild "Homework Helper" and "Soccer Schedule" now so both take the change?'));
+        eq('one link taken away', sentSince(mark).map((c) => c.method + ' ' + c.path), ['DELETE /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild', 'POST /v1/agents/a2/rebuild']);
+        eq('its row gone', rows(), ['Meal Planner: Acts on what Homework Helper asks · one way']);
+        fits('removed');
+        // An Apply that fails after its link was saved (its call token not made): the error said, and the list read
+        // again, as it is now (HB-1582 review).
+        const saved = unlinked.map((c) => (c.id === 'a9' ? Object.assign({}, c, { granted: true }) : c));
+        window.__override[path] = view(saved);
+        window.__answer = { 'PUT /v1/agents/a1/peers/a9': [{ status: 500, body: { error: 'Could not make a call token.' } }] };
+        window.__confirms = [];
+        mark = window.__calls.length;
+        pick('a9'); $('peerApplyBtn').click();
+        await until(() => window.__calls.slice(mark).some((c) => c.method === 'GET' && c.path === path) && rows().length === 2);
+        await sleep(100);
+        eq('failed: sent once, then the list read again', window.__calls.slice(mark).filter((c) => c.path.startsWith(path)).map((c) => c.method + ' ' + c.path),
+          ['PUT /v1/agents/a1/peers/a9', 'GET /v1/agents/a1/peers']);
+        eq('its error said, and the list as it is now', [$('editErr').textContent, rows()],
+          ['Could not make a call token.', ['Meal Planner: Acts on what Homework Helper asks · one way', 'Stock Watcher: Answers questions only · one way']]);
+        eq('Apply and its ×s on again', [$('peerApplyBtn').disabled, ...[...$('agentPeerList').querySelectorAll('.peer-x')].map((x) => x.disabled)], [false, false, false]);
+        $('editErr').textContent = '';
+        fits('failed');
+      } finally {
+        window.fetch = realFetch;
+        window.__answer = {}; window.__confirmAnswer = true; window.__confirms = [];
+        delete window.__override[path];
+        if (v2AgentDlg.open) v2Close();
+      }
     },
     phoneSortButtonsReachable: async () => {
       // Five sort buttons (Cost, Age, Name, Activity, My order) ran past the edge of a phone screen and the
@@ -17879,7 +18013,11 @@ const SCENARIOS = String.raw`(() => {
           { email: 'you@example.com', client: 'default', auth: 'oauth', services: ['gmail', 'calendar', 'drive'] },
           { email: 'you+family.calendar.shared@example.com', client: 'default', auth: 'oauth', services: ['calendar'] }] },
         '/v1/agents/a1/snapshots': [{ id: 's1', label: 'Before the new persona', createdAt: iso(1440), size: 120000 }, { id: 's2', label: 'Weekly', createdAt: iso(10080), size: 118000 }],
-        '/v1/agents/a1/peers': { peers: [{ id: 'a4', name: 'Meal Planner' }], candidates: [{ id: 'a2', name: 'Soccer Schedule' }, { id: 'a8', name: 'Budget Tracker' }] },
+        // The agents it can ask (HB-1582): each row's words beside its ×, the longest name too, and the picker's asleep and stopped ones.
+        '/v1/agents/a1/peers': { peers: [], candidates: [
+          { id: 'a4', name: 'Meal Planner', granted: true, allowActions: true, asksBack: true },
+          { id: 'a15', name: 'Home Maintenance, Garden Notes and Car Upkeep', granted: true, allowActions: false, asksBack: false, asleep: true },
+          { id: 'a2', name: 'Soccer Schedule', granted: false, asksBack: true }, { id: 'a8', name: 'Budget Tracker', granted: false, stopped: true }] },
         '/v1/agents/a1/logs': { text: '2026-11-08T10:01:02.123Z [gateway] listening on ws://0.0.0.0:18789 (auth=token, trusted-proxy=on, telegram=polling)\n2026-11-08T10:01:09.881Z [agent] turn done in 4.2s, 12,345 tokens in, 345 out' },
         '/v1/agents/a1/events': { events: [{ at: iso(5), label: 'Rebuilt', note: 'image ghcr.io/hatchabot/runtime:2026.9.8-1 with the shared embedding service; Telegram polling; 3 apps' }, { at: iso(60), label: 'Model changed', note: 'anthropic/claude-sonnet-5' }] },
         '/v1/agents/a1/inspect': { files: [{ name: 'MEMORY.md', bytes: 2100 }, { name: 'AGENTS.md', bytes: 4210 }, { name: 'USER.md', bytes: 800 }, { name: 'memory/2026-11-07.md', bytes: 5300 }], transcriptTurns: 42 },
