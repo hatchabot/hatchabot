@@ -124,6 +124,11 @@ the log says which.
 | i | Automatic upgrades on the `stable` channel. | `src/ops/autoUpgrade.ts`: the `hatchabot-follow-channel` timer is enabled, running, follows `stable`, upgrades this install (its folder, links resolved, not another install of the same user's), and the machine is not pinned to a version | A public machine that never takes a security fix |
 | j | A record of every public sign-in, failure burst, second factor added, removed or reset, and the switch going on or off. | `security_log` in the database; Settings → You → Reach it from anywhere → Record | Not knowing what happened afterwards |
 
+The app's content security policy also protects pages on the main listener
+(LAN and tailnet), even with public access off (HB-1585). Pages that provide
+their own policy keep it, and the proxied OpenClaw console is excluded. The
+public listener's other response headers retain their existing scope.
+
 ### Who needs a second factor
 
 At the public address, by default and with no setting to turn it off:

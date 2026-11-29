@@ -97,6 +97,64 @@ outward. Routes contain no SQL: all data access goes through `Store`.
   - a path a file finds from its own place names a file that exists
     (`test/locationPaths.test.ts`).
 
+## Architecture follow-ups from the 2026-11-28 audit
+
+Assessed at 2.194.0 (`f8bd5914`). These are outstanding design gaps and
+acceptance criteria, not guarantees the code already meets. The HB numbers
+refer to the private development backlog, which owns each item's current
+status. Update this section as the related fixes land; keep partial fixes
+distinct from completed work.
+
+The single Node process, SQLite store and runtime-provider boundary remain
+appropriate. The service extraction and shared reservations have improved
+navigation and testing. The next work is to make mutation ordering, recovery
+and resource ownership consistent across callers. A file split alone does
+not establish those guarantees.
+
+| Order | Follow-up and tracking | Required outcome and verification |
+| --- | --- | --- |
+| 1 | **Order every change to the same resource.** HB-1583 (older peer connect restores a revoked link), HB-1584 (older knock-door failure undoes a newer enable); related HB-1390, HB-1410, HB-1578. | Define which revision owns the desired change, its application and any rollback. All entrypoints that mutate the resource must share that rule. Commit peer graph changes atomically before asynchronous token work. Test two competing requests through different entrypoints, both completion orders and failure of either request; a later accepted change must survive older completion or rollback. |
+| 2 | **Keep recovery durable through the final record write.** HB-1408, HB-1478, HB-1502, HB-1569, HB-1575. | Record owed work before skipping a busy agent or starting an external action. Keep its operation or hold until the result is persisted. Inject failure and restart between intent, external action, verification, final Store write and release. Recovery must distinguish an interrupted operation from an explicit user Stop. |
+| 3 | **Distinguish desired state, applied state and machine identity.** HB-1579, HB-1580, HB-1572, HB-1570. | Usage follows the source actually running; deleting a budget does not erase an outstanding model restoration; runner image records belong to their machine; image comparison includes relevant build inputs. Test pending source switches, removed budgets and equal-version images with different inputs. |
+| 4 | **Give external resources a lifecycle owner and isolate host failures.** HB-1387, HB-1209, HB-1503, HB-1474. | Dispose replaced providers and their tunnels, own subprocess shutdown, serialize shared gateway changes, and let independent hosts continue after one sweep fails. Test replacement, cancellation and a failing first host followed by a healthy host. |
+| 5 | **Make installation recovery and environment interpretation consistent.** HB-0635, HB-1213, HB-1541, HB-1542, HB-1543, HB-1469. | Preserve a repair entrypoint across release-directory replacement; claim install destinations atomically and lock by physical directory identity. Test environment quoting, inherited values and supported service-manager semantics in sandboxed script fixtures. |
+
+Done in v2.195.0: HB-1583 now commits mesh
+changes in one synchronous Store transaction before token I/O. HB-1584 gives
+the latest in-flight request ownership of rollback, using the settled baseline
+rather than an overlapping request's optimistic value. Regression checks cover
+later revocations through mesh, link and whole-list entrypoints, both request
+completion orders, two failed enables, and a later disable. Other items in
+row 1 remain open; these changes do not establish a general revision protocol.
+
+Live-test follow-ups in v2.195.0: HB-1585 now applies the app's
+script policy on every listener, preserving explicit page policies and the
+proxied console. HB-1586 and HB-1587 update browser acceptance checks to inspect
+Chromium's actual process users and use a browser session for the sign-in panel.
+Missing sign-in prerequisites produce a skip. HB-1588 now preserves bounded,
+redacted command evidence before cleanup, but the skills runtime failure remains
+open until that evidence identifies its cause. These changes have local
+regression coverage; console, browser and skills still need live reruns after
+deployment. Keep harness fixes separate from proof that the runtime passes.
+
+Two qualifications matter when tracking completion: HB-1387 is a leak of
+the old cached provider and tunnels; a changed address already selects a
+new provider. HB-1264's restart-loss case already has durable knock-door
+holds; its remaining stopped-agent apply/visibility behavior is separate.
+
+For the web client, consolidate request deadlines, dialog baseline revisions
+and stale-response handling as HB-1535, HB-1536 and HB-1578 are fixed. Keep
+phone-flow clickthrough coverage and test the returned state against the
+persisted state. A framework migration is not required for these fixes.
+
+Passing the existing suite does not close these follow-ups: the audit's two
+new concurrency reproductions succeeded while the full suite passed. Add
+cross-entrypoint interleavings and restart tests alongside each fix, then
+use the live-test process for real provider and platform behavior. Dependency
+layer checks constrain imports but do not prove that every same-layer
+dependency is acyclic. The kit scan also reported eight partially parsed
+files; a clean result does not mean complete syntax coverage.
+
 ## In-memory state, sorted (HB-0809)
 
 Every Map and Set that outlives a request, in the routes' closure, the
@@ -717,6 +775,7 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 | `revoked`, `unsaved` | `api/publicAccess.ts` | cache, lock | Nothing: the signed-out passes are in the store and read back at the start. A sign-out whose record could not be written was refused (503) and is written again until saved (HB-0957); one still not saved at a restart is lost, and its copies work again. |
 | `noticePairs`, `noticeDay`, `announced`, `perAddress` | `api/publicAccess.ts` | cache | The limits on new-device notices and the per-minute ceiling start again; a sign-in is announced once more (HB-0836). |
 | `sockets`, `upgraded`, `publicSockets`, `proxySockets`, `decided`, `#waiting`, `unanswered`, `running` | `api/publicAccess.ts`, `api/trust.ts`, `api/proxyListener.ts`, `api/console/consoleProxy.ts` | lock | The open connections, and what each console socket still waits for; for each connection to the listener for a proxy, whether its peer's user is believed, and whether a "cannot tell" is being asked again (HB-1239). |
+| `knockChanges` | `api/chat/channelRoutes.ts` | lock | Latest in-flight knock-setting request owns rollback; removed on completion. A restart ends the requests, while the setting stays in the Store (HB-1584). |
 | `challenges` | `api/signIn/secondFactor.ts` | lock | A passkey ceremony under way is begun again. |
 | `#certs`, `cache`, `files` | `api/signIn/identity.ts`, `api/console/controlUiMath.ts`, `api/machine/pageRoutes.ts` | cache | Nothing. |
 | `confirmers`, `opsBrokers`, `confirming` | `api/ops/mgmtChat.ts` | cache, cache, lock | Nothing: a card is in the store. |

@@ -244,3 +244,19 @@ tests that run on their own.
 | 2026-11-13 | browser | pass | v2.182.0 | 4 | OpenClaw 2026.9.8 |
 | 2026-11-13 | google-plain-request | pass | v2.182.0 | 1 | OpenClaw 2026.9.8 |
 | 2026-11-13 | candidate-gate | pass | v2.182.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-28 | upgrade-check | pass | v2.194.0 | 1 |  |
+| 2026-11-28 | privacy | pass | v2.194.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-11-28 | runner-scenarios | pass | v2.194.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-11-28 | transfer | pass | v2.194.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-11-28 | apps | pass | v2.194.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-11-28 | console | fail | v2.194.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-28 | browser | fail | v2.194.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-11-28 | google-plain-request | pass | v2.194.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-28 | skills | fail | v2.194.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-11-28 | candidate-gate | pass | v2.194.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-28 | regress-autonomous | pass | v2.194.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-11-28 | restore-drill | pass | v2.194.0 | 4 | OpenClaw 2026.9.8 |
+| 2026-11-28 | smoke-adopt | pass | v2.194.0 | 2 |  |
+| 2026-11-29 | clean-install | pass | v2.194.0 | 8 |  |
+| 2026-11-29 | clean-install-ubuntu-2204 | pass | v2.194.0 | 8 |  |
+| 2026-11-29 | clean-install-debian-12 | pass | v2.194.0 | 8 |  |

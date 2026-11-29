@@ -9017,7 +9017,7 @@ const SCENARIOS = String.raw`(() => {
         key(first, 'ArrowRight');
         ok('ArrowRight: the next view, focused: ' + v2View, v2View !== 'group' && document.activeElement.id === 'v2view-' + v2View);
         key(document.activeElement, 'Home');
-        ok('Home: Groups again', v2View === 'group' && document.activeElement.id === 'v2view-group');
+        ok('Home: All agents first', v2View === 'all' && document.activeElement.id === 'v2view-all');
         // The account menu: menu items, arrow keys.
         v2ToggleAccount();
         const pop = document.getElementById('v2AcctPop');
@@ -17403,9 +17403,109 @@ const SCENARIOS = String.raw`(() => {
         ok('skill instructions and all actions fit the phone', outside.length === 0);
       } finally { delete window.__override[path]; delete window.__override[file]; v2Close(); }
     },
+    phoneSharingEditExisting: async () => {
+      const path = '/v1/agents/a1/peers';
+      const candidate = { id: 'a2', name: 'Soccer Schedule', granted: true, allowActions: true, asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false };
+      const view = c => ({ candidates: [c], peers: [c], needRebuild: [] });
+      try {
+        window.__override[path] = view(candidate);
+        openV2Agent('a1', 'sharing');
+        await until(() => peersLoadedFor === 'a1' && $('agentPeerList').querySelector('.peer-edit'));
+        for (const flags of [{ allowActions: false, asksBack: true }, { allowActions: true, asksBack: false }]) {
+          $('agentPeerList').querySelector('.peer-edit').click();
+          eq('Edit selects existing link', $('peerPick').value, 'a2');
+          eq('Edit prefills saved permissions', [$('peerActs').checked, $('peerAsksBack').checked], [candidate.allowActions, candidate.asksBack]);
+          $('peerActs').checked = flags.allowActions; $('peerAsksBack').checked = flags.asksBack;
+          Object.assign(candidate, flags);
+          window.__override[path] = view(candidate);
+          window.__answer = { 'PUT /v1/agents/a1/peers/a2': [{ body: view(candidate) }] };
+          window.__confirmAnswer = true;
+          const mark = window.__calls.length;
+          $('peerApplyBtn').click();
+          await until(() => window.__calls.slice(mark).some(c => c.method === 'PUT' && c.path === path + '/a2') && !$('peerApplyBtn').disabled);
+          const changes = window.__calls.slice(mark).filter(c => c.method !== 'GET');
+          eq('updates the existing link, without removing it', changes.map(c => [c.method, c.path, c.body]), [['PUT', path + '/a2', flags]]);
+          await until(() => $('agentPeerList').textContent.includes(flags.allowActions ? 'Acts on what' : 'Answers questions only'));
+          ok('saved asking-back permission shown', $('agentPeerList').textContent.includes(flags.asksBack ? 'both ways' : 'one way'));
+        }
+      } finally { delete window.__override[path]; window.__answer = {}; window.__confirmAnswer = true; v2Close(); }
+    },
+    phoneAllAgentsTogether: async () => {
+      const oldView = v2View, oldSort = v2AllSort;
+      try {
+        v2AllSort = { key: 'name', dir: 1 };
+        v2SetView('all');
+        const section = v2SectionsNow.find(s => s.key === 'all');
+        ok('one combined live section', !!section);
+        eq('every live agent appears once, including shared and child agents',
+          section.items.map(x => x.a.id).sort(), liveAgents().map(a => a.id).sort());
+        const names = section.items.map(x => x.a.name);
+        eq('alphabetical including manager', names, [...names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })));
+        ok('no child indentation or group drop target', section.drop === null && section.items.every(x => !x.child));
+        eq('view remembered', localStorage.getItem('hb-v2-view'), 'all');
+        faPreset = null;
+        v2BulkSection('all', 'All agents');
+        await until(() => fleetActionsDlg.open && faPreset !== null);
+        eq('bulk preset includes owned agents only, excluding manager', [...faPreset].sort(), faAgents().map(a => a.id).sort());
+        fleetActionsDlg.close();
+        const groups = JSON.stringify(agents.map(a => [a.id, a.group]));
+        $('v2sort-name').click();
+        eq('reverse name order', v2SectionsNow.find(s => s.key === 'all').items.map(x => x.a.name), [...names].reverse());
+        eq('view does not rewrite groups', JSON.stringify(agents.map(a => [a.id, a.group])), groups);
+        v2SetView('group');
+        v2SetView('all');
+        eq('all view keeps its sort', v2CurSort().dir, -1);
+        ok('home fits phone', document.documentElement.scrollWidth <= innerWidth);
+      } finally { v2AllSort = oldSort; v2SetView(oldView); }
+    },
+    phoneSettingsAgentSwitch: async () => {
+      const select = (id) => { $('v2AgentSwitch').value = id; $('v2AgentSwitch').dispatchEvent(new Event('change', { bubbles: true })); };
+      try {
+        openV2Agent('a1', 'personality');
+        await until(() => editAgentId === 'a1' && $('v2Pane').contains($('editName')));
+        const names = [...$('v2AgentSwitch').options].map(o => o.textContent);
+        eq('settings agents alphabetical', names, [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })));
+        $('editName').value = 'Unsaved draft';
+        $('editName').dispatchEvent(new Event('input', { bubbles: true }));
+        window.__confirmAnswer = false;
+        select('a2');
+        eq('cancel preserves agent and draft', [v2AgentId, $('v2AgentSwitch').value, $('editName').value], ['a1', 'a1', 'Unsaved draft']);
+        ok('warns about unsaved edits', window.__confirms.at(-1).includes('Discard unsaved changes'));
+        window.__confirmAnswer = true;
+        select('a2');
+        await until(() => editAgentId === 'a2');
+        eq('switch keeps tab and fills target', [v2AgentId, v2Tab, $('editName').value], ['a2', 'personality', v2Find('a2').name]);
+        eq('accessible dialog names selected agent', v2AgentDlg.getAttribute('aria-label'), v2Find('a2').name + ' — settings');
+        const picker = $('v2AgentSwitch'); picker.focus(); v2RefreshSheet();
+        ok('poll leaves focused picker in place', picker === $('v2AgentSwitch') && document.activeElement === picker);
+        const r = picker.getBoundingClientRect();
+        ok('picker fits phone and is tappable', r.width >= 60 && r.height >= 32 && r.left >= 0 && r.right <= innerWidth);
+        // The picker keeps the keyboard after a switch: a change to the agent still reaches the bar
+        // (it stayed as drawn at the switch until something else was pressed), the keyboard kept.
+        const shown = v2Find('a2'), state = shown.state, bar = () => $('v2AgentBar').textContent.replace(/\s+/g, ' ');
+        const barWas = bar();
+        try {
+          shown.state = state === 'STOPPED' ? 'RUNNING' : 'STOPPED';
+          v2RefreshSheet();
+          ok('a state change reaches the bar while the picker has the keyboard', bar() !== barWas);
+          ok('and the picker keeps the keyboard and its agent', document.activeElement === $('v2AgentSwitch') && $('v2AgentSwitch').value === 'a2');
+        } finally { shown.state = state; v2RefreshSheet(); }
+        eq('put back, the bar is as it was', bar(), barWas);
+        $('v2AgentSwitch').blur();
+        openV2Agent('a2', 'sharing');
+        await until(() => peersLoadedFor === 'a2');
+        select('a1');
+        await until(() => peersLoadedFor === 'a1');
+        eq('sharing stays selected and loads target peers', [v2AgentId, editAgentId, v2Tab], ['a1', 'a1', 'sharing']);
+        // A late request for the old sheet must not replace the target's list.
+        const before = $('agentPeerList').innerHTML;
+        forAgent('a2').fill(['paneEditPeers'], () => { $('agentPeerList').textContent = 'wrong agent'; });
+        eq('old sheet cannot overwrite selected agent', $('agentPeerList').innerHTML, before);
+      } finally { window.__confirmAnswer = true; v2Close(); }
+    },
     phonePeersPickApplyRemove: async () => {
       // HB-1582, the owner's design on a phone: Sharing → Other agents it can ask is one add row (a pick of the agents it can
-      // ask: awake ones first, then asleep, then stopped, then failed, those in the list marked; a tick for acting on what this agent
+      // ask: alphabetical, with state and existing grants marked; a tick for acting on what this agent
       // asks, one for asking it back; Apply) and the list below, each row in words with its ×. Picking one fills its ticks
       // with its link as it is; Apply saves that one link and offers both agents' rebuilds by name; × takes the link away
       // both ways after saying what stops. All of it inside the phone's width. Made-up links between the deck's agents.
@@ -17430,16 +17530,16 @@ const SCENARIOS = String.raw`(() => {
         ok('a phone-wide window: ' + innerWidth, innerWidth <= 420);
         openV2Agent('a1', 'sharing');
         await until(() => peersLoadedFor === 'a1' && $('v2Pane').contains($('paneEditPeers')) && $('peerPick').options.length > 1);
-        eq('awake first, then asleep, then stopped, then failed; the one in the list marked', [...$('peerPick').options].map((o) => o.textContent),
-          ['Pick one of your agents…', 'Soccer Schedule', 'Meal Planner — in the list', 'Stock Watcher', 'Budget Tracker (asleep, wakes when asked)', 'Tax Filing (stopped: answers once started)',
-            'Grocery Runner (failed: answers once it runs again)']);
+        eq('alphabetical regardless of state; the one in the list marked', [...$('peerPick').options].map((o) => o.textContent),
+          ['Pick one of your agents…', 'Budget Tracker (asleep, wakes when asked)', 'Grocery Runner (failed: answers once it runs again)', 'Meal Planner — in the list', 'Soccer Schedule', 'Stock Watcher', 'Tax Filing (stopped: answers once started)']);
         eq('its list says in words what each may do', rows(), ['Meal Planner: Acts on what Homework Helper asks · one way']);
-        eq('its × names the agent', $('agentPeerList').querySelector('.pair button').getAttribute('aria-label'), 'Remove the link with Meal Planner');
+        eq('its × names the agent', $('agentPeerList').querySelector('.pair .peer-x').getAttribute('aria-label'), 'Remove the link with Meal Planner');
         const big = (el) => { const r = el.getBoundingClientRect(); return r.height >= 32 && r.width >= 32; };
-        ok('the pick, Apply and × are big enough to tap', [$('peerPick'), $('peerApplyBtn'), $('agentPeerList').querySelector('.pair button')].every(big));
+        ok('the pick, Apply and × are big enough to tap', [$('peerPick'), $('peerApplyBtn'), $('agentPeerList').querySelector('.pair .peer-x')].every(big));
         fits('as read');
         // An agent in the list: its ticks as its link is, in words with both names.
-        pick('a4');
+        $('agentPeerList').querySelector('.peer-edit').click();
+        eq('editing an existing link offers Save changes', $('peerApplyBtn').textContent, 'Save changes');
         eq('Meal Planner picked: its link as it is', [$('peerActs').checked, $('peerAsksBack').checked], [true, false]);
         eq('the ticks say so with both names', [$('peerActsWords').textContent, $('peerAsksBackWords').textContent],
           ['Meal Planner may act on what Homework Helper asks — send mail, change files, run its tools — not only answer.', 'Meal Planner can ask Homework Helper too.']);
@@ -17464,7 +17564,7 @@ const SCENARIOS = String.raw`(() => {
           window.__confirms.length === 1 && window.__confirms[0].startsWith("Saved: Soccer Schedule answers Homework Helper's questions, and can ask Homework Helper too.\n\nRebuild \"Homework Helper\" and \"Soccer Schedule\" now so both take the change?"));
         eq('said', $('toast').textContent, 'Rebuilding Homework Helper and Soccer Schedule…');
         eq('the list drawn again from the answer', rows(),
-          ['Soccer Schedule: Answers questions only · both ways: it can ask Homework Helper too, and have Homework Helper act on what it asks', 'Meal Planner: Acts on what Homework Helper asks · one way']);
+          ['Meal Planner: Acts on what Homework Helper asks · one way', 'Soccer Schedule: Answers questions only · both ways: it can ask Homework Helper too, and have Homework Helper act on what it asks']);
         eq('the add row empty again', [$('peerPick').value, $('peerActs').checked, $('peerAsksBack').checked], ['', false, false]);
         fits('applied');
         // Acting is asked about first, about the one agent; turned down, nothing is sent.

@@ -317,15 +317,13 @@ function peerTickWords(id, c) {
  * Only in a handle's fill, which refuses an answer for forms no longer its agent's.
  */
 function drawPeers(id, candidates) {
+  candidates = [...candidates].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.id.localeCompare(b.id));
   peerCandidates = candidates;
   const me = v2Find(id)?.name || 'this agent';
   const state = (c) => (c.asleep ? ' (asleep, wakes when asked)' : c.stopped ? ' (stopped: answers once started)'
     : c.failed ? ' (failed: answers once it runs again)' : '');
-  // Awake first, then asleep (a question wakes it), then stopped (none is answered until it is started), then failed
-  // (none until it runs again: started is not enough, HB-1582 review).
-  const order = (c) => (c.asleep ? 1 : c.stopped ? 2 : c.failed ? 3 : 0);
   $('peerPick').innerHTML = `<option value="">${candidates.length ? 'Pick one of your agents…' : 'No other agents yet'}</option>`
-    + [...candidates].sort((a, b) => order(a) - order(b))
+    + candidates
       .map(c => `<option value="${esc(c.id)}">${esc(c.name + state(c) + (c.granted ? ' — in the list' : ''))}</option>`).join('');
   $('peerActs').checked = false; $('peerAsksBack').checked = false;
   // Nothing asks the Hatchabot agent: its own sheet has no tick for being asked back.
@@ -335,8 +333,9 @@ function drawPeers(id, candidates) {
   $('agentPeerList').innerHTML = mine.length
     ? mine.map(c => `<div class="pair"><span class="grow"><b>${esc(c.name)}</b><br><span class="sub">${
         esc(`${c.allowActions ? `Acts on what ${me} asks` : 'Answers questions only'} · ${c.asksBack ? `both ways: it can ask ${me} too${c.asksBackActs ? `, and have ${me} act on what it asks` : ''}` : 'one way'}${c.asleep ? ' · asleep, wakes when asked' : c.stopped ? ' · stopped: answers once started' : c.failed ? ' · failed: answers once it runs again' : ''}`)
-      }</span></span><button class="danger peer-x" aria-label="${esc(`Remove the link with ${c.name}`)}" title="Remove the link" ${onAction('click', 'removePeer', [`${c.id}`, `${c.name}`])}>×</button></div>`).join('')
+      }</span></span><button class="peer-edit" aria-label="${esc(`Edit the link with ${c.name}`)}" ${onAction('click', 'editPeer', [`${c.id}`])}>Edit</button><button class="danger peer-x" aria-label="${esc(`Remove the link with ${c.name}`)}" title="Remove the link" ${onAction('click', 'removePeer', [`${c.id}`, `${c.name}`])}>×</button></div>`).join('')
     : `<span>${candidates.length ? 'None yet: pick one above and press Apply.' : 'No other agents to ask yet.'}</span>`;
+  $('peerApplyBtn').textContent = 'Apply';
   peerButtons(id); // on, unless a change to its list is out (HB-1484)
 }
 /**
@@ -346,7 +345,7 @@ function drawPeers(id, candidates) {
 function peerButtons(id) {
   sheetButton('peerApplyBtn', id);
   const off = $('peerApplyBtn').disabled;
-  for (const x of $('agentPeerList').querySelectorAll('.peer-x')) x.disabled = off;
+  for (const x of $('agentPeerList').querySelectorAll('.peer-x, .peer-edit')) x.disabled = off;
 }
 async function loadPeers() {
   const el = $('agentPeerList'), r = sheetRead(el);
@@ -363,11 +362,20 @@ async function loadPeers() {
   }
 }
 /** A pick in the add row: its ticks as its link is (both off for an agent not in the list), in words with both names. */
+function editPeer(peerId) {
+  if (peersLoadedFor !== editAgentId || !peersCurrent?.() || $('peerApplyBtn').disabled) return;
+  if (!peerCandidates.some(c => c.id === peerId && c.granted)) return;
+  $('peerPick').value = peerId;
+  pickPeer();
+  $('peerPick').scrollIntoView({ block: 'nearest' });
+  $('peerActs').focus();
+}
 function pickPeer() {
   const id = editAgentId, c = peersLoadedFor === id ? peerCandidates.find(x => x.id === $('peerPick').value) : undefined;
   // As filled, not an edit: the link as it is. Ticked "can ask this agent too" when it already can, in the list or not.
   sheetFill(['peerActs', 'peerAsksBack'], () => { $('peerActs').checked = !!c?.allowActions; $('peerAsksBack').checked = !!c?.asksBack; });
   peerTickWords(id, c);
+  $('peerApplyBtn').textContent = c?.granted ? 'Save changes' : 'Apply';
 }
 /**
  * Apply: the link to the agent picked, saved at once as its ticks say, and the list drawn again from the answer.

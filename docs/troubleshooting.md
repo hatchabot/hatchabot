@@ -5669,6 +5669,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 
 ## Tailscale and public access
 
+### The console live test reports no script policy on the LAN or tailnet app page
+- **Symptom:** the console live test's C0 check fails with "no policy header", while the console opens and carries messages.
+- **Check:** inspect the app page's Content-Security-Policy response header at the address used by the test. Before the fix, the public-access listener sent it but the main listener, including LAN and tailnet requests, did not.
+- **Cause:** the response hook returned before setting the app's script policy on non-public requests (HB-1585).
+- **Fix:** install the fix, then rerun the console live test. The app policy now applies on every listener, while pages with their own policy and the proxied OpenClaw console keep their policies. Public transport headers stay public-only.
+- **Fixed in:** `v2.195.0` (HB-1585).
+- **Code:** `src/api/publicAccess.ts` — `registerPublicAccess`, `publicCsp`; `test/appCsp.test.ts`; `scripts/console-scenarios.mjs`
+
 ### At the public address the page loads but stays blank or half-drawn, and the browser's console says "Refused to execute inline script"
 - **Check:** at the private address the same page works. In the browser's console (F12) at the public address, a line "Refused to execute inline script because it violates the following Content Security Policy directive: "script-src 'self'…"" names what was refused. `curl -sI <public address>/ | grep -i content-security-policy` shows the policy Hatchabot sent.
 - **Cause:** at the public address the page's policy runs no inline script (since v2.191.0, HB-0812): the app's own code is all in files. Something between the browser and Hatchabot that adds an inline script to the page (a proxy's or CDN's script rewriting, such as a "rocket loader", an injected banner, analytics or e-mail obfuscation) is refused, and a rewriting that wraps the page's own script tags stops the app from starting. Where the refused script is the app's own, the release is missing a file (see "The page shows, but nothing on it works").
@@ -10872,3 +10880,46 @@ The fixes made after 2.192.0.
 - **Fix:** nothing to do. From v2.193.0 a practice run keeps the calls its source refused, and they are counted as refused requests; a run whose every call was refused is counted as a practice run. They are not taken as the source being rate-limited, which its own refusals still tell, and the scorecard keeps them apart from the agent's own turns.
 - **Fixed in:** `v2.193.0` (HB-1497).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript` (`tally`), `runSkillTrial`; `src/orchestrator/usage/practiceUsage.ts` — `recordPracticeUsage`; `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/orchestrator/usage/fleetUsage.ts` — `computeUsagePeriod`; `src/orchestrator/usage/modelScorecard.ts` — `scoreAgent`, `buildScorecard`
+
+
+### A removed peer link returns after a bulk connect finishes
+- **Symptom:** a link removed in Sharing, or by bulk Disconnect, reappears in one direction while an earlier bulk Connect finishes.
+- **Check:** the two changes overlapped while Connect waited for token storage; inspect both agents' Sharing lists after both requests finish.
+- **Cause:** the bulk connect wrote grants one member at a time, with asynchronous token work between members. Its later writes could undo the newer removal (HB-1583).
+- **Fix:** remove the link again after Connect finishes. The fix commits the complete grant change in one transaction before token work, so an older request cannot restore a later revocation.
+- **Fixed in:** `v2.195.0` (HB-1583).
+- **Code:** `src/orchestrator/consult/peers.ts` — `mesh`; `test/consultService.test.ts`
+
+### Anyone can knock reports enabled but returns to invite only after overlapping changes
+- **Symptom:** two enable requests overlap; one fails and the other reports success, but the saved setting is off.
+- **Check:** refresh the agent's Sharing page after both requests finish; compare the setting with the successful response.
+- **Cause:** a failed older request restored its captured value over the newer setting. An overlapping request could also capture an optimistic value that had never successfully applied (HB-1584).
+- **Fix:** refresh and set the intended value once. The fix lets only the latest request roll back, using the settled baseline for overlapping requests. A superseded request returns a conflict with the current setting instead of overwriting it.
+- **Fixed in:** `v2.195.0` (HB-1584).
+- **Code:** `src/api/chat/channelRoutes.ts` — `knockChanges`; `test/knockChanges.test.ts`
+
+
+### Changing permissions on an existing agent link is hard to find
+- **Symptom:** Sharing lists linked agents with their permissions, but it is unclear how to change whether they may act or ask questions back.
+- **Check:** select the linked agent in the picker: its existing permission ticks appear.
+- **Cause:** the same picker served both adding and editing, while the list offered only removal.
+- **Fix:** select the existing agent, change its ticks and save. The updated list also has an Edit button that selects the link and labels the action Save changes.
+- **Fixed in:** `v2.195.0`.
+- **Code:** `web/app/connections.js` — `editPeer`, `pickPeer`, `savePeers`; `scripts/ui-clickthrough.mjs` — `phoneSharingEditExisting`
+
+
+### The browser live test says Chromium runs as root or the sign-in panel refuses its token
+- **Symptom:** B2c reports user 0, or B2d/B3b receive a sign-in-required response before exercising the browser panel.
+- **Check:** determine whether the test used Docker exec's default user rather than Chromium process identities, and whether panel requests used a CLI token rather than a browser session.
+- **Cause:** the test had not followed the root-to-unprivileged browser startup change or the panel's browser-session requirement (HB-1586, HB-1587).
+- **Fix:** use the updated test, which checks Chromium processes and signs in using the configured one-time-link key. A missing default key reports SKIP for panel-dependent scenarios; an explicitly supplied invalid key fails. Setup and cleanup exceptions also fail the run. Run it from the installation session as described in the live-test guide.
+- **Fixed in:** `v2.195.0` (HB-1586, HB-1587): the test; its live run on that release is still to pass.
+- **Code:** `scripts/browser-scenarios.mjs` — `panelSignIn`, `panelStream`; `scripts/browser-live-helpers.mjs` — `chromiumProcessCheck`, `browserSession`, `runBrowserScenarios`; `test/browserLiveHelpers.test.ts`
+
+### The skills live test stops with only Agent command failed
+- **Symptom:** S3 fails and later practice checks do not run, with only an exit code to explain it.
+- **Check:** a report without the command label and redacted output tail came from the older harness. The failure alone does not identify a product defect.
+- **Cause:** the test discarded the command's output when its exit code was nonzero; cleanup then removed the disposable agent (HB-1588). The original runtime cause remains unconfirmed.
+- **Fix:** run the updated skills test through the live-test runner in an installation session. It reports the phase and command, bounded redacted failing output, and recent command results before cleanup. Use that evidence to identify the remaining failure; the diagnostic change alone does not establish that S3 passes.
+- **Fixed in:** `v2.195.0` (HB-1588): the test says what failed; the failure itself is still to be found from that.
+- **Code:** `scripts/skills-scenarios.mjs` — `runSkillsScenarios`, `skillsDiagnosticTail`; `test/skillsScenarios.test.ts`

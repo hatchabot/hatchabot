@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // @ts-expect-error — isolated runner with injected boundaries, plain .mjs
-import { runSkillsScenarios } from '../scripts/skills-scenarios.mjs';
+import { runSkillsScenarios, skillsDiagnosticTail } from '../scripts/skills-scenarios.mjs';
 
 const PACK = 'hatchabot-writing', RUN = 'fixture-unique-run';
 const RECEIPT = '/home/node/.openclaw/skill-acceptance-receipt.json';
@@ -16,6 +16,7 @@ const SKILL = `${WORKSPACE}/skills/${PACK}/SKILL.md`;
 type Agent = { id: string; name: string; slug: string; hostId: string; state: string; runtimeRef: string; webOnly: boolean; role?: string; botUsername?: string };
 type Options = { method?: string; body?: any; timeoutMs?: number; signal?: AbortSignal };
 type Faults = { inventory?: boolean; applied?: boolean; custom?: boolean; noInvocation?: boolean; noCodeMode?: boolean; metadataOnly?: boolean; command?: boolean; telegram?: boolean; cleanup?: boolean; lostCreate?: boolean; failedCreate?: boolean; collision?: boolean; conflict?: boolean; profiles?: Promise<void>;
+  commandAt?: 'fixture' | 'codeMode' | 'deny' | 'turn'; commandThrow?: boolean; commandWait?: Promise<void>; invalidTurn?: boolean;
   filePreview?: boolean; unsafeUpdate?: boolean; replaceFailure?: boolean; rollbackBytes?: boolean; staleAllowed?: boolean;
   practiceStatus?: string; practiceBusy?: boolean; practiceMissingReads?: boolean; practiceWrites?: boolean;
   /** Where a practice's tokens land in the agent's usage: its record only (the default: the transcript went with its folder),
@@ -35,6 +36,7 @@ function world(fault: Faults = {}) {
   const calls: { path: string; options: Options }[] = [];
   const commands: { argv: string[]; timeout: number; options: any }[] = [];
   const reports: { name: string; ok: boolean; error?: string }[] = [];
+  const logs: string[] = [], events: string[] = [];
   const files = new Map<string, string>();
   let selected = ['gog'], applied = ['gog'], turns = 0, profileRead = false, fileVersion = 0, backup: string | undefined;
   // The agent's usage as GET /v1/agents/:id/usage folds it: what its own transcripts hold, by model, plus the practice they do not.
@@ -49,7 +51,7 @@ function world(fault: Faults = {}) {
   const lib = {
     requireRoom: vi.fn(async () => {}),
     workspaceOf: () => WORKSPACE,
-    sleep: async () => {}, log: () => {},
+    sleep: async () => {}, log: (message: string) => { logs.push(message); events.push('log'); },
     async api(path: string, options: Options = {}) {
       calls.push({ path, options });
       options.signal?.throwIfAborted();
@@ -79,6 +81,7 @@ function world(fault: Faults = {}) {
       const agent = agents.find((candidate) => candidate.id === match[1]);
       if (!agent) return response({}, 404);
       if (method === 'DELETE') {
+        events.push('delete');
         if (fault.cleanup) return response({}, 503);
         agents.splice(agents.indexOf(agent), 1); return response({});
       }
@@ -137,6 +140,16 @@ function world(fault: Faults = {}) {
       commands.push({ argv, timeout, options });
       options.signal.throwIfAborted();
       if (fault.command) return { code: 1, out: 'fixture failure' };
+      const commandAt = argv[0] === 'node' && argv[3] === FIXTURE ? 'fixture'
+        : argv[1] === 'config' ? argv[3] === 'tools.codeMode' ? 'codeMode' : 'deny'
+          : argv[1] === 'agent' ? 'turn' : undefined;
+      if (fault.commandAt && commandAt === fault.commandAt) {
+        await fault.commandWait;
+        const diagnostic = `ordinary progress\n${'fixture progress line\n'.repeat(200)}Config validation failed: tools.fixture is unsupported`;
+        const privateOutput = `\n${argv.join(' ')}\n${JSON.stringify({ apiKey: 'fixture-only-key', prompt: 'private fixture prompt', text: 'private fixture answer' })}\nAuthorization: Bearer fixture-only-auth\nCookie: fixture-only-cookie\nhttps://example.invalid/private?value=fixture-only-query`;
+        if (fault.commandThrow) throw new Error(`${diagnostic}${privateOutput}\nECONNRESET fixture transport`);
+        return { code: 1, out: `${diagnostic}${privateOutput}`, err: 'ENOENT fixture helper' };
+      }
       if (argv[0] === 'node') {
         const path = argv[3]!;
         if (argv[2]!.includes('readFileSync')) {
@@ -150,6 +163,7 @@ function world(fault: Faults = {}) {
       if (argv[1] === 'config') return { code: 0, out: '' };
       if (argv[1] !== 'agent') throw new Error('Unexpected runtime invocation');
       turns++;
+      if (fault.invalidTurn) return { code: 0, out: 'private fixture model output that is not JSON' };
       const receipt = 'a'.repeat(36), phrase = 'The paper kite is ready';
       if (!fault.noInvocation) files.set(RECEIPT, JSON.stringify({ receipt, phrase }) + '\n');
       return { code: 0, out: JSON.stringify({ status: 'ok', result: {
@@ -163,11 +177,11 @@ function world(fault: Faults = {}) {
     },
     summary: () => reports.length > 0 && reports.every((report) => report.ok),
   };
-  return { lib, calls, commands, agents, files, reports, get turns() { return turns; }, get profileRead() { return profileRead; } };
+  return { lib, calls, commands, agents, files, reports, logs, events, get turns() { return turns; }, get profileRead() { return profileRead; } };
 }
 
 const dirs: string[] = [];
-afterEach(() => { vi.useRealTimers(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe('the live skills acceptance runner, entirely injected', () => {
   it('checks selection and update rollback, then runs one plain Code Mode task and one isolated API practice', async () => {
@@ -205,6 +219,73 @@ describe('the live skills acceptance runner, entirely injected', () => {
     const w = world({ [fault]: true });
     expect((await runSkillsScenarios(w.lib, { runId: RUN })).ok).toBe(false);
     expect(w.turns).toBe(1); expect(w.agents.map((agent) => agent.id)).toEqual(['unrelated']);
+  });
+
+  it.each([
+    ['fixture', 'install local fixture (node)'],
+    ['codeMode', 'openclaw config set tools.codeMode'],
+    ['deny', 'openclaw config set tools.deny'],
+    ['turn', 'openclaw agent (plain fixture request)'],
+  ] as const)('names the failed S3 %s command and saves bounded redacted evidence before deletion', async (commandAt, label) => {
+    const w = world({ commandAt });
+    expect(await runSkillsScenarios(w.lib, { runId: RUN })).toEqual({ ok: false, timedOut: false });
+    const failed = w.reports.find((report) => report.name.startsWith('S3 '));
+    expect(failed?.error).toContain(`S3 / ${label}: agent command failed (1)`);
+    expect(failed?.error).toContain('Config validation failed: tools.fixture is unsupported');
+    expect(failed?.error).toContain('ENOENT fixture helper');
+    expect(failed!.error!.length).toBeLessThan(1900);
+    const retained = w.logs.join('\n');
+    expect(retained).toContain(`S3 / ${label}: exit 1`);
+    expect(retained).toContain('Config validation failed');
+    expect(w.logs.length).toBeLessThanOrEqual(9);
+    expect(w.events.at(-1)).toBe('delete');
+    expect(w.calls.some(({ path }) => path.endsWith('/try'))).toBe(false);
+    expect(w.agents.map((agent) => agent.id)).toEqual(['unrelated']);
+    const all = `${retained}\n${failed?.error}`;
+    for (const hidden of ['fixture-only-key', 'fixture-only-auth', 'fixture-only-cookie', 'fixture-only-query', 'private fixture prompt', 'private fixture answer',
+      'Write a one-sentence release note', FIXTURE, 'const fs=', 'fs.mkdirSync', w.files.get(SKILL)!]) expect(all).not.toContain(hidden);
+    for (const { argv } of w.commands.filter(({ argv }) => argv[0] === 'node' && argv[4])) expect(all).not.toContain(argv[4]);
+    expect(all).not.toContain('ordinary progress');
+  });
+
+  it('reports a thrown transport error with its command and masks known environment credentials', async () => {
+    vi.stubEnv('HATCHABOT_TOKEN', 'fixture transport');
+    const w = world({ commandAt: 'deny', commandThrow: true });
+    expect((await runSkillsScenarios(w.lib, { runId: RUN })).ok).toBe(false);
+    const failed = w.reports.find((report) => report.name.startsWith('S3 '));
+    expect(failed?.error).toContain('S3 / openclaw config set tools.deny:');
+    expect(failed?.error).toContain('ECONNRESET');
+    expect(w.logs.join('\n')).toContain('tools.deny: threw');
+    expect(`${failed?.error}\n${w.logs.join('\n')}`).not.toContain('fixture transport');
+    expect(w.agents.map((agent) => agent.id)).toEqual(['unrelated']);
+  });
+
+  it('keeps successful output and invalid model JSON out of the failure report', async () => {
+    const w = world({ invalidTurn: true });
+    expect((await runSkillsScenarios(w.lib, { runId: RUN })).ok).toBe(false);
+    expect(w.reports.find((report) => report.name.startsWith('S3 '))?.error).toContain('The model turn returned invalid JSON');
+    const output = `${JSON.stringify(w.reports)}\n${w.logs.join('\n')}`;
+    expect(output).toContain('openclaw agent (plain fixture request): exit 0');
+    expect(output).not.toContain('private fixture model output');
+    expect(output).not.toContain(w.files.get(SKILL)!);
+  });
+
+  it('records a pending command at the deadline and cleans up without waiting for diagnostics or allowing late commands', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const w = world({ commandAt: 'codeMode', commandWait: new Promise<void>((resolve) => { release = resolve; }) });
+    const work = runSkillsScenarios(w.lib, { runId: RUN, totalMs: 20 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(w.commands.at(-1)?.argv[3]).toBe('tools.codeMode');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(await work).toEqual({ ok: false, timedOut: true });
+    expect(w.logs.join('\n')).toContain('S3 / openclaw config set tools.codeMode: pending, 20 ms');
+    expect(w.events.at(-1)).toBe('delete');
+    expect(w.calls.filter(({ options }) => options.method === 'DELETE').every(({ options }) => options.timeoutMs === 30_000 && options.signal === undefined)).toBe(true);
+    release(); await vi.advanceTimersByTimeAsync(0);
+    expect(w.commands.at(-1)?.argv[3]).toBe('tools.codeMode');
+    expect(w.turns).toBe(0);
+    expect(w.agents.map((agent) => agent.id)).toEqual(['unrelated']);
   });
 
   it.each(['filePreview', 'unsafeUpdate', 'replaceFailure', 'rollbackBytes', 'staleAllowed'] as const)('stops before any model task when file action evidence fails: %s', async (fault) => {
@@ -316,6 +397,29 @@ describe('the live skills acceptance runner, entirely injected', () => {
 });
 
 describe('optional live-lib request and command budgets in a temporary HOME', () => {
+  it('imports the tsx skills entry without loading install configuration or running its CLI', () => {
+    const home = mkdtempSync(join(tmpdir(), 'hb-skills-import-')); dirs.push(home);
+    const bin = join(home, 'bin'); mkdirSync(bin);
+    const config = join(home, '.config', 'hatchabot'); mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, 'env'), 'HATCHABOT_TOKEN=fixture-import-must-not-read\n');
+    const url = pathToFileURL(resolve('scripts/skills-scenarios.mjs')).href;
+    const code = `
+      import assert from 'node:assert/strict';
+      globalThis.fetch = async () => { throw new Error('No install requests are allowed'); };
+      const {runSkillsScenarios,skillsDiagnosticTail} = await import(${JSON.stringify(url)});
+      assert.equal(typeof runSkillsScenarios, 'function');
+      assert.equal(process.env.HATCHABOT_TOKEN, undefined);
+      assert.equal(skillsDiagnosticTail('password=fixture-only'), 'password=***');
+      console.log('isolated skills import passed');
+    `;
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href, '--input-type=module', '-e', code], {
+      cwd: home, env: { HOME: home, PATH: bin, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' }, encoding: 'utf8', timeout: 10_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('isolated skills import passed');
+  });
+
   it('propagates cancellation, retains read retry, and never looks up or executes a Docker command after an aborted bounded call', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-live-budgets-')); dirs.push(home);
     const bin = join(home, 'bin'); mkdirSync(bin);
@@ -355,5 +459,27 @@ describe('optional live-lib request and command budgets in a temporary HOME', ()
       encoding: 'utf8', timeout: 10_000 });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('isolated helper checks passed');
+  });
+});
+
+describe('skills failure output redaction', () => {
+  it('masks complete fields before truncation, including short credentials and model content', () => {
+    const hidden = 'fixture retained credential';
+    const content = JSON.stringify({ error: 'Config validation failed', password: 'tiny', text: 'private answer', prompt: 'private prompt' });
+    const tail = skillsDiagnosticTail(`${'progress\n'.repeat(500)}${content}\n${hidden}\nError: invalid tools.deny`, [hidden]);
+    expect(tail).toContain('[earlier output omitted]');
+    expect(tail).toContain('Config validation failed');
+    expect(tail).toContain('Error: invalid tools.deny');
+    expect(tail.length).toBeLessThan(1650);
+    for (const value of [hidden, 'tiny', 'private answer', 'private prompt']) expect(tail).not.toContain(value);
+    // The field name lies outside the reported tail. Mask the whole value
+    // first, even when it contains spaces and is far longer than the tail.
+    expect(skillsDiagnosticTail(`password="${'private value '.repeat(500)}"\nError: schema rejected`)).not.toContain('private value');
+  });
+
+  it('removes addresses, cookies, terminal control text and known argv content', () => {
+    const tail = skillsDiagnosticTail('\u001b[31mError: ENOENT\u001b[0m\nCookie: fixture-cookie\nhttps://example.invalid/private?value=fixture-query\npat@example.org /home/fixture-user/private\nfixture source code', ['fixture source code']);
+    expect(tail).toContain('Error: ENOENT');
+    for (const value of ['\u001b', 'fixture-cookie', 'fixture-query', 'example.org', 'fixture-user', 'fixture source code']) expect(tail).not.toContain(value);
   });
 });

@@ -265,28 +265,30 @@ export function createPeers(deps: PeersDeps): Peers {
       return !!now && now.ownerId === ownerId && now.state !== 'ARCHIVED' && !now.migratedTo && !now.ops && !agentGone(id);
     };
     let changed = 0;
-    for (const a of members) {
-      // A disconnect always removes: a member archived or moved during a
-      // token wait kept its grants to the others (an archive leaves them),
-      // and consulted them again once unarchived.
-      const member = stillMember(a.id);
-      if (connect && !member) continue;
-      const current = store.listAgentPeers(a.id);
-      const next = connect
-        ? [...new Set([...current, ...members.filter((m) => m.id !== a.id && stillMember(m.id)).map((m) => m.id)])]
-        : current.filter((p) => !inSet.has(p));
-      if (!(next.length === current.length && next.every((p) => current.includes(p)))) {
-        // Keep the "may ask it to act" grants to peers that stay (they were wiped).
-        store.setAgentPeers(a.id, next, store.listAgentActionPeers(a.id).filter((p) => next.includes(p)));
-        changed++;
+    // Commit every grant before token I/O: an older connect must never write
+    // another member after a later disconnect or single-link removal (HB-1583).
+    store.transact(() => {
+      for (const a of members) {
+        // A disconnect always removes: a member archived or moved during a
+        // token wait kept its grants to the others (an archive leaves them),
+        // and consulted them again once unarchived.
+        const member = stillMember(a.id);
+        if (connect && !member) continue;
+        const current = store.listAgentPeers(a.id);
+        const next = connect
+          ? [...new Set([...current, ...members.filter((m) => m.id !== a.id && stillMember(m.id)).map((m) => m.id)])]
+          : current.filter((p) => !inSet.has(p));
+        if (!(next.length === current.length && next.every((p) => current.includes(p)))) {
+          // Keep the "may ask it to act" grants to peers that stay (they were wiped).
+          store.setAgentPeers(a.id, next, store.listAgentActionPeers(a.id).filter((p) => next.includes(p)));
+          changed++;
+        }
       }
-      // Also when the grants were already right: a retry after a failed mint
-      // found them unchanged and skipped the token, leaving the connection
-      // unusable (#167). Minting is a no-op while a live token is held.
-      // A disconnect mints nothing: it waited on the token of a peer outside
-      // the selection, and a vault that failed then stopped it with the
-      // grants back to this one still in place (HB-1127).
-      if (connect && next.length && member) await ensureAgentCallToken(a.id, ownerId);
+    });
+    // Token repair is separate from grants. A retry still repairs missing tokens,
+    // but a later revocation/deletion cannot be undone by this old request.
+    if (connect) for (const a of members) {
+      if (stillMember(a.id) && store.listAgentPeers(a.id).length) await ensureAgentCallToken(a.id, ownerId);
     }
     // The members as they are now, after the token awaits.
     const needRebuild = rebuildsAmong(ownerId, members.map((a) => a.id));

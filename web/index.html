@@ -894,6 +894,7 @@
   .v2sbar .v2ic.mono .v2em { font-size:18px }
   .v2sbar .v2ttl { min-width:0; flex:1 }
   .v2sbar .v2ttl b { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:16px }
+  #v2AgentSwitch { width:100%; min-width:0; min-height:36px; margin:0; font-size:16px; font-weight:600; text-overflow:ellipsis }
   .v2sbar .v2ttl span { font-size:12.5px; color:var(--dim) }
   /* ‹ Back is the phone's way home (below); a desktop keeps its ✕. */
   .v2sbar .v2sback { display:none }
@@ -1226,7 +1227,7 @@
 <div class="v2tip" id="v2Tip" hidden></div>
 <div class="v2menu" id="v2Menu" role="menu" tabindex="-1" hidden></div>
 
-<dialog id="v2AgentDlg" class="v2sheet" aria-labelledby="v2AgentName">
+<dialog id="v2AgentDlg" class="v2sheet" aria-label="Agent settings">
   <div class="v2sbar" id="v2AgentBar"></div>
   <div class="v2tabs" role="tablist" id="v2Tabs" aria-label="Its settings" data-on-keydown="v2TabKeys" data-on-keydown-args="[{&quot;$&quot;:&quot;event&quot;},{&quot;$&quot;:&quot;el&quot;}]"></div>
   <div class="v2pane" id="v2Pane"></div>
@@ -1735,12 +1736,13 @@
       answers from its own memory and accounts.
       <details style="margin-top:4px"><summary style="cursor:pointer">How asking works</summary>
       <div style="margin-top:4px">It gets a <code>call-agent</code> tool; your agents only, all on this machine.
-      Pick an agent and press <b>Apply</b>: the link is saved at once, and can go both ways. Acting on what the other
+      Pick an agent and press <b>Apply</b>: the link is saved at once, and can go both ways.
+      To change a linked agent’s permissions, press <b>Edit</b> beside it, change the ticks, then <b>Save changes</b>. Acting on what the other
       asks goes one way only, and is set on the sheet of the agent that asks. A sleeping agent wakes when it is asked;
       a stopped one answers once it is started. Only an agent that asks needs a rebuild. To link a whole selection,
       use <b>⚡ Bulk actions → Connect to each other</b>.</div></details>
     </div>
-    <label for="peerPick">Add an agent, or pick one in the list to change it</label>
+    <label for="peerPick">Add or edit an agent</label>
     <select id="peerPick" data-on-change="pickPeer"><option value="">Loading…</option></select>
     <label class="peer-tick"
            title="By default a question from another agent reaches it as untrusted input, which it answers but never acts on. Tick this and it may carry out what this agent asks — for a pair you drive on purpose, like a QA agent resetting the system it tests. It can never hand over credentials either way.">

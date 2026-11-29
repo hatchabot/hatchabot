@@ -397,13 +397,13 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     expect(await press(() => { peers.c.pageSignedOut = true; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
   });
 
-  it('the pick and the list say a failed agent answers once it runs again, apart from a stopped one, and list it last (HB-1582 review)', () => {
+  it('the pick and the list say a failed agent answers once it runs again, apart from a stopped one, while sorting alphabetically (HB-1582 review)', () => {
     const peers = peerPage();
     const agent = (id: string, name: string, o: Record<string, boolean> = {}) =>
       ({ id, name, granted: false, allowActions: false, asksBack: false, asleep: false, stopped: false, failed: false, ...o });
     peers.c.drawPeers('a1', [agent('a5', 'Budget Tracker', { failed: true, granted: true }), agent('a4', 'Meal Planner', { stopped: true }),
       agent('a3', 'Garden Planner', { asleep: true }), agent('a2', 'Soccer Schedule')]);
-    expect(peers.$('peerPick').options.map((o) => o.value)).toEqual(['', 'a2', 'a3', 'a4', 'a5']);
+    expect(peers.$('peerPick').options.map((o) => o.value)).toEqual(['', 'a5', 'a3', 'a4', 'a2']);
     expect(peers.$('peerPick').innerHTML).toMatch(/>Meal Planner \(stopped: answers once started\)</);
     expect(peers.$('peerPick').innerHTML).toMatch(/>Budget Tracker \(failed: answers once it runs again\) — in the list</);
     expect(peers.$('agentPeerList').innerHTML).toMatch(/Answers questions only · one way · failed: answers once it runs again/);

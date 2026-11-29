@@ -498,7 +498,10 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     await new Promise((r) => setTimeout(r, 20));
     v.letGo();
     expect((await off).json()).toEqual({ allowKnocks: false });
-    expect((await on).json()).toEqual({ allowKnocks: true });
+    // The superseded enable must not claim the door is still enabled (HB-1584).
+    const superseded = await on;
+    expect(superseded.statusCode).toBe(409);
+    expect(superseded.json()).toMatchObject({ allowKnocks: false, error: expect.stringContaining('Another request') });
     expect(w.store.getAgent('a1')?.allowKnocks).toBe(false);
     expect(w.store.pairingWindows('a1')).toEqual([]);
     // Was: the write of the door open landed last, and it stood in pairing, Allow knocks off and no window, until the next sweep.

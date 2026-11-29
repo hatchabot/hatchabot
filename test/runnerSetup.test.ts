@@ -964,7 +964,7 @@ exit 0
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 3 * 3600_000 });
-        for (let i = 0; i < 4000 && !pidOf(pidFile); i++) await new Promise((r) => setImmediate(r));
+        for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
         const pid = pidOf(pidFile);
         expect(pid, 'the pull began').toBeGreaterThan(0);
         vi.advanceTimersByTime(PULL_CEILING_MS - 60_000);
@@ -989,7 +989,7 @@ exit 0
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 20 * 60_000 });
-        for (let i = 0; i < 4000 && !pidOf(pidFile); i++) await new Promise((r) => setImmediate(r));
+        for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
         const pid = pidOf(pidFile);
         expect(pid, 'the pull began').toBeGreaterThan(0);
         vi.advanceTimersByTime(20 * 60_000);
@@ -1012,7 +1012,7 @@ exit 0
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         try {
           const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: ms });
-          for (let i = 0; i < 4000 && !pidOf(pidFile); i++) await new Promise((r) => setImmediate(r));
+          for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
           const pid = pidOf(pidFile);
           expect(pid, 'the pull began').toBeGreaterThan(0);
           vi.advanceTimersByTime(ms);

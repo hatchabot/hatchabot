@@ -318,6 +318,41 @@ describe('the mesh', () => {
     expect(w.store.listAgentPeers('a')).toEqual(['d']);
   });
 
+  it('a failed mesh record write rolls back the whole graph before token work (HB-1583)', async () => {
+    const w = world(), a = w.agent('a'), b = w.agent('b');
+    w.agent('outside');
+    w.store.setAgentPeers('a', ['outside'], ['outside']);
+    const write = w.store.setAgentPeers.bind(w.store);
+    w.store.setAgentPeers = (id, peers, actions) => {
+      if (id === 'b') throw new Error('fixture database failure');
+      write(id, peers, actions);
+    };
+    await expect(w.c.peers.mesh(OWNER, [a, b], true)).rejects.toThrow('fixture database failure');
+    expect(w.store.listAgentPeers('a')).toEqual(['outside']);
+    expect(w.store.listAgentActionPeers('a')).toEqual(['outside']);
+    expect(w.store.listAgentPeers('b')).toEqual([]);
+    expect(w.store.hasAgentCallToken('a')).toBe(false);
+  });
+
+  it.each(['mesh', 'link', 'set'] as const)('a later %s revocation survives an older connect waiting on its token (HB-1583)', async (remove) => {
+    const w = world(), a = w.agent('a'), b = w.agent('b');
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const waiting = new Promise<void>(r => { entered = r; });
+    const put = w.secrets.put.bind(w.secrets);
+    w.secrets.put = async (ref, value) => { if (ref === 'agent-call-token/a') { entered(); await gate; } await put(ref, value); };
+    const pending = w.c.peers.mesh(OWNER, [a, b], true);
+    await waiting;
+    if (remove === 'mesh') await w.c.peers.mesh(OWNER, [a, b], false);
+    else if (remove === 'link') w.c.peers.removeLink(a, OWNER, b);
+    else { await w.c.peers.set(a, OWNER, [], []); await w.c.peers.set(b, OWNER, [], []); }
+    release();
+    await pending;
+    expect(w.store.listAgentPeers('a')).toEqual([]);
+    expect(w.store.listAgentPeers('b')).toEqual([]);
+    expect(w.store.hasAgentCallToken('b')).toBe(false);
+  });
+
   it('gives a member deleted while it runs no grants and no call token back, and its token calls no one (HB-0965)', async () => {
     const w = world();
     const a = w.agent('a'), b = w.agent('b'), c = w.agent('c');

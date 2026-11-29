@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -97,5 +97,137 @@ describe('the public-access mutant script\'s entries (HB-0867 review)', () => {
       expect(r.out).toMatch(/^4 of \d+ entries malformed: nothing was run \(update this script\)$/m);
       expect(r.out).not.toContain('madeUpGuards');
     }
+  });
+
+  it.each([['--jobs'], ['--jobs', '0'], ['--jobs', '5'], ['--jobs', '1.5'], ['--jobs', '02'],
+    ['--jobs', '2', '--jobs', '3'], ['--jobs=2'], ['--unknown'], ['--check', '--check'], ['']])('refuses malformed arguments %j before running', (...args) => {
+    const r = run(args);
+    expect(r.status).toBe(2);
+    expect(r.out).toContain('Invalid argument');
+    expect(r.out).not.toMatch(/killed|survived/);
+  });
+
+  it('checks every entry with valid worker options without starting a child', () => {
+    const r = run(['--jobs', '4', '--check']);
+    expect(r.status).toBe(0);
+    expect(r.out).toMatch(/^\d+ mutants, each well formed$/m);
+  });
+});
+
+type Event = { event: 'start' | 'end'; cwd: string; argv: string[]; changed: string[]; source: string; tailnetBin?: string; code?: number };
+/** A miniature real copy and an npx shim: no installed test runner, network,
+ * Docker, or live settings can be reached. Every child records its own tree. */
+function execute(args: string[], { survivor = '', baselineFails = false, missingCommand = false, checkoutChanges = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hb-mutant-workers-'));
+  dirs.push(root);
+  for (const dir of ['src', 'test', 'web', 'docs', 'scripts', 'node_modules', 'bin', 'home', 'tmp']) mkdirSync(join(root, dir));
+  const guards = ['A', 'B', 'C', 'D', 'E'];
+  const original = guards.map((id) => `guard${id}=on`).join('\n');
+  writeFileSync(join(root, 'src', 'guards.ts'), original);
+  for (const test of ['one', 'two', 'three']) writeFileSync(join(root, 'test', `${test}.test.ts`), '// fixture');
+  for (const file of ['package.json', 'tsconfig.json', 'vitest.config.ts', 'channels.json', '.env.example']) writeFileSync(join(root, file), file.endsWith('.json') ? '{}' : '');
+  const entries = guards.map((id, i) => [`fixture ${id}`, 'src/guards.ts', `guard${id}=on`, `guard${id}=off`,
+    [`test/${i < 2 ? 'one' : i < 4 ? 'two' : 'three'}.test.ts`], ...(id === 'E' ? ['equivalent'] : id === 'B' ? [undefined, 'specific fixture'] : [])]);
+  // JSON null is not the optional undefined note accepted by this runner.
+  const table = JSON.stringify(entries).replace(',null,', ',undefined,');
+  const script = SCRIPT.replace(/const MUTANTS = \[[\s\S]*?\n\];/, `const MUTANTS = ${table};`);
+  expect(script).not.toBe(SCRIPT);
+  writeFileSync(join(root, 'scripts', 'public-access-mutants.mjs'), script);
+  const events = join(root, 'events.jsonl');
+  if (!missingCommand) writeFileSync(join(root, 'bin', 'npx'), `#!${process.execPath}
+const fs = require('node:fs');
+const source = fs.readFileSync('src/guards.ts', 'utf8');
+const changed = source.split('\\n').filter(line => line.endsWith('=off')).map(line => line.slice(5, 6));
+const argv = process.argv.slice(2), baseline = !argv.includes('--bail=1');
+const entry = { cwd: process.cwd(), argv, changed, source, tailnetBin: process.env.HATCHABOT_TAILSCALE_BIN };
+const record = event => fs.appendFileSync(process.env.MUTANT_EVENTS, JSON.stringify({ ...entry, ...event }) + '\\n');
+record({ event: 'start' });
+if (changed[0] === 'A' && process.env.MUTANT_EDIT_CHECKOUT) fs.writeFileSync(process.env.MUTANT_EDIT_CHECKOUT, 'changed during run');
+setTimeout(() => {
+  const code = baseline ? Number(process.env.MUTANT_BASELINE_FAILS) : changed[0] === 'E' || changed[0] === process.env.MUTANT_SURVIVOR ? 0 : 1;
+  record({ event: 'end', code });
+  process.exit(code);
+}, 120);
+`, { mode: 0o755 });
+  const result = spawnSync(process.execPath, [join(root, 'scripts', 'public-access-mutants.mjs'), ...args], {
+    cwd: root, encoding: 'utf8', timeout: 20_000,
+    env: { HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: join(root, 'bin'),
+      MUTANT_EVENTS: events, MUTANT_SURVIVOR: survivor, MUTANT_BASELINE_FAILS: baselineFails ? '1' : '0',
+      MUTANT_EDIT_CHECKOUT: checkoutChanges ? join(root, 'src', 'guards.ts') : '', HATCHABOT_TAILSCALE_BIN: '/never-run-this' },
+  });
+  expect(readFileSync(join(root, 'src', 'guards.ts'), 'utf8')).toBe(checkoutChanges ? 'changed during run' : original);
+  const seen: Event[] = existsSync(events) ? readFileSync(events, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  expect(readdirSync(join(root, 'tmp'))).toEqual([]);
+  return { status: result.status, out: `${result.stdout}${result.stderr}`, seen };
+}
+
+describe('isolated public-access mutant workers', () => {
+  it.each([1, 2, 4])('runs every mutant with a %i-worker cap, then one complete clean baseline', (jobs) => {
+    const r = execute(jobs === 1 ? [] : ['--jobs', String(jobs)]);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain('4 killed, 0 survived, 1 not counted');
+    const active = new Set<string>();
+    let peak = 0;
+    for (const event of r.seen) {
+      expect(event.tailnetBin).toBeUndefined();
+      if (event.event === 'start') {
+        expect(active.has(event.cwd)).toBe(false);
+        active.add(event.cwd); peak = Math.max(peak, active.size);
+      } else expect(active.delete(event.cwd)).toBe(true);
+    }
+    expect(active.size).toBe(0);
+    expect(peak).toBe(jobs);
+    const starts = r.seen.filter(event => event.event === 'start');
+    const mutations = starts.slice(0, -1);
+    expect(mutations).toHaveLength(5);
+    expect(mutations.flatMap(event => event.changed).sort()).toEqual(['A', 'B', 'C', 'D', 'E']);
+    expect(mutations.every(event => event.changed.length === 1 && event.argv.includes('--bail=1'))).toBe(true);
+    expect(new Set(mutations.map(event => event.cwd)).size).toBe(jobs);
+    expect(mutations.find(event => event.changed[0] === 'B')?.argv.slice(-2)).toEqual(['-t', 'specific fixture']);
+    const baseline = starts.at(-1)!;
+    expect(baseline.changed).toEqual([]);
+    expect(baseline.argv).toEqual(['vitest', 'run', 'test/one.test.ts', 'test/two.test.ts', 'test/three.test.ts']);
+    expect(mutations.every(event => event.cwd !== baseline.cwd)).toBe(true);
+    expect(r.seen.slice(-2).map(event => event.cwd)).toEqual([baseline.cwd, baseline.cwd]);
+  });
+
+  it('keeps substring filters and still runs the entire baseline once', () => {
+    const r = execute(['fixture A', '--jobs', '4', 'fixture D']);
+    expect(r.status, r.out).toBe(0);
+    expect(r.seen.filter(event => event.event === 'start').map(event => event.changed).sort()).toEqual([[], ['A'], ['D']]);
+    expect(r.seen.at(-1)?.argv).toEqual(['vitest', 'run', 'test/one.test.ts', 'test/two.test.ts', 'test/three.test.ts']);
+    const none = execute(['no matching fixture']);
+    expect(none.status).toBe(2);
+    expect(none.seen).toEqual([]);
+  });
+
+  it('uses the initial snapshot for the baseline even if the checkout changes during the run', () => {
+    const r = execute(['--jobs', '2'], { checkoutChanges: true });
+    expect(r.status, r.out).toBe(0);
+    expect(r.seen.at(-1)?.source).toBe(['A', 'B', 'C', 'D', 'E'].map(id => `guard${id}=on`).join('\n'));
+  });
+
+  it('reports a survivor without abandoning other mutants or the baseline', () => {
+    const r = execute(['--jobs', '3'], { survivor: 'B' });
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain('fixture B — SURVIVED');
+    expect(r.out).toContain('3 killed, 1 survived, 1 not counted');
+    expect(r.seen.filter(event => event.event === 'start')).toHaveLength(6);
+    expect(r.seen.at(-1)?.changed).toEqual([]);
+  });
+
+  it('voids every result when the clean baseline fails', () => {
+    const r = execute(['--jobs', '2'], { baselineFails: true });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('every result above is void');
+    expect(r.seen.filter(event => event.event === 'start')).toHaveLength(6);
+  });
+
+  it('fails closed when the child command cannot start, without counting a kill', () => {
+    const r = execute(['--jobs', '2'], { missingCommand: true });
+    expect(r.status).toBe(1);
+    expect(r.out.match(/could not check/g)).toHaveLength(5);
+    expect(r.out).toContain('0 killed, 6 survived, 0 not counted');
+    expect(r.out).toContain('every result above is void');
   });
 });

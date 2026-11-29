@@ -143,7 +143,7 @@ function v2IconHTML(a, st, opts = {}) {
 
 // How the home screen is grouped: by the groups you made, or by where and on
 // what the agents run. A per-device choice; "group" is the one you can rearrange.
-const V2_VIEWS = [['group', 'Groups'], ['attention', 'Alerts'], ['host', 'Machine'], ['source', 'Source'], ['model', 'Model'], ['cost', 'Cost'], ['image', 'Image'], ['pinned', 'Pinned'], ['class', 'Class'], ['state', 'Status'], ['activity', 'Activity'], ['rebuilt', 'Rebuilt']];
+const V2_VIEWS = [['all', 'All agents'], ['group', 'Groups'], ['attention', 'Alerts'], ['host', 'Machine'], ['source', 'Source'], ['model', 'Model'], ['cost', 'Cost'], ['image', 'Image'], ['pinned', 'Pinned'], ['class', 'Class'], ['state', 'Status'], ['activity', 'Activity'], ['rebuilt', 'Rebuilt']];
 /** Replies waiting to be read, following the most recently active section. */
 const V2_UNREAD = 'act:unread';
 /** Time-since bins, oldest last; the key's leading digit keeps them in order. */
@@ -171,13 +171,15 @@ function v2SetSort(key) {
   const cur = v2CurSort();
   const next = { key, dir: key === 'manual' ? 1 : cur.key === key ? -cur.dir : (key === 'name' ? 1 : -1) };
   if (v2View === 'cost') { v2CostSort = next; try { localStorage.setItem('hb-v2-sort-cost', JSON.stringify(next)); } catch {} }
+  else if (v2View === 'all') { v2AllSort = next; try { localStorage.setItem('hb-v2-sort-all', JSON.stringify(next)); } catch {} }
   else { v2Sort = next; try { localStorage.setItem('hb-v2-sort', JSON.stringify(next)); } catch {} }
   renderV2();
 }
 // The Cost view keeps a sort of its own, most expensive first until you pick
 // another; the other views keep theirs (Age · Name · Activity).
 let v2CostSort = (() => { try { const v = JSON.parse(localStorage.getItem('hb-v2-sort-cost') || 'null'); return v && ['cost', 'age', 'name', 'activity', 'manual'].includes(v.key) ? v : { key: 'cost', dir: -1 }; } catch { return { key: 'cost', dir: -1 }; } })();
-const v2CurSort = () => (v2View === 'cost' ? v2CostSort : v2Sort);
+let v2AllSort = (() => { try { const v = JSON.parse(localStorage.getItem('hb-v2-sort-all') || 'null'); return v && ['age', 'name', 'activity', 'manual'].includes(v.key) ? v : { key: 'name', dir: 1 }; } catch { return { key: 'name', dir: 1 }; } })();
+const v2CurSort = () => (v2View === 'all' ? v2AllSort : v2View === 'cost' ? v2CostSort : v2Sort);
 const v2SortKey = () => v2CurSort().key;
 /** Sorted by My order: tiles stand where you put them, and drag places them. */
 const v2Manual = () => v2SortKey() === 'manual';
@@ -199,6 +201,7 @@ function v2SetView(v) {
 /** The section an agent belongs to under the current view: [key, label]. */
 function v2ViewKey(a, view = v2View) {
   switch (view) {
+    case 'all': return ['all', 'All agents'];
     case 'host': { const h = hosts.find(x => x.id === a.hostId); return ['h:' + a.hostId, h ? (h.kind === 'local' ? 'This machine' : h.name) : 'Unknown machine']; }
     case 'source': { const p = profiles.find(x => x.id === a.aiProfileId); return ['s:' + a.aiProfileId, p ? p.name : 'Unknown source']; }
     case 'model': { const m = (a.model || a.profileDefaultModel || '').replace(/^.*\//, ''); return ['m:' + m, m || 'No model']; }
@@ -452,13 +455,17 @@ function renderV2() {
     const k = v2ViewKey(a);
     return k ? section(k[0], k[1], null) : section('g:' + (a.group || ''), a.group || (named ? 'Default' : 'Agents'), a.group || '');
   };
-  for (const a of live) {
-    if (a.parentAgentId && liveIds.has(a.parentAgentId)) continue;
-    if (!v2Mine(a)) continue; // shared with me: its own section, below
-    withKids(groupSection(a), a, 0);
+  if (v2View === 'all') {
+    for (const a of live) section('all', 'All agents', null).items.push({ a, child: false });
+  } else {
+    for (const a of live) {
+      if (a.parentAgentId && liveIds.has(a.parentAgentId)) continue;
+      if (!v2Mine(a)) continue; // shared with me: its own section, below
+      withKids(groupSection(a), a, 0);
+    }
+    for (const a of live) if (!emitted.has(a.id) && v2Mine(a)) withKids(groupSection(a), a, 0); // lineage-cycle fallback
+    for (const a of live) if (!v2Mine(a)) (v2View === 'activity' && v2Unread(a) ? section(V2_UNREAD, 'Unread', null) : section('shared', 'Shared with me', null)).items.push({ a, child: false });
   }
-  for (const a of live) if (!emitted.has(a.id) && v2Mine(a)) withKids(groupSection(a), a, 0); // lineage-cycle fallback
-  for (const a of live) if (!v2Mine(a)) (v2View === 'activity' && v2Unread(a) ? section(V2_UNREAD, 'Unread', null) : section('shared', 'Shared with me', null)).items.push({ a, child: false });
   // By status, a section holds one kind (blocked, working, stopped…) and took the first agent's own words: a failed agent
   // and a rate-limited one were both "Failed", or both "AI source rate-limited", and Bulk acted on them under that
   // name. Agents whose words differ: the kind's name; the tile keeps its own words (HB-1145).
@@ -481,7 +488,7 @@ function renderV2() {
   const newestFirst = (x, y) => String(y.lastActiveAt || '').localeCompare(String(x.lastActiveAt || '')) || x.name.localeCompare(y.name);
   // My order: the order they were placed in above is the stored one, a child
   // right after its parent (the way the classic look nested them).
-  for (const s of sections) if (!v2Manual() || s.key === V2_UNREAD) s.items.sort((p, q) => ((q.a.ops ? 1 : 0) - (p.a.ops ? 1 : 0)) || (s.key === V2_UNREAD ? newestFirst(p.a, q.a) : v2BinCmp(p.a, q.a))); // the manager stays first
+  for (const s of sections) if (!v2Manual() || s.key === V2_UNREAD) s.items.sort((p, q) => (v2View === 'all' ? 0 : (q.a.ops ? 1 : 0) - (p.a.ops ? 1 : 0)) || (s.key === V2_UNREAD ? newestFirst(p.a, q.a) : v2BinCmp(p.a, q.a))); // the manager stays first
   // A Cost section's header says what its agents came to this week.
   if (v2View === 'cost') for (const s of sections) {
     const week = !v2Costs?.period || v2Costs.period === '1w';

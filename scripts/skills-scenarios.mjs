@@ -1,10 +1,12 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S node_modules/.bin/tsx
 /** Later live-session acceptance only. One disposable web-only agent, two AI
  * turns, no Google/browser/web service requirements. Unit tests inject every live
- * boundary; merely importing this module does not read the install's env. */
+ * boundary; merely importing this module does not read the install's env.
+ * Run through scripts/live.mjs, or node_modules/.bin/tsx this file. */
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { credentialValuesFromEnv, maskKeyMaterial, maskKnownValues, quotedFieldMasker, redactSecrets } from '../src/domain/redact.js';
 
 const PACK = 'hatchabot-writing';
 const TOTAL_MS = 35 * 60_000;
@@ -27,13 +29,37 @@ The fixture is local; do not use web, browser or Google services for this task.
 `;
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const row = (status) => status.skills?.find((skill) => skill.id === PACK);
+const maskContent = quotedFieldMasker('[A-Za-z0-9_.-]*(?:prompt|message|content|text|payload|final|cookie|body)[A-Za-z0-9_.-]*', 'gi', () => false);
+
+/** Mask before taking the tail: slicing first can cut a credential's field
+ * name or a private-key header off and expose its value. Never print argv or
+ * successful command output (which can contain skill text or model replies). */
+export function skillsDiagnosticTail(value, hidden = [], limit = 1600) {
+  let text = String(value ?? '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  text = maskKnownValues(text, hidden);
+  text = maskContent(maskKeyMaterial(redactSecrets(text)));
+  text = text
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;"']+/gi, '[credential]')
+    .replace(/(?:--(?:message|prompt)\s+|\b(?:prompt|message|cookie|set-cookie|content|body)\s*[:=]\s*)[^\n]*/gi, '[content omitted]')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi, '[address]')
+    .replace(/\b[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+/g, '[email]')
+    .replace(/\/(?:home|Users)\/[^\s"'<>]+/g, '[home path]')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+    .trim();
+  return text.length > limit ? `[earlier output omitted]\n${text.slice(-limit)}` : text || '[no output]';
+}
 
 export async function runSkillsScenarios(lib, { keep = false, runId = randomBytes(10).toString('hex'), totalMs = TOTAL_MS } = {}) {
   assert(/^[a-z0-9-]{8,40}$/.test(runId), 'Invalid isolated run id');
   const name = `zz skills test ${runId}`;
   const deadline = Date.now() + totalMs;
   const controller = new AbortController();
-  let timer, timedOut = false, agent, host, createdId, uncertainCreation = false;
+  let timer, timedOut = false, agent, host, createdId, uncertainCreation = false, failed = false;
+  let phaseLabel = 'preflight';
+  const evidence = [], hidden = [PROMPT, fixtureSource, Buffer.from(fixtureSource).toString('base64'), ...credentialValuesFromEnv(process.env)];
+  const diagnostic = (value) => skillsDiagnosticTail(value, hidden);
+  const failure = (message) => Object.assign(new Error(message), { skillsSafe: true });
+  const safeError = (error) => error?.skillsSafe ? error : failure(diagnostic(error?.message ?? error));
   const current = () => assert(!controller.signal.aborted && Date.now() < deadline, 'The skills acceptance deadline expired');
   const request = (path, options = {}) => { current(); return lib.api(path, { timeoutMs: 45_000, signal: controller.signal, ...options }); };
   const webOnly = (candidate) => assert(candidate.name === name && candidate.webOnly === true && !candidate.deepLink && !candidate.botUsername,
@@ -50,13 +76,36 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
       await lib.sleep(Math.min(5000, Math.max(1, deadline - Date.now())));
     }
   };
-  const command = async (argv, cap = 60_000) => {
+  const command = async (label, argv, cap = 60_000) => {
     const remaining = deadline - Date.now();
     assert(remaining > 0, 'The skills acceptance deadline expired');
     current();
-    const result = await lib.inAgent(agent, argv, Math.min(cap, remaining), { host, signal: controller.signal, deadline });
-    assert(result.code === 0, `Agent command failed (${result.code})`);
-    return result.out;
+    const started = Date.now();
+    const entry = { phase: phaseLabel.split(' ')[0], command: label, result: 'pending', started, ms: 0 };
+    evidence.push(entry);
+    if (evidence.length > 8) evidence.shift();
+    // Node source/encoded instructions and the model's prompt may be echoed
+    // by a failed child invocation. Keep those out even without field names.
+    hidden.push(...(argv[0] === 'node' ? argv.slice(2) : argv.filter((_, i) => ['--message', '--session-id'].includes(argv[i - 1]))));
+    try {
+      const result = await lib.inAgent(agent, argv, Math.min(cap, remaining), { host, signal: controller.signal, deadline });
+      entry.ms = Date.now() - started;
+      entry.result = `exit ${Number.isInteger(result.code) ? result.code : 'unknown'}`;
+      if (result.code !== 0) {
+        entry.detail = diagnostic(`${result.out ?? ''}${result.err ? `\n${result.err}` : ''}`);
+        throw failure(`${entry.phase} / ${label}: agent command failed (${Number.isInteger(result.code) ? result.code : 'unknown'}); output (stdout + stderr):\n${entry.detail}`);
+      }
+      current();
+      return result.out;
+    } catch (error) {
+      entry.ms = Date.now() - started;
+      if (entry.result === 'pending') {
+        entry.result = controller.signal.aborted ? 'aborted' : 'threw';
+        entry.detail = diagnostic(error?.message ?? error);
+      }
+      if (error?.skillsSafe) throw error;
+      throw failure(`${entry.phase} / ${label}: ${diagnostic(error?.message ?? error)}`);
+    }
   };
   const change = async (path, body) => {
     const response = await request(`/v1/agents/${agent.id}${path}`, { method: 'POST', body, timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -77,14 +126,16 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
     assert(row(response.json)?.status === expected, `Writing instructions were not ${expected}`);
   };
   const phase = async (label, work) => {
+    phaseLabel = label;
     let passed = false;
     await lib.scenario(label, async () => {
-      await work(); passed = true;
+      try { await work(); passed = true; }
+      catch (error) { throw safeError(error); }
       return [[label, true]];
     });
     assert(passed, `${label} failed; later steps were not run`);
   };
-  const readFile = (path) => command(['node', '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1],"utf8"))', path]);
+  const readFile = (path) => command(path === RECEIPT ? 'read fixture receipt (node)' : 'read installed skill (node)', ['node', '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1],"utf8"))', path]);
   const usage = async () => {
     const response = await request(`/v1/agents/${agent.id}/usage`);
     assert(response.status === 200 && Number.isFinite(response.json?.totalTokens), `Could not read the disposable agent's usage (${response.status})`);
@@ -135,7 +186,7 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
     await phase('S2 custom instructions survive disable and next-start re-enable', async () => {
       customized = (await readFile(skillPath)) + skillAddition;
       // argv + base64: no shell interpolation of names or skill text.
-      await command(['node', '-e', 'const fs=require("node:fs"); fs.writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"))', skillPath, Buffer.from(customized).toString('base64')]);
+      await command('write custom skill (node)', ['node', '-e', 'const fs=require("node:fs"); fs.writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"))', skillPath, Buffer.from(customized).toString('base64')]);
       await select([]);
       await change('/rebuild?wait=1', {});
       await settle();
@@ -169,12 +220,14 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
       assert(await readFile(skillPath) === customized, 'Rollback did not restore the actual custom instructions');
     });
     await phase('S3 one plain request uses the skill fixture under Code Mode', async () => {
-      await command(['node', '-e', 'const fs=require("node:fs"),p=require("node:path"); fs.mkdirSync(p.dirname(process.argv[1]),{recursive:true}); fs.writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"),{mode:0o755}); fs.rmSync(process.argv[3],{force:true})', FIXTURE, Buffer.from(fixtureSource).toString('base64'), RECEIPT]);
-      await command(['openclaw', 'config', 'set', 'tools.codeMode', 'true'], 120_000);
-      await command(['openclaw', 'config', 'set', 'tools.deny', '["browser","web_search","web_fetch"]'], 120_000);
-      const output = await command(['openclaw', 'agent', '--agent', agent.slug, '--session-id', `skills-${runId}`,
+      await command('install local fixture (node)', ['node', '-e', 'const fs=require("node:fs"),p=require("node:path"); fs.mkdirSync(p.dirname(process.argv[1]),{recursive:true}); fs.writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"),{mode:0o755}); fs.rmSync(process.argv[3],{force:true})', FIXTURE, Buffer.from(fixtureSource).toString('base64'), RECEIPT]);
+      await command('openclaw config set tools.codeMode', ['openclaw', 'config', 'set', 'tools.codeMode', 'true'], 120_000);
+      await command('openclaw config set tools.deny', ['openclaw', 'config', 'set', 'tools.deny', '["browser","web_search","web_fetch"]'], 120_000);
+      const output = await command('openclaw agent (plain fixture request)', ['openclaw', 'agent', '--agent', agent.slug, '--session-id', `skills-${runId}`,
         '--message', PROMPT, '--json', '--timeout', '300'], 330_000);
-      const turn = JSON.parse(output), result = turn.result ?? turn;
+      // JSON.parse can include raw model output in its exception on newer Node.
+      let turn; try { turn = JSON.parse(output); } catch { throw new Error('The model turn returned invalid JSON'); }
+      const result = turn.result ?? turn;
       assert(!turn.status || turn.status === 'ok', 'The model turn did not finish successfully');
       assert(/"codeModeEngaged"\s*:\s*true/.test(JSON.stringify(result.meta)), 'The model turn did not report Code Mode engagement');
       const reply = (result.payloads ?? []).map((payload) => typeof payload.text === 'string' ? payload.text : '').join('\n');
@@ -233,9 +286,17 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
       new Promise((_, reject) => { timer = setTimeout(() => { timedOut = true; controller.abort(); reject(new Error('Skills acceptance exceeded its total deadline')); }, totalMs); }),
     ]);
   } catch (error) {
-    await lib.scenario('Skills acceptance completed', async () => { throw error; });
+    failed = true;
+    await lib.scenario('Skills acceptance completed', async () => { throw failure(`${phaseLabel}: ${safeError(error).message}`); });
   } finally {
     clearTimeout(timer);
+    if (failed && evidence.length) {
+      // Preserve the useful evidence in the caller's test log before S4
+      // destroys this volume. No extra live reads or unbounded cleanup delay,
+      // and no raw transcripts, configurations or successful model replies.
+      lib.log('Skills diagnostic evidence before cleanup (last 8 commands; redacted):');
+      for (const entry of evidence) lib.log(`  ${entry.phase} / ${entry.command}: ${entry.result}, ${entry.result === 'pending' ? Date.now() - entry.started : entry.ms} ms${entry.detail ? `\n${entry.detail}` : ''}`);
+    }
     if (keep) lib.log(`kept ${name} (--keep)`);
     else if (createdId || uncertainCreation) await lib.scenario('S4 only this run’s disposable agent is removed', async () => {
       // Separate cleanup budget after an aborted main request. Exact unique

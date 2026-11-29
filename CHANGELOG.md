@@ -2,6 +2,28 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.195.0] — 2026-11-29
+
+### Security
+- The app's own pages now carry their script policy (no inline script runs) at every address, not only the public one: on the home network and at the tailnet HTTPS address too, with public access on or off. Pages that set a policy of their own keep it, and an agent's console keeps OpenClaw's. The public address's other headers are still sent only there.
+
+### Added
+- The home screen's **All agents** view puts every agent that is not archived in one list, shared and child agents included, A–Z until you pick another order; its order is remembered apart from the other views', and your groups are left as they are.
+- An agent's settings have a picker in the header to go to another agent's settings on the same tab. It asks before leaving edits that are not saved.
+- Sharing → Other agents it can ask: each linked agent has an **Edit** button, which fills the ticks with its link as it is; the button then says **Save changes**.
+
+### Changed
+- The picker and the list under Sharing → Other agents it can ask are in A–Z order, whatever each agent's state; the state is still said beside each name.
+
+### Fixed
+- A link between two agents taken away (its ×, or Bulk actions → Disconnect) while an earlier Bulk actions → Connect to each other was still finishing could come back in one direction. The connect now saves all its links at once, before anything it waits for.
+- Two presses of Anyone can knock at the same moment, one failing and one succeeding, could leave the setting off while the answer said on. Only the newest press may undo the setting now; the older one is answered that another request changed it, with the setting as it is.
+
+### For developers
+- The `browser` live test reads the user Chromium's own processes run as, and opens the sign-in panel as a signed-in browser (a one-time sign-in key, as the `console` test uses; without one those checks and the run are a SKIP). A failure in its setup or clean-up fails the run.
+- The `skills` live test names the step and the command that failed, with the end of its output (secrets and content masked), before its throwaway agent is removed.
+- `scripts/public-access-mutants.mjs --jobs N` runs up to four mutants at a time, each in its own copy.
+
 ## [2.194.0] — 2026-11-28
 
 ### Added

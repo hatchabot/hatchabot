@@ -90,6 +90,10 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   } = ctx.channels.bots;
   const { kindForCode, cachedKnocks, forgetKnocks, restDoor, openDoor, openDoorWhenFree } = ctx.channels.knocks;
 
+  // Only the latest request may undo its desired setting (HB-1584). Markers
+  // exist only while requests run; persisted settings remain in the Store.
+  const knockChanges = new Map<string, { was: boolean }>();
+
   // ---- Telegram's spare bots (telegramPool.ts) -------------------------------
   app.get('/v1/pool', async (req) => {
     // Names only of agents this caller may see: a shared house bot held by
@@ -1742,62 +1746,77 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     // Turning it OFF is always allowed (it shuts a door); on, never for the manager (2026-09-30).
     if (agent.ops && parsed.data.on) return reply.code(400).send({ error: OPS_ALONE });
-    const was = !!agent.allowKnocks;
-    store.setAllowKnocks(agent.id, parsed.data.on);
-    trace(agent.id)('agent.allow_knocks', { on: parsed.data.on });
-    // Opened on the running bot, or not at all. A write its runtime refused
-    // (its volume unavailable) was ignored: 200, the setting kept, and the
-    // bot went on dropping new people's messages, with nothing to try again,
-    // since the sweep leaves an open door alone (HB-0995). Not taken: the
-    // setting goes back, and a door this opened rests again (the sweep
-    // finishes that if it fails too). An app its running config does not
-    // have (`no-account`: an image without that app's plugin is built
-    // without it) has no door to open now, and is not a refusal: its next
-    // build writes the door from the setting. Only a write that failed is
-    // (openDoor).
-    // Turned on while a change holds the agent (a rebuild that may have
-    // written its config, the door shut, already): the live write is skipped
-    // while it rebuilds, or lands on a config the rebuild then replaces, and
-    // "on" waited for the next rebuild (HB-1156). Once the change ends, the
-    // door is opened on what runs then, the same way. One that does not take
-    // it keeps the setting the owner was answered with (its next build writes
-    // the door from it), and says so on its timeline: put back, the setting
-    // changed with no word to anyone (HB-1156 review). Kept in the store
-    // meanwhile: a restart during the wait lost it (HB-1264).
-    if (parsed.data.on && !was && isBusy(agent.id)) openDoorWhenFree(agent.id);
-    // Live, not at the next rebuild: "anyone can knock" that only takes
-    // effect in a minute or two is a setting people press twice.
-    // Each of a press's writes waits for the agent's turn at its chat apps
-    // half a minute at most (one for each app, and one for a look again: a
-    // few times that, with several apps): behind a slow one (a removal on a
-    // machine that answers slowly) it waited as long as that took, the
-    // button pressed and nothing said (HB-1554). A rest that waited that long
-    // is left waiting, on its own, and lands when its turn comes: turned off,
-    // the setting is off, and the door shuts then (the sweep shuts it too);
-    // turned on again by then, it writes nothing (restDoor asks in its turn).
-    const rest = async (a: typeof agent, wait = true) => {
-      const r = wait ? await restDoor(a, { waitMs: PRESS_WAIT_MS }) : 'busy';
-      if (r === 'busy') void restDoor(a).catch(() => {});
-    };
-    if (agent.runtimeRef && agent.state === 'RUNNING') {
-      if (parsed.data.on) {
-        const refused = await openDoor(agent, { waitMs: PRESS_WAIT_MS });
-        if (refused) {
-          store.setAllowKnocks(agent.id, was);
-          trace(agent.id)('agent.allow_knocks', { on: was, undone: true });
-          // Refused for its wait, the rest behind it would wait as long again: left to wait on its own.
-          if (!was) await rest({ ...agent, allowKnocks: false }, !refused.busy);
-          const stays = `It stays ${was ? 'open to knocks' : 'invite only'}.`;
-          return reply.code(refused.busy ? 409 : 502).send({
-            allowKnocks: was,
-            error: refused.busy ? `${refused.why} ${stays}` : `Its bot did not take the change — is its machine awake? ${stays} Try again in a moment, or Rebuild it.`,
-          });
+    // An overlapping request inherits the settled baseline, not an earlier
+    // request's optimistic value: if both fail, that value must not survive.
+    const change = { was: knockChanges.get(agent.id)?.was ?? !!agent.allowKnocks };
+    knockChanges.set(agent.id, change);
+    const superseded = () => reply.code(409).send({
+      allowKnocks: !!store.getAgent(agent.id)?.allowKnocks,
+      error: 'Another request changed this setting. The latest setting has been kept; refresh to see it.',
+    });
+    try {
+      const was = change.was;
+      store.setAllowKnocks(agent.id, parsed.data.on);
+      trace(agent.id)('agent.allow_knocks', { on: parsed.data.on });
+      // Opened on the running bot, or not at all. A write its runtime refused
+      // (its volume unavailable) was ignored: 200, the setting kept, and the
+      // bot went on dropping new people's messages, with nothing to try again,
+      // since the sweep leaves an open door alone (HB-0995). Not taken: the
+      // setting goes back, and a door this opened rests again (the sweep
+      // finishes that if it fails too). An app its running config does not
+      // have (`no-account`: an image without that app's plugin is built
+      // without it) has no door to open now, and is not a refusal: its next
+      // build writes the door from the setting. Only a write that failed is
+      // (openDoor).
+      // Turned on while a change holds the agent (a rebuild that may have
+      // written its config, the door shut, already): the live write is skipped
+      // while it rebuilds, or lands on a config the rebuild then replaces, and
+      // "on" waited for the next rebuild (HB-1156). Once the change ends, the
+      // door is opened on what runs then, the same way. One that does not take
+      // it keeps the setting the owner was answered with (its next build writes
+      // the door from it), and says so on its timeline: put back, the setting
+      // changed with no word to anyone (HB-1156 review). Kept in the store
+      // meanwhile: a restart during the wait lost it (HB-1264).
+      if (parsed.data.on && !was && isBusy(agent.id)) openDoorWhenFree(agent.id);
+      // Live, not at the next rebuild: "anyone can knock" that only takes
+      // effect in a minute or two is a setting people press twice.
+      // Each of a press's writes waits for the agent's turn at its chat apps
+      // half a minute at most (one for each app, and one for a look again: a
+      // few times that, with several apps): behind a slow one (a removal on a
+      // machine that answers slowly) it waited as long as that took, the
+      // button pressed and nothing said (HB-1554). A rest that waited that long
+      // is left waiting, on its own, and lands when its turn comes: turned off,
+      // the setting is off, and the door shuts then (the sweep shuts it too);
+      // turned on again by then, it writes nothing (restDoor asks in its turn).
+      const rest = async (a: typeof agent, wait = true) => {
+        const r = wait ? await restDoor(a, { waitMs: PRESS_WAIT_MS }) : 'busy';
+        if (r === 'busy') void restDoor(a).catch(() => {});
+      };
+      if (agent.runtimeRef && agent.state === 'RUNNING') {
+        if (parsed.data.on) {
+          const refused = await openDoor(agent, { waitMs: PRESS_WAIT_MS });
+          if (knockChanges.get(agent.id) !== change) return superseded();
+          if (refused) {
+            store.setAllowKnocks(agent.id, was);
+            trace(agent.id)('agent.allow_knocks', { on: was, undone: true });
+            // Refused for its wait, the rest behind it would wait as long again: left to wait on its own.
+            if (!was) await rest({ ...agent, allowKnocks: false }, !refused.busy);
+            if (knockChanges.get(agent.id) !== change) return superseded();
+            const stays = `It stays ${was ? 'open to knocks' : 'invite only'}.`;
+            return reply.code(refused.busy ? 409 : 502).send({
+              allowKnocks: was,
+              error: refused.busy ? `${refused.why} ${stays}` : `Its bot did not take the change — is its machine awake? ${stays} Try again in a moment, or Rebuild it.`,
+            });
+          }
+        } else {
+          await rest({ ...agent, allowKnocks: false });
         }
-      } else {
-        await rest({ ...agent, allowKnocks: false });
       }
+      if (knockChanges.get(agent.id) !== change) return superseded();
+      return { allowKnocks: parsed.data.on };
+    } finally {
+      if (knockChanges.get(agent.id) === change) knockChanges.delete(agent.id);
     }
-    return { allowKnocks: parsed.data.on };
   });
 
   /**

@@ -210,7 +210,7 @@ export function deviceLabel(ua: string | undefined): string {
   return os ? `${browser} on ${os}` : browser;
 }
 
-/** The content security policy for the app's own pages at the public address. */
+/** The content security policy for the app's own pages on every listener. */
 export function publicCsp(mode: string): string {
   const google = mode === 'identity';
   return [
@@ -890,9 +890,15 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     return undefined;
   };
 
-  // ---- headers on everything the public address answers -----------------------
+  // ---- app policy everywhere; transport headers on the public listener -------
 
   app.addHook('onSend', async (req, reply, payload) => {
+    const path = routedPath(req.url) ?? '';
+    // LAN and tailnet pages need the same script policy as the public address
+    // (HB-1585). Preserve pages with their own policy, and the proxied console.
+    if (!CONSOLE_PATH.test(path)) {
+      if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', publicCsp(opts.mode));
+    }
     if (!isPublic(req)) return payload;
     // A week, not a year: it binds the whole host name (the private HTTPS
     // address too, which is HTTPS anyway), and must fade soon after public
@@ -902,10 +908,8 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     reply.header('referrer-policy', 'no-referrer');
     reply.header('cross-origin-opener-policy', 'same-origin');
     reply.header('x-robots-tag', 'noindex, nofollow');
-    const path = routedPath(req.url) ?? '';
     // The OpenClaw console is another program's page with its own needs and its own framing rule.
     if (!CONSOLE_PATH.test(path)) {
-      if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', publicCsp(opts.mode));
       reply.header('x-frame-options', 'SAMEORIGIN');
       if (path.startsWith('/v1/') && !reply.hasHeader('cache-control')) reply.header('cache-control', 'no-store');
     }

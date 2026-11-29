@@ -223,10 +223,11 @@ describe('the public listener: who gets what', () => {
     expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/); // nor an inline one (HB-0812)
     expect(r.res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(r.res.headers.get('referrer-policy')).toBe('no-referrer');
-    // …and none of that is added at the private address.
+    // The app policy also protects the private address; transport headers remain public-only.
     const priv = await h.app.inject({ url: '/' });
     expect(priv.headers['strict-transport-security']).toBeUndefined();
-    expect(priv.headers['content-security-policy']).toBeUndefined();
+    expect(priv.headers['content-security-policy']).toBe(csp);
+    expect(priv.headers['cross-origin-opener-policy']).toBeUndefined();
   });
 });
 

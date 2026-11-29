@@ -13,19 +13,26 @@
  * own routes, and the agent's own tool then sees the signed-in page. No AI turns:
  * the browser is driven with `openclaw browser`.
  *
- *   node scripts/browser-scenarios.mjs [--keep]
+ *   node scripts/browser-scenarios.mjs [--keep] [--signin-key <file>.key]
+ *
+ * The sign-in panel requires a browser session. B2d and B3b use a one-time
+ * owner link at HATCHABOT_PUBLIC_URL, with --signin-key or the default
+ * ~/.config/hatchabot/signin-live-test.key (docs/signin-links.md). Without a
+ * key they say SKIP, so a partial run is never recorded as a pass.
  *
  * The agent is "zz browser test …" and is deleted at the end unless --keep.
  * (example.org does not resolve on every network; a real page is used.)
  */
 import { spawnSync } from 'node:child_process';
-import { api, BASE, cleanupAgents, createAgent, hbt, inAgent, log, requireRoom, scenario, settle, sleep, summary } from './live-lib.mjs';
+import { api, cleanupAgents, createAgent, hbt, inAgent, log, requireRoom, results, scenario, settle, sleep, summary } from './live-lib.mjs';
+import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, runBrowserScenarios } from './browser-live-helpers.mjs';
 
 const PREFIX = 'zz browser test';
 const keep = process.argv.includes('--keep');
 const PAGE = 'https://www.iana.org/help/example-domains';
 const docker = (...a) => { const r = spawnSync('docker', a, { encoding: 'utf8', timeout: 120_000 }); return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` }; };
 const containerOf = (a) => String(a.runtimeRef || '').replace(/^docker:\/\//, '');
+let panelSession;
 
 /** Wait until its browser runs (the sweep starts it within a minute of the agent). */
 async function browserUp(agent, secs = 150) {
@@ -76,12 +83,16 @@ ws.onmessage = (m) => { const r = JSON.parse(m.data); if (r.id !== 1) return; co
 }
 const pageTabs = async (agent) => (await inAgent(agent, ['node', '-e', "fetch('http://127.0.0.1:9222/json').then((r) => r.json()).then((j) => console.log(j.filter((x) => x.type === 'page').length))"], 60_000)).out.trim();
 /** The panel's stream, as the app's page reads it: its events, as they come. */
-function panelStream(agent, panel) {
+function panelStream(agent, panel, session) {
   const seen = { frames: 0, urls: [], notes: [], closed: [] };
   const ctl = new AbortController();
   const done = (async () => {
-    const res = await fetch(`${BASE}/v1/agents/${agent.id}/browser/panel/${panel}/stream`, { headers: { authorization: `Bearer ${process.env.HATCHABOT_TOKEN || ''}` }, signal: ctl.signal });
+    const res = await session.fetch(`/v1/agents/${agent.id}/browser/panel/${panel}/stream`, { signal: ctl.signal });
     seen.status = res.status;
+    if (res.status !== 200 || !res.headers.get('content-type')?.startsWith('text/event-stream')) {
+      await res.body?.cancel();
+      throw new Error(`The panel stream was refused (HTTP ${res.status}).`);
+    }
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = '';
     for (;;) {
@@ -109,11 +120,11 @@ function panelStream(agent, panel) {
  * nobody's account. Clicks, text and Enter only.
  */
 const DEMO = 'https://the-internet.herokuapp.com';
-async function panelSignIn(agent) {
-  const open = await api(`/v1/agents/${agent.id}/browser/panel`, { method: 'POST', body: { w: 1000, h: 700, url: `${DEMO}/login` } });
+async function panelSignIn(agent, session) {
+  const open = await session.api(`/v1/agents/${agent.id}/browser/panel`, { method: 'POST', body: { w: 1000, h: 700, url: `${DEMO}/login` } });
   const panel = open.json.panel;
-  const stream = panel ? panelStream(agent, panel) : undefined;
-  const input = (ops) => api(`/v1/agents/${agent.id}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } });
+  const stream = panel ? panelStream(agent, panel, session) : undefined;
+  const input = (ops) => session.api(`/v1/agents/${agent.id}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } });
   const until = async (f, secs = 30) => { for (let i = 0; i < secs * 2; i++) { if (f()) return true; await sleep(500); } return false; };
   const loaded = stream ? await until(() => stream.seen.frames > 0 && stream.seen.urls.some((u) => u.endsWith('/login'))) : false;
   const click = async (sel) => {
@@ -127,7 +138,7 @@ async function panelSignIn(agent) {
   const signedIn = loaded && await until(() => stream.seen.urls.at(-1)?.endsWith('/secure'));
   const says = signedIn ? String(await eyes(agent, 'the-internet', 'document.querySelector("#flash")?.innerText || ""')) : '';
   const close = async () => {
-    const r = panel ? await api(`/v1/agents/${agent.id}/browser/panel/${panel}`, { method: 'DELETE' }) : { status: 0 };
+    const r = panel ? await session.api(`/v1/agents/${agent.id}/browser/panel/${panel}`, { method: 'DELETE' }) : { status: 0 };
     if (stream) { await Promise.race([stream.done, sleep(10_000)]); stream.stop(); }
     return r;
   };
@@ -143,6 +154,7 @@ async function agentSeesSecure(agent) {
 const keptProfiles = (agent) => docker('volume', 'ls', '-q', '--filter', 'label=hatchabot.role=browser-logins', '--filter', `label=hatchabot.browser-of=${containerOf(agent)}`).out.trim().split('\n').filter(Boolean);
 
 async function main() {
+  panelSession = await browserSession();
   const existing = (await api('/v1/agents')).json.filter((a) => a.name?.startsWith(PREFIX));
   if (existing.length) throw new Error(`Test agents from an earlier run are still there: ${existing.map((a) => a.name).join(', ')} — delete them first.`);
   await requireRoom(1); // it makes 1 agent at once — say so before making any
@@ -216,7 +228,7 @@ async function main() {
     // (the agents' network lets no neighbour in), stands in for a device: on
     // loopback (the agent's own ports) and on the agent's private address.
     const c = containerOf(agent);
-    const uid = docker('exec', `${c}-browser`, 'id', '-u').out.trim();
+    const chromium = chromiumProcessCheck(docker('exec', '--user', '1001:1001', `${c}-browser`, 'sh', '-c', CHROMIUM_PROCESS_PROBE));
     const [, ip] = docker('inspect', c, '--format', '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}{{"\\n"}}{{end}}').out.trim().split('\n')[0]?.split(' ') ?? [];
     const port = 39000 + Math.floor(Math.random() * 900);
     docker('exec', '-d', c, 'node', '-e', `const h = []; require('node:http').createServer((q, s) => {
@@ -246,15 +258,15 @@ async function main() {
     }
     const hits = (await inAgent(agent, ['node', '-e', `fetch('${targets.loopback}/hits').then((r) => r.text()).then(console.log)`], 60_000)).out;
     return [
-      [`Chromium runs as its own user (${uid || '?'}), not the agent's`, uid === '1001'],
+      ['every Chromium process runs as its own user (1001), with none as root', chromium.ok, chromium.detail],
       ['the agent itself reaches all three (so the listener was there to reach)', (agentItself.out.match(/agent-itself 200/g) ?? []).length === 3 && (hits.match(/agent-itself/g) ?? []).length === 3, `${agentItself.out} ${hits}`.slice(-300)],
       ['the page\'s late navigations were sent', injected.every((o) => /^set$/m.test(o)), injected.join(' | ').slice(-300)],
       ['none reached it: loopback, the agent\'s private address, nor Docker\'s resolver alias on a non-DNS port', /agent-itself/.test(hits) && !/late-navigation/.test(hits), hits.slice(-300)],
     ];
   });
-  await scenario('B2d sign in to a site yourself: the panel signs it in on a demo login page, and the agent carries on signed in (HB-0680)', async () => {
+  if (panelSession) await scenario('B2d sign in to a site yourself: the panel signs it in on a demo login page, and the agent carries on signed in (HB-0680)', async () => {
     const before = await pageTabs(agent);
-    const s = await panelSignIn(agent);
+    const s = await panelSignIn(agent, panelSession);
     const refused = s.panel ? await s.input([{ k: 'go', url: 'javascript:alert(1)' }]) : { status: 0 };
     // The agent's own tool, in a tab of its own, on the members-only page.
     const agentSees = s.signedIn ? await agentSeesSecure(agent) : '';
@@ -262,7 +274,7 @@ async function main() {
     await sleep(2000);
     const after = await pageTabs(agent);
     return [
-      ['opened through the app (owner, on this machine)', s.open.status === 201 && !!s.panel, JSON.stringify(s.open.json).slice(0, 200)],
+      ['opened through the app as a signed-in owner', s.open.status === 201 && !!s.panel, JSON.stringify(s.open.json).slice(0, 200)],
       ['its stream shows the page: frames and the address', s.loaded, JSON.stringify(s.stream?.seen ?? {}).slice(0, 300)],
       ['signed in with clicks, text and Enter alone', s.signedIn && /secure area/i.test(s.says), `${s.stream?.seen.urls.at(-1)} ${s.says}`.slice(0, 200)],
       ['an address that is not http(s) is refused', refused.status === 400, String(refused.status)],
@@ -270,6 +282,7 @@ async function main() {
       ['closed: its stream says so, and its tab is gone', closed.status === 204 && s.stream?.seen.closed.at(-1) === 'Closed.' && Number(after) <= Number(before) + 1, `closed ${JSON.stringify(s.stream?.seen.closed)}; page tabs ${before} → ${after} (the agent's own tab may stay)`],
     ];
   });
+  else log('SKIP B2d — the sign-in panel needs a browser session; give --signin-key <file>.key. docs/live-tests.md');
   await scenario('B3 the agent restarts: its browser follows, and still works', async () => {
     const before = docker('inspect', `${containerOf(agent)}-browser`, '--format', '{{.Id}}').out.trim();
     const s = hbt(['stop', agent.name, '--wait']), t = hbt(['start', agent.name, '--wait']);
@@ -283,11 +296,11 @@ async function main() {
       ['it still opens and reads the page', r.ok, r.out],
     ];
   });
-  await scenario('B3b keep its logins: a sign-in outlives a restart, and is gone after Forget logins (HB-0680)', async () => {
+  if (panelSession) await scenario('B3b keep its logins: a sign-in outlives a restart, and is gone after Forget logins (HB-0680)', async () => {
     const on = await api(`/v1/agents/${agent.id}/browser/logins`, { method: 'PUT', body: { keep: true } });
     const up1 = await browserUp(agent);
     const kept1 = keptProfiles(agent);
-    const s = up1 ? await panelSignIn(agent) : { signedIn: false, close: async () => ({}) };
+    const s = up1 ? await panelSignIn(agent, panelSession) : { signedIn: false, close: async () => ({}) };
     await s.close();
     // Then the agent stops and starts: Hatchabot closes its browser first, so it writes the profile.
     await sleep(5000);
@@ -313,6 +326,7 @@ async function main() {
       ['the old profile is deleted, a new one in its place', kept2.length === 1 && kept2[0] !== kept1[0], `${kept1.join(' ')} → ${kept2.join(' ')}`],
     ];
   });
+  else log('SKIP B3b — kept-login checks need a browser session; give --signin-key <file>.key. docs/live-tests.md');
   await scenario('B4 switched off: its browser is gone and the tool is off', async () => {
     agent = await setBrowser(agent, false);
     let gone = false;
@@ -322,9 +336,15 @@ async function main() {
   });
 }
 
-main()
-  .catch((err) => log(`✗ ${err.message || err}`))
-  .finally(async () => {
-    if (!keep) await cleanupAgents(PREFIX);
-    process.exitCode = summary() ? 0 : 1;
-  });
+process.exitCode = await runBrowserScenarios({
+  main, results, log, summary,
+  cleanup: async () => {
+    try { if (!keep) await cleanupAgents(PREFIX); }
+    finally {
+      if (panelSession) {
+        const ended = await panelSession.api('/v1/logout', { method: 'POST' });
+        if (ended.status >= 300) throw new Error(`Could not sign out the browser live-test session (HTTP ${ended.status}).`);
+      }
+    }
+  },
+});

@@ -9,6 +9,7 @@
  * "survived": a guard nothing is watching. This script exits 1 on any.
  *
  *   node scripts/public-access-mutants.mjs            # all mutants
+ *   node scripts/public-access-mutants.mjs --jobs 4   # up to four isolated workers
  *   node scripts/public-access-mutants.mjs pass idle  # only those whose name contains a word
  *   node scripts/public-access-mutants.mjs --check    # only that every entry is well formed (its text there once)
  *
@@ -17,8 +18,8 @@
  * It is not part of `npm test` (about a minute per ten mutants); run it when
  * the gate, the trust rules or the route table change.
  */
-import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,6 +148,9 @@ const MUTANTS = [
   ['record: public sign-ins are not recorded', 'src/api/publicAccess.ts', "record('public.signin', ownerId, { from, device: label, newDevice: isNew });", '', [NOTICES]],
   ['record: failure bursts are not recorded', 'src/api/signIn/auth.ts', "req.server.publicAccess?.failureBurst(req, k, cur.until);", '', [TRUST]],
   ['record: the switch is not recorded', 'src/api/machine/reachRoutes.ts', "store.recordSecurity('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });", '', [REACH]],
+  ['headers: the app policy is public-only again', 'src/api/publicAccess.ts', "    // LAN and tailnet pages need the same script policy as the public address", "    if (!isPublic(req)) return payload;\n    // LAN and tailnet pages need the same script policy as the public address", ['test/appCsp.test.ts']],
+  ['headers: a page-specific policy is overwritten', 'src/api/publicAccess.ts', "if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', publicCsp(opts.mode));", "reply.header('content-security-policy', publicCsp(opts.mode));", ['test/appCsp.test.ts']],
+  ['headers: app policy imposed on the console', 'src/api/publicAccess.ts', "    if (!CONSOLE_PATH.test(path)) {\n      if (!reply.hasHeader('content-security-policy'))", "    if (true) {\n      if (!reply.hasHeader('content-security-policy'))", ['test/appCsp.test.ts']],
   ['headers: no HSTS', 'src/api/publicAccess.ts', "reply.header('strict-transport-security', 'max-age=604800');", '', [GATE]],
   ['headers: no content security policy', 'src/api/publicAccess.ts', "if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', publicCsp(opts.mode));", '', [GATE]],
   ['switch: on without the safeguards', 'src/api/machine/reachRoutes.ts', "      if (failing.length) {\n        return reply.code(409)", "      if (false) {\n        return reply.code(409)", [REACH]],
@@ -365,41 +369,91 @@ if (malformed.length) {
 }
 /** What the unmutated copy must pass: each test file any mutant runs, once. */
 const BASE_TESTS = [...new Set(MUTANTS.flatMap((m) => m[4]))];
-if (process.argv[2] === '--check') {
+let jobs = 1, jobsGiven = false, check = false;
+const only = [];
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--jobs' && !jobsGiven && /^[1-4]$/.test(args[i + 1] ?? '')) {
+    jobs = Number(args[++i]); jobsGiven = true;
+  } else if (arg === '--check' && !check) check = true;
+  else if (arg && !arg.startsWith('-')) only.push(arg);
+  else {
+    console.error(`Invalid argument ${JSON.stringify(arg)}. Use --jobs 1..4, --check, or name filters.`);
+    process.exit(2);
+  }
+}
+if (check) {
   console.log(`${MUTANTS.length} mutants, each well formed`);
   process.exit(0);
 }
 
-const only = process.argv.slice(2);
+const selected = MUTANTS.filter(([name]) => !only.length || only.some((word) => name.includes(word)));
+if (!selected.length) {
+  console.error('No mutants match the name filters: nothing was run.');
+  process.exit(2);
+}
 const work = mkdtempSync(join(tmpdir(), 'hb-mutants-'));
 let survived = 0, killed = 0, skipped = 0;
-try {
-  for (const d of ['src', 'test', 'web', 'docs', 'scripts']) cpSync(join(root, d), join(work, d), { recursive: true });
-  for (const f of ['package.json', 'tsconfig.json', 'vitest.config.ts', 'channels.json', '.env.example']) cpSync(join(root, f), join(work, f));
-  symlinkSync(join(root, 'node_modules'), join(work, 'node_modules'));
-  // No mutant below touches src/ops/tailnet.ts's rule that, under a test
-  // runner, nothing changes Tailscale unless the test names its own shim: a
-  // mutant of THAT rule would let a test run the real `tailscale funnel`.
-  const env = { ...process.env };
-  delete env.HATCHABOT_TAILSCALE_BIN;
-  for (const [name, file, find, replace, tests, note, named] of MUTANTS) {
-    if (only.length && !only.some((w) => name.includes(w))) continue;
-    const path = join(work, file);
-    const original = readFileSync(path, 'utf8');
-    if (!original.includes(find)) { console.log(`✗ ${name} — the guard's text was not found in ${file} (update this script)`); survived++; continue; }
+const copy = (name, source = root) => {
+  const dir = join(work, name);
+  mkdirSync(dir);
+  for (const d of ['src', 'test', 'web', 'docs', 'scripts']) cpSync(join(source, d), join(dir, d), { recursive: true });
+  for (const f of ['package.json', 'tsconfig.json', 'vitest.config.ts', 'channels.json', '.env.example']) cpSync(join(source, f), join(dir, f));
+  symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'));
+  return dir;
+};
+// No mutant below touches src/ops/tailnet.ts's rule that, under a test
+// runner, nothing changes Tailscale unless the test names its own shim: a
+// mutant of THAT rule would let a test run the real `tailscale funnel`.
+const env = { ...process.env };
+delete env.HATCHABOT_TAILSCALE_BIN;
+const run = (cwd, files, { named, baseline = false } = {}) => new Promise((done) => {
+  execFile('npx', ['vitest', 'run', ...(baseline ? [] : ['--bail=1']), ...files, ...(named ? ['-t', named] : [])],
+    { cwd, env, encoding: 'utf8', timeout: baseline ? 900_000 : 300_000, maxBuffer: 16 * 1024 * 1024 },
+    (error, stdout, stderr) => done({ status: error ? Number.isInteger(error.code) && !error.signal ? error.code : null : 0,
+      signal: error?.signal, error: error?.message, stdout, stderr }));
+});
+const mutate = async (dir, [name, file, find, replace, tests, note, named]) => {
+  const path = join(dir, file);
+  let original;
+  try {
+    original = readFileSync(path, 'utf8');
+    if (original.split(find).length !== 2) throw new Error(`the guard's text was not found once in ${file} (update this script)`);
     writeFileSync(path, original.replace(find, replace));
-    const r = spawnSync('npx', ['vitest', 'run', ...tests, ...(named ? ['-t', named] : [])], { cwd: work, env, encoding: 'utf8', timeout: 300_000 });
-    writeFileSync(path, original);
+    // One failing assertion kills this mutant; the unmutated baseline below
+    // still runs every test without bail, so unrelated failures cannot pass it.
+    const r = await run(dir, tests, { named });
+    if (r.status === null) throw new Error(`test command did not complete${r.signal ? ` (${r.signal})` : ''}: ${r.error}`);
     // (A name pattern that matches no test runs nothing and exits 0: reported as survived, which is the truth.)
     if (r.status === 0) {
       if (note === 'equivalent') { console.log(`~ ${name} — survives, as expected (another check covers it)`); skipped++; }
       else { console.log(`✗ ${name} — SURVIVED: ${tests.join(', ')}${named ? ` (tests named "${named}")` : ''} still pass without this guard`); survived++; }
     } else { console.log(`✓ ${name}`); killed++; }
+  } catch (error) {
+    console.log(`✗ ${name} — could not check: ${error.message || error}`);
+    survived++;
+  } finally {
+    if (original !== undefined) writeFileSync(path, original);
+  }
+};
+try {
+  // Only the worker that owns a copy ever mutates it; restore before it takes
+  // another entry, even after a failed child process. No worker shares files
+  // with another worker or with the untouched baseline.
+  const baseline = copy('baseline');
+  const workers = Array.from({ length: Math.min(jobs, selected.length) }, (_, i) => copy(`worker-${i + 1}`, baseline));
+  let next = 0;
+  const completed = await Promise.allSettled(workers.map(async (dir) => {
+    while (next < selected.length) await mutate(dir, selected[next++]);
+  }));
+  for (const result of completed) if (result.status === 'rejected') {
+    console.log(`✗ worker failed: ${result.reason?.message || result.reason}`); survived++;
   }
   // The copy must pass untouched, or "killed" means nothing: every file a
   // mutant runs, whole, taken from the list so none is left out (HB-0645:
   // five were, among them the guest door's).
-  const base = spawnSync('npx', ['vitest', 'run', ...BASE_TESTS], { cwd: work, env, encoding: 'utf8', timeout: 900_000 });
+  const base = await run(baseline, BASE_TESTS, { baseline: true });
   if (base.status !== 0) {
     console.log('✗ the unmutated copy does not pass its own tests: every result above is void');
     // Which ones, so it can be told from a slow machine (status null: the time limit).

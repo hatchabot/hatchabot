@@ -117,7 +117,21 @@ function openV2Agent(id, tab) {
   v2RenderSheet();
   if (!v2AgentDlg.open) v2AgentDlg.showModal();
 }
+/** Switch settings without losing the tab or silently discarding edits. */
+function v2SwitchAgent(id) {
+  if (id === v2AgentId) return;
+  const next = v2Find(id);
+  if (!next || next.state === 'DELETED' || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
+  if (v2SheetUnsaved() && !confirm('Discard unsaved changes and switch agents?')) {
+    $('v2AgentSwitch').value = v2AgentId;
+    return;
+  }
+  openV2Agent(id, v2Tab);
+  $('v2AgentSwitch')?.focus();
+}
 function v2Close() { v2SkillsClose(); v2ParkPanes(); if (v2AgentDlg.open) v2AgentDlg.close(); }
+/** The bar's markup as last drawn (v2RenderSheetBar). */
+let v2BarDrawn = '';
 function v2RenderSheetBar() {
   const a = v2Find(v2AgentId);
   if (!a) { v2Close(); return; }
@@ -125,13 +139,16 @@ function v2RenderSheetBar() {
   if (skillsOpening) v2SkillsSyncAvailability(skillsOpening);
   const skillsCard = $('v2Skills');
   if (skillsCard && !v2SkillsOwner(skillsCard.dataset.agent)) skillsCard.textContent = '';
+  const choices = agents.filter(x => x.id === a.id || (x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.migratedTo))
+    .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base', numeric: true }) || x.id.localeCompare(y.id));
+  v2AgentDlg.setAttribute('aria-label', `${a.name} — settings`);
   const st = v2Status(a);
   const chat = v2CanChat(a) && window.isSecureContext;
-  $('v2AgentBar').className = `v2sbar v2st-${st.cls}`;
+  const cls = `v2sbar v2st-${st.cls}`;
   // The icon is a real button (Enter and Space both work; it was a span, 2026-10-09).
   // ‹ Back first: a phone's way home (CSS shows it there and hides the ✕).
-  $('v2AgentBar').innerHTML = `<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>${v2Mine(a) ? `<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
-    <div class="v2ttl"><b id="v2AgentName">${esc(a.name)}</b>${!v2Mine(a) ? '<span>shared with you</span>' : ''}</div>
+  const html = `<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>${v2Mine(a) ? `<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
+    <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => `<option value="${esc(x.id)}"${x.id === a.id ? ' selected' : ''}>${esc(x.name)}${!v2Mine(x) ? ' — shared with you' : ''}</option>`).join('')}</select></div>${!v2Mine(a) ? '<span>shared with you</span>' : ''}</div>
     <span class="v2pill ${v2PillCls(st)}"${st.why.length ? ` title="${esc(st.why.join(' · '))}"` : ''}>${st.glyph || '●'} ${esc(st.label)}</span>
     ${/* Lifecycle buttons are the owner's: the server answers a member 404 (review, 2026-10-09). */ ''}
     ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt ? `<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
@@ -142,6 +159,16 @@ function v2RenderSheetBar() {
     ${chat ? `<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
     ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? `<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}
     <button class="v2sclose" ${onAction('click', 'v2Close')} aria-label="Close">✕</button>`;
+  // A poll draws the bar again every few seconds, and a picker drawn again shuts its open list
+  // under the finger. While the picker has the keyboard the bar is left alone unless something in
+  // it changed (the agent's state, a name): then it is drawn, and the keyboard put back on the
+  // picker. Skipping every poll while it was focused left the sheet as it was at the switch, the
+  // picker keeping the keyboard after one: a rebuild watched from there never ended.
+  const picking = document.activeElement === $('v2AgentSwitch');
+  if (picking && v2BarDrawn === html && $('v2AgentBar').className === cls) return;
+  $('v2AgentBar').className = cls;
+  $('v2AgentBar').innerHTML = v2BarDrawn = html;
+  if (picking) $('v2AgentSwitch').focus();
 }
 function v2RenderSheet() {
   const a = v2Find(v2AgentId); if (!a) return v2Close();

@@ -277,6 +277,12 @@ The header holds:
 
 ### View by
 
+**All agents** puts every non-archived agent together, including shared agents
+and child agents, in A–Z order by default. Its sort is remembered separately
+from Groups, and the manager follows the same alphabetical order. Your saved
+groups stay intact; switch back to **Groups** to arrange them. Archived agents
+remain in their own section.
+
 The bar above the agents: *Groups* is the arrangement
 you made — drag between groups, and under My order within one. The other views bin the same
 agents by **Machine**, **AI source**, **Model**, **Cost** (a week at API
@@ -1169,7 +1175,7 @@ as **peers** (A2A) instead; that path is direct and doesn't go through the
 room.
 
 **Linking two agents.** In an agent's **Sharing → Other agents it can ask**,
-pick one of your other agents (awake ones first; a sleeping one is marked
+pick one of your other agents (alphabetically; a sleeping one is marked
 *asleep, wakes when asked*, since a question wakes it; a stopped one answers
 once it is started, and a failed one once it runs again), choose what it may do, and press
 **Apply**: the link is saved at once and the agent joins the list below, which
@@ -1177,10 +1183,11 @@ says of each one in words what it may do and whether the link goes both ways.
 **It can ask this agent too** makes the link go both ways (it is ticked when
 the other agent can already ask this one). When the other agent may also have
 this one act on what it asks (set on its own sheet), the tick and the list say
-so, and unticking it asks first, since that acting goes too. Picking an agent already in the list
-fills the ticks with its link as it is, so Apply changes it; its **×** takes the
+so, and unticking it asks first, since that acting goes too. Press **Edit** beside a linked agent to fill the ticks with its current
+permissions, change **may act** or **can ask back**, then press **Save changes**.
+Picking that agent again in the menu works too; its **×** takes the
 link away in both directions, after saying what stops. While a change is being
-saved, Apply and the ×s wait for it; if it fails, the error is said and the list
+saved, Apply, Edit and the ×s wait for it; if it fails, the error is said and the list
 is read again, so it shows what was saved. Only an agent that asks
 needs a rebuild (its call-agent tool and list of agents to ask are put in then):
 after Apply or × the app offers to rebuild each one that needs it, by name (both,
