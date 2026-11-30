@@ -17,7 +17,7 @@ import { Store } from '../src/store/store.js';
 import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 import { createSearchWatch, type WebSearchState } from '../src/orchestrator/settings/webSearch.js';
 import {
-  DEFAULT_SEARCH_PRICE, monthBefore, OPS_AGENT_SEARCHES, OWN_BRAVE, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchPeriod, searchUsageReport,
+  DEFAULT_SEARCH_PRICE, FAILED_SEARCHES, monthBefore, OPS_AGENT_SEARCHES, OWN_BRAVE, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchPeriod, searchTroubleOf, searchUsageReport,
 } from '../src/orchestrator/settings/searchUsage.js';
 import { attributeBrave, ownSearchKey, storeSearchHours } from '../src/orchestrator/usage/sourceUsage.js';
 import { urlHost } from './helpers/urlHost.js';
@@ -42,7 +42,7 @@ const searchResult = (payload: Record<string, unknown>, extra: Record<string, un
 });
 
 describe('the usage reader counts web searches', () => {
-  it('per hour, by the provider that answered; cached answers apart; failures and other tools not at all', () => {
+  it('per hour, by the provider that answered; cached answers and failures apart; other tools not at all', () => {
     const now = Date.now();
     const t = now - 3 * HOUR;
     const hourOf = (x: number) => new Date(x).toISOString().slice(0, 13);
@@ -58,7 +58,7 @@ describe('the usage reader counts web searches', () => {
       put(t + 2, searchResult({ query: 'q', provider: 'brave', count: 5, cached: true }));
       put(t + 3, searchResult({ query: 'q', provider: 'duckduckgo', count: 5 }));
       put(t + HOUR, searchResult({ query: 'q', provider: 'brave', count: 5 }));
-      // A refused search spends nothing: neither an error result nor an error payload counts.
+      // A refused search spends nothing: an error result and an error payload are no provider's, counted as failed (HB-1599).
       put(t + 4, searchResult({ query: 'q', provider: 'brave' }, { isError: true }));
       put(t + 5, searchResult({ error: 'missing_brave_api_key', message: 'no key' }));
       put(t + 6, { role: 'toolResult', toolCallId: 'c2', toolName: 'read', isError: false, content: [{ type: 'text', text: '"provider": "brave"' }] });
@@ -73,7 +73,7 @@ describe('the usage reader counts web searches', () => {
       ].join('\n'));
     });
     expect(out.searches.v).toBe(1);
-    expect(out.searches.hours[hourOf(t)]).toEqual({ brave: 3, cached: 1, duckduckgo: 1 });
+    expect(out.searches.hours[hourOf(t)]).toEqual({ brave: 3, cached: 1, duckduckgo: 1, failed: 2 });
     expect(out.searches.hours[hourOf(t + HOUR)]).toEqual({ brave: 1 });
     expect(Object.keys(out.searches.hours)).toHaveLength(2);
   });
@@ -421,5 +421,37 @@ describe('the routes', () => {
     const { f, store } = await app();
     await f.inject({ method: 'POST', url: '/v1/web-search/check', headers: as('owner') });
     expect(store.searchHours('2000-01-01T00', '2100-01-01T00')).toEqual([expect.objectContaining({ agentId: SEARCH_CHECKS, provider: 'brave', n: 1 })]);
+  });
+});
+
+describe('an agent whose own searches keep failing (HB-1599)', () => {
+  const now = Date.parse('2026-11-30T12:30:00Z');
+  const hour = (ago: number) => new Date(now - ago * HOUR).toISOString().slice(0, 13);
+  const world = (hours: Record<string, Record<string, number>>) => {
+    const store = new Store(new Database(':memory:'));
+    store.setSearchHours('a1', '2026-01-01T00', hours);
+    return store;
+  };
+  it('most of the last day\'s failed: said, with how many and for which day', () => {
+    expect(searchTroubleOf(world({ [hour(2)]: { [FAILED_SEARCHES]: 3 }, [hour(5)]: { [FAILED_SEARCHES]: 1, brave: 1 } }), 'a1', now))
+      .toEqual({ failed: 4, worked: 1, day: '2026-11-30' });
+  });
+  it('one failure, or failures it got past, are not trouble', () => {
+    expect(searchTroubleOf(world({ [hour(2)]: { [FAILED_SEARCHES]: 1 } }), 'a1', now)).toBeUndefined();
+    expect(searchTroubleOf(world({ [hour(2)]: { [FAILED_SEARCHES]: 2, brave: 1, cached: 1 } }), 'a1', now)).toBeUndefined();
+    expect(searchTroubleOf(world({ [hour(2)]: { brave: 9 } }), 'a1', now)).toBeUndefined();
+  });
+  it('failures older than a day, or another agent\'s, do not count', () => {
+    expect(searchTroubleOf(world({ [hour(30)]: { [FAILED_SEARCHES]: 9 } }), 'a1', now)).toBeUndefined();
+    expect(searchTroubleOf(world({ [hour(2)]: { [FAILED_SEARCHES]: 9 } }), 'a2', now)).toBeUndefined();
+  });
+  it('the month\'s report counts them apart: not a search made, not Brave\'s, not another provider\'s', () => {
+    const r = searchUsageReport({
+      hours: () => [{ agentId: 'a1', hour: '2026-11-03T10', provider: 'brave', n: 2 }, { agentId: 'a1', hour: '2026-11-03T10', provider: FAILED_SEARCHES, n: 5 }],
+      state: { mode: 'auto', active: 'brave' }, keySet: true, price: DEFAULT_SEARCH_PRICE, nameOf: () => 'Meal Planner', now: Date.parse('2026-11-10T00:00:00Z'),
+    });
+    expect(r).toMatchObject({ brave: 2, other: 0, failed: 5 });
+    expect(r.byAgent[0]).toMatchObject({ name: 'Meal Planner', brave: 2, other: 0, failed: 5 });
+    expect(r.byDay.find((d) => d.day === '2026-11-03')).toEqual({ day: '2026-11-03', brave: 2, other: 0 });
   });
 });

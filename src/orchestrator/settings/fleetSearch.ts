@@ -5,7 +5,7 @@ import type { Store } from '../../store/store.js';
 import { SEARCH_KEY_REF } from '../lifecycle/provision.js';
 import { ownSearchKey } from '../usage/sourceUsage.js';
 import { OWN_BRAVE, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
-import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, readAgentSearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
+import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
 
 /**
  * Which search the fleet uses, and whether it works (HB-0808 step 15): the
@@ -104,23 +104,37 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
       return change.mode ? searchView() : searchUsageView();
     },
     async agentTest(agent) {
-      const res = await providerFor(agent.hostId).exec(agent.runtimeRef, AGENT_SEARCH_TEST_ARGV, { timeoutMs: 120_000 });
-      const out = readAgentSearchTest(res.stdout, res.stderr);
+      const provider = providerFor(agent.hostId);
+      // The key its container was built with: Brave is what its searches should use, unless the fleet has moved off Brave.
+      const built = store.appliedSearchKey(agent.id);
+      const expectsBrave = built === 'own' || (built === 'fleet' && searchWatch.state().active === 'brave');
+      // Its running gateway first, as a conversation's search goes (HB-1598): a new process loads plugins the
+      // gateway may not have, and said "works" for an agent that could not search. An OpenClaw that cannot be
+      // asked that way is asked by a new process, as before.
+      let res = await provider.execShell(agent.runtimeRef, gatewaySearchShell(agent.slug), { timeoutMs: 120_000 })
+        .catch((): { code: number; stdout: string; stderr: string } => ({ code: 1, stdout: '', stderr: '' }));
+      let out = readGatewaySearchTest(res, expectsBrave);
+      if (!out) {
+        res = await provider.exec(agent.runtimeRef, AGENT_SEARCH_TEST_ARGV, { timeoutMs: 120_000 });
+        out = { ...readAgentSearchTest(res.stdout, res.stderr), via: 'cli' };
+      }
       // A test is a real search: counted with Hatchabot's checks, under the provider that answered (HB-0532).
-      if (out.ok) {
-        const provider = out.provider.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32) || 'unknown';
+      // One answered from OpenClaw's cache made no request.
+      if (out.ok && !out.cached) {
+        const answered = out.provider.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32) || 'unknown';
         // Brave on the agent's own key is its own bill, as its other searches
         // are (sourceUsage.ts, attributeBrave): the key its container was built
         // with, else its saved key. It was counted as the fleet key's (HB-0999).
-        const applied = store.appliedSearchKey(agent.id);
-        const own = provider === 'brave' && (applied ? applied === 'own'
+        const own = answered === 'brave' && (built ? built === 'own'
           : (await ownSearchKey(store, secrets, agent.id)) ?? store.listAgentEnv(agent.id).some((e) => e.name === 'BRAVE_API_KEY'));
-        store.addSearch(SEARCH_CHECKS, own ? OWN_BRAVE : provider, new Date().toISOString());
+        store.addSearch(SEARCH_CHECKS, own ? OWN_BRAVE : answered, new Date().toISOString());
       }
+      // On its timeline either way it went wrong: a refusal, or a search that works on a provider other than the Brave it has a key for.
+      const wrongProvider = out.ok && expectsBrave && out.via === 'gateway' && out.provider !== 'brave' && out.provider !== 'unknown';
       if (!out.ok) {
-        trace(agent.id)('search.test_failed', { why: out.why, stderr: (res.stderr || res.stdout).slice(-300) });
+        trace(agent.id)('search.test_failed', { why: out.why, via: out.via, ...(out.provider ? { provider: out.provider } : {}), stderr: out.via === 'gateway' ? '' : (res.stderr || res.stdout).slice(-300) });
         if (out.why === 'quota' || out.why === 'key') searchWatch.nudge();
-      }
+      } else if (wrongProvider) trace(agent.id)('search.test_failed', { why: 'not-brave', via: out.via, provider: out.provider });
       return out;
     },
     keyChanged: recheckSearchSoon,

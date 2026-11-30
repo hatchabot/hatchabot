@@ -312,7 +312,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'model.volume_gone': 'the new model could not be written: its volume is gone',
   'model.list_set': "its source's model list was written to it: the models it can switch to",
   'model.list_set_failed': "its source's model list could not be written to it — it gets the list at its next rebuild",
-  'model.apply_deferred': 'the new model was saved while another change was under way — it applies with that change, at the next rebuild, or when Hatchabot next starts',
+  'model.apply_deferred': 'the new model was saved while another change was under way — Hatchabot will retry once the agent is free; a pending rebuild applies it as part of that rebuild',
   // A model an earlier process stored and had still to put on its runtime (lifecycle/modelRuntime.ts, applyOwed).
   'model.after_restart': (d) => {
     const model = d.model ? `${String(d.model)}, ` : '';
@@ -432,7 +432,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'search.apply_failed': 'an agent could not be put on the web search in use',
   'search.check_failed': 'the web search check failed',
   'search.switched': 'the fleet moved to another web search',
-  'search.test_failed': "a test of this agent's web search failed",
+  'search.test_failed': (d) => (d.why === 'not-brave'
+    ? `a test of this agent's web search worked, but through ${d.provider ? String(d.provider) : 'another provider'}, not the Brave it has a key for — Rebuild it to install and load the Brave plugin`
+    : `a test of this agent's web search failed${d.provider ? ` (${String(d.provider)})` : ''}${d.via === 'gateway' ? ', asked of its running gateway' : ''}`),
   'connection.test_failed': "a test of this agent's Gmail failed",
   'rollback.failed': 'rolling back the failed rebuild did not work',
   'schedule.already_present': 'its tasks were already in place',

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error — plain .mjs helpers; importing them never loads the install's env
-import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, runBrowserScenarios } from '../scripts/browser-live-helpers.mjs';
+import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, runBrowserScenarios, gatewayComingUp } from '../scripts/browser-live-helpers.mjs';
 // @ts-expect-error — the live-test register is a plain .mjs script
 import { LIVE_TESTS, resultOf } from '../scripts/live.mjs';
 
@@ -161,5 +161,14 @@ describe('browser live-test completion', () => {
   it('tracks the actual runtime probe and signer changes as requiring a fresh browser live test', () => {
     const browser = LIVE_TESTS.find((test: { name: string }) => test.name === 'browser');
     for (const file of ['src/providers/browserContainer.ts', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs']) expect(browser.area).toContain(file);
+  });
+});
+
+describe('an agent whose gateway is still starting (HB-1594)', () => {
+  it('its CLI not reaching the gateway is told from what the browser shows', () => {
+    expect(gatewayComingUp('GatewayTransportError: Gateway not reachable at ws://127.0.0.1:18789 (ECONNREFUSED).')).toBe(true);
+    expect(gatewayComingUp('- heading "Secure Area"')).toBe(false);
+    expect(gatewayComingUp('- heading "Login Page"\nYou must login to view the secure area!')).toBe(false);
+    expect(gatewayComingUp(undefined)).toBe(false);
   });
 });

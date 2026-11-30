@@ -260,3 +260,7 @@ tests that run on their own.
 | 2026-11-29 | clean-install | pass | v2.194.0 | 8 |  |
 | 2026-11-29 | clean-install-ubuntu-2204 | pass | v2.194.0 | 8 |  |
 | 2026-11-29 | clean-install-debian-12 | pass | v2.194.0 | 8 |  |
+| 2026-11-30 | privacy | fail | v2.195.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-11-30 | console | pass | v2.195.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-30 | browser | fail | v2.195.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-11-30 | skills | fail | v2.195.0 | 5 | OpenClaw 2026.9.8 |

@@ -1,4 +1,5 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
+import { searchTroubleOf } from '../settings/searchUsage.js';
 import { formatMemoryCap } from '../../domain/memoryCap.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
@@ -297,6 +298,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           // one rebuild behind, and /model can switch a single chat session —
           // this is "what it runs by default", which is what the card answers.
           lastActiveAt: await lastActiveFor(a),
+          /** Its own web searches are failing: most of the last day's did (searchUsage.ts, HB-1599). Never the manager's, which searches through Hatchabot. */
+          searchTrouble: a.ops ? undefined : searchTroubleOf(store, a.id, Date.now()),
           /** When it last did or had anything done to it: a message, a rebuild, a sleep, a wake, its creation. */
           lastActivityAt: await lastActivityFor(a),
           /** Queued behind other rebuilds: the app says so rather than spinning silently. */

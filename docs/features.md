@@ -1382,8 +1382,12 @@ Provider auto-detection comes from the key names.
 
 **Testing search, and when Brave runs out.** Settings → AI → Fleet search key has
 **Test search**: it checks the key, its quota and DuckDuckGo from this machine.
-An agent's Advanced tab has **Test web search**: a real search inside that
-agent, naming who answered. When the fleet key runs out, or is about to,
+An agent's Advanced tab has **Test web search**: a real search through that
+agent's running gateway, as its conversations search, naming who answered and
+saying when an agent with a Brave key is searching through another provider.
+An agent whose own searches keep failing (most of the last day's) says so on
+its tile and under **Alerts**, and the search panel counts the period's failed
+searches by agent; neither spends a search. When the fleet key runs out, or is about to,
 Hatchabot moves running agents to DuckDuckGo with no rebuild, tells you, and
 moves them back when the quota returns. It checks every 6 hours
 (`HATCHABOT_SEARCH_CHECK_MS`), hourly near the limit, and as soon as the manager's

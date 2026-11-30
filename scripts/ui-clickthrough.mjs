@@ -17581,6 +17581,24 @@ const SCENARIOS = String.raw`(() => {
         eq('an older server (no such time): its last message', v2Act({ lastActiveAt: mins(9) }).slice(0, 16), mins(9).slice(0, 16));
       } finally { delete window.__override['/v1/agents']; v2Sort = oldSort; v2SetView(oldView); await refresh(false); }
     },
+    searchTroubleIsAnAlert: async () => {
+      // An agent whose own web searches keep failing says so (HB-1599): on its tile's reasons and under Alerts, with how
+      // many failed and where to test it; cleared, it is gone for the day. Made-up counts on one of the deck's agents.
+      const list = await (await fetch('/v1/agents')).json();
+      const day = new Date().toISOString().slice(0, 10);
+      const oldView = v2View;
+      try {
+        window.__override['/v1/agents'] = list.map((a) => a.id === 'a8' ? { ...a, unread: false, rebuild: undefined, attentionAck: '', searchTrouble: { failed: 4, worked: 1, day } } : a);
+        await refresh(false);
+        const a = v2Find('a8');
+        const alert = agentAttention(a).find((f) => f.key === 'search:' + day);
+        ok('its alerts name its web search', !!alert);
+        ok('with how many failed, and where to test it', alert.why.includes('4 of its last 5 searches failed') && alert.why.includes('Test web search'));
+        ok("its tile's reasons say so", v2Status(a).why.some((w) => w.includes('its web search is failing')));
+        eq('View by Alerts puts it under Alerts', v2ViewKey(a, 'attention')[1], '⚠ Alerts');
+        ok('one that searches fine has no such alert', !agentAttention(v2Find('a9')).some((f) => f.key.startsWith('search:')));
+      } finally { delete window.__override['/v1/agents']; v2SetView(oldView); await refresh(false); }
+    },
     phonePeersPickApplyRemove: async () => {
       // HB-1582, the owner's design on a phone: Sharing → Other agents it can ask is one add row (a pick of the agents it can
       // ask: alphabetical, with state and existing grants marked; a tick for acting on what this agent
@@ -18126,6 +18144,7 @@ const SCENARIOS = String.raw`(() => {
       const notes = (head, line) => head + '\n\n' + Array.from({ length: 40 }, (_, i) => '- ' + line + ' (' + (i + 1) + ')').join('\n');
       window.__override['/v1/agents/a1/inspect/file/' + encodeURIComponent(files[19].name)] = { content: notes('# The last day', 'Spelling test on Friday') };
       window.__override['/v1/agents/a1/inspect/file/' + encodeURIComponent(files[18].name)] = { content: notes('# The day before', 'Library books back on Thursday') };
+      const h = auditHold();
       try {
         await openInspect('a1', 'Homework Helper');
         const body = document.getElementById('inspFileBody');
@@ -18141,13 +18160,92 @@ const SCENARIOS = String.raw`(() => {
         prev.scrollIntoView({ block: 'center' });
         const at = body.getBoundingClientRect().top, shown = Math.min(inspectDlg.getBoundingClientRect().bottom, innerHeight);
         ok('the file starts in sight: ' + Math.round(at) + ' of ' + Math.round(shown), at > 0 && at < shown - 48);
+        // Hold the real request so browser scroll anchoring cannot hide a collapse
+        // to the one-line Loading message between two instant stub responses (HB-1593).
+        h.once(new RegExp('/inspect/file/' + encodeURIComponent(files[18].name).replace(/\./g, '\\.')));
         prev.click();
+        await until(() => h.held.length === 1);
+        eq('the selected file is still loading', body.textContent, 'Loading…');
+        ok('loading keeps the file in place: ' + Math.round(at) + ' then ' + Math.round(body.getBoundingClientRect().top), Math.abs(body.getBoundingClientRect().top - at) <= 1);
+        await h.free();
         await until(() => body.textContent.includes('Library books'));
         ok('a tap with the file in sight scrolls nothing: ' + Math.round(at) + ' then ' + Math.round(body.getBoundingClientRect().top), Math.abs(body.getBoundingClientRect().top - at) <= 1);
       } finally {
+        await h.free();
         try { inspectDlg.close(); } catch {}
         delete window.__override['/v1/agents/a1/inspect'];
         for (const f of files.slice(18)) delete window.__override['/v1/agents/a1/inspect/file/' + encodeURIComponent(f.name)];
+      }
+    },
+    phoneInspectorLoadingSizeBelongsToItsFile: async () => {
+      // HB-1593: loading keeps a tall file's box, but short/error answers and
+      // reopening release it. An older answer cannot release a newer load's box.
+      const real = window.fetch, prefix = '/v1/agents/a1/inspect/file/';
+      const names = ['LONG.md', 'OLD.md', 'SHORT.md', 'FAIL.md'], blocked = new Map(), gates = [], work = [];
+      const holdFile = (name, body, status = 200) => {
+        let release; const held = new Promise((resolve) => { release = resolve; });
+        const gate = { held, release, body, status, started: false }; gates.push(gate); blocked.set(name, gate); return gate;
+      };
+      window.__override['/v1/agents/a1/inspect'] = { files: names.map((name) => ({ name, bytes: 1200 })), transcriptTurns: 0 };
+      window.__override[prefix + 'LONG.md'] = { content: '# Notes\n' + Array.from({ length: 60 }, (_, i) => 'Garden note ' + i).join('\n') };
+      window.fetch = async (input, init) => {
+        const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
+        const gate = path.startsWith(prefix) && blocked.get(decodeURIComponent(path.slice(prefix.length)));
+        if (!gate) return real(input, init);
+        gate.started = true; await gate.held;
+        return new Response(JSON.stringify(gate.body), { status: gate.status, headers: { 'content-type': 'application/json' } });
+      };
+      try {
+        await openInspect('a1', 'Homework Helper');
+        const body = $('inspFileBody'), height = () => body.getBoundingClientRect().height;
+        await loadInspectFile('LONG.md');
+        const tall = height(); ok('the first file is tall', tall > 300);
+        const old = holdFile('OLD.md', { content: 'An older short answer.' });
+        const first = loadInspectFile('OLD.md'); work.push(first); await until(() => old.started);
+        const next = holdFile('SHORT.md', { content: 'One short note.' });
+        const second = loadInspectFile('SHORT.md'); work.push(second); await until(() => next.started);
+        ok('the next request keeps the loading box', Math.abs(height() - tall) <= 1);
+        old.release(); await first;
+        eq('the older answer cannot replace the newer loading message', body.textContent, 'Loading…');
+        ok('the older answer cannot collapse the newer loading box', Math.abs(height() - tall) <= 1);
+        next.release(); await second;
+        eq('the selected short file is shown', body.textContent, 'One short note.');
+        ok('a short file releases the tall loading box', height() < 100);
+
+        await loadInspectFile('LONG.md');
+        const earlier = holdFile('SHORT.md', { content: 'An older read of this file.' });
+        const sameFirst = loadInspectFile('SHORT.md'); work.push(sameFirst); await until(() => earlier.started);
+        const repeated = holdFile('SHORT.md', { content: 'The current read of this file.' });
+        const sameSecond = loadInspectFile('SHORT.md'); work.push(sameSecond); await until(() => repeated.started);
+        earlier.release(); await sameFirst;
+        eq('a repeated filename still belongs to its latest request', body.textContent, 'Loading…');
+        ok('an older read of the same file keeps the current loading box', Math.abs(height() - tall) <= 1);
+        repeated.release(); await sameSecond;
+        eq('the latest read of the same file is shown', body.textContent, 'The current read of this file.');
+        ok('that short answer releases the loading box', height() < 100);
+
+        await loadInspectFile('LONG.md');
+        const error = holdFile('FAIL.md', { error: 'The archive file is unavailable.' }, 500);
+        const failed = loadInspectFile('FAIL.md'); work.push(failed); await until(() => error.started);
+        ok('a failing request keeps the box while it loads', Math.abs(height() - tall) <= 1);
+        error.release(); await failed;
+        ok('the file error is shown', body.textContent.includes('archive file is unavailable'));
+        ok('an error releases the tall loading box', height() < 100);
+
+        await loadInspectFile('LONG.md');
+        const late = holdFile('OLD.md', { content: 'An answer from before closing.' });
+        const closing = loadInspectFile('OLD.md'); work.push(closing); await until(() => late.started);
+        inspectDlg.close(); await openInspect('a1', 'Homework Helper');
+        eq('reopening starts with the file picker', body.textContent, 'Pick a file.');
+        ok('reopening releases a pending file\'s loading box', height() < 100);
+        late.release(); await closing;
+        eq('an answer from before closing is still dropped', body.textContent, 'Pick a file.');
+        ok('a late answer cannot restore the old height', height() < 100);
+      } finally {
+        for (const gate of gates) gate.release();
+        await Promise.allSettled(work); window.fetch = real;
+        delete window.__override['/v1/agents/a1/inspect']; delete window.__override[prefix + 'LONG.md'];
+        if (inspectDlg.open) inspectDlg.close();
       }
     },
     phoneEveryScreenFits: async () => {

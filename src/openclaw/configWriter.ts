@@ -383,18 +383,35 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       rawShell: `rm -rf /tmp/hb-npm-cache; cp -r /opt/hatchabot/npm-cache /tmp/hb-npm-cache 2>/dev/null || true; export npm_config_cache=/tmp/hb-npm-cache npm_config_offline=true npm_config_fetch_retries=0 npm_config_logs_dir=/tmp/hb-npm-logs`,
     });
   }
-  // OpenClaw installs the Brave search plugin into the volume by itself when a
-  // Brave key is set; a copy from 2026.7 drifts on 2026.9 ("plugin
-  // version_drift", the gate on 2026-09-24). When the image carries brave in
-  // its cache, an agent that has it is moved to the baked version. Static.
+  // The Brave search plugin, from the image's cache. A volume made on 2026.7
+  // has a copy OpenClaw installed by itself when it saw a Brave key; it drifts
+  // on 2026.9 ("plugin version_drift", the gate on 2026-09-24), and is moved
+  // to the baked version here. Static text.
   // Only when the installed copy is not that version already: it was a forced
   // reinstall (a cold CLI start and an npm install) on every rebuild of 36
   // agents (review, 2026-09-29). Same always-exit-0 probe as channelPlugin.
+  // A volume made on 2026.9 has none: nothing there installs it (the seed has
+  // no network and none of the agent's environment, so doctor never sees the
+  // key, and the gateway, which does, installs nothing), and an agent with a
+  // Brave key searched through whatever other provider OpenClaw picked, which
+  // failed (15 of 59 agents, HB-1597). So an agent that has a key
+  // (`needsBrave`, never the key itself) gets it installed when it has none,
+  // whatever .hb-doctor says, and a rebuild repairs one that lacks it. That
+  // install is not optional: one that does not leave the baked version on the
+  // volume ends the seed, said by name, rather than a search that fails later.
   if (npmMode && baked.has('brave')) {
-    cmds.push({
-      argv: [],
-      rawShell: `if ls /home/node/.openclaw/npm/projects/openclaw-brave-plugin-* >/dev/null 2>&1; then V=$(node -p 'require("/opt/hatchabot/plugins/brave/node_modules/@openclaw/brave-plugin/package.json").version') && H=$(node -e 'const fs=require("fs");const d="/home/node/.openclaw/npm/projects";let v="";try{for(const n of fs.readdirSync(d).sort()){if(!n.startsWith("openclaw-brave-plugin-"))continue;try{v=JSON.parse(fs.readFileSync(d+"/"+n+"/node_modules/@openclaw/brave-plugin/package.json","utf8")).version||""}catch{}}}catch{}process.stdout.write(v)') && if [ "$H" != "$V" ]; then openclaw plugins install "@openclaw/brave-plugin@$V" --force --accept-capabilities --acknowledge-install-policy-warning --pin 2>&1 | tail -1; fi; fi || true`,
-    });
+    const bakedVersion = `node -p 'require("/opt/hatchabot/plugins/brave/node_modules/@openclaw/brave-plugin/package.json").version'`;
+    const installedVersion = `node -e 'const fs=require("fs");const d="/home/node/.openclaw/npm/projects";let v="";try{for(const n of fs.readdirSync(d).sort()){if(!n.startsWith("openclaw-brave-plugin-"))continue;try{v=JSON.parse(fs.readFileSync(d+"/"+n+"/node_modules/@openclaw/brave-plugin/package.json","utf8")).version||""}catch{}}}catch{}process.stdout.write(v)'`;
+    const install = `openclaw plugins install "@openclaw/brave-plugin@$V" --force --accept-capabilities --acknowledge-install-policy-warning --pin 2>&1 | tail -1`;
+    cmds.push(patch.needsBrave
+      ? {
+        argv: [],
+        rawShell: `V=$(${bakedVersion}) && H=$(${installedVersion}) && if [ "$H" != "$V" ]; then ${install} || true; H=$(${installedVersion}); if [ "$H" != "$V" ]; then echo "The Brave search plugin ($V) could not be installed from this image's cache, so this agent's web search would not use its Brave key. Rebuild it again; if it fails the same way, the runtime image's Brave package or npm cache is damaged: build the image again." >&2; false; fi; fi`,
+      }
+      : {
+        argv: [],
+        rawShell: `if ls /home/node/.openclaw/npm/projects/openclaw-brave-plugin-* >/dev/null 2>&1; then V=$(${bakedVersion}) && H=$(${installedVersion}) && if [ "$H" != "$V" ]; then ${install}; fi; fi || true`,
+      });
   }
   const channelPlugin = (kind: 'slack' | 'discord'): ConfigCommand => npmMode
     ? {

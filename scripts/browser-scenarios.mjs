@@ -25,7 +25,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { api, cleanupAgents, createAgent, hbt, inAgent, log, requireRoom, results, scenario, settle, sleep, summary } from './live-lib.mjs';
-import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, runBrowserScenarios } from './browser-live-helpers.mjs';
+import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, gatewayComingUp, runBrowserScenarios } from './browser-live-helpers.mjs';
 
 const PREFIX = 'zz browser test';
 const keep = process.argv.includes('--keep');
@@ -146,9 +146,16 @@ async function panelSignIn(agent, session) {
 }
 /** What the agent's own browser tool sees on the demo's members-only page, in a tab of its own. */
 async function agentSeesSecure(agent) {
-  await inAgent(agent, ['openclaw', 'browser', 'open', `${DEMO}/secure`], 120_000);
-  await sleep(3000);
-  return (await inAgent(agent, ['openclaw', 'browser', 'snapshot'], 120_000)).out;
+  // Right after a start its OpenClaw may still be coming up (as `reads` allows for): a few tries.
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    const opened = await inAgent(agent, ['openclaw', 'browser', 'open', `${DEMO}/secure`], 120_000);
+    await sleep(3000);
+    out = (await inAgent(agent, ['openclaw', 'browser', 'snapshot'], 120_000)).out;
+    if (!gatewayComingUp(opened.out) && !gatewayComingUp(out)) return out;
+    await sleep(10_000);
+  }
+  return out;
 }
 /** This agent's kept browser profiles on this machine (Keep its logins), by their labels. */
 const keptProfiles = (agent) => docker('volume', 'ls', '-q', '--filter', 'label=hatchabot.role=browser-logins', '--filter', `label=hatchabot.browser-of=${containerOf(agent)}`).out.trim().split('\n').filter(Boolean);

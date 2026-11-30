@@ -204,21 +204,25 @@ const win = {}; const turnOf = {}; let promptErrors = 0;
 // Web searches per UTC hour by the provider that answered (searchUsage.ts,
 // HB-0532): a web_search tool result names it ("brave", "duckduckgo", …), and
 // one OpenClaw answered from its cache is "cached" (no request was made).
-// Failed searches are not counted: a refused request spends nothing.
+// A failed search is counted apart, as "failed": a refused request spends
+// nothing, so it is no provider's, but an agent whose searches keep failing
+// is told on its tile (searchUsage.ts, searchTroubleOf; HB-1599).
 // 32 days back, not 30: the month the report covers can be 31 days long, and
 // a first reading late on its last day must still see its first (HB-0580).
 const SW = Date.now() - 32 * 86400000;
 const SR = {};
 // The earliest event read at all: before it there are no transcripts left to count from.
 let seenFrom = Infinity;
+const srchFailed = (at) => { const b = SR[new Date(at).toISOString().slice(0, 13)] ||= {}; b.failed = (b.failed || 0) + 1; };
 const srch = (at, msg) => {
-  if (msg.role !== "toolResult" || msg.toolName !== "web_search" || msg.isError === true || !(at >= SW)) return;
+  if (msg.role !== "toolResult" || msg.toolName !== "web_search" || !(at >= SW)) return;
+  if (msg.isError === true) return srchFailed(at);
   const d = msg.details && typeof msg.details === "object" ? msg.details : null;
-  if (d && d.error) return;
+  if (d && d.error) return srchFailed(at);
   let p = d && typeof d.provider === "string" ? d.provider : "", cached = !!(d && d.cached === true);
   if (!d && Array.isArray(msg.content)) {
     const t = msg.content.map((x) => (x && x.type === "text" ? String(x.text || "") : "")).join(" ").slice(0, 4000);
-    if (/^\s*\{\s*"error"/.test(t)) return;
+    if (/^\s*\{\s*"error"/.test(t)) return srchFailed(at);
     const m = /"provider"\s*:\s*"([A-Za-z0-9_-]{1,32})"/.exec(t); if (m) p = m[1];
     if (/"cached"\s*:\s*true/.test(t)) cached = true;
   }

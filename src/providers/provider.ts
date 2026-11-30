@@ -188,6 +188,12 @@ export interface OpenClawConfigPatch {
   searchProvider?: 'duckduckgo';
   /** See RuntimeInfo.pluginInstall. Absent = link. */
   pluginInstall?: 'link' | 'npm';
+  /**
+   * The agent has a Brave key in its environment (the fleet's or its own): the
+   * Brave plugin is installed from the image's cache when its volume has none
+   * (HB-1597). Only that it has one; the key never reaches the seed.
+   */
+  needsBrave?: boolean;
   slack?: {
     botToken: string;
     appToken: string;

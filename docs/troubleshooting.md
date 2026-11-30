@@ -9211,7 +9211,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 
 ### Some agents still describe the old operator profile
 - **Symptom:** after saving the operator profile, some agents still describe the old "who you serve".
-- **Check:** a restart (or reboot) came soon after the save, and the agent's AGENTS.md managed section still has the old text.
+- **Check:** a restart (or reboot) came soon after the save, and the agent's AGENTS.md managed section still has the old text. If the agent was already busy when the profile was saved, see "A profile saved while an agent is busy never reaches that agent" below (HB-1408).
 - **Cause:** the push ran in memory, one agent after another, and a sync that failed or met a busy agent was not kept.
 - **Fix:** before upgrading, save the profile again, or rebuild the agent. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0834).
@@ -10955,3 +10955,59 @@ The fixes made after 2.192.0.
 - **Fix:** use the updated fixture, which waits at a bounded startup barrier until every worker has recorded its start. The exact concurrency and isolation assertions remain in place.
 - **Fixed in:** `v2.196.0` (HB-1590).
 - **Code:** `test/publicAccessMutants.test.ts` — `execute`
+
+### A profile saved while an agent is busy never reaches that agent
+- **Symptom:** the operator profile is saved, but an agent still has the old "who you serve" section after its current operation finishes.
+- **Check:** the agent was running and busy when the profile was saved, for example while copying its files. Its managed AGENTS.md section remains older than the saved operator profile even after it becomes free.
+- **Cause:** busy agents were excluded before the save recorded which agents still needed a docs sync (HB-1408). A backup or file operation does not rewrite the profile as a rebuild does.
+- **Fix:** on an older release, save the profile again after the agent is free. The fix records the profile and pending syncs for every running target together, then waits for busy agents. The sync reads the latest saved profile; failed writes remain pending across a restart. Agents already stopped at the save keep the existing setup/rebuild behavior.
+- **Fixed in:** `v2.197.0` (HB-1408).
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/api/routes.ts` — `syncDocsFor`, `docsWhenFree`, `resumeOperations`; `test/operatorProfileRecovery.test.ts`
+
+### A saved model stays pending after the agent's busy operation finishes
+- **Symptom:** a model choice is saved, but the agent still runs its previous model after its other operation finishes. Saving a second choice while the first is pending can also leave the latest choice unapplied.
+- **Check:** the timeline records `model.apply_deferred`, the agent is now free, and its applied model still differs from the saved choice. A source switch that explicitly requires a rebuild is a separate case.
+- **Cause:** a live apply deferred by busy work had no background retry. The boot's recovery waiter also abandoned its request when a newer save replaced it, even if that newer request was deferred too (HB-1410).
+- **Fix:** on an older release, choose the model again after the agent is free. The fix retries the latest outstanding request after busy work and recovers it after restart. Cancelled requests stay cancelled, older failures cannot undo newer choices, and a stopped agent is configured without being started. An unreachable runtime or failed final write keeps the request pending for a later apply or restart.
+- **Fixed in:** `v2.197.0` (HB-1410).
+- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyAsked`, `waitForModel`, `applyOwed`, `serveOwed`; `test/modelOwedRecovery.test.ts`; `test/modelBudgetDeferred.test.ts`; `test/settingsConverge.test.ts`
+
+### Switching inspector files on a phone makes the file jump down
+- **Symptom:** when another archived-agent file is selected, the visible file area moves down while Loading appears, and can stay displaced after the next file arrives.
+- **Check:** open a long file in the inspector on a phone, scroll so its start is visible beneath the file list, then select another file. A slow response makes the loading jump easier to see.
+- **Cause:** replacing the long file with the short loading message shrank the dialog's content and clamped its scroll position before visibility was measured (HB-1593).
+- **Fix:** the updated inspector preserves the file area's height while loading and measures visibility before replacing its contents. Only the current request releases that temporary height; reopening the inspector resets it. On an older release, scroll the file back into view after loading.
+- **Fixed in:** `v2.197.0` (HB-1593).
+- **Code:** `web/app/templates.js` — `openInspect`, `loadInspectFile`; `scripts/ui-clickthrough.mjs` — `phoneInspectorShowsTheFile`
+
+### A new agent's web search fails, or goes through Gemini or DuckDuckGo, though a Brave key is set
+- **Symptom:** an agent made in the last weeks cannot search, or says its search provider refused (often Gemini with HTTP 402), while older agents search with Brave on the same key. Its tile may say "its web search is failing".
+- **Check:** its settings → Advanced → **Test web search**. From `v2.197.0` the test asks the agent's running gateway and says "This agent has a Brave key, but its running gateway is not searching with Brave". On the machine, `docker exec <its container> ls /home/node/.openclaw/npm/projects/` shows no `openclaw-brave-plugin-*` folder, while `docker exec <its container> printenv BRAVE_API_KEY` is set (do not print the value anywhere you share).
+- **Cause:** Hatchabot moved an existing Brave plugin to the image's version but never installed one on a volume that had none; on OpenClaw 2026.9 nothing else installs it (the setup step runs with no network and without the agent's environment, and the gateway installs nothing). So only agents made before the fleet moved to 2026.9 had it, and a newer one searched through whatever other provider OpenClaw picked (HB-1597).
+- **Fix:** upgrade, then **Rebuild** the agent: its setup installs the Brave plugin from the image's own cache when the agent has a Brave key (the fleet's or its own). Before upgrading, on an idle agent: `openclaw plugins install @openclaw/brave-plugin@<version> --force --accept-capabilities --acknowledge-install-policy-warning --pin` inside its container, with the version from `/opt/hatchabot/plugins/brave/node_modules/@openclaw/brave-plugin/package.json` there; it can take minutes, so do not time it out and run it again. A restart alone does not install a missing plugin. Do not set `tools.web.search.provider` to brave by hand: Hatchabot then leaves that agent's provider alone, fallback included.
+- **Fixed in:** `v2.197.0` (HB-1597).
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/lifecycle/provision.ts` — `SEARCH_KEY_REF`; `test/configWriter.test.ts`
+
+### Rebuild fails with "The Brave search plugin (…) could not be installed from this image's cache"
+- **Symptom:** an agent with a Brave key fails its Rebuild or its first setup with that sentence.
+- **Check:** the same Rebuild of another agent on that image; `docker run --rm --network none <image> ls /opt/hatchabot/npm-cache /opt/hatchabot/plugins/brave` shows whether the image carries the package and its cache.
+- **Cause:** the setup installs the Brave plugin from the image, offline; the install did not leave the image's version on the agent's volume (a damaged or partial image, a full disk).
+- **Fix:** Rebuild once more; if it fails the same way, build the runtime image again (Settings → Advanced → Runtime images), or free disk space. To get the agent up meanwhile, remove its own `BRAVE_API_KEY` or the fleet search key: without a key it is built without the plugin and searches with DuckDuckGo.
+- **Fixed in:** not a defect: said since `v2.197.0` (HB-1597), where the failure was swallowed and the search failed later.
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/providers/localDockerProvider.ts` — `seedFailure`
+
+### "Test web search" says it works, but the agent cannot search in a conversation
+- **Symptom:** the test under an agent's Advanced tab answers "Search works", and the agent's own searches in chat still fail or use another provider.
+- **Check:** the version: before `v2.197.0` the test started a new `openclaw` process, which loads the plugins on the volume now; the running gateway keeps the ones it started with. Restart the agent and try a search in chat.
+- **Cause:** a plugin installed after the gateway started (by a repair, or by OpenClaw's doctor) is seen by a new process and not by the gateway (HB-1598).
+- **Fix:** restart or Rebuild the agent. From `v2.197.0` the test asks the running gateway's own `web_search`, reads the tool's result (a provider's refusal comes inside an HTTP 200), and says when an agent with a Brave key is searching through another provider.
+- **Fixed in:** `v2.197.0` (HB-1598).
+- **Code:** `src/orchestrator/settings/webSearch.ts` — `GATEWAY_SEARCH_SCRIPT`, `readGatewaySearchTest`, `readAgentSearchTest`; `src/orchestrator/settings/fleetSearch.ts` — `agentTest`
+
+### An agent's tile says "its web search is failing"
+- **Symptom:** an agent is under Alerts with "its web search is failing: N of its last M searches failed in the last day", or Settings → AI → the search panel says searches failed this period.
+- **Check:** its settings → Advanced → **Test web search**, which says which provider refused and why (quota, key, no provider, its gateway not answering). The counts come from the agent's own conversations, read about once an hour; no search is spent on them.
+- **Cause:** whatever the test says: most often a missing Brave plugin (above), a key that ran out or was revoked, or a provider that cannot be reached from that machine.
+- **Fix:** as the test says; a Rebuild puts the agent's search provider back as Hatchabot sets it. The alert goes when its searches work again (a day without more failures than successes), or cleared, until the next day.
+- **Fixed in:** not a defect: said since `v2.197.0` (HB-1599).
+- **Code:** `src/orchestrator/settings/searchUsage.ts` — `searchTroubleOf`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`; `web/app/operations.js` — `agentAttention`

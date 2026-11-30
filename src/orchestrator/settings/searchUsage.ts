@@ -69,6 +69,8 @@ export interface SearchUsageRow {
   other: number;
   /** Answered from OpenClaw's cache: no request was made. */
   cached: number;
+  /** Searches that failed (a provider refused, none could be used): no request billed. */
+  failed: number;
   /** Its Brave searches at the price, before the month's credit (dollars). */
   cost: number;
 }
@@ -84,6 +86,8 @@ export interface SearchUsageReport {
   brave: number;
   other: number;
   cached: number;
+  /** Searches that failed this period, whoever made them. */
+  failed: number;
   /** One entry per UTC day of the period, today and the days to come included (zero). */
   byDay: Array<{ day: string; brave: number; other: number }>;
   /** Everyone who searched this period, most Brave searches first. */
@@ -162,12 +166,13 @@ export function searchUsageReport(o: {
     if (!w) {
       const kind: SearchUsageRow['kind'] = r.agentId === OPS_AGENT_SEARCHES ? 'hatchabot-agent' : r.agentId === SEARCH_CHECKS ? 'checks' : o.nameOf(r.agentId) !== undefined ? 'agent' : 'removed';
       const name = kind === 'hatchabot-agent' ? 'Hatchabot agent' : kind === 'checks' ? "Hatchabot's checks" : o.nameOf(r.agentId) ?? 'A removed agent';
-      w = { id: r.agentId, name, kind, brave: 0, other: 0, cached: 0, cost: 0 };
+      w = { id: r.agentId, name, kind, brave: 0, other: 0, cached: 0, failed: 0, cost: 0 };
       who.set(r.agentId, w);
     }
     const day = days.get(r.hour.slice(0, 10));
     if (r.provider === 'brave') { w.brave += r.n; if (day) day.brave += r.n; }
     else if (r.provider === 'cached') w.cached += r.n;
+    else if (r.provider === FAILED_SEARCHES) w.failed += r.n; // no provider answered: not a search made
     else { w.other += r.n; if (day) day.other += r.n; } // OWN_BRAVE among them: the agent's own bill
   }
   const byAgent = [...who.values()]
@@ -176,6 +181,7 @@ export function searchUsageReport(o: {
   const brave = byAgent.reduce((s, w) => s + w.brave, 0);
   const other = byAgent.reduce((s, w) => s + w.other, 0);
   const cached = byAgent.reduce((s, w) => s + w.cached, 0);
+  const failed = byAgent.reduce((s, w) => s + w.failed, 0);
 
   // The pace: the period so far, but never less than a day, so a morning's few searches are not a month's thousands.
   const elapsed = Math.min(period.end, now) - period.start;
@@ -206,7 +212,7 @@ export function searchUsageReport(o: {
   const gross = brave * perSearch;
   return {
     period: { start: new Date(period.start).toISOString(), end: new Date(period.end).toISOString(), basis: period.basis, elapsedDays: Math.round((elapsed / DAY) * 10) / 10, days: Math.round(span / DAY) },
-    brave, other, cached,
+    brave, other, cached, failed,
     byDay: [...days].map(([day, v]) => ({ day, ...v })),
     byAgent,
     ...(allowance ? { allowance } : {}),
@@ -218,4 +224,25 @@ export function searchUsageReport(o: {
     active: state.active,
     ...(state.checkedAt ? { checkedAt: state.checkedAt } : {}),
   };
+}
+
+/** The "provider" a failed search is filed under in an agent's search hours (usage.ts): nobody answered it. */
+export const FAILED_SEARCHES = 'failed';
+
+/** An agent whose own searches are failing: how many of the last day's failed and worked, and the day it is said for. */
+export interface SearchTrouble { failed: number; worked: number; day: string }
+
+/**
+ * Whether an agent's web search is in trouble, from the searches its own
+ * conversations made in the last 24 hours (HB-1599): at least two failed, and
+ * more failed than worked (answered by a provider or from the cache). One
+ * failure the agent then got past is not trouble. No query is spent finding
+ * out: these are the searches it made anyway, read with its usage.
+ */
+export function searchTroubleOf(store: Pick<Store, 'searchHours'>, agentId: string, now: number): SearchTrouble | undefined {
+  let failed = 0, worked = 0;
+  for (const r of store.searchHours(hourOfMs(now - DAY), '9999', agentId)) {
+    if (r.provider === FAILED_SEARCHES) failed += r.n; else worked += r.n;
+  }
+  return failed >= 2 && failed > worked ? { failed, worked, day: dayOf(now) } : undefined;
 }

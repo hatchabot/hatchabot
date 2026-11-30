@@ -874,6 +874,8 @@ export async function buildRuntimeSpec(
         openclawVersion,
         bakedPlugins,
         pluginInstall,
+        // The same rule as its environment below: the fleet's key (never the manager's), or its own.
+        needsBrave: !agent.ops && !!(searchKey || perAgentEnv.BRAVE_API_KEY),
         searchProvider: searchProviderFor({
           hasFleetKey: !!searchKey,
           hasOwnKey: ownSearchKeys(store.listAgentEnv(agent.id)).length > 0,

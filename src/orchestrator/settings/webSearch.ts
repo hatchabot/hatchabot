@@ -396,14 +396,30 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
 }
 
 export type AgentSearchTest =
-  | { ok: true; provider: string; results: number; tookMs?: number; detail: string }
-  | { ok: false; why: 'quota' | 'key' | 'no-provider' | 'network' | 'unknown'; provider?: string; detail: string };
+  | { ok: true; provider: string; results: number; tookMs?: number; detail: string; via?: 'gateway' | 'cli'; cached?: boolean }
+  | { ok: false; why: 'quota' | 'key' | 'no-provider' | 'network' | 'gateway' | 'unknown'; provider?: string; detail: string; via?: 'gateway' | 'cli' };
 
-/** What to run in an agent: a real search, through the agent's own settings and keys. It spends one query. */
+/**
+ * The same search by a new `openclaw` process: what the test ran before
+ * (HB-1598), and still runs when the running gateway cannot be asked (an
+ * OpenClaw without the tool route). It spends one query. A new process loads
+ * the plugins on the volume now, which the running gateway may not have: it
+ * answered "Search works" for an agent whose conversations could not search.
+ */
 export const AGENT_SEARCH_TEST_ARGV = ['infer', 'web', 'search', '--query', 'weather forecast', '--limit', '1', '--json'];
 
 const PROVIDER_NAMES: Record<string, string> = { brave: 'Brave', duckduckgo: 'DuckDuckGo', gemini: 'Gemini' };
 const named = (id: string) => PROVIDER_NAMES[id] ?? id;
+
+/** Why a search failed, from its words. They can quote a provider, so no raw part of them reaches the page. */
+function searchFailure(text: string): Extract<AgentSearchTest, { ok: false }> {
+  const provider = /\b(brave|duckduckgo|gemini)\b/i.exec(text)?.[1]?.toLowerCase();
+  if (/no provider is available|is disabled/i.test(text)) return { ok: false, why: 'no-provider', detail: 'This agent has no search provider it can use. Rebuild it to set one.' };
+  if (/\b(402|429)\b|quota|usage.?limit|rate.?limit|exhausted|credit/i.test(text)) return { ok: false, why: 'quota', ...(provider ? { provider } : {}), detail: `${provider ? named(provider) : 'The search provider'} refused: its quota or rate limit is used up.` };
+  if (/\b(401|403|422)\b|credential|api.?key|unauthori/i.test(text)) return { ok: false, why: 'key', ...(provider ? { provider } : {}), detail: `${provider ? named(provider) : 'The search provider'} refused this agent's key.` };
+  if (/EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed|network|timed? ?out/i.test(text)) return { ok: false, why: 'network', ...(provider ? { provider } : {}), detail: "The search provider could not be reached from this agent's machine." };
+  return { ok: false, why: 'unknown', ...(provider ? { provider } : {}), detail: 'The search failed for a reason this test does not recognise. The service log has it.' };
+}
 
 /** The test's output in plain words. Its text can quote a provider, so no raw part of it reaches the page. */
 export function readAgentSearchTest(stdout: string, stderr: string): AgentSearchTest {
@@ -419,11 +435,122 @@ export function readAgentSearchTest(stdout: string, stderr: string): AgentSearch
       detail: results ? `Search works: ${named(provider)} answered.` : `${named(provider)} answered, but with no results for the test search.`,
     };
   }
-  const text = `${j?.error?.message ?? ''}\n${stderr}\n${start < 0 ? stdout : ''}`;
-  const provider = /\b(brave|duckduckgo|gemini)\b/i.exec(text)?.[1]?.toLowerCase();
-  if (/no provider is available|is disabled/i.test(text)) return { ok: false, why: 'no-provider', detail: 'This agent has no search provider it can use. Rebuild it to set one.' };
-  if (/\b(402|429)\b|quota|usage.?limit|rate.?limit|exhausted|credit/i.test(text)) return { ok: false, why: 'quota', ...(provider ? { provider } : {}), detail: `${provider ? named(provider) : 'The search provider'} refused: its quota or rate limit is used up.` };
-  if (/\b(401|403|422)\b|credential|api.?key|unauthori/i.test(text)) return { ok: false, why: 'key', ...(provider ? { provider } : {}), detail: `${provider ? named(provider) : 'The search provider'} refused this agent's key.` };
-  if (/EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed|network|timed? ?out/i.test(text)) return { ok: false, why: 'network', ...(provider ? { provider } : {}), detail: "The search provider could not be reached from this agent's machine." };
-  return { ok: false, why: 'unknown', ...(provider ? { provider } : {}), detail: 'The search failed for a reason this test does not recognise. The service log has it.' };
+  return searchFailure(`${j?.error?.message ?? ''}\n${stderr}\n${start < 0 ? stdout : ''}`);
+}
+
+/**
+ * The search an agent's conversations make, asked of its RUNNING gateway
+ * (HB-1598): `web_search` through the gateway's own tool route
+ * (`POST /tools/invoke`), with the gateway's own secret read from the agent's
+ * openclaw.json inside the container, as its CLI reads it. Nothing of the
+ * secret, and none of the results' text, leaves the container: one line of
+ * JSON, `{ status, ok, error, provider, count, cached, toolError }`.
+ * Exit 21: this gateway cannot be asked this way (no fetch, no secret, an auth
+ * mode this does not know): the caller asks a new process instead. Exit 22:
+ * the gateway did not answer at all.
+ */
+export const GATEWAY_SEARCH_SCRIPT = String.raw`
+// hatchabot-search-test
+const fs = require("fs"), path = require("path");
+const env = process.env;
+const done = (code, msg) => { if (msg) process.stderr.write(String(msg).slice(0, 300)); process.exit(code); };
+const slug = String(env.SLUG || "");
+if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) done(2, "bad request");
+if (typeof fetch !== "function") done(21, "this runtime's node has no fetch");
+const home = env.HOME || "/home/node";
+const cfgPath = env.OPENCLAW_CONFIG_PATH || path.join(env.OPENCLAW_STATE_DIR || path.join(home, ".openclaw"), "openclaw.json");
+let cfg;
+// No parse detail: it can quote the file, credential and all.
+try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch (e) { done(21, "gateway config unreadable (" + String((e && e.code) || (e && e.name) || "error") + ")"); }
+const gw = (cfg && cfg.gateway) || {}, a = gw.auth || {};
+const mode = a.mode || (a.token ? "token" : a.password ? "password" : "none");
+let secret = "";
+if (mode === "token") secret = typeof a.token === "string" ? a.token : (env.OPENCLAW_GATEWAY_TOKEN || "");
+else if (mode === "password" || mode === "trusted-proxy") secret = typeof a.password === "string" ? a.password : (env.OPENCLAW_GATEWAY_PASSWORD || "");
+else if (mode !== "none") done(21, "gateway auth mode is not supported");
+if (mode !== "none" && !secret) done(21, "no gateway secret");
+const port = Number(env.GW_PORT || gw.port) || 18789;
+const text = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").slice(0, 300);
+(async () => {
+  let res;
+  try {
+    res = await fetch("http://127.0.0.1:" + port + "/tools/invoke", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(secret ? { authorization: "Bearer " + secret } : {}) },
+      body: JSON.stringify({ tool: "web_search", args: { query: "weather forecast", count: 1 }, agentId: slug, sessionKey: "agent:" + slug + ":main" }),
+      signal: AbortSignal.timeout(90000),
+    });
+  } catch (e) { done(22, "gateway did not answer (" + text((e && e.cause && e.cause.code) || (e && e.name) || "error") + ")"); }
+  let body = null;
+  try { body = JSON.parse((await res.text()).slice(0, 2 * 1024 * 1024)); } catch { /* said by its status */ }
+  const out = { status: res.status, ok: !!(body && body.ok === true) };
+  if (!out.ok) {
+    const e = body && body.error;
+    out.error = text(e && typeof e === "object" ? [e.type, e.code, e.message].filter(Boolean).join(" ") : e);
+  } else {
+    // A provider's refusal comes inside a successful invocation: read the tool's own result.
+    const r = body.result && typeof body.result === "object" ? body.result : {};
+    let d = r.details && typeof r.details === "object" ? r.details : null;
+    if (!d && Array.isArray(r.content)) {
+      const t = r.content.map((x) => (x && x.type === "text" ? String(x.text || "") : "")).join(" ");
+      try { const j = JSON.parse(t); if (j && typeof j === "object") d = j; } catch { /* not JSON: nothing to read */ }
+    }
+    d = d || (typeof r.provider === "string" || r.error ? r : {});
+    if (r.isError === true || d.error) out.toolError = text(typeof d.error === "object" && d.error ? [d.error.code, d.error.message, d.error.status].filter(Boolean).join(" ") : (d.error || d.message || "the tool reported an error"));
+    if (typeof d.provider === "string") out.provider = d.provider.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+    out.count = Number.isFinite(d.count) ? d.count : Array.isArray(d.results) ? d.results.length : 0;
+    if (d.cached === true) out.cached = true;
+    if (Number.isFinite(d.tookMs)) out.tookMs = d.tookMs;
+  }
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+})().catch(() => done(1, "the search test failed"));
+`;
+
+const SEARCH_TEST_SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** The shell that runs GATEWAY_SEARCH_SCRIPT in the container: the script in base64 (a fixed character set), the slug checked. */
+export function gatewaySearchShell(slug: string): string {
+  if (!SEARCH_TEST_SLUG.test(slug)) throw new Error('unexpected agent slug');
+  const b64 = Buffer.from(GATEWAY_SEARCH_SCRIPT, 'utf8').toString('base64');
+  return `T=/tmp/hatchabot-searchtest-$$.cjs; echo ${b64} | base64 -d > $T || exit 2; SLUG='${slug}' node $T; rc=$?; rm -f $T; exit $rc`;
+}
+
+/**
+ * What the running gateway's search said, in plain words; `undefined` when
+ * the gateway could not be asked this way (the caller then asks a new
+ * process). `expectsBrave`: the agent has a Brave key, so an answer or a
+ * refusal by another provider means its gateway is not using it.
+ */
+export function readGatewaySearchTest(res: { code: number; stdout: string; stderr: string; timedOut?: boolean }, expectsBrave = false): AgentSearchTest | undefined {
+  // Only of a provider it named: an answer that names none says nothing about which one it was.
+  const notBrave = (provider: string | undefined) => (expectsBrave && provider && provider !== 'brave'
+    ? ` This agent has a Brave key, but its running gateway is not searching with Brave (it used ${named(provider)}): Rebuild it to install and load the Brave plugin.` : '');
+  if (res.timedOut) return { ok: false, why: 'gateway', via: 'gateway', detail: "The agent's gateway did not answer the search in time." };
+  if (res.code === 22) return { ok: false, why: 'gateway', via: 'gateway', detail: "The agent's gateway did not answer: it may still be starting. Try again in a minute, or Restart the agent." };
+  if (res.code !== 0) return undefined;
+  let j: { status?: number; ok?: boolean; error?: string; toolError?: string; provider?: string; count?: number; cached?: boolean; tookMs?: number };
+  try { j = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))); } catch { return undefined; }
+  if (!j || typeof j !== 'object' || typeof j.status !== 'number') return undefined;
+  // No such route: an OpenClaw from before it. A new process is all there is to ask.
+  if (j.status === 404 && !j.ok && !/tool/i.test(j.error ?? '')) return undefined;
+  if (j.status === 401 || j.status === 403) return undefined;
+  if (j.status === 503) return { ok: false, why: 'gateway', via: 'gateway', detail: "The agent's gateway is not ready yet. Try again in a minute." };
+  if (!j.ok) {
+    if (/not.?found|unknown tool|not available|not allowed|denied|disabled/i.test(j.error ?? '')) {
+      return { ok: false, why: 'no-provider', via: 'gateway', detail: "This agent's running gateway has no web search tool to use. Rebuild it to set one." };
+    }
+    const f = searchFailure(j.error ?? '');
+    return { ...f, via: 'gateway', detail: `${f.detail}${notBrave(f.provider)}` };
+  }
+  const provider = j.provider || undefined;
+  if (j.toolError) {
+    const f = searchFailure(`${provider ?? ''} ${j.toolError}`);
+    return { ...f, ...(provider ? { provider } : {}), via: 'gateway', detail: `${f.detail}${notBrave(provider ?? f.provider)}` };
+  }
+  const results = Number.isFinite(j.count) ? Number(j.count) : 0;
+  const who = provider ? named(provider) : 'The search provider';
+  return {
+    ok: true, provider: provider ?? 'unknown', results, via: 'gateway', ...(j.tookMs !== undefined ? { tookMs: j.tookMs } : {}), ...(j.cached ? { cached: true } : {}),
+    detail: `${results ? `Search works: ${who} answered.` : `${who} answered, but with no results for the test search.`}${notBrave(provider)}`,
+  };
 }

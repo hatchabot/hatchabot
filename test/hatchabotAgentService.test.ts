@@ -226,20 +226,20 @@ describe('who may use the door', () => {
 });
 
 describe('the operator\'s profile', () => {
-  it('is saved, and pushed to the running agents that are free, one owner\'s pushes in order', async () => {
+  it('is saved, and owed to every running agent, one owner\'s pushes in order', async () => {
     const w = world();
     w.agent('a1');
     w.agent('a2');
     w.agent('a3', { state: 'STOPPED' });
     markBusy('a1');
-    expect(w.svc.setOperatorProfile(OWNER, 'Runs a small bakery.')).toEqual({ pushing: 1 });
+    expect(w.svc.setOperatorProfile(OWNER, 'Runs a small bakery.')).toEqual({ pushing: 2 });
     clearBusy('a1');
     expect(w.store.getOperatorProfile(OWNER)).toBe('Runs a small bakery.');
     expect(w.svc.setOperatorProfile(OWNER, 'Runs two bakeries.')).toEqual({ pushing: 2 });
-    // The first push (a2 alone) is done before the second (both) begins.
-    await vi.waitFor(() => expect(w.synced).toHaveLength(3));
-    expect(w.synced[0]).toBe('a2');
-    expect(w.synced.slice(1).sort()).toEqual(['a1', 'a2']);
+    // Both pushes include a1, whose real docs sync waits for its reservation.
+    await vi.waitFor(() => expect(w.synced).toHaveLength(4));
+    expect(w.synced.slice(0, 2).sort()).toEqual(['a1', 'a2']);
+    expect(w.synced.slice(2).sort()).toEqual(['a1', 'a2']);
   });
 });
 

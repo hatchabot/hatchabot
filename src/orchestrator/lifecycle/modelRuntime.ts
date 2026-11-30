@@ -14,7 +14,8 @@ import { effectiveModel, prefixedModelRef, recordApplied, switchableModelsFor } 
  * the checks of what an agent may run. One of the three parts of the agent
  * settings service (agentSettings.ts), which builds it.
  *
- * State: `modelApplies`, each agent's queue of model writes to its runtime.
+ * State: `modelApplies`, each agent's queue of model writes to its runtime,
+ * and `modelWaits`, one waiter per agent whose model was held back by busy work.
  * An in-process lock (HB-0809): what it orders is the `openclaw models set`
  * calls of this process, and the record of what was applied is in the store.
  * The write a queue still owes when the process ends is not lost with it:
@@ -80,7 +81,8 @@ export interface ModelRuntime {
    * Apply an agent's effective model to its runtime, in the agent's own
    * queue. `live`: on a running container; `staged`: on a stopped one's
    * volume; `rebuild`: a source switch waits for a rebuild, which brings it;
-   * `none`: stored only (busy, mid-operation, no runtime); `failed`: the
+   * `none`: stored only (busy, mid-operation, no runtime); busy work is
+   * retried in the background once the agent is free. `failed`: the
    * runtime refused it; `gone`: its volume is missing.
    */
   applyModelToRuntime(agentId: string): Promise<ModelApplied>;
@@ -100,7 +102,7 @@ export interface ModelRuntime {
    * settles are settled, HB-0839), not once every agent's are. Never rejects.
    */
   applyOwed(ready?: (agentId: string) => Promise<void>): Promise<void>;
-  /** At shutdown: no more of applyOwed is started. */
+  /** At shutdown: no more recovery writes, and all busy waits are cancelled. */
   stop(): void;
   /** A source's model list changed: each of its agents gets the new list, one after another. Never rejects. */
   pushModelList(profileId: string): Promise<void>;
@@ -145,8 +147,8 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
    * the runtime was asked (it took the model, refused it, or its volume is
    * gone: the caller says which) or a rebuild is to bring it. It stays
    * while the write was put off (busy, mid-operation) or cut off (its
-   * machine did not answer, the process ended): the next write for the
-   * agent serves it, or the next start of Hatchabot (applyOwed). Only the
+   * machine did not answer, the process ended): busy work is retried once
+   * free; a cut-off write is served at the next start (applyOwed). Only the
    * ask it began with: one made while it worked is for a later write.
    * `tellable`: there is a runtime of this agent's to write a model to.
    */
@@ -161,53 +163,125 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // A new ask, not one there already: a write under way serves only the ask it began with.
     if (tellable(store.getAgent(agentId))) store.setAgentHold(agentId, 'model-apply', randomUUID());
   };
-  const applyAsked = async (agentId: string): Promise<ModelApplied> => {
+  const applyAsked = async (agentId: string, deferBusy = true): Promise<ModelApplied> => {
     const asked = store.agentHold(agentId, 'model-apply');
+    const generation = store.modelGeneration(agentId);
     let how: ModelApplied | undefined;
     // A write whose answer never came (its machine did not answer, it timed
     // out): 'failed' to its caller, but not a refusal, so still asked (HB-1084).
-    const write: { cutOff?: boolean } = {};
+    const write: { cutOff?: boolean; deferred?: boolean } = {};
     try {
-      how = await applyModelNow(agentId, write);
+      how = await applyModelNow(agentId, write, deferBusy ? undefined : asked);
       return how;
     } finally {
       const served = how !== undefined && !write.cutOff && (how !== 'none' || !tellable(store.getAgent(agentId)));
       // The database may be closed by now (a shutdown while it worked): the ask is then still there, which is right.
       if (served && asked !== undefined) { try { store.clearAgentHold(agentId, 'model-apply', asked); } catch { /* still asked */ } }
+      // The public call still answers 'none' promptly. Its waiter lives outside
+      // modelApplies, so later choices can take their turn and replace this ask.
+      // A caller may cancel it (a budget rolling a refused switch back); the
+      // waiter reads the hold again and never creates one of its own.
+      if (deferBusy && write.deferred && asked !== undefined && !stopped) void waitForModel({ agentId, value: asked, generation }).catch(() => undefined);
     }
   };
   /**
-   * The asks an earlier process left, read once as this one starts (any
-   * made after are this process's own, and its queues serve them).
+   * The asks an earlier process left, read once as this one starts. A newer
+   * ask made while one waits takes its place, but an unchanged ask keeps its
+   * original generation: an owner's later choice must not be undone by it.
    */
   // With each its agent's model generation as the list is read: a model
   // written for it from here on (the owner's, the same model included) is
   // theirs, though its turn comes later (a seventh agent waits for a slot):
   // read in its slot, a write before it was not seen, and a refusal undid it (HB-1444).
-  const owed = store.agentHolds('model-apply').map((o) => ({ ...o, generation: store.modelGeneration(o.agentId) }));
+  type ModelAsk = { agentId: string; value: string; generation: number };
+  const owed: Array<ModelAsk & { ready?: Promise<void> }> = store.agentHolds('model-apply').map((o) => ({ ...o, generation: store.modelGeneration(o.agentId) }));
+  let resumed = false, beginResume!: () => void;
+  const resumeStarted = new Promise<void>((resolve) => { beginResume = resolve; });
   let stopped = false;
   /** Ends the waits for a busy agent at stop(). */
   const waits = new AbortController();
+  // A lock only: one background waiter per agent. The work it owes is always
+  // in model-apply, and a new process finds it there, not in this Map.
+  const modelWaits = new Map<string, { ask: ModelAsk; done: Promise<void> }>();
+  const slots = semaphore(6);
+  const settledOrStopped = async (work: Promise<void>): Promise<void> => {
+    if (stopped) return;
+    let cancel!: () => void;
+    const ended = new Promise<void>((resolve) => { cancel = resolve; waits.signal.addEventListener('abort', cancel, { once: true }); });
+    try { await Promise.race([work.catch(() => undefined), ended]); }
+    finally { waits.signal.removeEventListener('abort', cancel); }
+  };
+  const waitForModel = (initial: ModelAsk): Promise<void> => {
+    const kept = modelWaits.get(initial.agentId);
+    if (kept) {
+      // Remember a new live attempt's generation now, before its busy wait:
+      // choosing that same model again later must still take ownership away
+      // from the original caller (notably an automatic budget switch).
+      if (initial.value !== kept.ask.value && store.agentHold(initial.agentId, 'model-apply') === initial.value) kept.ask = initial;
+      return kept.done;
+    }
+    const waiting = { ask: initial, done: Promise.resolve() };
+    const bootAsk = owed.find((o) => o.agentId === initial.agentId);
+    waiting.done = Promise.resolve().then(async () => {
+      try {
+        // A live request can arrive before the boot has resumed operations.
+        // Joining its waiter must still honor that agent's boot readiness.
+        if (bootAsk) {
+          await settledOrStopped(resumeStarted);
+          if (stopped) return;
+          await settledOrStopped(bootAsk.ready!);
+        }
+        for (let waited = 0; !stopped;) {
+          // A setup or rebuild writes the model itself. Wait outside the six
+          // slots, for live requests too: six busy agents must not block a seventh.
+          for (let flight = inFlight(initial.agentId), n = 0; flight && n < 2 && !stopped; flight = inFlight(initial.agentId), n++) await settledOrStopped(flight);
+          if (stopped) return;
+          const value = store.agentHold(initial.agentId, 'model-apply');
+          if (value === undefined) return;
+          if (value !== waiting.ask.value) waiting.ask = { agentId: initial.agentId, value, generation: store.modelGeneration(initial.agentId) };
+          const ask = waiting.ask;
+          await slots.acquire();
+          let putOff: boolean;
+          try { putOff = await serveOwed(ask, waited < OWED_BUSY_WAITS); } finally { slots.release(); }
+          if (stopped) return;
+          if (!putOff) {
+            // The ask may have changed while we checked the runtime or waited
+            // for its model queue. Serve the new one, unless its caller already did.
+            const next = store.agentHold(ask.agentId, 'model-apply');
+            if (next === undefined || next === ask.value) return;
+            continue;
+          }
+          waited++;
+          if (!(await freedWithin(ask.agentId, OWED_BUSY_WAIT_MS, waits.signal))) {
+            if (!stopped) trace(ask.agentId)('model.after_restart', { how: 'none', why: 'it stayed busy' });
+            return;
+          }
+        }
+      } catch (err) {
+        // A failed final record or a lost machine leaves the durable ask for
+        // the next start. Logging must not turn background recovery into a rejection.
+        try { trace(initial.agentId)('model.after_restart', { how: 'cut off', why: String((err as Error)?.message ?? err).slice(0, 200) }); } catch { /* still asked */ }
+      } finally {
+        // Remove synchronously as the worker ends. A trailing promise.finally
+        // left a window where a new request joined a waiter already returning.
+        modelWaits.delete(initial.agentId);
+      }
+    });
+    modelWaits.set(initial.agentId, waiting);
+    return waiting.done;
+  };
   // Six at a time, each on its own: one that waits for its rebuild's turn holds up none of the others,
   // and one whose own operation is still being settled waits outside the six (HB-0839). One put off
   // because something held its agent (the boot's own AGENTS.md sync for it, what follows its start, a
   // backup) waits for it to be free outside the six too, then takes its turn again, a few times, rather
   // than being left for the next restart (HB-0834 review): six busy agents held up every other one.
   const applyOwed = async (ready: (agentId: string) => Promise<void> = async () => undefined): Promise<void> => {
-    const slots = semaphore(6);
-    await Promise.all(owed.splice(0).map(async (o) => {
-      await ready(o.agentId).catch(() => undefined);
-      for (let waited = 0; ; waited++) {
-        await slots.acquire();
-        let putOff: boolean;
-        try { putOff = await serveOwed(o, waited < OWED_BUSY_WAITS); } finally { slots.release(); }
-        if (!putOff) return;
-        if (!(await freedWithin(o.agentId, OWED_BUSY_WAIT_MS, waits.signal))) {
-          if (!stopped) trace(o.agentId)('model.after_restart', { how: 'none', why: 'it stayed busy' });
-          return;
-        }
-      }
-    }));
+    if (resumed) return;
+    resumed = true;
+    for (const o of owed) o.ready = Promise.resolve().then(() => ready(o.agentId)).catch(() => undefined);
+    beginResume();
+    try { await Promise.all(owed.map((o) => waitForModel(o))); }
+    finally { owed.splice(0); }
   };
   /** One owed ask served. True when it was put off because the agent was busy, and `mayWait`: to be asked again once it is free. */
   const serveOwed = async ({ agentId, value, generation }: { agentId: string; value: string; generation: number }, mayWait: boolean): Promise<boolean> => {
@@ -217,11 +291,8 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // same model included) moves this on: a refusal is then no longer the ask's alone to undo.
     const stillTheirs = () => store.modelGeneration(agentId) === generation;
     try {
-      // Served, or asked again, by this process since: its own.
+      // Served or replaced since the waiter read it: let the waiter look again.
       if (store.agentHold(agentId, 'model-apply') !== value) return false;
-      // A setup or rebuild put back in its queue at this start: it writes the model from the record.
-      for (let flight = inFlight(agentId), n = 0; flight && n < 2; flight = inFlight(agentId), n++) await flight.catch(() => undefined);
-      if (stopped) return false;
       const a = store.getAgent(agentId);
       const p = a && store.getAIProfile(a.aiProfileId);
       if (!tellable(a) || !p) return nothingToTell();
@@ -240,6 +311,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       // Held back until the image that can run it is on (classChanges.ts), or one
       // its runtime would refuse: never put on here. Its rebuild brings it.
       const refused = store.agentHold(agentId, 'model-waits-image') === model ? 'it waits for the image that can run it' : await subscriptionRuntimeProblem(a, p, model);
+      if (stopped || store.agentHold(agentId, 'model-apply') !== value) return false;
       if (refused) {
         // Still this ask, and nothing written since its look above (the waits for a flight, the machine, the container).
         const ours = store.agentHold(agentId, 'model-apply') === value && stillTheirs();
@@ -248,7 +320,10 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
         if (ours) deps.owedRefused?.(agentId, value, 'refused');
         return false;
       }
-      const how = await applyModelToRuntime(agentId);
+      // Replay only an ask that still exists, inside the model queue. Calling
+      // the public entrypoint would create an ask again after cancellation.
+      const how = await modelApplies.run(agentId, () => stopped || store.agentHold(agentId, 'model-apply') !== value
+        ? Promise.resolve('none' as const) : applyAsked(agentId, false));
       // Put off: something held the agent. Its caller waits for it to be free, outside the six, and asks again.
       if (how === 'none' && mayWait && store.agentHold(agentId, 'model-apply') === value) return true;
       trace(agentId)('model.after_restart', { model, how });
@@ -264,7 +339,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       return false;
     }
   };
-  const applyModelNow = async (agentId: string, write: { cutOff?: boolean } = {}): Promise<ModelApplied> => {
+  const applyModelNow = async (agentId: string, write: { cutOff?: boolean; deferred?: boolean } = {}, expectedAsk?: string): Promise<ModelApplied> => {
     const a = store.getAgent(agentId);
     const p = a && store.getAIProfile(a.aiProfileId);
     if (!a || !p || !a.runtimeRef || a.migratedTo) return 'none';
@@ -286,7 +361,9 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // writes it. Read before the busy check, so nothing waits between that
     // check and the write.
     const version = await runtimeVersionOf(a);
+    if (expectedAsk !== undefined && (stopped || store.agentHold(agentId, 'model-apply') !== expectedAsk)) return 'none';
     if (isBusy(agentId) || !!inFlight(agentId)) {
+      write.deferred = true;
       trace(agentId)('model.apply_deferred', { why: 'busy' });
       return 'none';
     }

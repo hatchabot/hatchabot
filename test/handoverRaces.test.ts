@@ -165,8 +165,8 @@ describe('removing a member keeps off a volume another operation holds (2026-10-
   });
 });
 
-describe('a model change while the agent is busy is stored only (2026-10-09)', () => {
-  it('touches neither the runtime nor what is recorded as applied', async () => {
+describe('a model change respects the agent’s lifecycle reservation (2026-10-09, HB-1410)', () => {
+  it('touches neither the runtime nor the applied record while busy, then applies automatically once free', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
     const sets: string[][] = [];
@@ -175,18 +175,35 @@ describe('a model change while the agent is busy is stored only (2026-10-09)', (
       if (argv[0] === 'models') sets.push(argv);
       return exec(ref, argv, opts);
     }) as typeof w.provider.exec;
-    const appliedBefore = w.store.getAgent(id)!.appliedModel;
-    markBusy(id);
-    w.store.setAgentModel(id, 'claude-opus-4-8');
+    const appliedBefore = 'claude-haiku-4-5';
+    w.store.setAIProfileModels('p1', [appliedBefore]);
+    w.store.setAgentModel(id, appliedBefore);
+    w.store.setAgentApplied(id, 'p1', appliedBefore);
+    const free = markBusy(id);
     const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/model`, headers: as(), payload: { model: null } });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ live: false, staged: false });
     expect(sets).toEqual([]);
     expect(w.store.getAgent(id)!.model ?? null).toBeNull();
     expect(w.store.getAgent(id)!.appliedModel).toBe(appliedBefore);
-    clearBusy(id);
-    // Not busy: live, as before.
-    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/model`, headers: as(), payload: { model: null } })).json().live).toBe(true);
-    expect(sets.length).toBe(1);
+    expect(w.store.agentHold(id, 'model-apply')).toBeTruthy();
+    free();
+    // HB-1410: no second request or restart is needed to serve the saved choice.
+    await settle(() => w.store.agentHold(id, 'model-apply') === undefined
+      && w.store.getAgent(id)?.appliedModel === 'claude-opus-4-8' && sets.length === 1);
+    expect(sets).toEqual([['models', 'set', 'anthropic/claude-opus-4-8']]);
+    expect(w.store.getAgent(id)).toMatchObject({ appliedProfileId: 'p1', appliedModel: 'claude-opus-4-8' });
+    expect(w.store.agentHold(id, 'model-apply')).toBeUndefined();
+  });
+
+  it('an explicit change on a free agent still applies once and reports live', async () => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w);
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/model`, headers: as(), payload: { model: null } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ live: true, staged: false });
+    expect(w.provider.execLog.filter((argv) => argv[0] === 'models')).toEqual([['models', 'set', 'anthropic/claude-opus-4-8']]);
+    expect(w.store.getAgent(id)).toMatchObject({ appliedProfileId: 'p1', appliedModel: 'claude-opus-4-8' });
+    expect(w.store.agentHold(id, 'model-apply')).toBeUndefined();
   });
 });

@@ -608,6 +608,7 @@ async function openInspect(id, name) {
   const gen = ++inspectGen;
   const current = () => gen === inspectGen && inspectId === id && inspectDlg.open;
   $('inspectAgent').textContent = name;
+  $('inspFileBody').style.minHeight = '';
   $('inspFileBody').textContent = 'Pick a file.';
   $('inspFileList').innerHTML = 'Loading…';
   $('inspChatBody').innerHTML = '';
@@ -629,28 +630,40 @@ async function openInspect(id, name) {
 
 // Late answers are dropped, as openInspect does: another agent (or file) may
 // be showing by the time one lands (review, 2026-10-09).
-let inspectFileWant = null;
+let inspectFileGen = 0;
 async function loadInspectFile(name, picked = true) {
   for (const b of document.querySelectorAll('#inspFileList .inspfile'))
     b.style.borderColor = b.dataset.name === name ? 'var(--accent)' : '';
   const body = $('inspFileBody');
-  body.textContent = 'Loading…';
   // On a phone the file is under the whole list: a file tapped there loaded out of sight. When it starts below
   // what the inspector shows (the foot of its dialog, which scrolls, or of the screen) or within 48 px of it
   // (its padding and about two lines), it is scrolled into view, no further than needed, at the tap and again
   // once read: its box (60% of the screen's height at most) is then in sight whole, as much of the list above
   // it as fits. A list scrolled to where the file starts in sight stays put, for the next tap.
   const shown = Math.min(inspectDlg.getBoundingClientRect().bottom, innerHeight);
-  const bring = picked && isPhone() && body.getBoundingClientRect().top > shown - 48;
+  const before = body.getBoundingClientRect();
+  const bring = picked && isPhone() && before.top > shown - 48;
+  // Keep the previous file's box while loading (HB-1593). Collapsing it to
+  // one line clamps the dialog's scroll position, moving an already visible
+  // file down the screen. Cap it with the same viewport limit if rotated.
+  body.style.minHeight = `min(${before.height}px, 60vh)`;
+  body.textContent = 'Loading…';
   if (bring) body.scrollIntoView({ block: 'nearest' });
-  const id = inspectId, gen = inspectGen; inspectFileWant = name;
-  const late = () => gen !== inspectGen || !inspectDlg.open || inspectId !== id || inspectFileWant !== name;
+  // A repeated tap on the same file is a newer request too.
+  const id = inspectId, gen = inspectGen, fileGen = ++inspectFileGen;
+  const late = () => gen !== inspectGen || !inspectDlg.open || inspectId !== id || inspectFileGen !== fileGen;
   try {
     const f = await api(`/v1/agents/${id}/inspect/file/${encodeURIComponent(name)}`);
     if (late()) return;
     body.textContent = (f.content || '(empty)') + (f.truncated ? '\n\n… (truncated — too large to show in full)' : '');
-    if (bring) body.scrollIntoView({ block: 'nearest' });
-  } catch (e) { if (!late()) body.textContent = e.message; }
+  } catch (e) {
+    if (late()) return;
+    body.textContent = e.message;
+  }
+  // Only the current request releases the loading size: an old answer must
+  // not collapse the box while a newer selection still waits for its file.
+  body.style.minHeight = '';
+  if (bring) body.scrollIntoView({ block: 'nearest' });
 }
 
 async function loadInspectChat() {

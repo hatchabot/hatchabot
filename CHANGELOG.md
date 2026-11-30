@@ -2,6 +2,23 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.197.0] — 2026-11-30
+
+### Added
+- An agent whose own web searches keep failing says so: an alert on its tile and under Alerts ("its web search is failing: 4 of its last 5 searches failed in the last day"), counted from the searches its conversations made, so finding out spends no search. Settings → AI → the search panel says how many searches failed this period and whose.
+
+### Changed
+- An agent's **Test web search** now asks the agent's running gateway, as its conversations search, not a new process: it could say "Search works" for an agent that could not search in chat. It reads a provider's refusal even when it comes inside a successful answer, and says when an agent with a Brave key is searching through another provider. An OpenClaw that cannot be asked that way is tested as before.
+- A model saved while the agent is busy is applied once the agent is free, the newest choice if several were saved; before, it waited for the next rebuild or the next start of Hatchabot.
+
+### Fixed
+- **A new agent with a Brave key started without the Brave search plugin**, so its searches went to another provider (often Gemini, which refused them) while older agents searched with Brave. Agents made since the fleet moved to OpenClaw 2026.9 were affected. The plugin is now installed from the runtime image's own cache when an agent has a Brave key (the fleet's or its own) and its volume has none; **Rebuild** an affected agent to repair it. A setup that cannot install it now fails with a sentence that says so.
+- An operator profile saved while an agent was busy (a backup, a file copy) never reached that agent; it now waits for the agent to be free.
+- On a phone, picking another file in an archived agent's inspector no longer makes the file jump down the screen while it loads.
+
+### For developers
+- The `browser` live test waits for the agent's gateway after a restart before its kept-logins check.
+
 ## [2.196.0] — 2026-11-29
 
 ### Added

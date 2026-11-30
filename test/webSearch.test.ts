@@ -10,7 +10,7 @@ import { registerRoutes } from '../src/api/routes.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { applySearchScript, createSearchWatch, ownSearchKeys, probeBrave, probeDuckDuckGo, readAgentSearchTest, readWebSearch, searchProviderFor } from '../src/orchestrator/settings/webSearch.js';
+import { applySearchScript, createSearchWatch, ownSearchKeys, probeBrave, probeDuckDuckGo, readAgentSearchTest, readWebSearch, searchProviderFor, GATEWAY_SEARCH_SCRIPT, gatewaySearchShell, readGatewaySearchTest } from '../src/orchestrator/settings/webSearch.js';
 import { DDG_TURNED_AWAY, duckDuckGoTurnedAway } from '../src/domain/searchAdvice.js';
 import { urlHost } from './helpers/urlHost.js';
 
@@ -795,5 +795,111 @@ describe('the routes', () => {
     expect(JSON.stringify(r.json())).not.toContain('made-up');
     expect((await f.inject({ method: 'PUT', url: '/v1/web-search', headers: as('owner'), payload: { mode: 'gemini' } })).statusCode).toBe(400);
     expect((await f.inject({ method: 'PUT', url: '/v1/web-search', headers: as('owner'), payload: { mode: 'duckduckgo' } })).json()).toMatchObject({ mode: 'duckduckgo', active: 'duckduckgo' });
+  });
+});
+
+describe("the search asked of the agent's running gateway (HB-1598)", () => {
+  const said = (j: object) => ({ code: 0, stdout: JSON.stringify(j), stderr: '' });
+  it('Brave answered: works, through the gateway', () => {
+    expect(readGatewaySearchTest(said({ status: 200, ok: true, provider: 'brave', count: 1, tookMs: 410 }), true))
+      .toEqual({ ok: true, provider: 'brave', results: 1, tookMs: 410, via: 'gateway', detail: 'Search works: Brave answered.' });
+  });
+  it("a provider's refusal inside a successful invocation is a failure, not a pass", () => {
+    const out = readGatewaySearchTest(said({ status: 200, ok: true, provider: 'gemini', count: 0, toolError: 'Gemini API error (402): payment required' }), true);
+    expect(out).toMatchObject({ ok: false, why: 'quota', provider: 'gemini', via: 'gateway' });
+    expect(out!.detail).toContain('Gemini refused');
+    expect(out!.detail).toContain('This agent has a Brave key, but its running gateway is not searching with Brave (it used Gemini): Rebuild it');
+  });
+  it('another provider answering for an agent with a Brave key works, and says the key is not in use', () => {
+    const out = readGatewaySearchTest(said({ status: 200, ok: true, provider: 'duckduckgo', count: 1 }), true);
+    expect(out).toMatchObject({ ok: true, provider: 'duckduckgo', via: 'gateway' });
+    expect(out!.detail).toMatch(/^Search works: DuckDuckGo answered\. This agent has a Brave key, but/);
+    // An agent with no Brave key: DuckDuckGo answering is all there is to say.
+    expect(readGatewaySearchTest(said({ status: 200, ok: true, provider: 'duckduckgo', count: 1 }), false)!.detail).toBe('Search works: DuckDuckGo answered.');
+  });
+  it('an answer from the cache says so, so it is not counted as a search made', () => {
+    expect(readGatewaySearchTest(said({ status: 200, ok: true, provider: 'brave', count: 1, cached: true }))).toMatchObject({ ok: true, cached: true });
+  });
+  it('a gateway with no search tool, one not ready, and one that does not answer are each said', () => {
+    expect(readGatewaySearchTest(said({ status: 404, ok: false, error: 'not_found Tool not available: web_search' }))).toMatchObject({ ok: false, why: 'no-provider', via: 'gateway' });
+    expect(readGatewaySearchTest(said({ status: 503, ok: false, error: 'unavailable' }))).toMatchObject({ ok: false, why: 'gateway' });
+    expect(readGatewaySearchTest({ code: 22, stdout: '', stderr: 'gateway did not answer (ECONNREFUSED)' })).toMatchObject({ ok: false, why: 'gateway' });
+    expect(readGatewaySearchTest({ code: 1, stdout: '', stderr: '', timedOut: true })).toMatchObject({ ok: false, why: 'gateway' });
+  });
+  it('a gateway that cannot be asked this way is left to a new process: no route, refused, no fetch, nothing readable', () => {
+    expect(readGatewaySearchTest(said({ status: 404, ok: false, error: '' }))).toBeUndefined();
+    expect(readGatewaySearchTest(said({ status: 401, ok: false, error: 'unauthorized' }))).toBeUndefined();
+    expect(readGatewaySearchTest({ code: 21, stdout: '', stderr: "this runtime's node has no fetch" })).toBeUndefined();
+    expect(readGatewaySearchTest({ code: 0, stdout: '', stderr: '' })).toBeUndefined();
+    expect(readGatewaySearchTest({ code: 0, stdout: 'not json', stderr: '' })).toBeUndefined();
+  });
+  it('the shell takes only a slug, and carries no secret', () => {
+    expect(() => gatewaySearchShell("x'; rm -rf / #")).toThrow('unexpected agent slug');
+    const shell = gatewaySearchShell('meal-planner');
+    expect(shell).toContain("SLUG='meal-planner' node $T");
+    expect(Buffer.from(/echo (\S+) \| base64 -d/.exec(shell)![1]!, 'base64').toString('utf8')).toBe(GATEWAY_SEARCH_SCRIPT);
+  });
+
+  /** The script itself, against a stand-in gateway on loopback: a temp HOME with a made-up secret, nothing of the machine's. */
+  async function runScript(answer: (body: any, auth: string | undefined) => { status: number; json: unknown }, opts: { down?: boolean; token?: string } = {}) {
+    const { createServer } = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'hb-searchtest-'));
+    const seen: Array<{ url: string; auth?: string; body: any }> = [];
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}');
+        seen.push({ url: req.url ?? '', auth: req.headers.authorization, body });
+        const a = answer(body, req.headers.authorization);
+        res.writeHead(a.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.json));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    if (opts.down) await new Promise((r) => server.close(r));
+    try {
+      mkdirSync(join(home, '.openclaw'));
+      writeFileSync(join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ gateway: { auth: { mode: 'token', token: opts.token ?? 'made-up-gateway-secret' } } }));
+      const child = spawn(process.execPath, ['--no-warnings', '-e', GATEWAY_SEARCH_SCRIPT], { env: { HOME: home, PATH: '', SLUG: 'meal-planner', GW_PORT: String(port) } });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', (c) => { stdout += c; }); child.stderr.on('data', (c) => { stderr += c; });
+      const code = await new Promise<number>((r) => child.on('close', (c) => r(c ?? -1)));
+      return { code, stdout, stderr, seen };
+    } finally {
+      if (!opts.down) await new Promise((r) => server.close(r));
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+  it('asks the gateway for web_search with its own secret, and says who answered, never the secret or the results', async () => {
+    const r = await runScript(() => ({ status: 200, json: { ok: true, result: {
+      content: [{ type: 'text', text: JSON.stringify({ query: 'weather forecast', provider: 'brave', count: 1, results: [{ title: 'Made-up forecast', url: 'https://weather.example.org/' }] }) }],
+      details: { query: 'weather forecast', provider: 'brave', count: 1, tookMs: 320, results: [{ title: 'Made-up forecast' }] } } } }));
+    expect(r.code, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ status: 200, ok: true, provider: 'brave', count: 1, tookMs: 320 });
+    expect(r.seen).toEqual([{ url: '/tools/invoke', auth: 'Bearer made-up-gateway-secret',
+      body: { tool: 'web_search', args: { query: 'weather forecast', count: 1 }, agentId: 'meal-planner', sessionKey: 'agent:meal-planner:main' } }]);
+    expect(r.stdout + r.stderr).not.toContain('made-up-gateway-secret');
+    expect(r.stdout).not.toContain('Made-up forecast');
+    expect(readGatewaySearchTest(r, true)).toMatchObject({ ok: true, provider: 'brave', results: 1, via: 'gateway' });
+  });
+  it('a refusal wrapped in an HTTP 200 is read from the tool result: the details, or the text when there are none', async () => {
+    const wrapped = await runScript(() => ({ status: 200, json: { ok: true, result: { details: { provider: 'gemini', error: { code: 402, message: 'Gemini API error (402)' } } } } }));
+    expect(JSON.parse(wrapped.stdout)).toMatchObject({ status: 200, ok: true, provider: 'gemini', toolError: '402 Gemini API error (402)' });
+    expect(readGatewaySearchTest(wrapped, true)).toMatchObject({ ok: false, why: 'quota', provider: 'gemini' });
+    const textOnly = await runScript(() => ({ status: 200, json: { ok: true, result: { content: [{ type: 'text', text: JSON.stringify({ error: 'missing_brave_api_key', message: 'web_search needs a Brave API key' }) }] } } }));
+    expect(readGatewaySearchTest(textOnly, true)).toMatchObject({ ok: false, why: 'key' });
+  });
+  it('a gateway that is not listening is said as that, and one with no tool route is left to a new process', async () => {
+    const down = await runScript(() => ({ status: 200, json: {} }), { down: true });
+    expect(down.code).toBe(22);
+    expect(readGatewaySearchTest(down)).toMatchObject({ ok: false, why: 'gateway' });
+    const old = await runScript(() => ({ status: 404, json: { error: 'not found' } }));
+    expect(old.code).toBe(0);
+    expect(readGatewaySearchTest(old)).toBeUndefined();
   });
 });

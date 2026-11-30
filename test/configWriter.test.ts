@@ -680,6 +680,66 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
       expect(r.stdout).toContain('seed-continues'); expect(readFileSync(calls, 'utf8')).toBe('');
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
+  it('an agent with a Brave key gets the plugin installed on a volume that has none, and a failed install ends the seed (HB-1597)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'hb-seed-'));
+    try {
+      const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin'), { recursive: true });
+      writeFileSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin/package.json'), JSON.stringify({ version: '2026.9.8' }));
+      const bin = join(home, 'bin'); mkdirSync(bin); const calls = join(home, 'calls'); writeFileSync(calls, '');
+      const proj = join(home, '.openclaw/npm/projects/openclaw-brave-plugin-ab12__openclaw-generation__g-1/node_modules/@openclaw/brave-plugin');
+      // A stand-in openclaw: it says what it was asked, and installs the version asked for unless told to fail.
+      writeFileSync(join(bin, 'openclaw'), `#!/bin/sh
+echo "$*" >> ${JSON.stringify(calls)}
+[ -f ${JSON.stringify(join(home, 'install-fails'))} ] && { echo "npm error: cache miss"; exit 1; }
+mkdir -p ${JSON.stringify(proj)}
+V=$(echo "$3" | sed 's/.*@//')
+printf '{"version":"%s"}' "$V" > ${JSON.stringify(join(proj, 'package.json'))}
+echo "Installed plugin: brave"
+`, { mode: 0o755 });
+      for (const tool of ['node', 'ls', 'tail', 'mkdir', 'sed', 'printf']) {
+        const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
+        if (real.startsWith('/')) symlinkSync(real, join(bin, tool));
+      }
+      const cmds = buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo', 'brave'], needsBrave: true });
+      const cmd = cmds.find((c) => c.rawShell?.includes('@openclaw/brave-plugin@$V'))!;
+      // Needed, so not optional and not swallowed; after the npm cache is set; nothing of a key in it.
+      expect(cmd.optional).toBeUndefined();
+      expect(cmd.rawShell!.trimEnd().endsWith('|| true')).toBe(false);
+      expect(cmd.rawShell).not.toMatch(/BRAVE_API_KEY/);
+      expect(cmds.indexOf(cmd)).toBeGreaterThan(cmds.findIndex((c) => c.rawShell?.includes('hb-npm-cache')));
+      const line = cmd.rawShell!.replaceAll('/opt/hatchabot', opt).replaceAll('/home/node', home);
+      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { encoding: 'utf8',
+        env: { PATH: bin, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' } });
+      // A volume that never had Brave: installed, at the baked version.
+      let r = run();
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain('seed-continues');
+      expect(readFileSync(calls, 'utf8')).toBe('plugins install @openclaw/brave-plugin@2026.9.8 --force --accept-capabilities --acknowledge-install-policy-warning --pin\n');
+      // Now the baked version: left alone, on every later rebuild.
+      writeFileSync(calls, '');
+      r = run();
+      expect(r.stdout).toContain('seed-continues'); expect(readFileSync(calls, 'utf8')).toBe('');
+      // An older copy: moved to the baked version.
+      writeFileSync(join(proj, 'package.json'), JSON.stringify({ version: '2026.7.1' }));
+      r = run();
+      expect(r.stdout).toContain('seed-continues');
+      expect(readFileSync(calls, 'utf8')).toContain('plugins install @openclaw/brave-plugin@2026.9.8 --force');
+      // An install that does not leave the baked version there: the seed ends, and says what and what to do.
+      rmSync(join(home, '.openclaw'), { recursive: true, force: true }); writeFileSync(join(home, 'install-fails'), ''); writeFileSync(calls, '');
+      r = run();
+      expect(r.status).not.toBe(0);
+      expect(r.stdout).not.toContain('seed-continues');
+      expect(r.stderr).toContain('The Brave search plugin (2026.9.8) could not be installed');
+      expect(readFileSync(calls, 'utf8')).toContain('plugins install @openclaw/brave-plugin@2026.9.8');
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+  it('without a Brave key nothing is installed on a volume that never had it; an image without Brave or a link image installs none either way', () => {
+    const without = buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo', 'brave'] }).find((c) => c.rawShell?.includes('brave-plugin'))!;
+    expect(without.rawShell).toMatch(/^if ls [^;]*openclaw-brave-plugin-\*/);
+    expect(without.rawShell!.trimEnd().endsWith('|| true')).toBe(true);
+    expect(buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo'], needsBrave: true }).some((c) => c.rawShell?.includes('brave-plugin'))).toBe(false);
+    expect(buildConfigCommands({ ...base, openclawVersion: '2026.7.1-2', bakedPlugins: ['brave'], needsBrave: true }).some((c) => c.rawShell?.includes('brave-plugin'))).toBe(false);
+  });
   it('a link image (2026.7, or absent label) links as before', () => {
     const cmds = buildConfigCommands({ ...base, openclawVersion: '2026.7.1-2', channelPlugins: ['slack'], slack });
     expect(cmds.some((c) => c.argv.includes('--link') && c.argv.join(' ').includes('slack'))).toBe(true);

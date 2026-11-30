@@ -68,7 +68,7 @@ export interface HatchabotAgent {
    * a time, none yet, the agent cap). `wanted`: the AI source asked for.
    */
   create(ownerId: string, wanted: string | null | undefined): Promise<OpsRefusal | { agent: Agent }>;
-  /** Save the operator's profile and push it into their running agents that are free; how many it pushes to. */
+  /** Save the operator's profile and push it into their running agents, waiting for busy ones; how many are owed it. */
   setOperatorProfile(ownerId: string, content: string): { pushing: number };
   /** End the lockdown check's timer: at shutdown. */
   stop(): void;
@@ -279,9 +279,10 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
     // their next provision. Best-effort per agent.
     // 2–3 docker execs per running agent — fine on this box, but not something
     // to hold an HTTP request open for across a fleet (one hung container = 60s).
-    // Fire the fan-out and return; busy agents are skipped (their rebuild writes
-    // the section anyway) so we never interleave with a rebuild's own sync.
-    const targets = store.listAgents(ownerId).filter((a) => a.state === 'RUNNING' && a.runtimeRef && !isBusy(a.id));
+    // Record every running agent before the fan-out (HB-1408). A busy agent
+    // may be backing up, not rebuilding: skipping it loses its update. The
+    // docs sync waits for its reservation, then checks the current runtime.
+    const targets = store.listAgents(ownerId).filter((a) => a.state === 'RUNNING' && a.runtimeRef);
     // Owed to each of them in the store with the profile (HB-0834): the push
     // is in memory, one agent after another, and a restart part-way left the
     // rest on the old text. The next process syncs each one still owed
@@ -297,7 +298,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
     // the count, and what a push did not reach is owed in the store.
     void operatorFanout.run(ownerId, async () => {
       for (const a of targets) {
-        // Held busy per agent (HB-0230): one that became busy since waits its turn (routes.ts `syncDocsFor`).
+        // Held busy per agent (HB-0230): a busy one waits its turn (routes.ts `syncDocsFor`).
         await deps.syncDocsHeld(a);
       }
     }).catch(() => undefined);

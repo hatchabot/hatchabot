@@ -63,6 +63,7 @@ describe('its runtime spec', () => {
     await secrets.put('media/brave-api-key', 'BSA-fleet-key');
     const one = await buildRuntimeSpec(deps, a.id);
     expect(one.env.BRAVE_API_KEY).toBeUndefined();
+    expect(one.workspace.configPatch.needsBrave).toBe(false); // so its seed installs no Brave plugin either (HB-1597)
     expect(buildConfigCommands(one.workspace.configPatch as any).map((c) => c.argv.join(' '))).toContain('config set tools.web.search.enabled false');
     expect(one.isolated).toBe(true);
     expect(one.env.HTTPS_PROXY).toMatch(/^http:\/\/ops:[\w-]+@/);
@@ -90,6 +91,9 @@ describe('its runtime spec', () => {
     await secrets.put('media/brave-api-key', 'BSA-fleet-key');
     const spec = await buildRuntimeSpec({ store, secrets, provider, channel: {} as any }, 'n1');
     expect(spec.env.BRAVE_API_KEY).toBe('BSA-fleet-key');
+    // And its setup is told it has one (never the key), so the Brave plugin is installed on a volume with none (HB-1597).
+    expect(spec.workspace.configPatch.needsBrave).toBe(true);
+    expect(JSON.stringify(spec.workspace.configPatch)).not.toContain('BSA-fleet-key');
     expect(spec.isolated).toBeUndefined();
     expect(spec.env.HTTPS_PROXY).toBeUndefined();
     expect((spec.workspace.configPatch as any).ops).toBeUndefined();

@@ -494,6 +494,10 @@ function agentAttention(a) {
   // late machine is the machine's alert, once). Keyed on that date.
   const recovery = v2Mine(a) && a.state !== 'ARCHIVED' ? v2RecoveryOf(a.id) : null;
   if (recovery?.alert) out.push({ key: recovery.alert.key, icon: '💾', why: recovery.alert.why });
+  // Its own web searches keep failing (most of the last day's did: searchUsage.ts searchTroubleOf, HB-1599). Keyed on the
+  // day, so one cleared comes back tomorrow if it still fails.
+  if (a.searchTrouble) out.push({ key: 'search:' + a.searchTrouble.day, icon: '🔎', sev: 70,
+    why: `its web search is failing: ${a.searchTrouble.failed} of its last ${a.searchTrouble.failed + a.searchTrouble.worked} searches failed in the last day. Test it in its settings (Advanced → Test web search), which says why; a Rebuild puts its search provider back` });
   // A loop Hatchabot's watcher found (tokenWatch.ts): what repeats, since when, and the fix.
   if ((a.stuck || []).length) out.push({ key: 'stuck:' + a.stuck.map(x => x.id).sort().join(','), icon: '🔁', stuck: true, sev: 90, rec: 'loop:' + a.stuck[0].id,
     why: a.stuck.map(x => x.text + (x.fix ? `. Fix: ${x.fix}` : '')).join(' · ') });

@@ -136,8 +136,19 @@ a visible Start instruction when the source cannot restart. HB-1575 commits
 the app record and operation completion together while recovery staging still
 exists, so a failed final write retains usable recovery choices. Regression
 tests inject failures at these boundaries and reopen the database; they do
-not establish a general crash-safe protocol for every operation. HB-1408
-and HB-1569 in row 2 remain open.
+not establish a general crash-safe protocol for every operation. HB-1569
+in row 2 remains open.
+
+Settings delivery progress in v2.197.0: HB-1408
+records an owed profile sync for busy running agents as well as free ones.
+HB-1410 gives live deferred model changes and boot recovery one waiter per
+agent, reading the latest durable request after waits. Replaced requests do
+not consume newer choices, cancelled work is not recreated, and an older
+refusal cannot undo a newer model choice. Rebuild waits leave the six recovery
+slots available to other agents. Tests cover database reopen, failed writes,
+real budget cancellation and profile/model updates competing for the same
+reservation. Other ordering and applied-state issues in rows 1 and 3 remain
+separate follow-ups.
 
 Live-test follow-ups in v2.195.0: HB-1585 now applies the app's
 script policy on every listener, preserving explicit page policies and the
@@ -157,7 +168,10 @@ holds; its remaining stopped-agent apply/visibility behavior is separate.
 For the web client, consolidate request deadlines, dialog baseline revisions
 and stale-response handling as HB-1535, HB-1536 and HB-1578 are fixed. Keep
 phone-flow clickthrough coverage and test the returned state against the
-persisted state. A framework migration is not required for these fixes.
+persisted state. Loading an inspector file must also preserve the visible
+file area's geometry, with temporary sizing released only by the request
+that still owns the view (HB-1593). A framework migration is not required
+for these fixes.
 
 Passing the existing suite does not close these follow-ups: the audit's two
 new concurrency reproductions succeeded while the full suite passed. Add
@@ -281,6 +295,7 @@ release that was rolled back is taken up when it is installed again
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `modelApplies` | `modelRuntime.ts` | lock | Nothing: a write it still owed is asked for in the store (above). |
+| `modelWaits` | `modelRuntime.ts` | lock | The background waiters for busy agents; pending work stays in `agent_holds` as `model-apply`. Shutdown cancels the waits, and `applyOwed` reads the current requests after restart. |
 | `limitApplies` | `memoryLimits.ts` | lock | Nothing: the limits are in the store, and the limits check puts them back on a container at the start and every ten minutes. |
 | `budgetSyncs` | `memoryLimits.ts` | lock | Nothing: a run it still owed is made up for by `tellRunning` (above). |
 | `budgetWaits` | `memoryLimits.ts` | lock | Nothing: the timers of the waits for a busy agent, which `stop()` ends. |
@@ -516,7 +531,7 @@ Beside these: the two rebuild gates (`rebuildGate`, `checkpointGate`, `semaphore
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `operatorFanout` | `hatchabotAgent.ts` | lock | The order of an owner's pushes. A push not yet made is not made (HB-0834). |
+| `operatorFanout` | `hatchabotAgent.ts` | lock | The order of an owner's pushes; unfinished syncs are in `agent_holds` as `docs-sync`, stored with the profile for every running target, including busy agents (HB-0834, HB-1408). The next process syncs those still owed. |
 | `doormen` | `hatchabotAgent.ts` | cache | Nothing: the doormen's addresses are read again on the first miss. |
 
 Not Maps: the doormen's read under way and its last look (`doormenRefreshing`,

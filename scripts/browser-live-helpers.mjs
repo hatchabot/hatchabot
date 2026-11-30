@@ -38,6 +38,13 @@ export function chromiumProcessCheck({ code, out }) {
   return { ok, detail: code !== 0 ? `process probe exited ${code}` : rows.join('; ').slice(0, 400) || 'no Chromium processes found' };
 }
 
+/**
+ * Right after a start the agent's OpenClaw gateway may not be listening yet: its own CLI then says it
+ * could not reach it, which is not what the browser shows. The caller tries again (B3b failed on this
+ * once the sign-in panel checks ran at all, HB-1594).
+ */
+export const gatewayComingUp = (out) => /GatewayTransportError|Gateway not reachable|ECONNREFUSED/.test(String(out ?? ''));
+
 /** A real owner session, like the console test; absent key is the only skip. */
 export async function browserSession({ argv = process.argv.slice(2), home = homedir(), publicUrl = process.env.HATCHABOT_PUBLIC_URL, fetchImpl = fetch } = {}) {
   const at = argv.indexOf('--signin-key');

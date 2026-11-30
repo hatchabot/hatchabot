@@ -218,7 +218,8 @@ describe('an agent\'s search test', () => {
     const a = await w.agent('a1');
     w.provider.execResponses.set(AGENT_SEARCH_TEST_ARGV.join(' '), { code: 0, stdout: JSON.stringify({ ok: true, provider: 'duckduckgo', outputs: [{ result: { count: 1 } }] }), stderr: '' });
     const out = await w.svc.search.agentTest(a as Agent & { runtimeRef: string });
-    expect(out).toEqual({ ok: true, provider: 'duckduckgo', results: 1, detail: 'Search works: DuckDuckGo answered.' });
+    // This stand-in gateway cannot be asked (its shell answers nothing): a new process is, as before, and the answer says so.
+    expect(out).toEqual({ ok: true, provider: 'duckduckgo', results: 1, detail: 'Search works: DuckDuckGo answered.', via: 'cli' });
     expect(w.provider.execOpts.at(-1)).toEqual({ timeoutMs: 120_000 });
     expect(w.store.searchHours('0000', '9999').some((h) => h.agentId === SEARCH_CHECKS && h.provider === 'duckduckgo')).toBe(true);
     expect(w.traced).toEqual([]);
@@ -250,6 +251,38 @@ describe('an agent\'s search test', () => {
     // The month's report charges the fleet key for the one search it made.
     const report = await w.svc.search.usage();
     expect(report.byAgent.find((r) => r.id === SEARCH_CHECKS)).toMatchObject({ brave: 1, other: 2 });
+  });
+
+  it('asks the running gateway first, and a new process only when it cannot be asked (HB-1598)', async () => {
+    const w = world({ recheckOn: () => false });
+    await w.secrets.put(SEARCH_KEY_REF, madeUpKey('fleet-brave'));
+    const a = await w.agent('a1');
+    w.store.recordAppliedSearchKey('a1', 'fleet');
+    // The new process would say Brave works; the gateway, which conversations use, says Gemini refused.
+    w.provider.execResponses.set(AGENT_SEARCH_TEST_ARGV.join(' '), { code: 0, stdout: JSON.stringify({ ok: true, provider: 'brave', outputs: [{ result: { count: 1 } }] }), stderr: '' });
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'gemini', count: 0, toolError: 'Gemini API error (402)' }), stderr: '' });
+    const before = w.provider.execLog.length;
+    const out = await w.svc.search.agentTest(a as Agent & { runtimeRef: string });
+    expect(out).toMatchObject({ ok: false, why: 'quota', provider: 'gemini', via: 'gateway' });
+    expect(out.detail).toContain('its running gateway is not searching with Brave (it used Gemini)');
+    // Only the gateway was asked: no second search by a new process, and nothing counted for a search that failed.
+    expect(w.provider.execLog.slice(before).filter((l) => l[0] !== 'sh')).toEqual([]);
+    expect(w.store.searchHours('0000', '9999', SEARCH_CHECKS)).toEqual([]);
+    expect(w.traced).toEqual(['search.test_failed']);
+    // The gateway answering with Brave: works, counted once under Brave.
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'brave', count: 1 }), stderr: '' });
+    expect(await w.svc.search.agentTest(a as Agent & { runtimeRef: string })).toEqual({ ok: true, provider: 'brave', results: 1, via: 'gateway', detail: 'Search works: Brave answered.' });
+    expect(w.store.searchHours('0000', '9999', SEARCH_CHECKS).map((h) => `${h.provider}:${h.n}`)).toEqual(['brave:1']);
+    // Another provider answering for an agent built with a Brave key works, and is on its timeline all the same.
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'duckduckgo', count: 1 }), stderr: '' });
+    const other = await w.svc.search.agentTest(a as Agent & { runtimeRef: string });
+    expect(other).toMatchObject({ ok: true, provider: 'duckduckgo', via: 'gateway' });
+    expect(other.detail).toContain('is not searching with Brave (it used DuckDuckGo)');
+    expect(w.traced).toEqual(['search.test_failed', 'search.test_failed']);
+    // A cached answer made no request: not counted.
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'brave', count: 1, cached: true }), stderr: '' });
+    await w.svc.search.agentTest(a as Agent & { runtimeRef: string });
+    expect(w.store.searchHours('0000', '9999', SEARCH_CHECKS).map((h) => `${h.provider}:${h.n}`).sort()).toEqual(['brave:1', 'duckduckgo:1']);
   });
 
   it('a refusal for quota is on the agent\'s trail and has the fleet checked again', async () => {

@@ -589,6 +589,9 @@ function searchUsageHTML(u) {
       <span class="sv-num">${n(r.brave)}${u.brave && r.brave ? ` · ${Math.round((r.brave / u.brave) * 100)}%` : ''}${r.cost ? ` · ${esc(v2Money(r.cost))}` : ''}${r.other ? ` <span class="sub">+${n(r.other)} other</span>` : ''}</span></div>`).join('')}</div>
     ${rows.length > shown.length ? `<div class="sub">and ${rows.length - shown.length} more</div>` : ''}` : '';
   const cached = u.cached ? `<div class="sub" style="margin-top:4px">${n(u.cached)} more were answered from OpenClaw's cache, at no cost.</div>` : '';
+  // Searches that failed (HB-1599): who they were, most first. A search that fails spends nothing, so it is in no count above.
+  const failing = u.byAgent.filter((r) => r.failed).sort((x, y) => y.failed - x.failed);
+  const failed = u.failed ? `<div class="sub" style="margin-top:4px">⚠ ${n(u.failed)} ${u.failed === 1 ? 'search' : 'searches'} failed this period: ${esc(failing.slice(0, 6).map((r) => `${r.name} (${n(r.failed)})`).join(', '))}${failing.length > 6 ? `, and ${failing.length - 6} more` : ''}. Test an agent's search in its settings (Advanced → Test web search) to see why.</div>` : '';
   const price = `<details style="margin-top:10px"><summary class="sub">Price: ${esc(v2Money(p.per1000))} per 1,000 searches, ${esc(v2Money(p.monthlyCredit))} of free credit a month — change</summary>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
         <label class="sub">$ <input id="searchPricePer" type="number" min="0" max="1000" step="0.01" value="${esc(String(p.per1000))}" style="width:6em"> per 1,000 searches</label>
@@ -597,7 +600,7 @@ function searchUsageHTML(u) {
       </div>
       <div class="sub" style="margin-top:4px">Brave's Search plan in November 2026: $5 per 1,000 searches, with $5 of credit each month. Yours is on <a href="https://api-dashboard.search.brave.com/" target="_blank" rel="noopener">Brave's dashboard</a>.</div></details>`;
   const note = '<div class="sub" style="margin-top:6px">Counted from the agents\' conversations about once an hour, with the Hatchabot agent\'s searches and Hatchabot\'s own checks. Searches made with this key outside Hatchabot show only in Brave\'s dashboard, which has the real bill.</div>';
-  return `${head}${left}${pace}${cost}${chart}${who}${cached}${note}${price}`;
+  return `${head}${left}${pace}${cost}${chart}${who}${cached}${failed}${note}${price}`;
 }
 async function saveSearchPrice() {
   const per1000 = Number($('searchPricePer').value), monthlyCredit = Number($('searchPriceCredit').value);
