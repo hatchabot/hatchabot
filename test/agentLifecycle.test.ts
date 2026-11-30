@@ -91,6 +91,7 @@ function world(over: Partial<AgentLifecycleDeps> = {}): World {
     swapViewOf: async () => ({}),
     defaultAliasesFor: async () => new Set<string>(),
     lastActiveFor: async () => undefined,
+    lastActivityFor: async () => undefined,
     unreadFor: async () => false,
     botDisplayNameFor: async () => undefined,
     warmLocalModels: async () => [],

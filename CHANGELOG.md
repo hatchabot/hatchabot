@@ -2,6 +2,19 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.196.0] — 2026-11-29
+
+### Added
+- The console's tabs can be put in the order you want: drag one onto another, or Alt+← / Alt+→ on a tab. The order is kept with the open tabs.
+
+### Changed
+- Sorting or viewing by **Activity** now counts anything an agent did or had done to it: a message, a rebuild, a sleep, a wake, a change to its settings, or its creation. Before, only its last message counted, so an agent just rebuilt or woken stayed where it was. The "Quiet for…" badge still goes by its last message.
+
+### Fixed
+- A manager agent whose restart for a changed tool list was cut off by Hatchabot restarting is started again at the next start, instead of staying stopped.
+- A download of a full copy that fails while packing, or while saving its record, starts the agent again if it was running; when it cannot, the agent's card says to press Start.
+- An App install, Update or roll back whose last record could not be saved now waits for your choice like any other failed step, with its previous configuration kept, instead of staying busy with no buttons.
+
 ## [2.195.0] — 2026-11-29
 
 ### Security

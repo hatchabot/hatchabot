@@ -65,9 +65,12 @@ import { applySchemaSteps, checkSchemaVersion } from './schemaVersion.js';
  *    the setting was turned off, or the agent is not running then: its next
  *    build writes the door); the value names the ask (channels/knocks.ts
  *    `openDoorWhenFree`, opened again at the next start by
- *    `resumeKnockDoors`, HB-1264).
+ *    `resumeKnockDoors`, HB-1264);
+ *  - `ops-tools-restart`: the manager container and host whose tool-list
+ *    refresh owes a start, kept before stopping it and until its applied
+ *    tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478).
  */
-export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door';
+export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -3302,6 +3305,18 @@ export class Store {
 
   deleteAgentApp(agentId: string): void {
     this.db.prepare(`DELETE FROM agent_apps WHERE agent_id = ?`).run(agentId);
+  }
+
+  /**
+   * When the agent last had anything recorded on its timeline (built, rebuilt,
+   * put to sleep, woken, a setting changed…), for the home screen's Activity
+   * order, which counted a conversation alone. A console only being opened or
+   * closed is looking at it, not the agent doing something: left out.
+   */
+  lastEventAt(agentId: string): string | undefined {
+    return (this.db
+      .prepare(`SELECT at FROM agent_events WHERE agent_id = ? AND event NOT LIKE 'console.%' ORDER BY id DESC LIMIT 1`)
+      .get(agentId) as { at: string } | undefined)?.at;
   }
 
   recordEvent(agentId: string, event: string, detail?: Record<string, unknown>, keep = 200): void {

@@ -49,6 +49,8 @@ export interface AgentListDeps {
   defaultAliasesFor: (hostId: string) => Promise<Set<string>>;
   /** Its newest conversation, and the viewer's unread mark (routes.ts, the sessions cache). */
   lastActiveFor: (a: Agent) => Promise<string | undefined>;
+  /** The newest of that, its timeline and its creation: what the Activity order goes by (lastActivity.ts). */
+  lastActivityFor: (a: Agent) => Promise<string | undefined>;
   unreadFor: (a: Agent, ownerId: string) => Promise<boolean>;
   /** Its bot's live Telegram name (the channels service). */
   botDisplayNameFor: (agentId: string, secretRef: string) => Promise<string | undefined>;
@@ -63,7 +65,7 @@ export interface AgentListDeps {
 
 export function createAgentList(deps: AgentListDeps): AgentList {
   const { store, providerFor, publicAgent, rebuildNeedOf, isQueued, progressOf, noteSelfRestart, swapViewOf, defaultAliasesFor,
-    lastActiveFor, unreadFor, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
+    lastActiveFor, lastActivityFor, unreadFor, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
   // A machine that doesn't answer (a laptop runner asleep or offline) must
   // not hold the whole list: each of its lookups gets a few seconds, and a
   // machine that missed one is skipped for a minute so polls don't pile up
@@ -295,6 +297,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           // one rebuild behind, and /model can switch a single chat session —
           // this is "what it runs by default", which is what the card answers.
           lastActiveAt: await lastActiveFor(a),
+          /** When it last did or had anything done to it: a message, a rebuild, a sleep, a wake, its creation. */
+          lastActivityAt: await lastActivityFor(a),
           /** Queued behind other rebuilds: the app says so rather than spinning silently. */
           queuedForRebuild: isQueued(a.id) || undefined,
           unread: role ? await unreadFor(a, viewer) : undefined,

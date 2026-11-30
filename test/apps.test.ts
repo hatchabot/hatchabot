@@ -9,7 +9,7 @@ import type { ExecResult } from '../src/providers/provider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { clearBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, isBusy } from '../src/orchestrator/lifecycle/busy.js';
 import { filesReplacingCount, newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
 import { resolvePendingValues, stashPendingSecrets } from '../src/orchestrator/apps/appPending.js';
 import {
@@ -1465,6 +1465,154 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
 });
 
 // ---- durable operations (appOperations.ts): an install, update or roll back cut off by a restart ----
+describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRATION_TIMEOUT }, () => {
+  const OWNER = 'owner-1';
+  const hdr = { 'x-hatchabot-owner': OWNER };
+  const SECOND = { ...MANIFEST, tasks: [{ name: 'digest', every: '5m', command: ['python3', '-m', 'demo', 'digest'] }] };
+  const close: Array<() => Promise<void>> = [];
+  afterEach(async () => { setStepHookForTests(undefined); clearBusy('a1'); for (const fn of close.splice(0)) await fn(); });
+  async function world() {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-app-record-')); tmp.push(dir);
+    const database = join(dir, 'store.sqlite');
+    const provider = new FakeAgent(); provider.jobs = [];
+    let db = new Database(database), store = new Store(db), f = Fastify();
+    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
+    store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const open = () => registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } } } as never);
+    let routes = await open();
+    close.push(async () => { await f.close(); db.close(); });
+    return {
+      provider, source: repo(), get store() { return store; },
+      post: (path: string, payload: Record<string, unknown> = {}) => f.inject({ method: 'POST', url: `/v1/agents/a1/app${path}`, headers: hdr, payload }),
+      recover: (id: string, action: string) => f.inject({ method: 'POST', url: `/v1/operations/${id}/recover`, headers: hdr, payload: { action } }),
+      restart: async () => {
+        await f.close(); db.close(); clearBusy('a1'); newBootForTests();
+        db = new Database(database); store = new Store(db); f = Fastify(); routes = await open();
+        await routes.resumeOperations();
+      },
+    };
+  }
+  for (const kind of ['install', 'update', 'rollback'] as const) {
+    for (const failure of ['app record', 'after app record', 'operation completion'] as const) {
+      for (const action of ['go-back', 'use-new'] as const) {
+        it(`${kind}: failure at ${failure} is held; ${action} restores agreement${action === 'use-new' ? ' after reopening the database' : ' without a restart'}`, async () => {
+          const w = await world();
+          expect((await w.post('', { source: w.source, values: { mailbox: 'first@example.org' } })).statusCode).toBe(200);
+          const first = w.store.getAgentApp('a1')!;
+          commit(w.source, SECOND);
+          const newer = gitIn(w.source, 'rev-parse', 'HEAD').toString().trim();
+          if (kind === 'rollback') expect((await w.post('/update', { values: { mailbox: 'second@example.org' } })).statusCode).toBe(200);
+          const before = w.store.getAgentApp('a1')!;
+          const beforeLive = w.provider.live('mock://a1');
+          const set = w.store.setAgentApp.bind(w.store);
+          let reserved = false;
+          if (failure === 'operation completion') {
+            const update = w.store.updateOperation.bind(w.store);
+            w.store.updateOperation = (id, patch) => {
+              if (patch.status === 'succeeded') {
+                w.store.updateOperation = update; reserved = isBusy('a1');
+                throw new Error('database is locked');
+              }
+              return update(id, patch);
+            };
+          } else w.store.setAgentApp = (record) => {
+            w.store.setAgentApp = set; reserved = isBusy('a1');
+            if (failure === 'after app record') set(record);
+            throw new Error('database is locked');
+          };
+          const failed = await w.post(kind === 'install' ? '' : `/${kind}`, kind === 'install'
+            ? { source: w.source, values: { mailbox: 'second@example.org' } } : kind === 'update' ? { values: { mailbox: 'second@example.org' } } : {});
+          expect(failed.json(), failed.body).toMatchObject({ held: true, unchanged: false });
+          expect(reserved).toBe(true);
+          const op = w.store.listOperations(['a1'])[0]!;
+          expect(op).toMatchObject({ kind: `app-${kind}`, status: 'held' });
+          expect(op.recovery!.actions.map((a) => a.action)).toEqual(['use-new', 'go-back']);
+          expect(w.store.getAgentApp('a1')).toEqual(before);
+          const target = kind === 'rollback' ? first.sha : newer;
+          expect(w.provider.live('mock://a1').current).toBe(`releases/${target.slice(0, 12)}`);
+          expect((await w.post('/update')).statusCode).toBe(409);
+          if (action === 'use-new') {
+            await w.restart();
+            expect(w.store.getOperation(op.id)!.status).toBe('held');
+          }
+          const recovered = await w.recover(op.id, action);
+          expect(recovered.statusCode, recovered.body).toBe(200);
+          const record = w.store.getAgentApp('a1')!;
+          const live = w.provider.live('mock://a1');
+          expect(record.sha).toBe(action === 'go-back' ? before.sha : target);
+          expect(live.current).toBe(`releases/${record.sha.slice(0, 12)}`);
+          expect(live.staging).toBe(false);
+          expect(w.provider.jobs.map((j) => j.name).sort()).toEqual((record.manifest as { tasks: Array<{ name: string }> }).tasks.map((t) => `demoapp-${t.name}`).sort());
+          if (action === 'go-back') expect(live.config).toBe(beforeLive.config);
+          else expect(JSON.parse(live.config!).mailbox).toBe('second@example.org');
+        });
+      }
+    }
+  }
+  it('a new app with no previous record is held, and going back removes its code link, config and tasks', async () => {
+    const w = await world();
+    const set = w.store.setAgentApp.bind(w.store);
+    w.store.setAgentApp = () => { w.store.setAgentApp = set; throw new Error('database is locked'); };
+    expect((await w.post('', { source: w.source, values: { mailbox: 'first@example.org' } })).json()).toMatchObject({ held: true });
+    const op = w.store.listOperations(['a1'])[0]!;
+    expect(w.store.getAgentApp('a1')).toBeUndefined();
+    const recovered = await w.recover(op.id, 'go-back');
+    expect(recovered.statusCode, recovered.body).toBe(200);
+    expect(w.provider.live('mock://a1')).toMatchObject({ current: null, config: null, staging: false });
+    expect(w.provider.jobs).toEqual([]);
+  });
+  it('a held replacement keeps the old app tasks off until Go back restores them, including one turned off by the owner', async () => {
+    const w = await world();
+    expect((await w.post('', { source: w.source, values: { mailbox: 'first@example.org' } })).statusCode).toBe(200);
+    w.provider.jobs[0]!.disabled = true;
+    const before = w.store.getAgentApp('a1')!;
+    const config = w.provider.live('mock://a1').config;
+    const set = w.store.setAgentApp.bind(w.store);
+    w.store.setAgentApp = () => { w.store.setAgentApp = set; throw new Error('database is locked'); };
+    const failed = await w.post('', { source: repo({ ...SECOND, app: 'otherapp' }), values: { mailbox: 'second@example.org' } });
+    expect(failed.json()).toMatchObject({ held: true, unchanged: false });
+    expect(w.provider.jobs.map((j) => j.name)).toEqual(['otherapp-digest']);
+    expect(w.store.getAgentApp('a1')).toEqual(before);
+    const op = w.store.listOperations(['a1'])[0]!;
+    const recovered = await w.recover(op.id, 'go-back');
+    expect(recovered.statusCode, recovered.body).toBe(200);
+    expect(w.provider.jobs).toEqual([expect.objectContaining({ name: 'demoapp-tick', disabled: true })]);
+    expect(w.provider.live('mock://a1').config).toBe(config);
+  });
+  it('a same-commit settings update keeps its old configuration for Go back after a final record failure', async () => {
+    const w = await world();
+    expect((await w.post('', { source: w.source, values: { mailbox: 'first@example.org' } })).statusCode).toBe(200);
+    const before = w.store.getAgentApp('a1')!;
+    const config = w.provider.live('mock://a1').config;
+    const set = w.store.setAgentApp.bind(w.store);
+    w.store.setAgentApp = () => { w.store.setAgentApp = set; throw new Error('database is locked'); };
+    expect((await w.post('/update', { values: { mailbox: 'second@example.org' } })).json()).toMatchObject({ held: true });
+    const op = w.store.listOperations(['a1'])[0]!;
+    await w.restart();
+    expect(w.store.getOperation(op.id)!.status).toBe('held');
+    const recovered = await w.recover(op.id, 'go-back');
+    expect(recovered.statusCode, recovered.body).toBe(200);
+    expect(w.store.getAgentApp('a1')).toEqual(before);
+    expect(w.provider.live('mock://a1')).toMatchObject({ config, staging: false });
+  });
+  it('cleanup failure after committing the app and operation does not undo a completed update', async () => {
+    const w = await world();
+    expect((await w.post('', { source: w.source, values: { mailbox: 'first@example.org' } })).statusCode).toBe(200);
+    commit(w.source, SECOND);
+    const shell = w.provider.execShell.bind(w.provider);
+    w.provider.execShell = async (ref, script) => {
+      if (script.startsWith('rm -rf ') && script.includes('/staging/')) throw new Error('runner went away during cleanup');
+      return shell(ref, script);
+    };
+    const result = await w.post('/update', { values: { mailbox: 'second@example.org' } });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(w.store.listOperations(['a1'])[0]).toMatchObject({ status: 'succeeded' });
+    expect(w.provider.live('mock://a1').current).toBe(`releases/${w.store.getAgentApp('a1')!.sha.slice(0, 12)}`);
+    expect(w.provider.jobs.map((j) => j.name)).toEqual(['demoapp-digest']);
+  });
+});
+
 describe('an app change cut off by a restart (kill at every step)', { timeout: INTEGRATION_TIMEOUT }, () => {
   const OWNER = 'owner-1';
   const hdr = { 'x-hatchabot-owner': OWNER };
@@ -1594,7 +1742,7 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
 
   for (const key of ['unpacked', 'configured', 'tested', 'switching', 'switched', 'tasks', '#succeeded']) {
     const before = ['unpacked', 'configured', 'tested', 'switching'].includes(key);
-    it(`an update, at "${key}": ${before ? 'nothing live changed — undone' : key === '#succeeded' ? 'done' : 'held, then either choice leaves the record and the agent agreeing'}`, async () => {
+    it(`an update, at "${key}": ${before ? 'nothing live changed — undone' : 'held, then either choice leaves the record and the agent agreeing'}`, async () => {
       const w = await world();
       expect((await w.install()).statusCode).toBe(200);
       const first = w.agrees()!;
@@ -1614,12 +1762,8 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
         expect(w.provider.live('mock://a1').staging).toBe(false);
         return;
       }
-      if (key === '#succeeded') {
-        expect(op.status).toBe('succeeded');
-        expect(w.agrees()!.sha).not.toBe(first.sha);
-        expect(w.provider.live('mock://a1').staging).toBe(false);
-        return;
-      }
+      // #succeeded is before the operation's last write. The app record and
+      // that write now commit together, so a crash rolls both back (HB-1575).
       expect(op.status).toBe('held');
       expect(op.recovery!.actions.map((a) => a.action)).toEqual(['use-new', 'go-back']);
       // Held: the app routes (and Start, Rebuild…) refuse with its line.
@@ -1660,7 +1804,6 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
       const op = opOf(w.store);
       expect(op.kind).toBe('app-rollback');
       if (key === 'switching') { expect(op.status).toBe('rolled_back'); expect(w.agrees()!.sha).toBe(newer.sha); return; }
-      if (key === '#succeeded') { expect(op.status).toBe('succeeded'); expect(w.agrees()!.sha).toBe(newer.previousSha); return; }
       expect(op.status).toBe('held');
       const rec = await w.f.inject({ method: 'POST', url: `/v1/operations/${op.id}/recover`, headers: hdr, payload: { action: 'go-back' } });
       expect(rec.json().operation.status).toBe('rolled_back');

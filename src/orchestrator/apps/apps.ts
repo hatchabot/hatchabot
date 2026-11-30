@@ -542,6 +542,12 @@ export interface InstallDeps {
   /** The operation's record (operations.ts): each step as it is done (appOperations.ts), with what it records. */
   step?: (key: string, detail?: Record<string, unknown>) => void;
   /**
+   * Record the applied release synchronously, before its old configuration
+   * is cleared. A failed record keeps the live release and recovery staging,
+   * with the same held outcome as a failure after its tasks went on.
+   */
+  record?: (installed: Installed) => void;
+  /**
    * Judges the config about to be staged: the values given merged with the
    * file already in the agent, the manifest's defaults and Hatchabot's facts,
    * so what is judged is what the app will run with (the values alone missed
@@ -712,6 +718,7 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
   let switching = false;
   /** Its scheduled tasks, once they are on. */
   let tasksOn: string[] | undefined;
+  let recording = false;
   let crashed = false;
   let keepStaging = false;
   /** The secret fields' values, masked in the tests' output before it is kept anywhere. */
@@ -844,7 +851,10 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
         return { code: 1, stdout: '', stderr: (err as Error)?.message ?? String(err) };
       });
     if (prune.code !== 0) log('app.prune_failed', { app: m.app, error: errText(prune) });
-    return { app: m.app, sha: rel.sha, previousSha, manifest: m, test, tasks };
+    const installed = { app: m.app, sha: rel.sha, previousSha, manifest: m, test, tasks };
+    recording = true;
+    d.record?.(installed);
+    return installed;
   } catch (e) {
     // A (simulated) dead process puts nothing back and clears nothing: the
     // restart finds it as it is (appOperations.ts, resumeAppOperation).
@@ -861,7 +871,7 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
       keepStaging = true;
       const what = tasksOn.length ? `its scheduled tasks went on (${tasksOn.join(', ')})` : 'its scheduled tasks were changed over (it has none)';
       if (e instanceof Error) {
-        e.message = `${m.app} ${short} was switched on and ${what}, then recording that its tasks are on failed: ${e.message}. Nothing was switched back, so it waits for your choice on its page: use the new release, or go back to the previous one.`;
+        e.message = `${m.app} ${short} was switched on and ${what}, then ${recording ? 'recording the installed release' : 'recording that its tasks are on'} failed: ${e.message}. Nothing was switched back, so it waits for your choice on its page: use the new release, or go back to the previous one.`;
       }
       if (e && typeof e === 'object') Object.assign(e, { tasksOn: true });
       throw outcome(e, { held: true });
@@ -933,9 +943,12 @@ export async function switchTo(d: InstallDeps, m: AppManifest, sha: string, from
   }
   /** Its scheduled tasks, once they are on. */
   let tasksOn: string[] | undefined;
+  let recording = false;
   try {
     tasksOn = await syncTasks(d, m, from);
     d.step?.('tasks');
+    recording = true;
+    d.record?.({ app: m.app, sha, manifest: m, tasks: tasksOn });
   } catch (e) {
     if (e instanceof SimulatedCrash) throw e;
     // Its tasks are on (recording so failed): pointing back left them
@@ -945,7 +958,7 @@ export async function switchTo(d: InstallDeps, m: AppManifest, sha: string, from
     if (tasksOn) {
       const what = tasksOn.length ? `its scheduled tasks went on (${tasksOn.join(', ')})` : 'its scheduled tasks were changed over (it has none)';
       if (e instanceof Error) {
-        e.message = `${m.app} ${short} was switched on and ${what}, then recording that its tasks are on failed: ${e.message}. Nothing was switched back, so it waits for your choice on its page: use the release it went back to (${short}), or stay on ${shaOf(before) ?? 'the one it had'}.`;
+        e.message = `${m.app} ${short} was switched on and ${what}, then ${recording ? 'recording the installed release' : 'recording that its tasks are on'} failed: ${e.message}. Nothing was switched back, so it waits for your choice on its page: use the release it went back to (${short}), or stay on ${shaOf(before) ?? 'the one it had'}.`;
       }
       if (e && typeof e === 'object') Object.assign(e, { tasksOn: true });
       throw outcome(e, { held: true });

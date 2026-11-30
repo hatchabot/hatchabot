@@ -681,6 +681,7 @@ export function settleStartsOwedOn(store: Store, agentId: string, by: keyof type
   for (const op of store.operationsOwingStart()) if (op.agentId === agentId) settleOwedStart(store, op.id, TAKEN_OVER[by]);
   // And a download a restart cut off (transfer.ts startCutOffDownloads, HB-1479).
   store.clearAgentHold(agentId, 'download-stop');
+  store.clearAgentHold(agentId, 'ops-tools-restart');
 }
 
 /** Tests: a death at a named point (`#start-owed`: an owed start about to run), as the step hook dies at a step. */

@@ -1,5 +1,5 @@
 import { sweepMoveCopies } from './orchestrator/backups/backupFiles.js';
-import { whileBusy } from './orchestrator/lifecycle/busy.js';
+import { refreshOpsAgentTools } from './orchestrator/ops/opsToolsRefresh.js';
 import { ensureOpsServer } from './ops/opsServer.js';
 import { opsToolsFingerprint } from './ops/opsTools.js';
 import { requestLogSerializer } from './api/requestLog.js';
@@ -533,25 +533,9 @@ if (store.listOpsAgents().length) {
   // release used to restart it, cutting off its turn (review, 2026-09-29).
   const toolsKey = opsToolsFingerprint();
   for (const a of store.listOpsAgents()) {
-    if (a.state !== 'RUNNING' || !a.runtimeRef) continue;
-    if (store.appliedAppVersion(a.id) === toolsKey) continue;
-    void (async () => {
-      try {
-        const provider = providers.get(store.getHost(a.hostId)?.provider ?? 'local-docker');
-        if (!provider) return;
-        // Under the busy flag: the boot reconcile and a hand-run action must
-        // not look at the container in the gap between the stop and the
-        // start and mark it stopped (30th audit).
-        await whileBusy(a.id, 'ops-tools-restart', async () => {
-          await provider.stop(a.runtimeRef!);
-          await provider.start(a.runtimeRef!);
-        });
-        store.setAppliedAppVersion(a.id, toolsKey);
-        app.log.info({ agentId: a.id, version: APP_VERSION, tools: toolsKey }, 'ops.restarted_for_tools');
-      } catch (err) {
-        app.log.error({ agentId: a.id, err: String(err) }, 'ops.restart_for_tools_failed');
-      }
-    })();
+    void refreshOpsAgentTools(store, providerForHost, a.id, toolsKey).then((refreshed) => {
+      if (refreshed) app.log.info({ agentId: a.id, version: APP_VERSION, tools: toolsKey }, 'ops.restarted_for_tools');
+    }).catch((err) => app.log.error({ agentId: a.id, err: String(err) }, 'ops.restart_for_tools_failed'));
   }
 }
 app.log.info(

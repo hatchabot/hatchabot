@@ -127,6 +127,18 @@ later revocations through mesh, link and whole-list entrypoints, both request
 completion orders, two failed enables, and a later disable. Other items in
 row 1 remain open; these changes do not establish a general revision protocol.
 
+Recovery progress in v2.196.0: HB-1478 keeps a
+manager's tool-refresh restart in the store before stopping its container.
+Its applied fingerprint and release of that obligation commit together;
+an explicit Stop or host drain cancels it before Docker acts. HB-1502 brings
+packing and final-record failures into export's recovery boundary, preserving
+a visible Start instruction when the source cannot restart. HB-1575 commits
+the app record and operation completion together while recovery staging still
+exists, so a failed final write retains usable recovery choices. Regression
+tests inject failures at these boundaries and reopen the database; they do
+not establish a general crash-safe protocol for every operation. HB-1408
+and HB-1569 in row 2 remain open.
+
 Live-test follow-ups in v2.195.0: HB-1585 now applies the app's
 script policy on every listener, preserving explicit page policies and the
 proxied console. HB-1586 and HB-1587 update browser acceptance checks to inspect
@@ -725,7 +737,7 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `reservations`, `freed` | `lifecycle/reservations.ts` (its facade `lifecycle/busy.ts`: the busy flag) | lock | Each agent's one reservation, with its holder (only that holder's release lets it go, HB-1385) and what it was taken for (its purpose, named at every take, HB-1465), and who waits for one to be let go. The work it guarded ends with the process, and what that work left is made up for at the start by what its purpose is: a long change is an operation on disk, settled by `resumeOperations` and left alone by reconcile meanwhile; a start, stop, sleep, wake, pause, download or a manager agent's restart for its tools (`src/index.ts`) leaves the record for reconcile to judge by the container; what is owed after one is in the store (an AGENTS.md sync and a budget's pause in `agent_holds`, a bot handover's rebuild on the agent's record, template tasks still to add, an adopt's re-point); a write to its files, tasks, apps, settings or people is one change that ends where it stood, with its own snapshot or record. Cut off, some leave an agent that ran stopped until its owner starts it (see the backlog): a bot handover (Telegram's detach or swap, a Discord or Slack bot's swap or detach, `stopForBotHandover`), with only its rebuild owed at that Start (HB-0830), a download, and a manager agent's restart for its tools. None is kept in the database: `test/reservations.test.ts` restarts in the middle of one of each (a Stop, an Archive, an AGENTS.md sync, a file save before its rename). |
+| `reservations`, `freed` | `lifecycle/reservations.ts` (its facade `lifecycle/busy.ts`: the busy flag) | lock | Each agent's one reservation, with its holder (only that holder's release lets it go, HB-1385) and what it was taken for (its purpose, named at every take, HB-1465), and who waits for one to be let go. The work it guarded ends with the process, and what that work left is made up for at the start by what its purpose is: a long change is an operation on disk, settled by `resumeOperations` and left alone by reconcile meanwhile; a start, stop, sleep, wake or pause leaves the record for reconcile to judge by the container; downloads and manager tool refreshes additionally keep their owed restart in the store (`download-stop` and `ops-tools-restart`); what is owed after one is in the store (an AGENTS.md sync and a budget's pause in `agent_holds`, a bot handover's rebuild on the agent's record, template tasks still to add, an adopt's re-point); a write to its files, tasks, apps, settings or people is one change that ends where it stood, with its own snapshot or record. Cut off, some leave an agent that ran stopped until its owner starts it (see the backlog): a bot handover (Telegram's detach or swap, a Discord or Slack bot's swap or detach, `stopForBotHandover`), with only its rebuild owed at that Start (HB-0830). Downloads and manager tool refreshes now keep their owed restart in the store. The reservations themselves are never kept in the database: `test/reservations.test.ts` restarts in the middle of one of each (a Stop, an Archive, an AGENTS.md sync, a file save before its rename). |
 | `filesReplacing`, `watchers` | `lifecycle/operations.ts` | lock | Nothing: a snapshot compares the count before and after one read; a wait for an operation's row. |
 | `embedDecision`, `renderedFrom` | `lifecycle/provision.ts` | lock | Nothing: what one build hands its own next step, until its container is accepted. A build cut off before that is run again and decides again. |
 | `gitAccessTurns` | `lifecycle/provision.ts` | lock | Nothing: a key not scrubbed is a removal in the store. |

@@ -304,6 +304,13 @@ per container.
 
 ## Moves, import and export
 
+`exportAgent` in `src/orchestrator/transfer/transfer.ts` restores a previously
+running source after a packing or final-record failure. A refused restart
+uses `markNotStarted` in `src/store/store.ts` to keep the reason and Start
+instruction visible after the request ends and the database reopens
+(HB-1502; `test/packExport.test.ts`). Successful copies leave the source
+stopped, as before.
+
 An agent going somewhere else, or coming in from somewhere else: to another
 machine of this install or another Hatchabot, the whole agent as a file and
 back, a template and back, clone and derive, sharing in the app, and what was
@@ -337,6 +344,12 @@ Its setup values, a master's definition pushed to its children, its environment 
 - Tests: `test/definitionService.test.ts`, `test/agentSecretsService.test.ts` (no HTTP server).
 
 ## Apps in agents
+
+The app record and operation completion are committed together by
+`recordAppChange` in `src/orchestrator/apps/agentApps.ts`, inside the
+reservation and before `installRelease` or `switchTo` in
+`src/orchestrator/apps/apps.ts` discards recovery staging. A failed final
+write follows the same recovery path as a failed runtime step (HB-1575).
 
 A codebase with a `hatchabot.json`, installed into an agent (docs/apps-in-agents.md).
 
@@ -428,6 +441,7 @@ setup guide and manual audio acceptance checks are in docs/voice.md.
 - `src/orchestrator/voice/voice.ts` — `readVoiceStatus`, `configureVoice`, `VoiceSetupError`, `VoiceStatus`: bounded configuration/catalog reads, revision-guarded Talk owner patches, verification of uncertain writes, strict readiness parsing and fixed provider labels; no raw credentials or runtime errors are exposed.
 - `src/orchestrator/voice/agentVoice.ts` — `createAgentVoice`, `AgentVoice`, `status`, `setup`, `voiceWaiting`, `voiceContext`: the voice service (HB-0808), built once in `registerRoutes` and on the route context as `ctx.voice` (no state); lifecycle exclusion and session/ownership/runtime/source revalidation around each setup call. `src/api/console/voiceRoutes.ts` — `registerVoiceRoutes`, `'/v1/agents/:id/voice'`, `VoiceSetup`: owner-only GET readiness and POST setup.
 - `web/app/channels.js` — `v2LoadVoice`, `v2SetupVoice`, `v2VoiceKeySettings`, `v2VoiceOpen`, `v2VoiceForget`, `voiceBrowserNote`; `web/app/console.js` — `openGateway`: the Voice card, setup and missing-key path, stale-response guards, browser prerequisites and explicit console destinations.
+- `web/app/console.js` — `consoleMoveTab`, `renderConsoleTabs`, `consoleSaveTabs`: the console's tabs put in another order, by a drag (the `dragstart`, `dragover` and `drop` listeners on `consoleTabs`; `consoleDragId` holds a redraw while one is in hand) or Alt+← / Alt+→ on a tab, kept with the open tabs (`hb-console-tabs`). Click-through: `scripts/ui-clickthrough.mjs` — `consoleTabsMove`.
 - `web/app/console.js` — `consoleResizeInit`, `consoleResizeRestore`, `consoleApplySize`, `renderConsoleChannels`: the console's drag handles (`.cgrip`), its remembered size (`hb-console-size`, applied through `--cw`/`--ch` on a computer only) and the icon-only chat-app links in its bar.
 - `web/app/console.js` — `consoleStopTalk`: retires active or starting Talk before a cached console is hidden; unloads that frame if retirement fails. `src/api/console/controlUiRebase.ts` — `__hatchabotStopTalk`: the pinned runtime controller hook, which never toggles an idle conversation into recording.
 - `src/orchestrator/voice/voiceNetwork.ts` — `voiceNetworkReady`, `grantVoiceNetwork`, `voiceNetworkHosts`: explicit manager voice-provider grants with fixed destinations and context binding. `src/api/ops/mgmtChat.ts` — `opsAllowedHosts`: applies valid grants to the manager proxy. `src/store/store.ts` — `getVoiceNetworkGrant`, `setVoiceNetworkGrant`, `scrubAgentResidue`: private owner-scoped grant storage and cleanup.
@@ -449,6 +463,7 @@ installed source and docs to diagnose problems.
 - `src/ops/opsServer.ts` — `ensureOpsServer`, `createOpsServer`, `setOpsHandlers`, `opsPort`: the ops door (MCP over HTTP, plus an allowlisting HTTPS proxy).
 - `src/ops/doorman.ts` — `doormanScript`, `doormanRoutes`, `DOORMAN_DOOR_PORT`: the forwarder container that connects the jail to the door.
 - `src/ops/opsTools.ts` — `opsDoorTools`, `opsToolsFingerprint`: the tool list the door serves; a changed fingerprint restarts the manager.
+- `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`: the boot's manager tool-list refresh, under its lifecycle reservation. The `ops-tools-restart` hold records the host and container before stopping it and survives until the fingerprint is committed with hold removal. A later boot can start the stopped manager; a replaced runtime, explicit Stop, host drain or rollback cannot inherit the old intent (HB-1478). `test/opsToolsRecovery.test.ts` reopens the database and runs reconcile across interruptions.
 - `src/mgmt/broker.ts` — `Broker`, `riskOf`, `summarize`: resolves agent names, runs reads, turns changes into confirmation cards.
 - `src/mgmt/tools.ts` — `MANIFEST`, `toolDef`, `'list_agents'`, `'rebuild_agent'`, `'set_model'`: the core tool definitions.
 - `src/mgmt/restTools.ts` — `REST_TOOLS`, `'get_diagnostics'`, `'compact_agent'`, `'set_budget'`, `'run_backup'`: tools that are one /v1 call each.
@@ -775,6 +790,7 @@ API through one fetch helper.
 - `web/app/connections.js` — `agentNotices`, `prepareEdit`; `web/app/panels.js` — `prepareCrons`: the notices and the editDlg / cronDlg sections the agent sheet borrows. A task's Edit stays one across the same agent's tabs while the sheet is open (`endCronEdit` on close); its Save sends only what differs from what Edit put in the form (`cronEditFilled`, `cronFormOf`). `clearCronForm` is the one reset of the form (another agent, the sheet closed, a task saved).
 - `src/api/machine/pageRoutes.ts` — `registerPageRoutes`, `indexPage`, `pageScripts`, `etagMatches`, `versionMarkup` (the running version in the page, as a meta tag the page's code reads and as the text doctor and the deploy scripts look for), `registerPageFiles` (`'/manifest.webmanifest'`, `'/sw.js'`, the privacy policy and terms, `'/icons/:name'`, `'/app-qr.svg'`: the page's other files, public like the page), `registerJoinPage` (`'/join/:code'`, the join page an invite opens, with the page's scripts); `web/upgraded.js`: what a script asked for by another release's digest is answered with (a page from before an upgrade), sent no-store: one banner, "Hatchabot was just upgraded. Reload to finish.", and a Reload button; `src/doctor.ts` — `versionMarker`; `web/app/core.js` — `hatchabot-version`; `src/api/machine/configRoutes.ts` — `registerConfigRoutes`, `'/v1/config'`; `src/orchestrator/reach/appConfig.ts` — `createAppConfig`, `publicConfigView` (what a request from the public address may not see); `src/api/chat/conversationRoutes.ts` — `'/v1/recent'`; `src/api/agents/lifecycleRoutes.ts` — `'/v1/agents'`, `'/v1/agents/:id'`; `src/api/data/scheduleRoutes.ts` — `'/v1/agents/:id/crons'`: the page itself (with its scripts, each named by its digest) and the main reads behind it.
 - `src/orchestrator/conversation/recent.ts` — `RecentTracker`, `orderRecent`, `previewLine`: the Activity view and tile previews.
+- `src/orchestrator/conversation/lastActivity.ts` — `lastActivityOf`; `src/store/store.ts` — `lastEventAt`; `src/orchestrator/lifecycle/agentList.ts` — `lastActivityAt`; `web/app/home.js` — `v2Act`, `v2BinCmp`; `src/orchestrator/homeScreen/homeOrder.ts`: what the home screen's Activity order, view and saved sort go by: the newest of an agent's last conversation, the last line on its timeline (console opens and closes left out) and its creation. `lastActiveAt` stays its last conversation, which the idle badge and the sleep sweep read. Tests: `test/lastActivity.test.ts`; click-through `activityCountsEveryChange`.
 - `src/orchestrator/conversation/conversations.ts` — `createConversations`, `readSessions`, `sessionsFor`, `lastActiveFor`, `activityEvidence`, `unreadFor`, `recentViewerOf`; `src/api/chat/conversationRoutes.ts` — `registerConversationRoutes`, `'/v1/recent'`, `'/v1/agents/:id/seen'`: an agent's conversations as Hatchabot reads them (the sessions cache, last active, the unread mark, the Recent list and its capture).
 - `src/orchestrator/schedules/crons.ts` — `listCrons`, `addCron`, `editCron`, `setCronEnabled`, `runCronNow`: scheduled tasks inside the agent.
 - `src/orchestrator/schedules/schedules.ts` — `createSchedules`, `Schedules`, `SchedulesDeps`, `ScheduleRefusal`: the schedules service (HB-0808), built once in `registerRoutes` and on the route context as `ctx.schedules`; three parts, and `stop()` for the passes' three timers. Told of its process through functions only (the store, `providerFor`, `trace`, `agentGone`, `oweRebuild`, the task notes' push and reach, the address for a note's link, `applyFilesCap`, `finishDeferredAdopts`, a log line, `sweepsOn`).

@@ -161,15 +161,34 @@ function closeConsoleTab(id) {
   if (!next) { closeConsole(); return; }
   void openGateway(next.id, next.slug);
 }
+/** The tab being dragged to another place in the bar (its agent's id), while it is. */
+let consoleDragId = null;
+/**
+ * A tab put at another place in the bar: `to` is its place among the others (0 first). The order is
+ * kept with the open tabs (consoleSaveTabs), so it is the same after the console is closed and opened.
+ */
+function consoleMoveTab(id, to) {
+  const from = consoleTabs.findIndex(t => t.id === id);
+  if (from < 0) return false;
+  const [tab] = consoleTabs.splice(from, 1);
+  const at = Math.max(0, Math.min(consoleTabs.length, to));
+  consoleTabs.splice(at, 0, tab);
+  if (at === from) return false;
+  consoleSaveTabs();
+  renderConsoleTabs();
+  return true;
+}
 function renderConsoleTabs() {
   const box = $('consoleTabs');
+  // Drawn again under a drag (a poll), the tab in hand is gone and the drag with it: drawn when it ends.
+  if (consoleDragId) return;
   box.hidden = consoleGuest || !consoleTabs.length;
   $('consoleAddTab').hidden = consoleGuest;
   box.innerHTML = consoleTabs.map(t => {
     const a = (agents || []).find(x => x.id === t.id);
     const name = a?.name || t.slug, on = t.id === consoleAgentId;
-    return `<div class="ctab${on ? ' on' : ''}${t.frame ? '' : ' cold'}" role="tab" aria-selected="${on}">`
-      + `<button type="button" class="ctabgo" data-id="${esc(t.id)}" title="${esc(name)}${t.frame ? '' : ' — loads when opened'}"><span>${esc(name)}</span>${a?.unread && !on ? '<i class="cdot" aria-label="new reply"></i>' : ''}</button>`
+    return `<div class="ctab${on ? ' on' : ''}${t.frame ? '' : ' cold'}" role="tab" aria-selected="${on}" draggable="true" data-tab="${esc(t.id)}">`
+      + `<button type="button" class="ctabgo" data-id="${esc(t.id)}" title="${esc(name)}${t.frame ? '' : ' — loads when opened'}${consoleTabs.length > 1 ? ' · drag to move it, or Alt+← / Alt+→' : ''}"><span>${esc(name)}</span>${a?.unread && !on ? '<i class="cdot" aria-label="new reply"></i>' : ''}</button>`
       + `<button type="button" class="ctabx" data-x="${esc(t.id)}" aria-label="Close ${esc(name)}">×</button></div>`;
   }).join('');
   box.querySelector('.ctab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -179,6 +198,54 @@ $('consoleTabs')?.addEventListener('click', (e) => {
   const go = e.target.closest('[data-id]'); if (!go) return;
   const t = consoleTabs.find(y => y.id === go.dataset.id); if (t) void openGateway(t.id, t.slug);
 });
+
+// The tabs in the order you want: drag one onto another (it lands on the side you drop it), or with
+// the keyboard on a tab, Alt+← and Alt+→. A phone has no tab bar (its title opens the switcher).
+{
+  const box = $('consoleTabs');
+  const clear = () => { for (const el of box.querySelectorAll('.dropb, .dropa, .dragging')) el.classList.remove('dropb', 'dropa', 'dragging'); };
+  /** The tab under the pointer and whether the pointer is past its middle; none when it is the one in hand. */
+  const over = (e) => {
+    const el = e.target.closest?.('.ctab');
+    if (!el || !consoleDragId || el.dataset.tab === consoleDragId) return null;
+    const r = el.getBoundingClientRect();
+    return { el, after: e.clientX > r.left + r.width / 2 };
+  };
+  box?.addEventListener('dragstart', (e) => {
+    const el = e.target.closest?.('.ctab');
+    if (!el || consoleTabs.length < 2) { e.preventDefault(); return; }
+    consoleDragId = el.dataset.tab;
+    el.classList.add('dragging');
+    if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', el.textContent.trim()); } catch {} }
+  });
+  box?.addEventListener('dragover', (e) => {
+    if (!consoleDragId) return;
+    e.preventDefault(); // a drop is allowed anywhere on the bar
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const o = over(e);
+    for (const el of box.querySelectorAll('.dropb, .dropa')) if (el !== o?.el) el.classList.remove('dropb', 'dropa');
+    if (o) { o.el.classList.toggle('dropb', !o.after); o.el.classList.toggle('dropa', o.after); }
+  });
+  box?.addEventListener('drop', (e) => {
+    if (!consoleDragId) return;
+    e.preventDefault();
+    const id = consoleDragId, o = over(e);
+    consoleDragId = null; clear();
+    if (!o) { renderConsoleTabs(); return; }
+    const others = consoleTabs.filter(t => t.id !== id);
+    if (!consoleMoveTab(id, others.findIndex(t => t.id === o.el.dataset.tab) + (o.after ? 1 : 0))) renderConsoleTabs();
+  });
+  // Let go outside the bar, or Escape: nothing moves, and what a poll would have drawn meanwhile is drawn.
+  box?.addEventListener('dragend', () => { if (!consoleDragId) return; consoleDragId = null; clear(); renderConsoleTabs(); });
+  box?.addEventListener('keydown', (e) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+    const go = e.target.closest?.('.ctabgo'); if (!go) return;
+    e.preventDefault(); e.stopPropagation();
+    const id = go.dataset.id, i = consoleTabs.findIndex(t => t.id === id);
+    consoleMoveTab(id, i + (e.key === 'ArrowLeft' ? -1 : 1));
+    box.querySelector(`.ctabgo[data-id="${CSS.escape(id)}"]`)?.focus();
+  });
+}
 
 let cswSel = 0;
 function openConsoleSwitcher() {

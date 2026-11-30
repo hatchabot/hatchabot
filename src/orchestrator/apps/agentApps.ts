@@ -258,6 +258,14 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     } else op.fail(e);
   };
   const withSteps = (d: InstallDeps, op: OpHandle): InstallDeps => ({ ...d, step: (k, detail) => op.step(k, detail) });
+  /** The app record and its completed operation agree, or neither advances. */
+  const recordAppChange = (op: OpHandle, next: AgentApp, event: string, detail: Record<string, unknown>, message: string): void => {
+    store.transact(() => {
+      store.setAgentApp(next);
+      trace(next.agentId)(event, detail);
+      op.done(message);
+    });
+  };
   const installFromSource = async (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared = false, requestedBy?: string) => {
     // What it had when asked, before the fetch: taken after it, an older
     // request slow to fetch went in over the App a newer one installed
@@ -300,7 +308,14 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
               .catch((e: unknown) => { rethrowIfCrash(e); throw outcome(e, { unchanged: true }); });
           }
           const check = sharedConfigCheck(a, rel.manifest, allowShared, had?.app === rel.manifest.app);
-          return await installRelease({ ...withSteps(appDeps(a), op), checkConfig: check, ...(had?.app === rel.manifest.app ? { recorded: had } : {}) }, rel, values);
+          return await installRelease({
+            ...withSteps(appDeps(a), op), checkConfig: check, ...(had?.app === rel.manifest.app ? { recorded: had } : {}),
+            record: (installed) => recordAppChange(op!, {
+              agentId: a.id, app: installed.app, source: label, ref, sha: installed.sha, manifest: installed.manifest,
+              previousSha: had?.app === installed.app ? had.sha : undefined, previousManifest: had?.app === installed.app ? had.manifest : undefined,
+              installedAt: new Date().toISOString(), testOk: installed.test?.ok,
+            }, 'app.installed', { app: installed.app, sha: installed.sha.slice(0, 12), source: label }, `${installed.app} ${installed.sha.slice(0, 12)} installed.`),
+          }, rel, values);
         } catch (e) {
           rethrowIfCrash(e);
           if (replaced) {
@@ -337,11 +352,6 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
           throw e;
         }
       }).catch((e: unknown) => { appOpFailed(op, e); throw e; });
-      store.setAgentApp({ agentId: a.id, app: done.app, source: label, ref, sha: done.sha, manifest: done.manifest,
-        previousSha: had?.app === done.app ? had.sha : undefined, previousManifest: had?.app === done.app ? had.manifest : undefined,
-        installedAt: new Date().toISOString(), testOk: done.test?.ok });
-      trace(a.id)('app.installed', { app: done.app, sha: done.sha.slice(0, 12), source: label });
-      op?.done(`${done.app} ${done.sha.slice(0, 12)} installed.`);
       return done;
     });
   };
@@ -486,21 +496,22 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const rel = { ...at, tar: await releaseTar(appGit, repo, at.sha) };
       let op: OpHandle | undefined;
       const done = await oneAppAtATime(a.ownerId, had.app, async () => {
-        const d = await whileBusy(a.id, 'app-update', () => {
+        return whileBusy(a.id, 'app-update', () => {
           const now = appStillAsWas(a, had);
           op = beginOperation(store, 'app-update', a.id, { app: had.app, toSha: rel.sha, fromSha: had.sha, fromApp: had.app, source: had.source, ref }, { requestedBy: o.requestedBy });
           // An update that points it at another mailbox (new values, or a new
           // default) is judged like an install; it never was.
           const check = sharedConfigCheck(now, rel.manifest, o.allowShared, had.app === rel.manifest.app);
-          return installRelease({ ...withSteps(appDeps(now), op), checkConfig: check, recorded: had }, rel, o.values ?? {});
+          return installRelease({
+            ...withSteps(appDeps(now), op), checkConfig: check, recorded: had,
+            record: (installed) => recordAppChange(op!, {
+              ...had, ref, sha: installed.sha, manifest: installed.manifest,
+              previousSha: rel.sha === had.sha ? had.previousSha : had.sha, previousManifest: rel.sha === had.sha ? had.previousManifest : had.manifest,
+              installedAt: new Date().toISOString(), testOk: installed.test?.ok,
+            }, 'app.updated', { app: installed.app, from: had.sha.slice(0, 12), to: installed.sha.slice(0, 12) }, `${installed.app} updated to ${installed.sha.slice(0, 12)}.`),
+          }, rel, o.values ?? {});
         }).catch((e: unknown) => { appOpFailed(op, e); throw e; });
-        store.setAgentApp({ ...had, ref, sha: d.sha, manifest: d.manifest,
-          previousSha: rel.sha === had.sha ? had.previousSha : had.sha, previousManifest: rel.sha === had.sha ? had.previousManifest : had.manifest,
-          installedAt: new Date().toISOString(), testOk: d.test?.ok });
-        return d;
       });
-      trace(a.id)('app.updated', { app: done.app, from: had.sha.slice(0, 12), to: done.sha.slice(0, 12) });
-      op?.done(`${done.app} updated to ${done.sha.slice(0, 12)}.`);
       return { done, refreshed };
     },
 
@@ -508,12 +519,14 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       let op: OpHandle | undefined;
       await whileBusy(a.id, 'app-rollback', () => {
         op = beginOperation(store, 'app-rollback', a.id, { app: had.app, toSha: had.previousSha!, fromSha: had.sha, fromApp: had.app }, { requestedBy });
-        return switchTo(withSteps(appDeps(a), op), had.previousManifest as AppManifest, had.previousSha!, had.manifest as AppManifest);
+        return switchTo({
+          ...withSteps(appDeps(a), op),
+          record: () => recordAppChange(op!, {
+            ...had, sha: had.previousSha!, manifest: had.previousManifest, previousSha: had.sha, previousManifest: had.manifest,
+            installedAt: new Date().toISOString(), testOk: undefined,
+          }, 'app.rolled_back', { app: had.app, from: had.sha.slice(0, 12), to: had.previousSha!.slice(0, 12) }, `${had.app} is back on ${had.previousSha!.slice(0, 12)}.`),
+        }, had.previousManifest as AppManifest, had.previousSha!, had.manifest as AppManifest);
       }).catch((e: unknown) => { appOpFailed(op, e); throw e; });
-      store.setAgentApp({ ...had, sha: had.previousSha!, manifest: had.previousManifest, previousSha: had.sha, previousManifest: had.manifest,
-        installedAt: new Date().toISOString(), testOk: undefined });
-      trace(a.id)('app.rolled_back', { app: had.app, from: had.sha.slice(0, 12), to: had.previousSha!.slice(0, 12) });
-      op?.done(`${had.app} is back on ${had.previousSha!.slice(0, 12)}.`);
     },
 
     remove: async (a, had) => {

@@ -252,6 +252,9 @@ export function createPower(deps: PowerDeps): Power {
       // pass started the agent at the pause's end (HB-1480). One that does
       // not stop it leaves it running, which a pass judges as before.
       disownPauseOnStop(now.id);
+      // A tools refresh left a start owed: this Stop wins even if the process
+      // ends after Docker stops it but before the stopped state is stored.
+      store.clearAgentHold(now.id, 'ops-tools-restart');
       await providerFor(now.hostId).stop(now.runtimeRef);
       const stopped = store.setAgentState(now.id, 'STOPPED');
       // Stopped on purpose: a start a restart left owed is not to undo it

@@ -183,13 +183,15 @@ const v2CurSort = () => (v2View === 'all' ? v2AllSort : v2View === 'cost' ? v2Co
 const v2SortKey = () => v2CurSort().key;
 /** Sorted by My order: tiles stand where you put them, and drag places them. */
 const v2Manual = () => v2SortKey() === 'manual';
+/** When an agent last did anything, or had anything done to it: a message, a rebuild, a sleep, a wake, its creation (an older server: its last message). */
+const v2Act = (a) => a.lastActivityAt || a.lastActiveAt || '';
 function v2BinCmp(x, y) {
   const key = v2SortKey(), dir = v2CurSort().dir;
   if (key === 'cost') return dir * ((v2CostOf(x)?.weekly ?? -1) - (v2CostOf(y)?.weekly ?? -1)) || x.name.localeCompare(y.name);
   if (key === 'age') return dir * String(x.createdAt || '').localeCompare(String(y.createdAt || '')) || x.name.localeCompare(y.name);
   if (key === 'activity') {
-    if (!x.lastActiveAt !== !y.lastActiveAt) return x.lastActiveAt ? -1 : 1; // never-active last either way
-    return dir * String(x.lastActiveAt || '').localeCompare(String(y.lastActiveAt || '')) || x.name.localeCompare(y.name);
+    if (!v2Act(x) !== !v2Act(y)) return v2Act(x) ? -1 : 1; // never-active last either way
+    return dir * v2Act(x).localeCompare(v2Act(y)) || x.name.localeCompare(y.name);
   }
   return dir * x.name.localeCompare(y.name, undefined, { numeric: true, sensitivity: 'base' });
 }
@@ -209,7 +211,7 @@ function v2ViewKey(a, view = v2View) {
     case 'activity': {
       // Replies waiting to be read have a section of their own.
       if (v2Unread(a)) return [V2_UNREAD, 'Unread'];
-      const [k, l] = v2AgeBin(a.lastActiveAt, 'Active'); return ['act:' + k, l];
+      const [k, l] = v2AgeBin(v2Act(a), 'Active'); return ['act:' + k, l];
     }
     case 'rebuilt': { const [k, l] = v2AgeBin(a.rebuiltAt, 'Rebuilt'); return ['rb:' + k, l]; }
     case 'cost': return v2CostBin(a);
@@ -485,7 +487,7 @@ function renderV2() {
   const activityRank = key => key === 'act:0' ? 0 : key === V2_UNREAD ? 1 : 2;
   if (v2View !== 'group') sections.sort((x, y) => (x.key === 'shared' || x.key === 'archived') - (y.key === 'shared' || y.key === 'archived') || (v2View === 'activity' ? activityRank(x.key) - activityRank(y.key) : 0) || (timeView ? x.key.localeCompare(y.key) : x.label.localeCompare(y.label)));
   // Unread: newest reply first, whatever the sort.
-  const newestFirst = (x, y) => String(y.lastActiveAt || '').localeCompare(String(x.lastActiveAt || '')) || x.name.localeCompare(y.name);
+  const newestFirst = (x, y) => v2Act(y).localeCompare(v2Act(x)) || x.name.localeCompare(y.name);
   // My order: the order they were placed in above is the stored one, a child
   // right after its parent (the way the classic look nested them).
   for (const s of sections) if (!v2Manual() || s.key === V2_UNREAD) s.items.sort((p, q) => (v2View === 'all' ? 0 : (q.a.ops ? 1 : 0) - (p.a.ops ? 1 : 0)) || (s.key === V2_UNREAD ? newestFirst(p.a, q.a) : v2BinCmp(p.a, q.a))); // the manager stays first
@@ -916,7 +918,7 @@ function sortedAscending(g, mode) {
   const cmp = (x, y) => mode === 'time'
     ? String(x.createdAt || '').localeCompare(String(y.createdAt || ''))
     : mode === 'activity'
-      ? (!x.lastActiveAt !== !y.lastActiveAt ? (x.lastActiveAt ? -1 : 1) : String(x.lastActiveAt || '').localeCompare(String(y.lastActiveAt || '')))
+      ? (!v2Act(x) !== !v2Act(y) ? (v2Act(x) ? -1 : 1) : v2Act(x).localeCompare(v2Act(y)))
       : coll.compare(x.name, y.name);
   return mine.every((a, i) => i === 0 || cmp(mine[i - 1], a) <= 0);
 }

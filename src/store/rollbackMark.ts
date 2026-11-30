@@ -74,6 +74,7 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'docs-sync': { fate: 'keep', why: 'the managed AGENTS.md sections to write again: late, harmless (it writes what the record says now), and needed' },
   'download-stop': { fate: 'drop', why: 'served, it starts the agent: days late, a Stop by hand since would be undone' },
   'knock-door': { fate: 'drop', why: 'served, it writes the agent\'s door open on its runtime: after a rollback it is left to the next build, which writes the door from the setting' },
+  'ops-tools-restart': { fate: 'drop', why: 'served, it starts the manager: an older release may have accepted a deliberate Stop without knowing this hold' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */
 export const ROLLBACK_DROPS: readonly AgentHoldKind[] = (Object.keys(HOLDS_AFTER_ROLLBACK) as AgentHoldKind[]).filter((k) => HOLDS_AFTER_ROLLBACK[k].fate === 'drop');

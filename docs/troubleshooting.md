@@ -10923,3 +10923,35 @@ The fixes made after 2.192.0.
 - **Fix:** run the updated skills test through the live-test runner in an installation session. It reports the phase and command, bounded redacted failing output, and recent command results before cleanup. Use that evidence to identify the remaining failure; the diagnostic change alone does not establish that S3 passes.
 - **Fixed in:** `v2.195.0` (HB-1588): the test says what failed; the failure itself is still to be found from that.
 - **Code:** `scripts/skills-scenarios.mjs` — `runSkillsScenarios`, `skillsDiagnosticTail`; `test/skillsScenarios.test.ts`
+
+### The manager stays stopped after Hatchabot restarts while refreshing its tools
+- **Symptom:** after an upgrade or service restart, the manager is stopped without its owner having pressed Stop.
+- **Check:** the service log shows `ops.restart_for_tools_failed`, or the restart interrupted the manager's stop/start for a changed tool list. Distinguish this from an intentional Stop or host drain.
+- **Cause:** the tool refresh kept its restart obligation only in memory; the next boot reconciled the container as stopped and skipped it (HB-1478).
+- **Fix:** press Start after resolving any runtime availability problem. The fix records the intended restart before stopping and resumes it at the next boot, only for the same host and container. Explicit Stop and host drain cancel the obligation before acting; rollback discards stale obligations.
+- **Fixed in:** `v2.196.0` (HB-1478).
+- **Code:** `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`; `src/orchestrator/lifecycle/operations.ts` — `settleStartsOwedOn`; `src/orchestrator/lifecycle/power.ts` — `stopRunning`; `test/opsToolsRecovery.test.ts`
+
+### Downloading a full copy fails while packing and leaves the source stopped
+- **Symptom:** Download fails without returning a file, and an agent that was running stays stopped.
+- **Check:** the failure occurs after the container was stopped, while copying, compressing or saving the export result. If restarting also fails, the answer names both failures and the agent's card says to press Start.
+- **Cause:** packing and final record writes were outside export's failure-recovery handler (HB-1502).
+- **Fix:** press Start if the source is still stopped and address the reported storage or runtime problem before retrying. The fix attempts to restart a previously running source after these failures and persists a recovery instruction if it cannot. An agent that was already stopped or asleep stays down; a successful export also leaves its source stopped.
+- **Fixed in:** `v2.196.0` (HB-1502).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`, `packExport`, `TransferError`; `src/store/store.ts` — `markNotStarted`; `test/packExport.test.ts`
+
+### An app change fails to save its final record and stays busy without recovery choices
+- **Symptom:** an app install, update or rollback fails with a database write error after changing its files or tasks, and the operation remains running with no recovery buttons.
+- **Check:** compare the operation's last recorded step with the app error; a final record write failed after the runtime steps finished. On an older release, restarting Hatchabot exposes the interrupted operation's recovery choices.
+- **Cause:** the final app-record write ran outside the failure handler and after recovery staging could be discarded (HB-1575).
+- **Fix:** resolve the database write problem and use the operation's recovery choices. The fix commits the app record and completed operation together before discarding staging; a failed final write enters recovery while the previous configuration is still available.
+- **Fixed in:** `v2.196.0` (HB-1575).
+- **Code:** `src/orchestrator/apps/agentApps.ts` — `recordAppChange`, `appOpFailed`; `src/orchestrator/apps/apps.ts` — `installRelease`, `switchTo`; `test/apps.test.ts`
+
+### The mutation runner's worker-cap test fails on a busy machine
+- **Symptom:** the full test suite fails the four-worker case in the mutation runner's own fixture tests, although it passes alone.
+- **Check:** the failed assertion compares observed peak concurrency with four, and the fixture releases each child after a fixed 120 ms.
+- **Cause:** process startup can take longer than that delay; an early child exits before a later one records its start (HB-1590).
+- **Fix:** use the updated fixture, which waits at a bounded startup barrier until every worker has recorded its start. The exact concurrency and isolation assertions remain in place.
+- **Fixed in:** `v2.196.0` (HB-1590).
+- **Code:** `test/publicAccessMutants.test.ts` — `execute`

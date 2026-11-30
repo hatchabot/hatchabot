@@ -80,6 +80,7 @@ import { registerFileRoutes } from './data/fileRoutes.js';
 import { registerEmbedderRoutes } from './machine/embedderRoutes.js';
 import { registerConversationRoutes } from './chat/conversationRoutes.js';
 import { createConversations } from '../orchestrator/conversation/conversations.js';
+import { lastActivityOf } from '../orchestrator/conversation/lastActivity.js';
 import { registerConsultRoutes } from './chat/consultRoutes.js';
 import { createConsults } from '../orchestrator/consult/consults.js';
 import { registerMemoryRoutes } from './chat/memoryRoutes.js';
@@ -703,6 +704,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     swapViewOf: (a, running) => swapViewOf(a, running),
     defaultAliasesFor: (hostId) => defaultAliasesFor(hostId),
     lastActiveFor: (a) => lastActiveFor(a),
+    lastActivityFor: (a) => lastActivityFor(a),
     unreadFor: (a, ownerId) => unreadFor(a, ownerId),
     botDisplayNameFor: (agentId, secretRef) => channels.bots.botDisplayNameFor(agentId, secretRef),
     warmLocalModels: (baseUrl) => warmLocalModels(baseUrl),
@@ -1160,6 +1162,8 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   const voice = createAgentVoice({ store, providerFor, trace, agentGone, isArchiving });
   const conversations = createConversations({ store, providerFor });
   const { readSessions, newestActivity, lastActiveFor, activityEvidence, unreadFor } = conversations;
+  // What the home screen's Activity order goes by: a conversation, a line on its timeline, or its creation.
+  const lastActivityFor = lastActivityOf(store, lastActiveFor);
   const memorySearch = createMemorySearch({
     store, secrets, providerFor, trace, dataDir: buildDataDir, defaultBase: DEFAULT_BASE,
     // Defined further down (consts in this scope); called only by a request or a timer.
@@ -1235,7 +1239,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
         }
       : undefined;
   };
-  const homeScreen = createHomeScreen({ store, lastActiveFor, completer: iconCompleter });
+  const homeScreen = createHomeScreen({ store, lastActiveFor: lastActivityFor, completer: iconCompleter });
   // The model changes service (orchestrator/usage/modelChanges.ts): the
   // model options and the model-change ledger, and the ledger's start-up.
   const modelChanges = createModelChanges({

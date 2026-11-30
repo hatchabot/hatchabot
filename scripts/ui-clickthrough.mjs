@@ -3123,6 +3123,57 @@ const SCENARIOS = String.raw`(() => {
         consoleAgentId = prevId;
       }
     },
+    consoleTabsMove: async () => {
+      // The console's tabs in the order you want: Alt+← / Alt+→ on a tab, or drag one onto another (it lands on the side
+      // it is dropped). The order is kept with the open tabs, and a poll's redraw during a drag leaves the tab in hand.
+      const order = () => consoleTabs.map((t) => t.id);
+      const tab = (id) => $('consoleTabs').querySelector('.ctab[data-tab="' + id + '"]');
+      const drag = (type, el, x) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: x ?? 0, dataTransfer: new DataTransfer() }));
+      try {
+        if (consoleDlg.open) closeConsole();
+        consoleTabs = ['a1', 'a2', 'a4'].map((id) => ({ id, slug: v2Find(id).slug, frame: null, url: null, used: 0 }));
+        consoleDlg.showModal(); // the bar alone, no agent's console loading: a closed dialog's tabs take no keyboard
+        renderConsoleTabs();
+        eq('three tabs, each one draggable', [...$('consoleTabs').querySelectorAll('.ctab')].map((el) => [el.dataset.tab, el.draggable]), [['a1', true], ['a2', true], ['a4', true]]);
+        ok('its title says how to move it', tab('a1').querySelector('.ctabgo').title.includes('drag to move it'));
+        // The keyboard.
+        const go = tab('a1').querySelector('.ctabgo'); go.focus();
+        go.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true }));
+        eq('Alt+→: one place later', order(), ['a2', 'a1', 'a4']);
+        eq('the keyboard stays on the tab moved', document.activeElement?.dataset?.id, 'a1');
+        eq('kept with the open tabs', JSON.parse(localStorage.getItem('hb-console-tabs')), ['a2', 'a1', 'a4']);
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true }));
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true }));
+        eq('at the end it stays the last', order(), ['a2', 'a4', 'a1']);
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        eq('an arrow alone moves nothing', order(), ['a2', 'a4', 'a1']);
+        // A drag: the last tab dropped on the first one's near side.
+        const held = tab('a1');
+        drag('dragstart', held);
+        ok('the tab in hand is marked', held.classList.contains('dragging') && consoleDragId === 'a1');
+        renderConsoleTabs(); // a poll
+        ok('a redraw under the drag leaves it in hand', tab('a1') === held);
+        drag('dragover', tab('a2'), tab('a2').getBoundingClientRect().left - 1);
+        ok('where it would land is shown: before the first', tab('a2').classList.contains('dropb') && !tab('a2').classList.contains('dropa'));
+        drag('drop', tab('a2'), tab('a2').getBoundingClientRect().left - 1);
+        eq('dropped before the first: it is the first', order(), ['a1', 'a2', 'a4']);
+        eq('the drag is over, its marks gone', [consoleDragId, $('consoleTabs').querySelectorAll('.dragging, .dropb, .dropa').length], [null, 0]);
+        // Dropped on another's far side.
+        drag('dragstart', tab('a1'));
+        drag('dragover', tab('a4'), tab('a4').getBoundingClientRect().right + 1);
+        ok('where it would land is shown: after the last', tab('a4').classList.contains('dropa'));
+        drag('drop', tab('a4'), tab('a4').getBoundingClientRect().right + 1);
+        eq('dropped after the last: it is the last', order(), ['a2', 'a4', 'a1']);
+        eq('kept', JSON.parse(localStorage.getItem('hb-console-tabs')), ['a2', 'a4', 'a1']);
+        // Let go outside the bar: nothing moves.
+        drag('dragstart', tab('a2'));
+        drag('dragend', tab('a2'));
+        eq('let go outside the bar: as it was', [order(), consoleDragId], [['a2', 'a4', 'a1'], null]);
+        // One tab alone has nowhere to go.
+        consoleTabs = consoleTabs.slice(0, 1); renderConsoleTabs();
+        ok('one tab alone: no drag starts', !drag('dragstart', tab('a2')) && consoleDragId === null);
+      } finally { consoleDragId = null; if (consoleDlg.open) consoleDlg.close(); consoleTabs = []; try { localStorage.removeItem('hb-console-tabs'); } catch {} renderConsoleTabs(); }
+    },
     voiceSettingsAreNotReading: async () => {
       // HB-1147: the console opened on its voice settings, or switched to them, marks nothing read; its chat, once shown, does.
       const seen = () => calls('POST', /\/v1\/agents\/a1\/seen$/).length;
@@ -17502,6 +17553,33 @@ const SCENARIOS = String.raw`(() => {
         forAgent('a2').fill(['paneEditPeers'], () => { $('agentPeerList').textContent = 'wrong agent'; });
         eq('old sheet cannot overwrite selected agent', $('agentPeerList').innerHTML, before);
       } finally { window.__confirmAnswer = true; v2Close(); }
+    },
+    activityCountsEveryChange: async () => {
+      // The Activity order and view go by when an agent last did anything or had anything done to it (a rebuild, a
+      // sleep, a wake, its creation), not its last message alone: one rebuilt a minute ago stood where its last
+      // message, three hours old, put it. Made-up times on the deck's agents.
+      const mins = (m) => new Date(Date.now() - m * 60000).toISOString();
+      const list = await (await fetch('/v1/agents')).json();
+      const patch = {
+        a8: { unread: false, lastActiveAt: mins(5), lastActivityAt: mins(5) },    // spoke five minutes ago
+        a9: { unread: false, lastActiveAt: mins(180), lastActivityAt: mins(1) },  // last spoke three hours ago, rebuilt a minute ago
+        a13: { unread: false, lastActiveAt: undefined, lastActivityAt: mins(60 * 30) }, // never spoke: made thirty hours ago
+      };
+      const oldView = v2View, oldSort = v2Sort;
+      try {
+        window.__override['/v1/agents'] = list.map((a) => patch[a.id] ? { ...a, ...patch[a.id] } : a);
+        await refresh(false);
+        const [quiet, rebuilt, silent] = ['a8', 'a9', 'a13'].map(v2Find);
+        eq('its last change is what counts, not its last message', v2Act(rebuilt), patch.a9.lastActivityAt);
+        eq('rebuilt a minute ago: in the same section as one that spoke five minutes ago', v2ViewKey(rebuilt, 'activity')[0], v2ViewKey(quiet, 'activity')[0]);
+        ok('one that never spoke has a section by when it was made', v2ViewKey(silent, 'activity')[0] !== v2ViewKey(quiet, 'activity')[0] && !!v2Act(silent));
+        v2SetView('group');
+        v2Sort = { key: 'activity', dir: -1 };
+        renderV2();
+        ok('sorted by Activity, the one just rebuilt comes before the one that spoke earlier', v2BinCmp(rebuilt, quiet) < 0);
+        ok('and one that never spoke is ordered by its creation, after both', v2BinCmp(quiet, silent) < 0);
+        eq('an older server (no such time): its last message', v2Act({ lastActiveAt: mins(9) }).slice(0, 16), mins(9).slice(0, 16));
+      } finally { delete window.__override['/v1/agents']; v2Sort = oldSort; v2SetView(oldView); await refresh(false); }
     },
     phonePeersPickApplyRemove: async () => {
       // HB-1582, the owner's design on a phone: Sharing → Other agents it can ask is one add row (a pick of the agents it can

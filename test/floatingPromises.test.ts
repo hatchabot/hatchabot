@@ -31,7 +31,6 @@ const CANNOT_REJECT: Record<string, string> = {
   'opsNotifier.notify': 'its chain ends in .catch',
   'api.stopListener': 'nothing in it rejects', 'worker.terminate': 'resolves once the worker has gone',
   // void (async () => {...})() whose whole body is inside a try/catch.
-  'an async function in src/index.ts': 'the tools restart: try/catch',
   'an async function in src/orchestrator/memory/compaction.ts': 'the summarise run: try/catch, and failed() catches its own',
   // Not a promise that matters: a Fastify reply is returned for chaining.
   reply: 'not a rejecting promise',

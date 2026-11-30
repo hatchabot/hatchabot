@@ -114,13 +114,13 @@ describe('the public-access mutant script\'s entries (HB-0867 review)', () => {
   });
 });
 
-type Event = { event: 'start' | 'end'; cwd: string; argv: string[]; changed: string[]; source: string; tailnetBin?: string; code?: number };
+type Event = { event: 'start' | 'end'; cwd: string; argv: string[]; changed: string[]; source: string; tailnetBin?: string; code?: number; barrierReady?: number };
 /** A miniature real copy and an npx shim: no installed test runner, network,
  * Docker, or live settings can be reached. Every child records its own tree. */
-function execute(args: string[], { survivor = '', baselineFails = false, missingCommand = false, checkoutChanges = false } = {}) {
+function execute(args: string[], { survivor = '', baselineFails = false, missingCommand = false, checkoutChanges = false, startupWorkers = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-mutant-workers-'));
   dirs.push(root);
-  for (const dir of ['src', 'test', 'web', 'docs', 'scripts', 'node_modules', 'bin', 'home', 'tmp']) mkdirSync(join(root, dir));
+  for (const dir of ['src', 'test', 'web', 'docs', 'scripts', 'node_modules', 'bin', 'home', 'tmp', 'barrier']) mkdirSync(join(root, dir));
   const guards = ['A', 'B', 'C', 'D', 'E'];
   const original = guards.map((id) => `guard${id}=on`).join('\n');
   writeFileSync(join(root, 'src', 'guards.ts'), original);
@@ -136,6 +136,7 @@ function execute(args: string[], { survivor = '', baselineFails = false, missing
   const events = join(root, 'events.jsonl');
   if (!missingCommand) writeFileSync(join(root, 'bin', 'npx'), `#!${process.execPath}
 const fs = require('node:fs');
+const path = require('node:path');
 const source = fs.readFileSync('src/guards.ts', 'utf8');
 const changed = source.split('\\n').filter(line => line.endsWith('=off')).map(line => line.slice(5, 6));
 const argv = process.argv.slice(2), baseline = !argv.includes('--bail=1');
@@ -143,16 +144,34 @@ const entry = { cwd: process.cwd(), argv, changed, source, tailnetBin: process.e
 const record = event => fs.appendFileSync(process.env.MUTANT_EVENTS, JSON.stringify({ ...entry, ...event }) + '\\n');
 record({ event: 'start' });
 if (changed[0] === 'A' && process.env.MUTANT_EDIT_CHECKOUT) fs.writeFileSync(process.env.MUTANT_EDIT_CHECKOUT, 'changed during run');
-setTimeout(() => {
+const finish = barrierReady => {
   const code = baseline ? Number(process.env.MUTANT_BASELINE_FAILS) : changed[0] === 'E' || changed[0] === process.env.MUTANT_SURVIVOR ? 0 : 1;
-  record({ event: 'end', code });
+  record({ event: 'end', code, barrierReady });
   process.exit(code);
-}, 120);
+};
+const startupWorkers = Number(process.env.MUTANT_STARTUP_WORKERS);
+if (!baseline && 'ABCDE'.indexOf(changed[0]) < startupWorkers) {
+  // Each first-wave child stays active until every requested worker has
+  // recorded its start. Scheduling latency cannot shrink the measured peak.
+  fs.writeFileSync(path.join(process.env.MUTANT_BARRIER, changed[0]), 'ready');
+  const deadline = Date.now() + 10_000;
+  const awaitWorkers = () => {
+    const ready = fs.readdirSync(process.env.MUTANT_BARRIER).length;
+    if (ready === startupWorkers) return finish(ready);
+    if (Date.now() >= deadline) {
+      record({ event: 'end', code: 2, barrierReady: ready });
+      process.exit(2);
+    }
+    setTimeout(awaitWorkers, 5);
+  };
+  awaitWorkers();
+} else finish();
 `, { mode: 0o755 });
   const result = spawnSync(process.execPath, [join(root, 'scripts', 'public-access-mutants.mjs'), ...args], {
     cwd: root, encoding: 'utf8', timeout: 20_000,
     env: { HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: join(root, 'bin'),
       MUTANT_EVENTS: events, MUTANT_SURVIVOR: survivor, MUTANT_BASELINE_FAILS: baselineFails ? '1' : '0',
+      MUTANT_BARRIER: join(root, 'barrier'), MUTANT_STARTUP_WORKERS: String(startupWorkers),
       MUTANT_EDIT_CHECKOUT: checkoutChanges ? join(root, 'src', 'guards.ts') : '', HATCHABOT_TAILSCALE_BIN: '/never-run-this' },
   });
   expect(readFileSync(join(root, 'src', 'guards.ts'), 'utf8')).toBe(checkoutChanges ? 'changed during run' : original);
@@ -163,9 +182,12 @@ setTimeout(() => {
 
 describe('isolated public-access mutant workers', () => {
   it.each([1, 2, 4])('runs every mutant with a %i-worker cap, then one complete clean baseline', (jobs) => {
-    const r = execute(jobs === 1 ? [] : ['--jobs', String(jobs)]);
+    const r = execute(jobs === 1 ? [] : ['--jobs', String(jobs)], { startupWorkers: jobs });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain('4 killed, 0 survived, 1 not counted');
+    expect(r.seen.filter(event => event.event === 'end' && event.barrierReady !== undefined)
+      .map(event => event.barrierReady), 'every first-wave worker must reach the startup barrier')
+      .toEqual(Array(jobs).fill(jobs));
     const active = new Set<string>();
     let peak = 0;
     for (const event of r.seen) {

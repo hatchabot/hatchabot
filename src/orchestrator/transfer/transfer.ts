@@ -43,6 +43,7 @@ import { manifestSchema as appManifestSchema } from '../apps/apps.js';
 import { TelegramUnavailableError } from '../../channels/telegramManual.js';
 import { ranOnAnEarlierSource } from '../usage/usageReadings.js';
 import { SOURCE_MODELS_MAX } from '../sources/aiSources.js';
+import { briefCause } from '../../domain/redact.js';
 
 /**
  * Export/import: an agent as a single portable file, so "move it to another
@@ -305,8 +306,8 @@ export interface ExportManifest {
 export class ImportCleanupPending extends Error {}
 
 export class TransferError extends Error {
-  constructor(readonly userMessage: string) {
-    super(userMessage);
+  constructor(readonly userMessage: string, options?: ErrorOptions) {
+    super(userMessage, options);
     this.name = 'TransferError';
   }
 }
@@ -756,55 +757,60 @@ export async function exportAgent(
   // of an export is usually that the agent is about to live somewhere else.
   const wasRunning = agent.state === 'RUNNING';
   await stopAndConfirm(provider, agent.runtimeRef);
-  if (wasRunning) store.setAgentState(agentId, 'STOPPED');
-  // If the snapshot fails AFTER quiescing, a plain export (not a migrate,
-  // which owns its own undo) would strand a running agent silently STOPPED —
-  // it stops answering Telegram with no error the owner ever sees. Put it back.
-  const restoreIfRunning = async () => {
-    if (!wasRunning) return;
-    // Only claim RUNNING if the container actually came back — matching
-    // migrate's undo. Setting RUNNING after a swallowed start() failure would
-    // leave the DB lying (RUNNING over a stopped container) until reconcile.
-    try {
-      await provider.start(agent.runtimeRef!);
-      store.setAgentState(agentId, 'RUNNING');
-    } catch (startErr) {
-      log('export.restart_failed', { agentId, error: String(startErr) });
-    }
-  };
-
-  let state: Buffer;
   try {
-    state = await provider.exportState(agent.runtimeRef);
+    if (wasRunning) store.setAgentState(agentId, 'STOPPED');
+    const state = await provider.exportState(agent.runtimeRef);
+    // The whole file, not the state alone, must fit what an import reads back
+    // (HB-0582), using the allowance of this same manifest measured above.
+    if (state.length > allowance) throw tooLarge(state.length, allowance, metaBytes);
+    manifest.exportedAt = new Date().toISOString(); // when the state was taken; the same length as the one measured
+    // Off the event loop, the state a piece at a time (HB-0925).
+    const data = await packExport(manifest, state);
+    // A sleeping agent stays down as an ordinary stopped one: asleep, the wake
+    // poll here kept reading its bot and started it the moment a message came,
+    // next to the copy that now answers it elsewhere (night review, 2026-09-27).
+    // Only once the file exists: cleared up front, a refused or failed export
+    // left a sleeping agent plain STOPPED, never to wake on a message again
+    // (review, 2026-09-29). The busy flag keeps the wake poll off it meanwhile.
+    // Commit its sleep metadata, export marker and timeline together. If a
+    // final write fails, no file is returned: a sleeper must keep its wake
+    // mark (and previous wake/export timestamps), not become plain STOPPED.
+    store.transact(() => {
+      if (agent.hibernatedAt) store.setHibernated(agentId, null);
+      // A copy of it now exists, bot token included: until it runs again,
+      // deleting it must not park that bot for the next agent (audit, 2026-10-23).
+      store.setAgentExportedAt(agentId, new Date().toISOString());
+      log('agent.exported', { agentId, bytes: state.length, ...(dropped.length ? { dropped } : {}) });
+    });
+    return { filename: `${agent.slug}.hatchabot`, data, dropped };
   } catch (err) {
-    // If the snapshot fails AFTER quiescing, a plain export (not a migrate,
-    // which owns its own undo) would strand a running agent silently STOPPED.
-    await restoreIfRunning();
+    rethrowIfCrash(err);
+    // No file reached the caller: every failure after the confirmed stop,
+    // including packing and saving its result, restores a running source.
+    // Successful exports stay stopped, and sleepers are never woken (HB-1502).
+    if (!wasRunning) throw err;
+    try {
+      await provider.start(agent.runtimeRef);
+    } catch (startErr) {
+      rethrowIfCrash(startErr);
+      // The download's transient hold ends with this request. Its card and
+      // Alerts must still explain why it stayed stopped after the next boot.
+      let markError: string | undefined;
+      try { store.markNotStarted(agentId, 'Its copy failed, and it did not start again. Press Start, or Rebuild if it will not start.'); }
+      catch (markErr) { rethrowIfCrash(markErr); markError = briefCause(markErr); }
+      try { log('export.restart_failed', { agentId, error: briefCause(startErr), copyError: briefCause(err), ...(markError ? { markError } : {}) }); }
+      catch (logErr) { rethrowIfCrash(logErr); } // never replace the copy's failure with a failed diagnostic write
+      throw new TransferError(`The copy failed (${briefCause(err)}), and the agent could not be started again (${briefCause(startErr)}). Press Start, or Rebuild if it will not start.`, { cause: err });
+    }
+    // A failed record write is different from a refused runtime start: do not
+    // stamp it stopped again. Reconcile can observe that it is running.
+    try { store.setAgentState(agentId, 'RUNNING'); }
+    catch (stateErr) {
+      rethrowIfCrash(stateErr);
+      throw new TransferError(`The copy failed (${briefCause(err)}). The agent restarted, but its status could not be saved (${briefCause(stateErr)}). Refresh its status before trying again.`, { cause: err });
+    }
     throw err;
   }
-  // The whole file, not the state alone, must fit what an import reads back
-  // (HB-0582): the allowance measured above, of this same manifest, and never
-  // over MAX_RAW_STATE_BYTES (stateAllowance). Late, so the agent goes back to
-  // how it was.
-  if (state.length > allowance) {
-    await restoreIfRunning();
-    throw tooLarge(state.length, allowance, metaBytes);
-  }
-  manifest.exportedAt = new Date().toISOString(); // when the state was taken; the same length as the one measured
-  // Off the event loop, the state a piece at a time (HB-0925).
-  const data = await packExport(manifest, state);
-  // A sleeping agent stays down as an ordinary stopped one: asleep, the wake
-  // poll here kept reading its bot and started it the moment a message came,
-  // next to the copy that now answers it elsewhere (night review, 2026-09-27).
-  // Only once the file exists: cleared up front, a refused or failed export
-  // left a sleeping agent plain STOPPED, never to wake on a message again
-  // (review, 2026-09-29). The busy flag keeps the wake poll off it meanwhile.
-  if (agent.hibernatedAt) store.setHibernated(agentId, null);
-  // A copy of it now exists, bot token included: until it runs again, deleting
-  // it here must not park that bot for the next agent (audit, 2026-10-23).
-  store.setAgentExportedAt(agentId, new Date().toISOString());
-  log('agent.exported', { agentId, bytes: state.length, ...(dropped.length ? { dropped } : {}) });
-  return { filename: `${agent.slug}.hatchabot`, data, dropped };
 }
 
 /**

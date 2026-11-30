@@ -198,6 +198,10 @@
   .ctab { display:flex; align-items:center; flex:none; max-width:190px; border-radius:9px; color:var(--dim) }
   .ctab.on { background:color-mix(in srgb, var(--accent) 17%, transparent); color:var(--text) }
   .ctab.cold .ctabgo span { font-style:italic }
+  /* A tab being moved (web/app/console.js, consoleMoveTab): the one in hand, and the side of another it would land on. */
+  .ctab.dragging { opacity:.45 }
+  .ctab.dropb { box-shadow:-2px 0 0 var(--accent) }
+  .ctab.dropa { box-shadow:2px 0 0 var(--accent) }
   .ctabgo { display:flex; align-items:center; gap:6px; min-width:0; background:none; border:0; color:inherit; padding:6px 4px 6px 10px; font-size:13.5px; cursor:pointer }
   .ctabgo span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
   .ctabx { background:none; border:0; color:var(--dim); font-size:15px; line-height:1; padding:4px 8px 4px 2px; cursor:pointer; opacity:.7 }

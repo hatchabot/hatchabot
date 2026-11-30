@@ -289,8 +289,9 @@ agents by **Machine**, **AI source**, **Model**, **Cost** (a week at API
 prices; see [Cost badges](#cost-badges)), **Image** (the fleet default, a
 pinned base image, or each derived image by name), **Pinned** (which image
 an agent is pinned to, or that it follows the fleet default), **Class**, **Status**,
-**Activity** (when each agent last did something: the last hour, today, this
-week, this month, longer ago, never) or **Rebuilt** (the same bins, by when
+**Activity** (when each agent last did something or had something done to it:
+a message, a rebuild, a sleep, a wake, a change to its settings, or its
+creation: the last hour, today, this week, this month, longer ago) or **Rebuilt** (the same bins, by when
 its container was last built),
 read-only, remembered per device. **Alerts** bins by what wants you, most
 urgent first: Waiting for your choice (a move, import or restore a restart
@@ -370,6 +371,9 @@ is instant and keeps your place, because each open console stays loaded
 behind the others, up to five (the one used longest ago unloads, and loads
 again when you pick it).
 
+- **The tabs in your order**: drag a tab onto another and it lands on the
+  side you drop it; with the keyboard on a tab, **Alt+←** and **Alt+→** move
+  it one place. The order is kept with the open tabs on this device.
 - **The switcher**: **＋** in the tab bar, or **⌘K / Ctrl+K** (also from
   inside a console). Type part of a name, press Enter. On a phone, the
   agent's name in the top bar is the switcher.

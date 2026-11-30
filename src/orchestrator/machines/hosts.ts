@@ -229,6 +229,9 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
           // budget's pause the budget's, and its end started the agent again
           // (HB-1517).
           disownPauseOnStop(a.id);
+          // This deliberate stop also cancels a manager tools restart before
+          // Docker acts, so a process exit here cannot revive it at boot.
+          store.clearAgentHold(a.id, 'ops-tools-restart');
           await providerFor(host.id).stop(a.runtimeRef);
           store.setAgentState(a.id, 'STOPPED');
           // Stopped on purpose, as an owner's Stop settles them (power.ts
