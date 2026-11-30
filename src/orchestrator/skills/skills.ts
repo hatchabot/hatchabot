@@ -227,7 +227,7 @@ export function createSkills(deps: SkillsDeps): Skills {
         // its transcript went with its folder, so nothing else will ever count it.
         const tokens = recordPracticeUsage(store, fresh, skillId, result.status, spent, Date.now());
         freshForTrial();
-        trace(agent.id)('skills.practiced', { skill: skillId, status: result.status, tokens, ...(spentFrom ? { spentFrom } : {}) });
+        trace(agent.id)('skills.practiced', { skill: skillId, status: result.status, ...(result.reason ? { reason: result.reason } : {}), tokens, ...(spentFrom ? { spentFrom } : {}) });
         return result;
       })) };
     } catch (error) { return skillFileFailure(error); }

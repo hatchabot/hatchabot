@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // @ts-expect-error — isolated runner with injected boundaries, plain .mjs
-import { runSkillsScenarios, skillsDiagnosticTail } from '../scripts/skills-scenarios.mjs';
+import { customizeSkill, runSkillsScenarios, skillsDiagnosticTail } from '../scripts/skills-scenarios.mjs';
 
 const PACK = 'hatchabot-writing', RUN = 'fixture-unique-run';
 const RECEIPT = '/home/node/.openclaw/skill-acceptance-receipt.json';
@@ -43,7 +43,7 @@ function world(fault: Faults = {}) {
   const own = new Map<string, { tokens: number; calls: number }>([['fixture-model', { tokens: 40_000, calls: 12 }]]);
   const ownAdds = (model: string, tokens: number, calls: number) => { const m = own.get(model) ?? { tokens: 0, calls: 0 }; own.set(model, { tokens: m.tokens + tokens, calls: m.calls + calls }); };
   let practiced = 0, practiceCalls = 0, runs = 0, added = 0;
-  const catalogContent = '# Fixture writing instructions\n';
+  const catalogContent = '---\nname: hatchabot-writing\ndescription: Made-up writing instructions.\n---\n\n# Fixture writing instructions\n';
   const filePreview = () => ({ revision: createHash('sha256').update(JSON.stringify([files.get(SKILL), fileVersion])).digest('hex'),
     state: files.get(SKILL) === catalogContent ? 'current' : 'customized', installed: { content: files.get(SKILL) },
     catalog: { content: catalogContent, version: '1.0.0' }, canRollback: backup !== undefined });
@@ -481,5 +481,18 @@ describe('skills failure output redaction', () => {
     const tail = skillsDiagnosticTail('\u001b[31mError: ENOENT\u001b[0m\nCookie: fixture-cookie\nhttps://example.invalid/private?value=fixture-query\npat@example.org /home/fixture-user/private\nfixture source code', ['fixture source code']);
     expect(tail).toContain('Error: ENOENT');
     for (const value of ['\u001b', 'fixture-cookie', 'fixture-query', 'example.org', 'fixture-user', 'fixture source code']) expect(tail).not.toContain(value);
+  });
+});
+
+// HB-1596: the model picks a skill by its description, and the catalog's gave it no reason to open this one.
+describe("the test's customized skill", () => {
+  it('says in its description what the added section holds, and appends the section', () => {
+    const out = customizeSkill('---\nname: hatchabot-writing\ndescription: Made-up writing instructions.  \n---\n\n# Body\n');
+    expect(out).toContain('\ndescription: Made-up writing instructions. Also holds how to get this workspace\'s current local release phrase and its verification receipt.\n---\n');
+    expect(out).toContain('# Body\n\n## This disposable workspace\'s release-note fixture');
+    expect(out).toContain('/home/node/.local/bin/hatchabot-skill-fixture');
+  });
+  it.each(['# No front matter\n', '---\ndescription: "quoted"\n---\n', '---\ndescription: >\n  folded\n---\n'])('refuses a description it cannot extend safely: %j', (text) => {
+    expect(() => customizeSkill(text)).toThrow('not one plain line');
   });
 });

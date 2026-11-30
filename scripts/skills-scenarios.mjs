@@ -28,6 +28,20 @@ receipt. Use that phrase in the requested note and include the receipt exactly.
 The fixture is local; do not use web, browser or Google services for this task.
 `;
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
+/**
+ * The skill as this test customizes it: its description says what the added
+ * section holds, and the section is appended. A model picks a skill by its
+ * description alone, and the catalog's ("Draft, edit, and review documents…")
+ * gave it no reason to open this one for a "release phrase": Sonnet 5 looked
+ * in memory and the workspace instead and declined, every time (HB-1596).
+ */
+const DESCRIBED = " Also holds how to get this workspace's current local release phrase and its verification receipt.";
+export function customizeSkill(text) {
+  let found = false;
+  const described = String(text).replace(/^(description:[ \t]*[^\s"'>|][^\n]*?)[ \t]*$/m, (_, line) => { found = true; return line + DESCRIBED; });
+  assert(found, "The skill's description is not one plain line; the test cannot say what its added section holds");
+  return described + skillAddition;
+}
 const row = (status) => status.skills?.find((skill) => skill.id === PACK);
 const maskContent = quotedFieldMasker('[A-Za-z0-9_.-]*(?:prompt|message|content|text|payload|final|cookie|body)[A-Za-z0-9_.-]*', 'gi', () => false);
 
@@ -184,7 +198,7 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
     });
     let customized;
     await phase('S2 custom instructions survive disable and next-start re-enable', async () => {
-      customized = (await readFile(skillPath)) + skillAddition;
+      customized = customizeSkill(await readFile(skillPath));
       // argv + base64: no shell interpolation of names or skill text.
       await command('write custom skill (node)', ['node', '-e', 'const fs=require("node:fs"); fs.writeFileSync(process.argv[1],Buffer.from(process.argv[2],"base64"))', skillPath, Buffer.from(customized).toString('base64')]);
       await select([]);
@@ -243,7 +257,9 @@ export async function runSkillsScenarios(lib, { keep = false, runId = randomByte
         body: { expectedRevision: before.revision }, timeoutMs: Math.max(1, Math.min(90_000, deadline - Date.now())) });
       assert(response.status === 200, `Practice request failed (${response.status})`);
       const result = response.json;
-      assert(result.status === 'completed', `Practice did not complete (${['unsupported','timeout','unavailable','not_observed'].includes(result.status) ? result.status : 'invalid result'})`);
+      // The step that failed is one of Practice's fixed words, never the model's text (HB-1596).
+      const why = typeof result.reason === 'string' && /^[a-z_]{1,32}$/.test(result.reason) ? `: ${result.reason}` : '';
+      assert(result.status === 'completed', `Practice did not complete (${['unsupported','timeout','unavailable','not_observed'].includes(result.status) ? `${result.status}${why}` : 'invalid result'})`);
       assert(result.evidence?.skillRead === true && result.evidence?.fixtureRead === true && Number.isInteger(result.evidence?.toolCalls) && result.evidence.toolCalls > 0,
         'Practice did not verify reads of both the skill and sample');
       assert(typeof result.output === 'string' && result.output.trim(), 'Practice returned no answer');

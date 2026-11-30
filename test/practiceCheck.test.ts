@@ -21,7 +21,7 @@ const TSX = join(ROOT, 'node_modules', '.bin', 'tsx');
 const SLUG = 'gate-agent';
 const CONTAINER = `hatchabot-${SLUG}-1`;
 const P = PRACTICE_OPENCLAW;
-const TOOLS = ['bash', 'sh', 'date', 'od', 'tr', 'sed', 'sort', 'grep', 'tail', 'head', 'seq', 'sleep', 'cat', 'dirname', 'mkdir'];
+const TOOLS = ['bash', 'sh', 'date', 'od', 'tr', 'sed', 'sort', 'grep', 'tail', 'head', 'seq', 'sleep', 'cat', 'dirname', 'mkdir', 'mktemp', 'paste', 'rm'];
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 // One temp folder for tsx's compile cache across the file's runs.
@@ -90,6 +90,8 @@ if(a[0]==='exec'){
   let i=1;const stdin=a[i]==='-i';if(stdin)i++;
   if(a[i]!==${JSON.stringify(CONTAINER)}){process.stderr.write('Error: No such container: '+a[i]+'\\n');process.exit(1);}
   if(a[i+1]==='date'&&${JSON.stringify(date === 'seconds')}){process.stdout.write(Math.floor(Date.now()/1000)+'\\n');process.exit(0);}
+  // The tool call on the agent's running gateway (scripts/gateway-tool.cjs on stdin): the gateway's answer, never a real port of this machine.
+  if(a[i+1]==='node'&&a[i+2]==='-'){fs.readFileSync(0);process.stdout.write(JSON.stringify({status:200,ok:true,text:'',data:{provider:'duckduckgo',count:3}})+'\\n');process.exit(0);}
   // A login shell would read the machine's profile: plain bash here.
   const cmd=a.slice(i+1).map(sub).map(x=>x==='-lc'?'-c':x);
   const reader=cmd[0]==='node'&&cmd[1]==='-e',input=stdin?fs.readFileSync(0,'utf8'):'';
@@ -120,7 +122,7 @@ if(argv[0]==='sessions')say({sessions:[{key:'agent:${SLUG}:main',updatedAt:1}]})
 if(argv[0]==='cron')say({jobs:[]});
 if(argv[0]==='models')say([{key:'anthropic/fixture-model'}]);
 if(argv[0]==='devices')say({pending:[],paired:[]});
-if(argv[0]==='plugins')say([{id:'duckduckgo',enabled:true}]);
+if(argv[0]==='plugins')say({plugins:[{id:'duckduckgo',enabled:true,status:'loaded'},...['memory-core','active-memory'].map(id=>({id,origin:'bundled',enabled:true,status:'loaded'})),...['telegram','anthropic','ollama','browser','talk-voice','code-mode-quickjs'].map(id=>({id,origin:'bundled',enabled:false,status:'disabled'}))]});
 if(argv[0]!=='agent'||argv[1]!=='exec')say('{}');
 const sq=require('node:sqlite');
 const config=JSON.parse(fs.readFileSync(argv[argv.indexOf('--config')+1],'utf8'));
@@ -175,7 +177,7 @@ esac
       from = join(root, 'repo');
       mkdirSync(join(from, 'scripts'), { recursive: true });
       mkdirSync(join(from, 'src', 'orchestrator', 'skills'), { recursive: true });
-      copyFileSync(join(ROOT, 'scripts', 'candidate-gate.sh'), join(from, 'scripts', 'candidate-gate.sh'));
+      for (const f of ['candidate-gate.sh', 'core-live-helpers.mjs', 'gateway-tool.cjs']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
       copyFileSync(join(ROOT, 'src', 'orchestrator', 'skills', 'skillTrials.ts'), join(from, 'src', 'orchestrator', 'skills', 'skillTrials.ts'));
       if (o.crashes) {
         // As Node ends on a throw: exit 1, as a verdict that does not hold, its version the last line (HB-1453).
@@ -341,7 +343,10 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     const { code, out } = s.gate();
     expect(out).toMatch(new RegExp(`▸ ${STEP} … ok \\(\\d+s\\)`));
     expect(out).toContain(`✓ ${STEP}`);
-    expect(out).toContain(`Results (18 passed, 0 failed) for hatchabot-runtime:2026.10.1:`);
+    expect(out).toContain(`Results (20 passed, 0 failed) for hatchabot-runtime:2026.10.1:`);
+    // HB-1601: the agent's plugins held to what Hatchabot relies on, and one search through its running gateway.
+    expect(out).toContain('✓ every plugin Hatchabot relies on is on the agent: still bundled by this OpenClaw, or installed from the image');
+    expect(out).toContain("✓ a web search through the agent's running gateway is answered by duckduckgo");
     expect(out).toContain(`\n${move('8 s')}\n`);
     // Its own usage read once more, 8 s after the run's end (review, N1).
     const reads = s.timings().filter((t) => t.readEnded).map((t) => t.readEnded!);
@@ -372,7 +377,9 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     const words = expected.replace('<repo>', from);
     expect(out).toContain(`▸ ${STEP} … WARNING — ${words}\n`);
     expect(out).toContain(`⚠ ${STEP} — ${words}`);
-    expect(out).toContain('Results (17 passed, 0 failed, 1 warned) for hatchabot-runtime:2026.10.1:');
+    // A checkout that cannot run tsx cannot read the relied-on plugins either: a second warning, and the search still runs.
+    const noList = (opts as { noTsx?: boolean; crashes?: boolean }).noTsx || (opts as { crashes?: boolean }).crashes;
+    expect(out).toContain(`Results (${noList ? '18 passed, 0 failed, 2 warned' : '19 passed, 0 failed, 1 warned'}) for hatchabot-runtime:2026.10.1:`);
     expect(out).toContain(`\n${words}\n`);
     expect(out).toContain('✅ hatchabot-runtime:2026.10.1 passes the gate.');
     expect(code).toBe(0);

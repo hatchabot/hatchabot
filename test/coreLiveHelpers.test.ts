@@ -1,0 +1,229 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { RELIED_PLUGINS } from '../src/openclaw/configWriter.js';
+// @ts-expect-error a plain script module, no types
+import { expectedSearchProvider, judgePlugins, judgeSearch, parseToolLine } from '../scripts/core-live-helpers.mjs';
+
+const SCRIPT = join(__dirname, '..', 'scripts', 'gateway-tool.cjs');
+const HELPERS = join(__dirname, '..', 'scripts', 'core-live-helpers.mjs');
+// Made up: not shaped like any real credential.
+const SECRET = 'stand-in-gateway-word';
+
+/** What `openclaw plugins list --json` says of a healthy agent built with a Brave key (the fields the check reads). */
+const healthy = () => ({
+  plugins: [
+    ...['memory-core', 'active-memory', 'anthropic', 'browser', 'ollama', 'talk-voice'].map((id) => ({ id, origin: 'bundled', enabled: true, status: 'loaded' })),
+    ...['telegram', 'code-mode-quickjs'].map((id) => ({ id, origin: 'bundled', enabled: false, status: 'disabled' })),
+    { id: 'duckduckgo', origin: 'config', enabled: true, status: 'loaded' },
+    { id: 'brave', origin: 'npm', enabled: true, status: 'loaded' },
+  ],
+});
+const IMAGE = { engine: 'none', baked: ['slack', 'discord', 'duckduckgo', 'brave'] };
+
+describe('which provider an agent should search with', () => {
+  it('is the one its config names, else Brave with a key, else DuckDuckGo', () => {
+    expect(expectedSearchProvider({ named: '', hasKey: true })).toBe('brave');
+    expect(expectedSearchProvider({ named: '', hasKey: false })).toBe('duckduckgo');
+    expect(expectedSearchProvider({ named: 'duckduckgo', hasKey: true })).toBe('duckduckgo');
+  });
+});
+
+describe('what a search through the running gateway shows', () => {
+  const answer = (data: Record<string, unknown>, more: Record<string, unknown> = {}) => ({ status: 200, ok: true, text: '', data, ...more });
+
+  it('passes when the expected provider answered with results', () => {
+    expect(judgeSearch(answer({ provider: 'brave', count: 3 }), 'brave')).toEqual({ verdict: 'pass', detail: 'brave answered with 3 results' });
+    expect(judgeSearch(answer({ provider: 'Brave', results: [{}] }), 'brave').verdict).toBe('pass');
+  });
+
+  it('fails when another provider was used, even one that answered: the plugin is not loaded (HB-1597)', () => {
+    const refused = judgeSearch(answer({ provider: 'gemini', error: { code: 402, message: 'payment required' } }, { isError: true }), 'brave');
+    expect(refused.verdict).toBe('fail');
+    expect(refused.detail).toContain('it searched with gemini, not brave');
+    expect(refused.detail).toContain('402 payment required');
+    expect(judgeSearch(answer({ provider: 'duckduckgo', count: 5 }), 'brave').verdict).toBe('fail');
+  });
+
+  it('fails when the keyed provider refuses or finds nothing, and only warns for the keyless one', () => {
+    expect(judgeSearch(answer({ provider: 'brave', error: 'quota exceeded' }), 'brave')).toEqual({ verdict: 'fail', detail: 'brave refused the search: quota exceeded' });
+    expect(judgeSearch(answer({ provider: 'brave', count: 0 }), 'brave').verdict).toBe('fail');
+    expect(judgeSearch(answer({ provider: 'duckduckgo', error: 'challenge page' }), 'duckduckgo').verdict).toBe('warn');
+    expect(judgeSearch(answer({ provider: 'duckduckgo', count: 0 }), 'duckduckgo').verdict).toBe('warn');
+    // A failure that names no provider is the expected one's, as far as anyone can tell.
+    expect(judgeSearch(answer({}, { isError: true, text: 'fetch failed' }), 'duckduckgo')).toEqual({ verdict: 'warn', detail: 'duckduckgo refused the search: fetch failed' });
+  });
+
+  it('fails when the gateway has no search to run, or nothing came back', () => {
+    expect(judgeSearch({ status: 404, ok: false, error: 'not_found Tool not available: web_search', text: '' }, 'brave').detail)
+      .toBe('the gateway did not run web_search (HTTP 404: not_found Tool not available: web_search)');
+    expect(judgeSearch(undefined, 'brave').verdict).toBe('fail');
+    expect(judgeSearch(answer({ count: 2 }), 'brave').verdict).toBe('fail');
+  });
+
+  it('reads the last line the in-container script printed, past anything docker said first', () => {
+    expect(parseToolLine('a warning\n{"status":200,"ok":true,"text":""}\n')).toEqual({ status: 200, ok: true, text: '' });
+    expect(parseToolLine('gateway did not answer (ECONNREFUSED)')).toBeUndefined();
+    expect(parseToolLine('{"not":"it"}')).toBeUndefined();
+  });
+});
+
+describe('the plugins Hatchabot relies on, against an agent', () => {
+  it('finds nothing wrong with a healthy agent', () => {
+    expect(judgePlugins(healthy(), RELIED_PLUGINS, { ...IMAGE, braveKey: true })).toEqual([]);
+  });
+
+  it('names a plugin a new OpenClaw no longer bundles, though this agent does not use it', () => {
+    const listed = healthy();
+    listed.plugins = listed.plugins.filter((p) => p.id !== 'telegram');
+    const wrong = judgePlugins(listed, RELIED_PLUGINS, { ...IMAGE, braveKey: true });
+    expect(wrong).toEqual(['telegram (Telegram) is no longer part of this OpenClaw: Hatchabot configures it and installs nothing']);
+  });
+
+  it('names Brave missing on an agent built with a key, and lets it be on one without (HB-1597)', () => {
+    const listed = healthy();
+    listed.plugins = listed.plugins.filter((p) => p.id !== 'brave');
+    expect(judgePlugins(listed, RELIED_PLUGINS, { ...IMAGE, braveKey: true })).toEqual(['brave (web search with a Brave key) is not installed on the agent']);
+    expect(judgePlugins(listed, RELIED_PLUGINS, { ...IMAGE, braveKey: false })).toEqual([]);
+  });
+
+  it('names one every agent needs that is there but not working', () => {
+    const listed = healthy();
+    Object.assign(listed.plugins.find((p) => p.id === 'active-memory')!, { enabled: false, status: 'disabled' });
+    Object.assign(listed.plugins.find((p) => p.id === 'duckduckgo')!, { status: 'error', error: 'install incomplete' });
+    const wrong = judgePlugins(listed, RELIED_PLUGINS, { ...IMAGE, braveKey: true });
+    expect(wrong).toHaveLength(2);
+    expect(wrong[0]).toContain('duckduckgo (web search without a key) is there but not working on the agent: enabled true, status error, install incomplete');
+    expect(wrong[1]).toContain('active-memory');
+  });
+
+  it("holds the image's own memory engine only to an image that has one, and a chat plugin only to an image that bakes it", () => {
+    // Installed only where an agent uses the image's engine: not listed until then, and not held against it.
+    expect(judgePlugins(healthy(), RELIED_PLUGINS, { ...IMAGE, engine: 'baked', braveKey: true })).toEqual([]);
+    expect(judgePlugins(healthy(), RELIED_PLUGINS, { engine: 'none', baked: ['duckduckgo', 'brave'], braveKey: true })).toEqual([]);
+    // An image that bakes none (an OpenClaw from before 2026.8 bundles DuckDuckGo): what the agent needs must still be on it.
+    expect(judgePlugins(healthy(), RELIED_PLUGINS, { engine: 'none', baked: [], braveKey: false })).toEqual([]);
+    const none = healthy();
+    none.plugins = none.plugins.filter((p) => p.id !== 'duckduckgo');
+    expect(judgePlugins(none, RELIED_PLUGINS, { engine: 'none', baked: [], braveKey: false })).toEqual(['duckduckgo (web search without a key) is not installed on the agent']);
+  });
+
+  it('answers a shell in one line: pass or fail, a tab, the sentence', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-core-live-'));
+    try {
+      const relied = join(dir, 'relied.json');
+      writeFileSync(relied, JSON.stringify(RELIED_PLUGINS));
+      const run = (args: string[], input: string) => spawnSync(process.execPath, [HELPERS, ...args], { input, encoding: 'utf8', env: { PATH: '', HOME: dir } });
+      expect(run(['plugins', relied, '--brave-key', '--engine', 'none', '--baked', 'slack,discord,duckduckgo,brave'], `a line before\n${JSON.stringify(healthy())}`).stdout)
+        .toBe(`pass\t${RELIED_PLUGINS.length} relied-on plugins checked\n`);
+      expect(run(['plugins', relied, '--engine', 'none', '--baked', 'duckduckgo'], 'no json here').stdout).toBe('fail\topenclaw plugins list --json gave nothing to read\n');
+      expect(run(['search', 'brave'], '{"status":200,"ok":true,"text":"","data":{"provider":"brave","count":1}}\n').stdout).toBe('pass\tbrave answered with 1 result\n');
+      expect(run(['search', 'brave'], 'gateway did not answer (ECONNREFUSED)').stdout).toBe('fail\tthe gateway could not be asked (no answer to read)\n');
+      expect(run(['nonsense'], '').status).toBe(2);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('the list of relied-on plugins', () => {
+  const source = readFileSync(join(__dirname, '..', 'src', 'openclaw', 'configWriter.ts'), 'utf8');
+  const ids = new Set(RELIED_PLUGINS.map((p) => p.id));
+
+  it('names every plugin the config writer enables or configures by id', () => {
+    const written = new Set<string>();
+    for (const m of source.matchAll(/\benable\('([a-z][a-z0-9-]*)'\)/g)) written.add(m[1]!);
+    for (const m of source.matchAll(/'plugins\.entries\.([a-z][a-z0-9-]*)/g)) written.add(m[1]!);
+    for (const m of source.matchAll(/baked\.has\('([a-z][a-z0-9-]*)'\)/g)) written.add(m[1]!);
+    expect(written.size).toBeGreaterThanOrEqual(5);
+    expect([...written].filter((id) => !ids.has(id))).toEqual([]);
+  });
+
+  it('names the plugin behind each part of the config the writer sets', () => {
+    // A config key the writer sets → the bundled plugin that makes it mean anything.
+    const behind: [RegExp, string][] = [
+      [/'channels\.telegram\./, 'telegram'],
+      [/'models\.providers\.ollama'/, 'ollama'],
+      [/'browser\.enabled'/, 'browser'],
+      [/talk:/, 'talk-voice'],
+      [/memoryKeyPrefix\(/, 'memory-core'],
+      [/provider: 'anthropic'/, 'anthropic'],
+    ];
+    for (const [key, id] of behind) {
+      expect(key.test(source), `the config writer no longer writes ${key}: drop it here and from RELIED_PLUGINS if nothing else needs ${id}`).toBe(true);
+      expect(ids.has(id), `${id} is not in RELIED_PLUGINS`).toBe(true);
+    }
+    expect(new Set(ids).size).toBe(RELIED_PLUGINS.length);
+  });
+});
+
+describe("the tool call on an agent's running gateway (scripts/gateway-tool.cjs)", () => {
+  /** The script against a stand-in gateway on loopback: a temp HOME with a made-up secret, nothing of the machine's. */
+  async function run(argv: string[], reply: ((body: Record<string, unknown>) => { status: number; body: unknown }) | null) {
+    const home = mkdtempSync(join(tmpdir(), 'hb-gateway-tool-'));
+    const seen: { auth?: string; body?: Record<string, unknown>; url?: string } = {};
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (d) => { raw += d; }).on('end', () => {
+        seen.auth = String(req.headers.authorization ?? ''); seen.url = req.url ?? '';
+        seen.body = JSON.parse(raw) as Record<string, unknown>;
+        const r = reply!(seen.body);
+        res.writeHead(r.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(r.body));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    if (!reply) await new Promise<void>((r) => server.close(() => r()));
+    try {
+      mkdirSync(join(home, '.openclaw'));
+      writeFileSync(join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ gateway: { port, auth: { mode: 'token', token: SECRET } } }));
+      const child = spawn(process.execPath, ['--no-warnings', '-', ...argv], { env: { HOME: home, PATH: '' } });
+      child.stdin.end(readFileSync(SCRIPT));
+      let stdout = ''; let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; }); child.stderr.on('data', (d) => { stderr += d; });
+      const code = await new Promise<number | null>((r) => child.on('close', r));
+      return { code, stdout, stderr, seen };
+    } finally {
+      if (reply) await new Promise<void>((r) => server.close(() => r()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it('asks the gateway as this agent, with its own secret, and prints what the tool said without the secret', async () => {
+    const r = await run(['web_search', '{"query":"weather forecast","count":3}', 'meal-planner'],
+      () => ({ status: 200, body: { ok: true, result: { content: [{ type: 'text', text: JSON.stringify({ provider: 'brave', count: 3, results: [{}, {}, {}] }) }] } } }));
+    expect(r.code).toBe(0);
+    expect(r.seen.url).toBe('/tools/invoke');
+    expect(r.seen.auth).toBe(`Bearer ${SECRET}`);
+    expect(r.seen.body).toEqual({ tool: 'web_search', args: { query: 'weather forecast', count: 3 }, agentId: 'meal-planner', sessionKey: 'agent:meal-planner:main' });
+    const out = parseToolLine(r.stdout);
+    expect(out).toMatchObject({ status: 200, ok: true, data: { provider: 'brave', count: 3 } });
+    expect(`${r.stdout}${r.stderr}`).not.toContain(SECRET);
+    expect(judgeSearch(out, 'brave').verdict).toBe('pass');
+  });
+
+  it("gives a provider's refusal inside a successful call as the tool's failure, and plain text as text", async () => {
+    const refused = await run(['web_search', '{"query":"x"}', 'meal-planner'],
+      () => ({ status: 200, body: { ok: true, result: { isError: true, details: { provider: 'gemini', error: { code: 402, message: 'payment required' } } } } }));
+    expect(parseToolLine(refused.stdout)).toMatchObject({ ok: true, isError: true, data: { provider: 'gemini' } });
+    const page = await run(['web_fetch', '{"url":"https://example.com/"}', 'meal-planner'],
+      () => ({ status: 200, body: { ok: true, result: { content: [{ type: 'text', text: 'Example Domain\nThis domain is for use in examples.' }] } } }));
+    expect(parseToolLine(page.stdout)).toEqual({ status: 200, ok: true, text: 'Example Domain\nThis domain is for use in examples.' });
+  });
+
+  it('says why the gateway did not run the tool', async () => {
+    const r = await run(['memory_search', '{"query":"x"}', 'meal-planner'], () => ({ status: 404, body: { ok: false, error: { type: 'not_found', message: 'Tool not available: memory_search' } } }));
+    expect(parseToolLine(r.stdout)).toEqual({ status: 404, ok: false, text: '', error: 'not_found Tool not available: memory_search' });
+  });
+
+  it('exits 22 when no gateway is listening, and 2 on a request it will not send', async () => {
+    const down = await run(['web_search', '{}', 'meal-planner'], null);
+    expect(down.code).toBe(22);
+    expect(down.stderr).toContain('gateway did not answer');
+    expect(down.stdout).toBe('');
+    expect((await run(['web search; rm', '{}', 'meal-planner'], null)).code).toBe(2);
+    expect((await run(['web_search', '[1]', 'meal-planner'], null)).code).toBe(2);
+    expect((await run(['web_search', '{}', '../etc'], null)).code).toBe(2);
+  });
+});

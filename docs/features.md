@@ -2110,7 +2110,9 @@ on it and checks everything Hatchabot relies on in OpenClaw (config accepted,
 memory search indexes and answers, the CLI's JSON, the files it reads, the
 console loaded through the proxy as a browser would, one model turn, and one
 practice turn, whose transcript must be where Practice reads it and counted
-once before Practice may run on that OpenClaw), then deletes the agent. See
+once before Practice may run on that OpenClaw; every plugin Hatchabot relies
+on still on the agent, and one web search through its running gateway
+answered by the provider it was built for), then deletes the agent. See
 docs/releasing.md. `hatchabot console <agent> --check`
 runs the console check alone on any agent.
 

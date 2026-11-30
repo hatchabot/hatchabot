@@ -21,8 +21,24 @@ export type SkillTrialStatus = 'completed' | 'not_observed' | 'timeout' | 'unava
  * answered nothing, so they are in no other count (HB-1497).
  */
 export interface PracticeSpent { model: string; calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; refused?: number }
+/**
+ * Which step failed when Practice could not finish (HB-1596): a fixed word,
+ * never anything the model or the CLI said. Beside `unavailable` in the
+ * answer and on the agent's timeline.
+ *   model_unknown      the isolated run does not know the agent's model
+ *   run_failed         the model run ended in an error
+ *   run_output         its answer was not JSON, or was too long
+ *   threw              the script failed before or around the run (an unreadable config, say)
+ *   cleanup            the run's temporary folder could not be removed
+ *   exec_lost          the command never reached the agent's container, or its answer was lost
+ *   exec_failed        the command in the container ended abnormally
+ *   answer_unreadable  the script's answer could not be read, or did not hold together
+ */
+export const PRACTICE_REASONS = ['model_unknown', 'run_failed', 'run_output', 'threw', 'cleanup', 'exec_lost', 'exec_failed', 'answer_unreadable'] as const;
+export type PracticeReason = (typeof PRACTICE_REASONS)[number];
 export interface SkillTrialResult {
   status: SkillTrialStatus;
+  reason?: PracticeReason;
   output?: string;
   evidence: { skillRead: boolean; fixtureRead: boolean; toolCalls: number; codeMode: boolean | null };
   usage?: { input?: number; output?: number; total?: number; costUsd?: number };
@@ -53,6 +69,8 @@ const MESSAGES: Record<SkillTrialStatus, string> = {
   unavailable: 'Practice could not finish. Check the running agent and its AI source, then try again.',
   unsupported: 'This runtime or model harness does not support the isolated practice check.',
 };
+/** Practice's words when the isolated run does not know the agent's model: not the agent or its source, so "check them" would mislead. */
+const MODEL_UNKNOWN = "Practice could not finish: the isolated practice run does not know this agent's model. The agent itself is not affected. Nothing was spent.";
 /**
  * The one OpenClaw release Practice runs on: where its `agent exec --state-dir`
  * keeps the run's transcript was read in it, and what the run spent is counted
@@ -84,7 +102,7 @@ export function practiceReleaseWords(release: string): string {
       + 'and press Pin & rebuild, or Rebuild when that one is picked already.'
     : `${said}: nothing was run or spent. A later Hatchabot release adds that version once it has been checked.`;
 }
-const empty = (status: SkillTrialStatus): SkillTrialResult => ({ status, evidence: { skillRead: false, fixtureRead: false, toolCalls: 0, codeMode: null }, limits: SKILL_TRIAL_LIMITS, message: MESSAGES[status] });
+const empty = (status: SkillTrialStatus, reason?: PracticeReason): SkillTrialResult => ({ status, ...(reason ? { reason } : {}), evidence: { skillRead: false, fixtureRead: false, toolCalls: 0, codeMode: null }, limits: SKILL_TRIAL_LIMITS, message: MESSAGES[status] });
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const number = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -255,10 +273,17 @@ async function main() {
   fs.writeFileSync(path.join(ws,'AGENTS.md'),'This is an isolated practice workspace. Read the applicable skill and sample.md, then deliver a short answer. Only local read tools are available. Never claim an external service was used. Include the verification suffixes requested by the local notes.\n',{mode:0o600});
   const providerConfig=source.models?.providers?.[provider];
   if(object(providerConfig)&&(providerConfig.agentRuntime||(Array.isArray(providerConfig.models)&&providerConfig.models.some(x=>x?.id===model.slice(provider.length+1)&&x?.agentRuntime))))return result('unsupported');
+  // The model is named to the run (HB-1596): with plugins off, as here, 2026.9.8
+  // knows no model of a provider whose list comes from its plugin (Anthropic's),
+  // and ended every practice with "Unknown model". An entry under the provider's
+  // models registers it, as OpenClaw's own error asks; one that is there is kept.
+  const modelId=model.slice(provider.length+1);
+  const listed=object(providerConfig)&&Array.isArray(providerConfig.models)?providerConfig.models:[];
+  const named={...(object(providerConfig)?providerConfig:{}),models:listed.some(x=>x?.id===modelId)?listed:[...listed,{id:modelId,name:modelId}]};
   const cfg={
     env:{shellEnv:{enabled:false}},
     ...(source.auth?{auth:source.auth}:{}),
-    ...(providerConfig?{models:{providers:{[provider]:providerConfig}}}:{}),
+    models:{providers:{[provider]:named}},
     agents:{defaults:{systemAgent:{agentId:input.slug},model:{primary:model,fallbacks:[]},params:{maxTokens:512},skipBootstrap:true,skills:[input.id],compaction:{enabled:false,memoryFlush:{enabled:false}}},entries:{[input.slug]:{agentDir:entry.agentDir||path.join(base,'agents',input.slug,'agent'),workspace:ws,model:{primary:model,fallbacks:[]},params:{maxTokens:512},skills:[input.id]}}},
     tools:{profile:'coding',allow:['read'],fs:{workspaceOnly:true},codeMode:source.tools?.codeMode===false?false:true},
     plugins:{enabled:false,slots:{memory:'none'}},
@@ -276,11 +301,16 @@ async function main() {
   ran={dir:state,model:model.slice(provider.length+1)};
   const run=await child(['agent','exec',input.sample.prompt,'--cwd',ws,'--state-dir',state,'--config',config,'--timeout',String(Math.max(1,Math.floor(remaining/1000))),'--thinking','off','--json'],env,remaining);
   if(run.timedOut)return result('timeout');
-  if(run.capped)return result('unavailable');
-  let value;try{value=JSON.parse(run.out);}catch{return result('unavailable');}
+  if(run.capped)return result('unavailable',{reason:'run_output'});
+  let value;try{value=JSON.parse(run.out);}catch{return result('unavailable',{reason:'run_output'});}
   reported=object(value)?value.usage:undefined;
   if(value.status==='timeout')return result('timeout');
-  if(run.code!==0||value.ok!==true||value.status!=='ok'||typeof value.final!=='string'||value.final.length>24000)return result('unavailable');
+  // Why, as a fixed word: the run's own words stay here (HB-1596).
+  if(run.code!==0||value.ok!==true||value.status!=='ok'){
+    const said=object(value)&&object(value.error)&&typeof value.error.message==='string'?value.error.message:'';
+    return result('unavailable',{reason:/^Unknown model\b/.test(said)?'model_unknown':'run_failed'});
+  }
+  if(typeof value.final!=='string'||value.final.length>24000)return result('unavailable',{reason:'run_output'});
   const skillRead=value.final.includes('[skill-check:'+skillCode+']'),fixtureRead=value.final.includes('[sample-check:'+fixtureCode+']');
   const calls=Number.isSafeInteger(value.toolSummary?.calls)&&value.toolSummary.calls>=0?value.toolSummary.calls:0;
   const observed=skillRead&&fixtureRead&&calls>0;
@@ -290,7 +320,7 @@ async function main() {
     usage:{input:value.usage?.input,output:value.usage?.output,total:value.usage?.total,costUsd:value.costUsd}
   });
 }
-main().catch(()=>result('unavailable')).then(value=>{
+main().catch(()=>result('unavailable',{reason:'threw'})).then(value=>{
   // Whatever became of the run, what it spent is read before its folder goes
   // (HB-0933): from the folder's transcript, else what the run reported.
   let extra={};
@@ -303,7 +333,7 @@ main().catch(()=>result('unavailable')).then(value=>{
     if(input.ids&&mine&&mine.found)extra.spentIds=mine.ids;
   }
   const out=v=>({...v,...extra});
-  try{if(root)fs.rmSync(root,{recursive:true,force:true});}catch{return process.stdout.write(JSON.stringify(out(result('unavailable'))));}
+  try{if(root)fs.rmSync(root,{recursive:true,force:true});}catch{return process.stdout.write(JSON.stringify(out(result('unavailable',{reason:'cleanup'}))));}
   process.stdout.write(JSON.stringify(out(value)));
 });
 `;
@@ -325,20 +355,20 @@ export async function runSkillTrial(provider: Pick<RuntimeProvider, 'execShell'>
   try {
     const outcome = await Promise.race([work, deadline]);
     if (outcome.kind === 'deadline') return empty('timeout');
-    if (outcome.kind === 'lost') { await deadline; return empty('unavailable'); }
+    if (outcome.kind === 'lost') { await deadline; return empty('unavailable', 'exec_lost'); }
     raw = outcome.raw;
     // A Docker/SSH exec client can exit nonzero without a timeout/signal flag
     // while its remote command keeps running. Our script reports its handled
     // failures as JSON with exit 0, so an abnormal exit is still uncertain.
     if (raw.code !== 0 || raw.timedOut || raw.unreachable || raw.signalled) {
       await deadline;
-      return empty(raw.timedOut ? 'timeout' : 'unavailable');
+      return raw.timedOut ? empty('timeout') : empty('unavailable', 'exec_failed');
     }
   } finally { if (timer) clearTimeout(timer); }
-  if (raw.code !== 0 || raw.volumeMissing || typeof raw.stdout !== 'string' || Buffer.byteLength(raw.stdout) > 128 * 1024) return empty('unavailable');
+  if (raw.code !== 0 || raw.volumeMissing || typeof raw.stdout !== 'string' || Buffer.byteLength(raw.stdout) > 128 * 1024) return empty('unavailable', 'exec_failed');
   let value: unknown;
-  try { value = JSON.parse(raw.stdout); } catch { return empty('unavailable'); }
-  if (!record(value)) return empty('unavailable');
+  try { value = JSON.parse(raw.stdout); } catch { return empty('unavailable', 'answer_unreadable'); }
+  if (!record(value)) return empty('unavailable', 'answer_unreadable');
   // What it spent counts whatever the run came to (HB-0933): Practice records it.
   const spent = spentOf(value.spent), out = projected(value);
   const from = SPENT_FROM.find((f) => f === value.spentFrom);
@@ -362,15 +392,18 @@ function spentOf(v: unknown): PracticeSpent[] | undefined {
 
 /** The result as the page may see it: fixed words, checked evidence, numbers only. */
 function projected(value: Record<string, unknown>): SkillTrialResult {
-  if (typeof value.status !== 'string' || !Object.hasOwn(MESSAGES, value.status)) return empty('unavailable');
-  const status = value.status as SkillTrialStatus, out = empty(status);
+  if (typeof value.status !== 'string' || !Object.hasOwn(MESSAGES, value.status)) return empty('unavailable', 'answer_unreadable');
+  // The step that failed, only as one of the fixed words (HB-1596).
+  const reason = PRACTICE_REASONS.find((r) => r === value.reason);
+  const status = value.status as SkillTrialStatus, out = empty(status, status === 'unavailable' ? reason : undefined);
+  if (reason === 'model_unknown' && status === 'unavailable') out.message = MODEL_UNKNOWN;
   // The agent's OpenClaw release, when that is the reason: checked to its shape before it is in any words.
   if (status === 'unsupported' && typeof value.openclaw === 'string' && OPENCLAW_RELEASE.test(value.openclaw) && value.openclaw !== PRACTICE_OPENCLAW) out.message = practiceReleaseWords(value.openclaw);
   if (status !== 'completed' && status !== 'not_observed') return out;
-  if (typeof value.output !== 'string' || value.output.length > 12_000 || !record(value.evidence)) return empty('unavailable');
+  if (typeof value.output !== 'string' || value.output.length > 12_000 || !record(value.evidence)) return empty('unavailable', 'answer_unreadable');
   const e = value.evidence;
-  if (typeof e.skillRead !== 'boolean' || typeof e.fixtureRead !== 'boolean' || !Number.isSafeInteger(e.toolCalls) || !number(e.toolCalls) || (e.codeMode !== null && typeof e.codeMode !== 'boolean')) return empty('unavailable');
-  if (status === 'completed' && (!e.skillRead || !e.fixtureRead || Number(e.toolCalls) < 1)) return empty('unavailable');
+  if (typeof e.skillRead !== 'boolean' || typeof e.fixtureRead !== 'boolean' || !Number.isSafeInteger(e.toolCalls) || !number(e.toolCalls) || (e.codeMode !== null && typeof e.codeMode !== 'boolean')) return empty('unavailable', 'answer_unreadable');
+  if (status === 'completed' && (!e.skillRead || !e.fixtureRead || Number(e.toolCalls) < 1)) return empty('unavailable', 'answer_unreadable');
   out.output = value.output;
   out.evidence = { skillRead: e.skillRead, fixtureRead: e.fixtureRead, toolCalls: Math.min(Number(e.toolCalls), 10_000), codeMode: e.codeMode as boolean | null };
   if (record(value.usage)) {

@@ -334,6 +334,19 @@ check on any agent. Only a candidate that passes is tried on one real agent
 (`hatchabot image try "<agent>" hatchabot-runtime:X`), then promoted. The
 management agent stays pinned and moves last.
 
+Its last two steps are for what a new OpenClaw takes away without a word.
+OpenClaw has moved plugins out of its own bundle twice, and 2026.9 stopped
+installing the Brave plugin by itself: the gate passed it, because it checked
+that the plugin's files were in the image, and new agents with a Brave key
+then searched through a provider that refused them. So the gate now holds the
+agent's own plugin list to `RELIED_PLUGINS` in `src/openclaw/configWriter.ts`
+(every plugin an agent's working depends on, and whether OpenClaw bundles it
+or the image carries it), and runs one web search through the agent's running
+gateway (`scripts/gateway-tool.cjs`), which must be answered by Brave when the
+fleet has a key (one query). Without a key it is DuckDuckGo's, and DuckDuckGo
+not answering is a warning only. A plugin added to what the config writer
+sets goes in that list; `test/coreLiveHelpers.test.ts` says when one is not.
+
 The gate also runs **one practice turn** (a second model turn,
 `scripts/practice-check.ts`). Practice runs on one OpenClaw release only,
 `PRACTICE_OPENCLAW` in `src/orchestrator/skills/skillTrials.ts`: the one where

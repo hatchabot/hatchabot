@@ -10,7 +10,10 @@
 # writes OpenClaw's own formats (docs/embedder-and-openclaw-port-design.md,
 # "The rest of the 2026.9 port"): the config it wrote is accepted, memory
 # search indexes and answers, the CLI JSON shapes it parses, the files it reads,
-# the console address. Two real model turns: an ask, and one practice, whose
+# the console address. Then what a new OpenClaw can take away without a word
+# (HB-1601): every plugin Hatchabot relies on is still on the agent, and one
+# web search through its running gateway is answered by the provider it was
+# built for (one Brave query when the fleet has a key). Two real model turns: an ask, and one practice, whose
 # transcript must be where Practice reads it and counted once (HB-1418): that
 # step only warns (⚠), and its last lines say whether Practice may move to this
 # OpenClaw or stays where it is. The agent is deleted at the end, pass or fail
@@ -39,7 +42,8 @@ PASS=0; FAILED=0; WARNED=0; RESULTS=()
 step() { STEP="$1"; STEP_T=$(date +%s); printf '▸ %s … ' "$1"; }
 ok()   { PASS=$((PASS + 1)); RESULTS+=("✓ $STEP"); echo "ok ($(( $(date +%s) - STEP_T ))s)"; }
 bad()  { FAILED=$((FAILED + 1)); RESULTS+=("✗ $STEP — $1"); echo "FAILED — $1"; }
-# Said, never counted against the image: the practice turn (HB-1418).
+# Said, never counted against the image: the practice turn (HB-1418), a check
+# this checkout could not run, and DuckDuckGo not answering this machine.
 warn() { WARNED=$((WARNED + 1)); RESULTS+=("⚠ $STEP — $1"); echo "WARNING — $1"; }
 json() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const v=JSON.parse(s);console.log(String(($1)(v)??''))}catch(e){console.log('')}})"; }
 # `docker exec` in the agent's container, as the agent (uid 1000, HOME on the volume).
@@ -230,6 +234,48 @@ for pair in $(printf '%s' "$baked" | tr ',' ' '); do
 done
 ddg="$(inagent 'openclaw plugins list --json 2>/dev/null' | json 'v=>{const a=Array.isArray(v)?v:(v.plugins||[]);const p=a.find(x=>x.id==="duckduckgo");return p?String(p.enabled):"absent"}')"
 [ -z "$miss" ] && [ "$ddg" = true ] && ok || bad "missing in the image:${miss:- none} · duckduckgo plugin: $ddg"
+
+# Whether this agent was built with a Brave key (the fleet's): said by its
+# container's environment, yes or no, never the key.
+BRAVE_KEY="$(inagent '[ -n "${BRAVE_API_KEY:-}" ] && echo yes || echo no' | tail -n 1)"
+
+# Presence in the image is not the plugin on the agent: OpenClaw 2026.9 passed
+# the step above while new agents with a Brave key got no Brave plugin
+# (HB-1597). So the agent's own list is held to every plugin Hatchabot relies
+# on (RELIED_PLUGINS, src/openclaw/configWriter.ts): one OpenClaw no longer
+# bundles, or one the seed did not install, fails here by name (HB-1601).
+step "every plugin Hatchabot relies on is on the agent: still bundled by this OpenClaw, or installed from the image"
+if [ -x "$ROOT/node_modules/.bin/tsx" ]; then
+  RELIED="$(mktemp)"
+  if (cd "$ROOT" && node_modules/.bin/tsx scripts/relied-plugins.ts) > "$RELIED" 2>/dev/null && [ -s "$RELIED" ]; then
+    bakedids="$(printf '%s' "$baked" | tr ',' '\n' | sed 's/=.*//' | paste -sd, -)"
+    out="$(inagent 'openclaw plugins list --json 2>/dev/null' | node "$ROOT/scripts/core-live-helpers.mjs" plugins "$RELIED" \
+      $([ "$BRAVE_KEY" = yes ] && echo --brave-key) --engine "$ENGINE" --baked "${chans:+$chans,}$bakedids")"
+    [ "${out%%$'\t'*}" = pass ] && ok || bad "${out#*$'\t'}"
+  else
+    warn "could not check: scripts/relied-plugins.ts did not print the list in $ROOT"
+  fi
+  rm -f "$RELIED"
+else
+  # As the practice turn: a checkout that cannot run the check says so, and the search below still runs.
+  warn "could not check: no node_modules/.bin/tsx in $ROOT: run npm ci there first"
+fi
+
+# The search itself, as a conversation makes it: the tool on the RUNNING
+# gateway (scripts/gateway-tool.cjs), not a new `openclaw` process, which finds
+# plugins the gateway never loaded (HB-1598). One query. With a Brave key the
+# answer must be Brave's; without one DuckDuckGo's, which turns machines away
+# at times: that is a warning, since it says nothing about the image.
+NAMED="$(docker exec "$CONTAINER" node -e 'try{const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));const p=c.tools&&c.tools.web&&c.tools.web.search&&c.tools.web.search.provider;if(typeof p==="string"&&/^[a-z0-9_-]{1,32}$/.test(p))process.stdout.write(p)}catch{}' 2>/dev/null)"
+if [ -n "$NAMED" ]; then WANT="$NAMED"; elif [ "$BRAVE_KEY" = yes ]; then WANT=brave; else WANT=duckduckgo; fi
+step "a web search through the agent's running gateway is answered by $WANT"
+out="$(docker exec -i "$CONTAINER" node - web_search '{"query":"weather forecast","count":3}' "$SLUG" < "$ROOT/scripts/gateway-tool.cjs" 2>&1 \
+  | node "$ROOT/scripts/core-live-helpers.mjs" search "$WANT")"
+case "${out%%$'\t'*}" in
+  pass) ok ;;
+  warn) warn "${out#*$'\t'}" ;;
+  *) bad "${out#*$'\t'}" ;;
+esac
 
 DONE=1
 echo

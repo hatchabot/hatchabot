@@ -264,3 +264,15 @@ tests that run on their own.
 | 2026-11-30 | console | pass | v2.195.0 | 2 | OpenClaw 2026.9.8 |
 | 2026-11-30 | browser | fail | v2.195.0 | 6 | OpenClaw 2026.9.8 |
 | 2026-11-30 | skills | fail | v2.195.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-11-30 | upgrade-check | pass | v2.197.0 | 1 |  |
+| 2026-11-30 | privacy | pass | v2.197.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-11-30 | runner-scenarios | pass | v2.197.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-11-30 | transfer | pass | v2.197.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-11-30 | apps | pass | v2.197.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-11-30 | console | pass | v2.197.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-30 | browser | pass | v2.197.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-11-30 | skills | fail | v2.197.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-11-30 | core-features | pass | v2.197.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-11-30 | candidate-gate | pass | v2.197.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-11-30 | regress-autonomous | pass | v2.197.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-11-30 | restore-drill | pass | v2.197.0 | 4 | OpenClaw 2026.9.8 |

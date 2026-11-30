@@ -128,6 +128,8 @@ if(mode==='spend'||mode==='spend-killed'||mode==='spend-own-quotes'||mode==='spe
 }
 if(mode==='delay'){setTimeout(()=>{},10000);return;}
 if(mode==='error'){process.stderr.write('private credential fixture must never return');process.exit(2);}
+if(mode==='unknown-model'){process.stdout.write(JSON.stringify({ok:false,status:'error',final:'',error:{message:'Unknown model: fixture/private-model. Run a private command.',kind:'exception'}}));process.exit(1);}
+if(mode==='run-error'){process.stdout.write(JSON.stringify({ok:false,status:'error',final:'',error:{message:'private provider failure',kind:'exception'}}));process.exit(1);}
 if(mode==='runtime-timeout'){process.stdout.write(JSON.stringify({ok:false,status:'timeout'}));process.exit(2);}
 if(mode==='runtime-timeout-usage'){process.stdout.write(JSON.stringify({ok:false,status:'timeout',usage:{input:30,output:4,total:534}}));process.exit(2);}
 const skill=/\\[skill-check:([a-f0-9]+)\\]/.exec(content)[0], sample=/\\[sample-check:([a-f0-9]+)\\]/.exec(facts)[0];
@@ -207,7 +209,23 @@ describe('the generated runner against an isolated CLI shim', () => {
     expect(sandbox({ mode }).run().status).toBe('not_observed');
   });
   it('never exposes CLI stderr or raw provider failures', () => {
-    expect(sandbox({ mode: 'error' }).run()).toEqual({ status: 'unavailable' });
+    expect(sandbox({ mode: 'error' }).run()).toEqual({ status: 'unavailable', reason: 'run_output' });
+  });
+  // HB-1596: practice answered only "unavailable", and nothing said the run did not know the model.
+  it.each([['unknown-model', 'model_unknown'], ['run-error', 'run_failed']])('says which step failed when the run ends %s, as a fixed word and nothing the run said', (mode, reason) => {
+    const r = sandbox({ mode }).run();
+    expect(r).toEqual({ status: 'unavailable', reason });
+    expect(JSON.stringify(r)).not.toContain('private');
+  });
+  // HB-1596: with plugins off, OpenClaw 2026.9.8 knows no model of a provider whose list comes from its plugin.
+  it("registers the agent's model with its provider for the isolated run, keeping the provider's own settings", () => {
+    const s = sandbox();
+    s.run();
+    const provider = JSON.parse(readFileSync(s.capture, 'utf8')).config.models.providers.anthropic;
+    const id = String(JSON.parse(readFileSync(join(s.state, 'openclaw.json'), 'utf8')).agents.defaults.model.primary ?? '').replace(/^anthropic\//, '');
+    expect(id).not.toBe('');
+    expect(provider.apiKey).toBe('fixture-only');
+    expect(provider.models).toEqual([{ id, name: id }]);
   });
   it.each([{ version: '2026.8.1' }, { native: true }, { providerNative: true }, { native: true, runtimeModelId: 'anthropic/*' }, { native: true, runtimeModelId: 'fixture' }])('refuses unsupported runtime/harness %j before the model command', (options) => {
     const s = sandbox(options);
@@ -226,7 +244,7 @@ describe('the generated runner against an isolated CLI shim', () => {
   it('rejects symlinked config before starting a model', () => {
     const s = sandbox(), source = join(s.state, 'openclaw.json'), other = join(s.state, 'other.json');
     writeFileSync(other, readFileSync(source)); rmSync(source); symlinkSync(other, source);
-    expect(s.run()).toEqual({ status: 'unavailable' });
+    expect(s.run()).toEqual({ status: 'unavailable', reason: 'threw' });
     expect(existsSync(s.capture)).toBe(false);
   });
   it('kills an over-budget child and cleans up after it before returning', () => {
@@ -378,6 +396,17 @@ describe('provider boundary and safe result projection', () => {
   ])('treats malformed or contradictory output as unknown: %j', async (value) => {
     const r = await runSkillTrial({ execShell: async () => response(value) }, target, skill);
     expect(r.status).toBe('unavailable'); expect(r.output).toBeUndefined();
+    expect(r.reason).toBe('answer_unreadable');
+  });
+  // HB-1596: the step that failed reaches the answer as one of the fixed words only.
+  it('passes on the step that failed, drops a reason that is not one of its words, and says a model the run does not know in its own words', async () => {
+    const said = async (value: unknown) => runSkillTrial({ execShell: async () => response(value) }, target, skill);
+    expect(await said({ status: 'unavailable', reason: 'run_failed' })).toMatchObject({ status: 'unavailable', reason: 'run_failed', message: 'Practice could not finish. Check the running agent and its AI source, then try again.' });
+    const unknown = await said({ status: 'unavailable', reason: 'model_unknown' });
+    expect(unknown.reason).toBe('model_unknown');
+    expect(unknown.message).toContain("does not know this agent's model");
+    expect((await said({ status: 'unavailable', reason: 'private words' })).reason).toBeUndefined();
+    expect((await said({ status: 'timeout', reason: 'run_failed' })).reason).toBeUndefined();
   });
   it('reports a transport timeout separately without returning partial output', async () => {
     vi.useFakeTimers();
@@ -389,14 +418,14 @@ describe('provider boundary and safe result projection', () => {
     vi.useFakeTimers(); let settled = false;
     const run = runSkillTrial({ execShell: async () => { throw Error('private'); } }, target, skill).then((r) => { settled = true; return r; });
     await vi.advanceTimersByTimeAsync(76_999); expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1); expect((await run).status).toBe('unavailable');
+    await vi.advanceTimersByTimeAsync(1); expect(await run).toMatchObject({ status: 'unavailable', reason: 'exec_lost' });
   });
   it.each([1, 125, 255])('holds exec transport exit %s through the remote deadline even without failure flags', async (code) => {
     vi.useFakeTimers(); let settled = false;
     const run = runSkillTrial({ execShell: async () => response({}, { code, stdout: '', stderr: 'exec transport closed' }) }, target, skill)
       .then((result) => { settled = true; return result; });
     await vi.advanceTimersByTimeAsync(76_999); expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1); expect((await run).status).toBe('unavailable');
+    await vi.advanceTimersByTimeAsync(1); expect(await run).toMatchObject({ status: 'unavailable', reason: 'exec_failed' });
     expect(vi.getTimerCount()).toBe(0);
   });
   it('bounds an unresponsive provider and observes a reply that arrives after the deadline', async () => {

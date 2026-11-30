@@ -32,7 +32,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
-import { PRACTICE_OPENCLAW, skillTrialScript, type PracticeSpent } from '../src/orchestrator/skills/skillTrials.js';
+import { PRACTICE_OPENCLAW, PRACTICE_REASONS, skillTrialScript, type PracticeSpent } from '../src/orchestrator/skills/skillTrials.js';
 import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 
 const [container, slug, release, ...flags] = process.argv.slice(2);
@@ -131,7 +131,9 @@ if (status === 'unsupported') {
 // copies a run into the agent's own transcripts as it ends is never caught by
 // one cut short (review, L1).
 if (status !== 'completed' && status !== 'not_observed') {
-  unknown(`the practice did not finish (${status}), and a run cut short tells nothing of where a finished one is kept. Check the agent's AI source, then run the gate again`);
+  // Which step failed, as Practice's own fixed word (HB-1596).
+  const reason = PRACTICE_REASONS.find((r) => r === (value as { reason?: unknown }).reason);
+  unknown(`the practice did not finish (${status}${reason ? `: ${reason}` : ''}), and a run cut short tells nothing of where a finished one is kept. Check the agent's AI source, then run the gate again`);
 }
 const spent = (Array.isArray(value!.spent) ? value!.spent : []) as PracticeSpent[];
 const ran: Parts = { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };

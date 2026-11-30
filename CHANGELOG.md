@@ -2,6 +2,19 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.198.0] — 2026-11-30
+
+### Fixed
+- **A skill's Practice ended with "Practice could not finish" within seconds** on agents of an Anthropic source, though the agents answered their conversations normally. Practice runs the model in an isolated run that did not know the agent's model; it now names the model to that run.
+- A rebuild removes the route to a Telegram bot the agent no longer has. An agent given another bot kept the old route, and OpenClaw then reported Telegram as "not configured: unknown accountId" on it.
+
+### Changed
+- A Practice that cannot finish says which step failed, as a fixed word on the agent's timeline (`model_unknown`, `run_failed` and others), and has words of its own when the isolated run does not know the model.
+
+### For developers
+- New live tests: `core-features` (search, fetch, memory and a model turn through a new agent's running gateway, due on every release) and `telegram` (a throwaway bot attached to a test agent, with a message from the owner). The candidate gate holds an image to the plugins Hatchabot relies on and runs a real search.
+- The `skills` live test's customized skill says in its description what its added section holds; the model never opened it otherwise.
+
 ## [2.197.0] — 2026-11-30
 
 ### Added

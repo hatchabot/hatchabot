@@ -6451,6 +6451,20 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Fixed in:** `v2.176.0` (the panel is new)
 - **Code:** `src/orchestrator/settings/searchUsage.ts` — `searchUsageReport`, `searchPeriod`, `readSearchPrice`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`; `src/orchestrator/usage/sourceUsage.ts` — `sampleAgentUsage`; `web/app/settings.js` — `searchUsageHTML`
 
+### An agent's Telegram reports "not configured: unknown accountId … in multi-bot setup", though its bot answers
+- **Check:** in the agent, `openclaw health --json`: the telegram channel says `configured: false` and lists two accounts, the current bot (connected) and an old one (`tokenStatus: missing`). Its `openclaw.json` has one account under `channels.telegram.accounts` and two telegram entries for this agent under `bindings`.
+- **Cause:** the agent's bot was replaced after its first build. The setup replaced the account and added a route to the new bot, and left the route to the old one. Chat through the current bot kept working; anything that reads the channel's own status saw a dead channel.
+- **Fix:** upgrade and Rebuild the agent: the setup now removes this agent's Telegram routes to any bot but its current one (all of them when it has no bot).
+- **Fixed in:** `v2.198.0`
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`, `hasBinding`; `scripts/telegram-live-helpers.mjs` — `readBindings`, `telegramHealth`; `test/telegramLiveHelpers.test.ts`
+
+### The `core-features` live test or the candidate gate says "it searched with gemini, not brave", or names a plugin that "is not installed on the agent" or "is no longer part of this OpenClaw"
+- **Check:** the line names the plugin. For a search: the agent's **Test web search** (Advanced tab) says who answered. For a plugin: `openclaw plugins list --json` in the agent lists what it has, and the image's `org.hatchabot.plugins` and `org.hatchabot.channels` labels say what it carries.
+- **Cause:** something the agent's working depends on is not on it, though its settings ask for it. "Searched with another provider" and "brave … is not installed on the agent" are an agent built with a Brave key and no Brave plugin (on a Hatchabot before `v2.197.0`, every agent created on OpenClaw 2026.9). "No longer part of this OpenClaw" is a plugin a new OpenClaw moved out of its bundle: Hatchabot configures it and installs nothing, so the feature would stop without an error.
+- **Fix:** for Brave, upgrade to `v2.197.0` or later and Rebuild the agent. For a plugin a new OpenClaw dropped, do not move agents to that image: the runtime image has to bake the plugin and the config writer install it, as it does for DuckDuckGo, Brave, Slack and Discord. DuckDuckGo not answering is only a warning in the gate and fails C1 in the live test: it turns machines away at times, so run it again.
+- **Fixed in:** `v2.197.0` (the Brave install); the checks came after it
+- **Code:** `scripts/core-scenarios.mjs`; `scripts/core-live-helpers.mjs` — `judgeSearch`, `judgePlugins`; `scripts/gateway-tool.cjs`; `scripts/candidate-gate.sh`; `src/openclaw/configWriter.ts` — `RELIED_PLUGINS`, `buildConfigCommands`
+
 ### An agent says Brave's quota is used up, or web search does not work
 - **Check:** Settings → AI → Fleet search key → **Test search** says what Brave and DuckDuckGo answer from this machine, and which is in use. An agent's **Test web search** (Advanced tab) runs a real search in it and names who answered.
 - **Cause:** OpenClaw falls back only to providers that hold a key, so never to DuckDuckGo, and it auto-detects only those too, so an agent with no key had no search unless one was named. An empty Brave key failed every agent's search until someone changed it.
@@ -9272,6 +9286,14 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Fix:** after upgrading the words name both versions. An older OpenClaw: rebuild the agent onto an image with 2026.9.8 (its Advanced tab, under Runtime: pick the Image and press Pin & rebuild). A newer one (a numbered build such as 2026.9.8-2 counts as newer): a later Hatchabot release lets it in once checked.
 - **Fixed in:** `v2.191.0` (HB-1253).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `practiceReleaseWords`
+
+### Practice says it could not finish, on every agent of an AI source
+- **Symptom:** a skill's Practice answers `Practice could not finish. Check the running agent and its AI source, then try again.` within seconds, on agents that answer their conversations normally. The candidate gate ends with "Practice stays on OpenClaw 2026.9.8: could not check: the practice did not finish (unavailable)".
+- **Check:** the agent's timeline: since the fix, the `skills.practiced` event carries a `reason` beside `unavailable` (`model_unknown`, `run_failed`, `run_output`, `threw`, `cleanup`, `exec_lost`, `exec_failed`, `answer_unreadable`). Before it, nothing said why.
+- **Cause:** Practice runs `openclaw agent exec` with plugins off, and OpenClaw 2026.9.8 knows the models of some providers (Anthropic's) only through the provider's plugin, so the run ended at once with "Unknown model", which Practice reported as `unavailable` with no reason.
+- **Fix:** upgrade. Practice names the agent's model to the isolated run (an entry under the provider's models in the run's own settings, plugins still off), and a practice that cannot finish says which step failed, as a fixed word.
+- **Fixed in:** `v2.198.0` (HB-1596).
+- **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `runSkillTrial`, `PRACTICE_REASONS`; `scripts/practice-check.ts`
 
 ### After hatchabot adopt --reuse-bot the bot is silent and the agent is gone
 - **Symptom:** `hatchabot adopt --reuse-bot` (or with a pasted token) ends with `@<bot> was not taken over: "<name>" could not start: …` and `was cleaned up`, and the bot no longer answers.

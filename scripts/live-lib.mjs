@@ -132,6 +132,22 @@ export async function inAgent(agent, argv, timeoutMs = 600_000, { host, signal, 
   const r = spawnSync('docker', [...connection, 'exec', name, ...argv], { encoding: 'utf8', timeout: remaining, maxBuffer: 32 * 1024 * 1024 });
   return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
+/**
+ * One call of a tool on the agent's RUNNING gateway, as a conversation makes
+ * it (scripts/gateway-tool.cjs, fed to node in its container). Returns the
+ * line it printed, parsed, or `{ status: 0, ok: false, error }` when it could
+ * not ask. A new `openclaw` process is not this test (HB-1598).
+ */
+const GATEWAY_TOOL = readFileSync(new URL('./gateway-tool.cjs', import.meta.url), 'utf8');
+export async function gatewayTool(agent, tool, args = {}, timeoutMs = 120_000) {
+  const connection = await connFor(agent.hostId);
+  const name = String(agent.runtimeRef || '').replace(/^docker:\/\//, '');
+  const r = spawnSync('docker', [...connection, 'exec', '-i', name, 'node', '-', tool, JSON.stringify(args), agent.slug],
+    { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, input: GATEWAY_TOOL });
+  const line = String(r.stdout ?? '').split('\n').map((l) => l.trim()).filter((l) => l.startsWith('{')).at(-1);
+  try { const j = JSON.parse(line); if (j && typeof j.status === 'number') return j; } catch { /* said below */ }
+  return { status: 0, ok: false, text: '', error: `could not ask the gateway (exit ${r.status ?? 'none'}): ${String(r.stderr ?? '').slice(0, 300) || 'no reason given'}` };
+}
 export const workspaceOf = (agent) => `/home/node/.openclaw/agents/${agent.slug}/agent`;
 
 /** Upload a file into the agent (the app's own upload route). */

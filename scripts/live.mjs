@@ -102,12 +102,35 @@ export const LIVE_TESTS = [
       { path: ROUTES, near: /\/skills|readSkillsStatus/ }, { path: STORE, near: /curatedSkills|curated_skills/i }],
   },
   {
+    // Every release: what it proves is what a new OpenClaw, a new image or a
+    // change anywhere in the build can take away without a failing test
+    // (HB-1597 went unseen for weeks; HB-1600).
+    name: 'core-features', cmd: ['node_modules/.bin/tsx', 'scripts/core-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'one', everyRelease: true,
+    needs: 'room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
+    proves: 'a new agent, through its running gateway: its web search is answered by the provider it was built for (Brave with the fleet\'s key), it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file',
+    area: ['docker', 'src/openclaw', 'src/orchestrator/lifecycle/provision.ts', 'src/providers/localDockerProvider.ts', 'src/orchestrator/settings/webSearch.ts',
+      'scripts/core-scenarios.mjs', 'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', LIB],
+  },
+  {
+    // A throwaway bot of its own (never a pool bot, never a real agent's):
+    // without its token file the run is a SKIP. A message IN needs a person,
+    // so that part runs only with -- --inbound and is said as skipped without.
+    name: 'telegram', cmd: ['node', 'scripts/telegram-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'none (one with --inbound)',
+    needs: 'room for 1 agent; a throwaway @BotFather bot\'s token in ~/.config/hatchabot/telegram-live-test.token (otherwise SKIP); for the message in: -- --inbound and the owner at their phone (otherwise that part is a SKIP)',
+    proves: 'an agent given a Telegram bot rebuilds with it, its gateway reports the channel connected, its chats are routed to this agent and to no bot that is gone, and its gateway sends a message to the owner; with --inbound, a message from the owner reaches the agent (a pairing request approved) and is answered',
+    area: ['src/channels/channel.ts', 'src/channels/composite.ts', 'src/channels/telegramManual.ts', 'src/channels/telegramPool.ts', 'src/openclaw/configWriter.ts',
+      'scripts/telegram-scenarios.mjs', 'scripts/telegram-live-helpers.mjs', LIB,
+      { path: 'src/api/chat/channelRoutes.ts', near: /'\/v1\/agents\/:id\/(telegram|pairing)/ }, { path: 'src/orchestrator/lifecycle/provision.ts', near: /telegram/i }],
+  },
+  {
     name: 'candidate-gate', cmd: ['bash', 'scripts/candidate-gate.sh'], defaultArgs: ['hatchabot-runtime:latest'], against: 'install', minutes: '5–10', aiTurns: 'two',
     needs: 'the image to check (default: this machine\'s default image)',
-    proves: 'an agent on that image builds, answers, and keeps its memory search and tools; and whether one practice turn on its OpenClaw keeps its transcript where Practice reads it and is counted once, so Practice may move to that release (HB-1418; only a warning when not)',
+    proves: 'an agent on that image builds, answers, and keeps its memory search and tools; every plugin Hatchabot relies on is still on it, and a web search through its running gateway is answered by the provider it was built for; and whether one practice turn on its OpenClaw keeps its transcript where Practice reads it and is counted once, so Practice may move to that release (HB-1418; only a warning when not)',
     // The practice turn: the practice script, the usage reader it counts the agent's own calls with, and its check (HB-1418).
     area: ['docker', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs', 'scripts/candidate-gate.sh', 'src/openclaw', 'src/orchestrator/lifecycle/provision.ts',
-      'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/usage/usage.ts', 'scripts/practice-check.ts'],
+      'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/usage/usage.ts', 'scripts/practice-check.ts',
+      // Its last two steps: the relied-on plugins and the search through the running gateway (HB-1601).
+      'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', 'scripts/relied-plugins.ts'],
   },
   {
     name: 'regress-autonomous', cmd: ['bash', 'scripts/regress-autonomous.sh'], against: 'install', minutes: '10–15', aiTurns: 'about eight',

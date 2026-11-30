@@ -203,6 +203,41 @@ export function switchableModelCommands(o: {
 export function moveCrossesDown(from: string | undefined, to: string | undefined): boolean {
   return !!from && !!to && needsPortHeal(from) && !needsPortHeal(to);
 }
+/**
+ * Every OpenClaw plugin an agent's working depends on, and where Hatchabot
+ * expects it to come from. OpenClaw has moved plugins out of its own bundle
+ * twice (DuckDuckGo and the chat plugins in 2026.8; in 2026.9 it stopped
+ * installing Brave by itself, and new agents searched through a provider that
+ * refused them for weeks, HB-1597). The candidate gate holds a new runtime
+ * image to this list on a running agent (scripts/candidate-gate.sh, HB-1601),
+ * and test/configWriter.test.ts holds the list to what this file writes.
+ *
+ *  - `bundled`: part of OpenClaw itself; Hatchabot only configures it.
+ *  - `baked`: not in OpenClaw's bundle; the runtime image carries it under
+ *    /opt/hatchabot/plugins and the seed installs or links it.
+ *  - `engine`: the image's own memory engine (absent on an engine-free image,
+ *    whose agents use the machine's shared service).
+ *
+ * `loaded`: `always` — on every agent, so the gate's own agent must have it
+ * loaded; `key` — on an agent built with a Brave key; `set` — only when the
+ * agent's settings ask for it, so the gate checks that it is there to load.
+ */
+export const RELIED_PLUGINS: readonly { id: string; from: 'bundled' | 'baked' | 'engine'; loaded: 'always' | 'key' | 'set'; for: string }[] = [
+  { id: 'duckduckgo', from: 'baked', loaded: 'always', for: 'web search without a key' },
+  { id: 'brave', from: 'baked', loaded: 'key', for: 'web search with a Brave key' },
+  { id: 'slack', from: 'baked', loaded: 'set', for: 'Slack' },
+  { id: 'discord', from: 'baked', loaded: 'set', for: 'Discord' },
+  { id: 'llama-cpp', from: 'engine', loaded: 'set', for: "memory search on the image's own engine" },
+  { id: 'memory-core', from: 'bundled', loaded: 'always', for: 'memory search' },
+  { id: 'active-memory', from: 'bundled', loaded: 'always', for: 'recalling its memory before each reply' },
+  { id: 'telegram', from: 'bundled', loaded: 'set', for: 'Telegram' },
+  { id: 'anthropic', from: 'bundled', loaded: 'set', for: 'Claude models' },
+  { id: 'ollama', from: 'bundled', loaded: 'set', for: 'local models' },
+  { id: 'browser', from: 'bundled', loaded: 'set', for: "the agent's own browser" },
+  { id: 'talk-voice', from: 'bundled', loaded: 'set', for: 'voice in the console' },
+  { id: 'code-mode-quickjs', from: 'bundled', loaded: 'set', for: 'Code Mode (skills and Practice)' },
+];
+
 /** Where the image keeps a baked non-channel plugin (label org.hatchabot.plugins). */
 export const bakedPluginDir = (id: string, pkg: string) => `/opt/hatchabot/plugins/${id}/node_modules/${pkg}`;
 export const DUCKDUCKGO_PLUGIN_DIR = bakedPluginDir('duckduckgo', '@openclaw/duckduckgo-plugin');
@@ -908,6 +943,23 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
   // (only `agents add` carried --bind), so its chats went to OpenClaw's
   // default "main" agent (night review, 2026-09-28). Optional: a verb that
   // refuses an existing binding must not fail every rebuild.
+  // And the route to a bot it no longer has goes: `channels.telegram.accounts`
+  // is replaced whole above, but the binding to the old account stayed, and
+  // the channel then reported "not configured: unknown accountId" beside a
+  // current bot that worked (1 of 34 Telegram agents, HB-1608). Edited in the
+  // file, as the heals above are: `agents unbind` needs the old account's
+  // name, which only the file knows. Only this agent's telegram bindings, and
+  // never the current bot's. Both names are checked before they go into the line.
+  const BINDING_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+  if (BINDING_NAME.test(patch.agentId) && (!patch.telegram || BINDING_NAME.test(patch.telegram.accountId))) {
+    const current = patch.telegram ? patch.telegram.accountId.toLowerCase() : '';
+    const stale = `b&&b.agentId==="${patch.agentId}"&&b.match&&b.match.channel==="telegram"&&String(b.match.accountId||"").toLowerCase()!=="${current}"`;
+    cmds.push({
+      argv: [],
+      rawShell: `[ -f /home/node/.openclaw/openclaw.json ] && node -e 'const fs=require("fs");const f="/home/node/.openclaw/openclaw.json";const c=JSON.parse(fs.readFileSync(f,"utf8"));if(Array.isArray(c.bindings)){const k=c.bindings.filter((b)=>!(${stale}));if(k.length!==c.bindings.length){c.bindings=k;fs.writeFileSync(f,JSON.stringify(c,null,2));}}' || true`,
+      skipIf: `!(c.bindings || []).some((b) => ${stale})`,
+    });
+  }
   if (patch.telegram) {
     cmds.push({ argv: ['agents', 'bind', '--agent', patch.agentId, '--bind', `telegram:${patch.telegram.accountId}`], optional: true, skipIf: hasBinding(patch.agentId, 'telegram', patch.telegram.accountId) });
   }
