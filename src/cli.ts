@@ -220,7 +220,7 @@ Commands:
   rebuild --outdated [--required] [--dry-run]
                                Rebuild every running agent that needs it (says
                                why); a stopped one is rebuilt when started
-  rebuild-policy [required-only|auto|manual] [--at-once <N>]
+  rebuild-policy [required-only|auto|manual] [--at-once <N>] [--max-age <days>]
                                When this machine rebuilds agents on its own:
                                required ones once idle (default), those plus
                                the rest in the quiet hours, or never
@@ -623,6 +623,13 @@ class StillWaiting extends Error {
  * for again.
  */
 const HANDOVER_RETRY_MS = [2_000, 4_000, 8_000];
+/**
+ * Telegram itself not answering (the server's 503) is waited out for longer:
+ * after those, every 15 s until a minute from the first post, and said so. A
+ * token is never taken unchecked (HB-1417).
+ */
+const HANDOVER_TELEGRAM_EVERY_MS = 15_000;
+const HANDOVER_TELEGRAM_PATIENCE_MS = 60_000;
 
 /**
  * The channel-token route's answer to a hand-over: the bot's name, and
@@ -856,7 +863,7 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
 }
 
 const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'publisher-copy-matches']);
-const VALUE_FLAGS = new Set(['ref', 'kind', 'at-once', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
+const VALUE_FLAGS = new Set(['ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
 
 export function parseArgs(argv: string[]) {
   const flags = new Map<string, string>();
@@ -1883,6 +1890,7 @@ async function main() {
     };
     // When the last post was sent: the bound above is counted from then.
     let sentAt = 0;
+    const firstAt = Date.now();
     for (let attempt = 0; ; attempt++) {
       sentAt = Date.now();
       try {
@@ -1899,13 +1907,15 @@ async function main() {
           if (!handoverSays) return {};
           return takenOrNot(err, true);
         }
-        const wait = HANDOVER_RETRY_MS[attempt];
+        const telegram = (err as { status?: number }).status === 503;
+        const wait = HANDOVER_RETRY_MS[attempt]
+          ?? (telegram && Date.now() - firstAt + HANDOVER_TELEGRAM_EVERY_MS <= HANDOVER_TELEGRAM_PATIENCE_MS ? HANDOVER_TELEGRAM_EVERY_MS : undefined);
         // The last post got no answer either: any of them may have been
         // taken, and removing the agent then took the bot offline (with
         // --reuse-bot the old account is off already), HB-1277.
         if (wait === undefined && noAnswer(err)) return takenOrNot(err);
         if (wait === undefined || !noAnswer(err)) throw err;
-        console.error(`  ${noAnswerWords(err)} Trying again in ${wait / 1000} s…`);
+        console.error(telegram ? `  Telegram isn't answering, still trying (again in ${wait / 1000} s)…` : `  ${noAnswerWords(err)} Trying again in ${wait / 1000} s…`);
         await new Promise((r) => setTimeout(r, wait));
       }
     }
@@ -3563,6 +3573,16 @@ async function main() {
       return;
     }
     case 'rebuild-policy': {
+      // The age at which an agent is rebuilt on its own, in the quiet hours; 0 for never (HB-1611).
+      if (flags.has('max-age')) {
+        const res = await api(ctx, '/v1/rebuild-policy', {
+          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ maxAgeDays: Number(flags.get('max-age')) }),
+        });
+        const r: any = await res.json();
+        if (!res.ok) fail(r.error ?? 'could not set it');
+        console.log(r.maxAgeDays > 0 ? `agents are rebuilt every ${r.maxAgeDays} days, in the quiet hours` : 'agents are not rebuilt for their age');
+        if (!rest[0] && !flags.has('at-once')) return;
+      }
       if (flags.has('at-once')) {
         const res = await api(ctx, '/v1/rebuild-concurrency', {
           method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ atOnce: Number(flags.get('at-once')) }),
@@ -3581,6 +3601,7 @@ async function main() {
       }
       const r: any = await (await api(ctx, '/v1/rebuild-policy')).json();
       console.log(`rebuild policy: ${r.policy}  (choices: ${r.policies.join(', ')}; quiet hours ${r.quietHours})`);
+      if (typeof r.maxAgeDays === 'number') console.log(r.maxAgeDays > 0 ? `rebuilt on its own every: ${r.maxAgeDays} days, in the quiet hours (--max-age <days> to change; 0 for never)` : 'rebuilt for its age: never (--max-age <days> to change)');
       const c: any = await (await api(ctx, '/v1/rebuild-concurrency')).json().catch(() => null);
       if (c) console.log(`rebuilds at once: ${c.atOnce} (1–${c.max}; --at-once N to change)${c.queued ? ` · ${c.queued} waiting` : ''}${c.running ? ` · ${c.running} running` : ''}`);
       return;

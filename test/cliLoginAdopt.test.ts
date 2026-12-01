@@ -361,7 +361,7 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
     expect(r.status, r.stderr).toBe(0);
     const posts = r.requests.filter((x) => x.path.endsWith('/channel-token'));
     expect(posts.map((x) => x.body)).toEqual([{ token: '123:made-up-token' }, { token: '123:made-up-token' }]);
-    expect(r.stderr).toMatch(/Trying again in 2 s/);
+    expect(r.stderr).toMatch(/Telegram isn't answering, still trying \(again in 2 s\)…/);
     expect(r.requests.some((x) => x.path.endsWith('/adopt-workspace'))).toBe(true);
     expect(r.requests.some((x) => x.method === 'DELETE')).toBe(false);
   }, 60_000);
@@ -554,6 +554,20 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
     expect(Math.abs(sinceLastPost(r)[1]! - HANDOVER_POST_BOUND_MS)).toBeLessThan(1000);
     expect(r.stderr).toMatch(/error: Bad Gateway\nNothing was adopted and "Kitchen Helper" was cleaned up/);
     expect(r.requests.some((x) => x.method === 'DELETE')).toBe(true);
+  }, 120_000);
+
+  it('Telegram not answering is waited out for a minute, said so, and a token is never taken unchecked (HB-1417)', () => {
+    const down = { status: 503, reply: { error: 'Telegram did not answer, so the token could not be checked. Try again in a moment.' } };
+    const r = cli(newHome().home, [saying, ...base(false), { path: `/v1/agents/${agent.id}/channel-token`, method: 'POST', replies: Array(8).fill(down) },
+      { path: `/v1/agents/${agent.id}`, method: 'GET', reply: waiting }],
+    ['adopt', '/made-up/workspace', 'Kitchen Helper'], VIRTUAL(BOT_ENV), '', 90_000);
+    expect(r.status).toBe(1);
+    // Was four posts over 14 s: now after 2, 4 and 8 s, then every 15 s until a minute from the first.
+    const sent = r.requests.filter((x) => x.path.endsWith('/channel-token'));
+    expect(sent).toHaveLength(7);
+    expect(Math.abs(sent.at(-1)!.at! - sent[0]!.at! - 59_000)).toBeLessThan(2000);
+    expect(r.stderr.match(/Telegram isn't answering, still trying \(again in 15 s\)…/g)).toHaveLength(3);
+    expect(r.requests.some((x) => x.path.endsWith('/adopt-workspace'))).toBe(false);
   }, 120_000);
 
   // HB-1427: one read after the last post was a snapshot. A post still being

@@ -50,6 +50,10 @@ export interface ChatBots {
   parkedBotToTake(me: string, pooled: string, kind?: 'discord' | 'slack'): DiscordBotRow | undefined;
   /** Stop a running agent before its Discord/Slack bot goes back to the pool. False = it would not stop. Stopped, its rebuild is owed (owedAfterHandover). */
   stopForBotHandover(agent: Agent): Promise<boolean>;
+  /** A running agent was stopped for a handover: noted, so a restart in the middle is said on it (HB-1481). */
+  noteHandoverStop(agentId: string): void;
+  /** At the start: an agent a handover stopped, still stopped with its rebuild owed, was cut off by the restart: said on it. */
+  handoversCutOff(): string[];
   /** An agent just stopped so its bot can be handed on: its rebuild is owed on its record from here, before the bot goes anywhere. */
   owedAfterHandover(agentId: string): void;
   /** The Telegram bot's live display name (getMe first_name), cached ten minutes per agent and bot. */
@@ -215,6 +219,32 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
    */
   const owedAfterHandover = (agentId: string): void => { deps.oweRebuild(agentId); };
   /**
+   * A RUNNING agent stopped for a handover stays stopped when a restart ends
+   * the route before its rebuild: only its owed rebuild was on record, so
+   * nothing said why it no longer ran (HB-1481). Noted here (agent_holds,
+   * `bot-handover`: `open`); the handover's own rebuild, or any later start
+   * or rebuild, clears it (rebuildQueue.ts rebuildOrOwe, provision.ts
+   * recordApplied). One still there at the next start of this process, on an
+   * agent still stopped with its rebuild owed, was cut off: marked `cut-off`,
+   * said on its timeline, and shown in Alerts (agentList.ts) until it is
+   * started or rebuilt. It is not started here: the rebuild would put it on
+   * whatever bot its record names now, which the cut-off change may have
+   * been half-way through giving back.
+   */
+  const noteHandoverStop = (agentId: string): void => { store.setAgentHold(agentId, 'bot-handover', 'open'); };
+  const handoversCutOff = (): string[] => {
+    const cut: string[] = [];
+    for (const { agentId, value } of store.agentHolds('bot-handover')) {
+      const a = store.getAgent(agentId);
+      if (!a || a.state !== 'STOPPED' || !a.rebuildOnStart) { store.clearAgentHold(agentId, 'bot-handover'); continue; }
+      if (value !== 'open') continue;
+      store.setAgentHold(agentId, 'bot-handover', 'cut-off');
+      trace(agentId)('channel.handover_cut_off', {});
+      cut.push(agentId);
+    }
+    return cut;
+  };
+  /**
    * Stop a running agent before its Discord/Slack bot goes back to the pool:
    * until its rebuild, the container still holds the token, and a spare taken
    * by another agent in that window answered on two gateways (night review,
@@ -226,7 +256,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
     if (!now?.runtimeRef) return true;
     try {
       await stopAndConfirm(providerFor(now.hostId), now.runtimeRef);
-      if (now.state === 'RUNNING') store.setAgentState(now.id, 'STOPPED');
+      if (now.state === 'RUNNING') { store.setAgentState(now.id, 'STOPPED'); noteHandoverStop(now.id); }
       owedAfterHandover(now.id);
       return true;
     } catch (err) {
@@ -288,7 +318,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
 
   return {
     connectorFor, connectorList: () => Object.values(connectors), imageChannelsFor, priorChatIdsOf,
-    renameChannelBot, retryPendingChannelNames, dmChannelPeople, parkedBotToTake, stopForBotHandover, owedAfterHandover,
+    renameChannelBot, retryPendingChannelNames, dmChannelPeople, parkedBotToTake, stopForBotHandover, owedAfterHandover, noteHandoverStop, handoversCutOff,
     botDisplayNameFor,
     rememberBotName: (agentId, value, secretRef) => { botNameCache.set(agentId, { fetchedAt: Date.now(), value, secretRef }); },
     forgetBotName: (agentId) => { botNameCache.delete(agentId); },

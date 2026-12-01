@@ -1852,14 +1852,15 @@
       <div class="sub" id="swapStatus" style="margin:-4px 0 4px"></div>
     </div>
     <div id="imagePinRow">
-      <label style="margin-top:0">Image <span style="color:var(--dim)">— which one this agent runs (host owner only)</span></label>
+      <label style="margin-top:0">Image <span style="color:var(--dim)" id="imagePinNote">— which one this agent runs</span></label>
       <div style="display:flex;gap:8px;align-items:center">
         <select id="editImage" style="flex:1;min-width:0;font-size:13px"><option value="">Loading images…</option></select>
         <button id="imageBtn" data-on-click="saveImagePin">Pin &amp; rebuild</button>
       </div>
-      <div class="sub" style="margin:-4px 0 4px">For trying a candidate or a derived image on this one agent
+      <div class="sub" id="imagePinHelp" style="margin:-4px 0 4px">For trying a candidate or a derived image on this one agent
         (they are in ⚙ Settings → Advanced). Rebuilds it onto the image right away, memory kept (a stopped agent
         moves when it starts); a pinned agent stops following fleet promotes until you pick <b>Fleet default</b> again.</div>
+      <div class="sub" id="imagePinAsk" style="margin:-4px 0 4px" hidden>The machine's owner chooses the image an agent runs: ask them to change it.</div>
     </div>
   </section>
 
@@ -2385,6 +2386,11 @@
         <option value="manual">Only when I press Rebuild</option>
       </select>
       <span id="rbPolicyNote" class="sub grow"></span>
+    </div>
+    <div class="pair" style="align-items:center;gap:8px;margin:8px 0 0;flex-wrap:wrap">
+      <label style="margin:0;width:auto" for="rbMaxAge">Rebuild every</label>
+      <select id="rbMaxAge" aria-label="Rebuild every agent after this many days" style="width:auto" data-on-change="setRebuildMaxAge" data-on-change-args="[{&quot;$&quot;:&quot;value&quot;}]"></select>
+      <span id="rbMaxAgeNote" class="sub grow"></span>
     </div>
     <div class="pair" style="align-items:center;gap:8px;margin:8px 0 0;flex-wrap:wrap">
       <label style="margin:0;width:auto" for="rbAtOnce">Rebuild at once</label>

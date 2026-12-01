@@ -323,6 +323,7 @@ const MUTANTS = [
   ['switch: off leaves Funnel on', 'src/api/machine/reachRoutes.ts', "      const r = await funnelOff(cfg.port, cfg.funnelPort);\n      if (!r.ok) { funnelError = r.error; command = r.command; }", "", [REACH]],
   ['switch: off leaves the listener open', 'src/api/machine/reachRoutes.ts', "    else await api.stopListener();", "", [REACH]],
   ['switch: invited-only can be turned off while on', 'src/api/machine/reachRoutes.ts', "if (!on && api.config().on) return reply.code(409)", "if (false) return reply.code(409)", [REACH]],
+  ['ceiling: set above the sign-in counts kept (HB-1442)', 'src/api/safeguards.ts', "failsCeiling: Math.min(num(env.HATCHABOT_PUBLIC_FAILS_CEILING, 100, 5, Number.MAX_SAFE_INTEGER), SIGNIN_COUNTS_KEPT),", "failsCeiling: num(env.HATCHABOT_PUBLIC_FAILS_CEILING, 100, 5, Number.MAX_SAFE_INTEGER),", [GUARDS]],
   ['safeguard a: password mode passes', 'src/api/safeguards.ts', "const modeOk = f.authMode === 'accounts' || f.authMode === 'identity';", "const modeOk = true;", [GUARDS]],
   ['safeguard b: an owner without a factor passes', 'src/api/safeguards.ts', "ok: claimed && without.length === 0,", "ok: claimed,", [GUARDS]],
   ['safeguard b: an unclaimed machine passes', 'src/api/safeguards.ts', "ok: claimed && without.length === 0,", "ok: without.length === 0,", [GUARDS]],

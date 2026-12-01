@@ -201,7 +201,7 @@ function actionFor(name) {
     saveOperator, savePeers, saveSearchKey, saveSearchPrice, saveSetupFields, saveSetupValues,
     saveStep, saveSwapAllowance, scrollToTop, selectMoveBySource, sendResetLink, setContextCap,
     setCronNote, setDataAccess, setDefaultSource, setDrillEvery, setEmbedDefault, setMgmtLlmSource,
-    setPoolOwnOnly, setRebuildAtOnce, setRebuildPolicy, setSearchMode, setSpendRange,
+    setPoolOwnOnly, setRebuildAtOnce, setRebuildMaxAge, setRebuildPolicy, setSearchMode, setSpendRange,
     settingsAdvToggled, setWebChat, sfAddPasskey, sfCancel, sfConfirmTotp, sfLink, sfNewBackupCodes,
     sfOpen, sfRemove, sfStartTotp, sfSubmitCode, sfUsePasskey, shareAiProfile, shareInviteTg,
     shareTemplate, shareWebChatWith, showBotToken, showDeployKey, showDerivedLog, showDerivedLogFromList, showDialog,

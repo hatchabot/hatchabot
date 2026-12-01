@@ -2749,6 +2749,15 @@ What the machine does on its own is its owner's choice (⚙ Settings → Hosts �
   (`HATCHABOT_REBUILD_QUIET_HOURS`, default `3-5`, local time).
 - *Only when I press Rebuild*: nothing happens on its own.
 
+**Rebuild every** (the same panel, or `hatchabot rebuild-policy --max-age <days>`;
+`HATCHABOT_REBUILD_MAX_AGE_DAYS`, default 30, 0 for never): an agent whose
+last rebuild is that many days back is rebuilt in the quiet hours, once it
+has been idle for 10 minutes, whatever else it needs. Like every rebuild it
+puts the agent on the current image (the fleet default, or the image it is
+pinned to) and the current setup, so nothing waits on an agent nobody
+touches. Not under *Only when I press Rebuild*; never a stopped or sleeping
+agent, and never the Hatchabot agent.
+
 A change of yours that needs a new container (another AI source, its browser,
 an image pin, a chat app added or removed, where a bot answers) rebuilds a
 running agent at once. A stopped or sleeping one is not started for it: it

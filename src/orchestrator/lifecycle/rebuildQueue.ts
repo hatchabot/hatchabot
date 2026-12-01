@@ -402,6 +402,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
    */
   const rebuildOrOwe = (was: Agent, opts: { handover?: boolean } = {}): 'rebuilding' | 'next-start' | 'not-started' => {
     if (!was.runtimeRef) return 'not-started';
+    // The handover reached its end: a restart from here on cuts nothing off (chatBots.ts noteHandoverStop, HB-1481).
+    if (opts.handover) store.clearAgentHold(was.id, 'bot-handover');
     // The routes refuse under an operation (operationRefuses). One that began
     // since they asked: stopped by it is not stopped by its owner, so no next
     // start is promised, and kickRebuild would refuse too.

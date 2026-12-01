@@ -39,6 +39,8 @@ export interface Conversations {
   activityEvidence(a: Agent): Promise<{ read: boolean; lastActiveAt?: string }>;
   /** Has this agent said something in its console since this person last had it open? */
   unreadFor(a: Agent, ownerId: string): Promise<boolean>;
+  /** The same, from its conversations read now, never the list's cache; undefined when they could not be read (HB-1337). */
+  unreadNow(a: Agent, ownerId: string): Promise<boolean | undefined>;
   /** Its cached sessions are dropped: the next read is fresh (a turn just ran in it). */
   forget(agentId: string): void;
   /** Everything cached for a deleted or archived agent is dropped: its sessions and its quiet tasks (HB-0914, HB-1362). */
@@ -215,6 +217,23 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     return at > seen;
   };
 
+  /**
+   * The same, for a decision that would mark things read (an owner's ask):
+   * read now, and not known when the read fails. unreadFor answers "nothing
+   * unread" when its first read takes too long, which here would mark as
+   * read what the owner never saw (HB-1337).
+   */
+  const unreadNow = async (a: Agent, ownerId: string): Promise<boolean | undefined> => {
+    const viewer = recentViewerOf(a, ownerId, store.accessRole(a.id, ownerId) ?? '');
+    if (viewer.kind === 'none') return false;
+    const seen = store.getAgentSeen(ownerId, a.id);
+    if (seen === undefined) return false;
+    if (!a.runtimeRef) return undefined;
+    const sessions = await readSessions(a).catch(() => undefined);
+    if (!sessions) return undefined;
+    return consoleActivity(sessions, { webOnly: !!a.webOnly, ...(viewer.kind === 'guest' ? { keys: viewer.keys } : {}) }) > seen;
+  };
+
   // ---- Recent: each agent's last line, as this person could read it ---------
   // (orchestrator/conversation/recent.ts). Previews mirror the console: its owner reads
   // every conversation; a web-chat guest only their own; anyone else none.
@@ -254,7 +273,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   };
 
   return {
-    readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor,
+    readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor, unreadNow,
     forget: (agentId) => { sessionsCache.delete(agentId); },
     forgetAgent: (agentId) => { sessionsCache.delete(agentId); quietTasksCache.delete(agentId); },
     /**

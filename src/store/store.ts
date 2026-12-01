@@ -70,7 +70,7 @@ import { applySchemaSteps, checkSchemaVersion } from './schemaVersion.js';
  *    refresh owes a start, kept before stopping it and until its applied
  *    tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478).
  */
-export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart';
+export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'bot-handover';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';

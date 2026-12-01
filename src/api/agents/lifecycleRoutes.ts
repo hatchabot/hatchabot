@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
-import { REBUILD_POLICIES, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
+import { REBUILD_MAX_AGE_MOST, REBUILD_POLICIES, rebuildMaxAgeDays, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { canTransition } from '../../domain/stateMachine.js';
 import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
 import { machineTz, monthKey, startedOverCutOffPause } from '../../orchestrator/usage/budgets.js';
@@ -188,6 +188,9 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     policy: rebuildPolicy(),
     policies: REBUILD_POLICIES,
     quietHours: process.env.HATCHABOT_REBUILD_QUIET_HOURS ?? '3-5',
+    // The age at which a container is rebuilt on its own, in the quiet hours (0 = never), and the most it can be set to (HB-1611).
+    maxAgeDays: rebuildMaxAgeDays(),
+    maxAgeMost: REBUILD_MAX_AGE_MOST,
   }));
   /** How many rebuilds run at once on this machine (the rest wait their turn). Owner-set; lives in .env. */
   app.get('/v1/rebuild-concurrency', async (req, reply) => (!ownsLocalHost(req) ? reply.code(403).send({ error: MACHINE_OWNER_ONLY })
@@ -201,15 +204,27 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     return { atOnce: n };
   });
 
-  app.put<{ Body: { policy?: string } }>('/v1/rebuild-policy', async (req, reply) => {
+  app.put<{ Body: { policy?: string; maxAgeDays?: unknown } }>('/v1/rebuild-policy', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const policy = req.body?.policy;
-    if (!policy || !(REBUILD_POLICIES as string[]).includes(policy)) {
+    // The age limit alone, or with a policy; both are checked before either is written (HB-1611).
+    const sentAge = req.body?.maxAgeDays !== undefined;
+    const days = Number(req.body?.maxAgeDays);
+    if (sentAge && (typeof req.body?.maxAgeDays !== 'number' || !Number.isInteger(days) || days < 0 || days > REBUILD_MAX_AGE_MOST)) {
+      return reply.code(400).send({ error: `maxAgeDays must be a whole number from 0 (never) to ${REBUILD_MAX_AGE_MOST}` });
+    }
+    if ((policy !== undefined || !sentAge) && (!policy || !(REBUILD_POLICIES as string[]).includes(policy))) {
       return reply.code(400).send({ error: `policy must be one of: ${REBUILD_POLICIES.join(', ')}` });
     }
-    const wrote = await ctx.lifecycle.rebuilds.setPolicy(policy as RebuildPolicy);
-    if (!wrote.ok) return reply.code(409).send({ error: wrote.error ?? 'Could not write .env' });
-    return { policy: policy as RebuildPolicy };
+    if (sentAge) {
+      const wrote = await ctx.lifecycle.rebuilds.setMaxAgeDays(days);
+      if (!wrote.ok) return reply.code(409).send({ error: wrote.error ?? 'Could not write .env' });
+    }
+    if (policy) {
+      const wrote = await ctx.lifecycle.rebuilds.setPolicy(policy as RebuildPolicy);
+      if (!wrote.ok) return reply.code(409).send({ error: wrote.error ?? 'Could not write .env' });
+    }
+    return { policy: rebuildPolicy(), maxAgeDays: rebuildMaxAgeDays() };
   });
 
   // For tests: one pass of the machine's own rebuilds.

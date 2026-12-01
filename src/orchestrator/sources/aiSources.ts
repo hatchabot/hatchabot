@@ -62,6 +62,8 @@ export interface AiSources {
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AiSourcesDeps {
   store: Store;
+  /** An agent's timeline: another account's agent held on its model is told why there (HB-1577). */
+  trace?: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** A stored secret by its reference (an OpenAI or Google key, to list its models). */
   secretOf: (ref: string) => Promise<string>;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
@@ -517,6 +519,18 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
       joinedMine.push(a);
     }
 
+    // One of the caller's not ticked, set back to follow the default while
+    // those checks waited: that asks for the new default, so it gets a ticked
+    // agent's check here; before, it was pinned to what it ran (HB-1181).
+    const setBack = (a: Agent) => !a.model && store.modelGeneration(a.id) !== gens.get(a.id);
+    const followsNow = new Map<string, string | undefined>();
+    for (const read of mine) {
+      if (applyIds.has(read.id) || cannotFollow.has(read.id)) continue;
+      const a = store.getAgent(read.id);
+      if (!a || a.aiProfileId !== profile.id || gone(a) || !setBack(a)) continue;
+      followsNow.set(a.id, await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null)));
+    }
+
     // From here to the writes nothing waits, so each agent is judged as it
     // is now, after those checks, and what is counted for the list is what
     // is pinned. So is the source: its default and its list as an edit made
@@ -560,10 +574,19 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
         hold(a.model, 'mine');
         continue;
       }
+      // Not ticked, and set back to follow the default meanwhile (HB-1181):
+      // checked and fine, it follows the new one as a ticked agent does.
+      if (!applyIds.has(a.id) && setBack(a) && followsNow.has(a.id) && !followsNow.get(a.id)) applyIds.add(a.id);
       if (applyIds.has(a.id)) {
         applied++;
         if (a.model) pins.push([a.id, null]);
       } else {
+        // Too old for it, or set back after its check could be made: held, and named with why.
+        if (setBack(a) && !cannotFollow.has(a.id)) {
+          const tooOld = followsNow.get(a.id);
+          if (tooOld) cannotFollow.add(a.id);
+          notSwitched.push({ id: a.id, name: a.name, reason: tooOld ?? 'it was set to follow the default while the new one was applied, too late to be checked, so it stays on what it runs', why: tooOld ? 'runtime' : 'late' });
+        }
         const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : undefined;
         const runs = a.model ?? runsNow ?? oldDefault;
         pins.push([a.id, runs]); // pin (no-op if already this override): a hold, not a change of its own
@@ -595,6 +618,8 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // where following unchecked could put it on a model its runtime refuses
     // (HB-0245).
     let othersHeld = 0, othersUnchecked = 0;
+    // Each is told on its own timeline, once the change is written: its owner is not the caller (HB-1577).
+    const othersTold: Array<{ id: string; kept: string; why: 'runtime' | 'late' }> = [];
     for (const a of store.listAllActiveAgents()) {
       if (a.aiProfileId !== profile.id || a.ownerId === ownerId || gone(a)) continue;
       if (a.model && oldMenu.includes(a.model)) { hold(a.model, 'others'); continue; }
@@ -604,6 +629,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
         hold(runsNow, 'others');
         othersHeld++;
         if (!othersChecked.has(a.id)) othersUnchecked++;
+        othersTold.push({ id: a.id, kept: runsNow, why: othersChecked.has(a.id) ? 'runtime' : 'late' });
       }
     }
 
@@ -645,6 +671,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // The switched agents' changes go in the ledger; the held ones did not move.
     ledger('default-model', ledgerBefore);
     ledger('source-default', othersBefore);
+    for (const t of othersTold) deps.trace?.(t.id)('model.held_on_default_change', { kept: t.kept, to: newDefault, why: t.why });
 
     // Apply the new default LIVE to the switched agents that are RUNNING —
     // OpenClaw reads the model per turn, so `models set` takes effect on the

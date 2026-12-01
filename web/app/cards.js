@@ -229,11 +229,15 @@ function renderV2Joins() {
       const kind = p.kind || 'telegram';
       const who = p.meta?.firstName || p.meta?.username || p.id;
       const self = kind !== 'telegram' || !myAccount.telegramUserId;
+      // Someone a named invite on this agent still waits for may be writing from another account
+      // than the one it named: asked, and Yes links them to that person's own seat (HB-1519).
+      const inv = !a.ops && p.invitee?.userId ? p.invitee : null;
       rows.push(`<div class="v2join">
-        <span class="grow">🔑 <b class="pii">${esc(who)}</b> wants to talk to <b>${esc(a.name)}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}</span>
+        <span class="grow">🔑 <b class="pii">${esc(who)}</b> wants to talk to <b>${esc(a.name)}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${inv ? ` — is this <b class="pii">${esc(inv.name || 'the person you invited')}</b>, whom you invited?` : ''}</span>
         <button ${onAction('click', 'denyPair', [`${a.id ?? ''}`, `${p.code ?? ''}`, `${who ?? ''}`, `${kind}`])} title="Turn this request away — they can ask again by messaging the bot">Not now</button>
         ${self ? `<button ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])} title="This is you: admit and link this account to your login">That's me</button>` : ''}
-        ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : `<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}
+        ${inv ? `<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's ${esc((inv.name || 'them').slice(0, 24))}</button>` : ''}
+        ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : `<button ${inv ? '' : 'class="primary" '}${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${inv ? ' title="Let them in as a new member; the invite keeps waiting for its person"' : ''}>${inv ? 'Someone else' : 'Let them in'}</button>`}
       </div>`);
     }
   }
@@ -243,7 +247,7 @@ function renderV2Joins() {
   return rows.length;
 }
 
-async function approve(id, code, asSelf, kind = 'telegram', who = '') {
+async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember = '') {
   // "That's me" is the one tap that grants an identity rather than a seat: it
   // binds that chat account to YOUR account, so every agent you make from then
   // on admits it at birth. A mis-tap on a stranger's card would hand them the
@@ -251,7 +255,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '') {
   // one asks, and says the name back.
   if (asSelf && !confirm(`Link ${who || 'this account'} to you?\n\nOnly do this if that is YOUR OWN ${V2_CHAN_LABEL[kind] || kind} account. It becomes your identity everywhere: every agent you create will admit it without asking.\n\nIf it is somebody else, press Cancel and use "Let them in" instead.`)) return;
   try {
-    const res = await api(`/v1/agents/${id}/pairing/approve`, { method: 'POST', body: { code, kind, ...(asSelf ? { asSelf: true } : {}) } });
+    const res = await api(`/v1/agents/${id}/pairing/approve`, { method: 'POST', body: { code, kind, ...(asSelf ? { asSelf: true } : {}), ...(!asSelf && asMember ? { asMember } : {}) } });
     pairingsDrop(id, code, kind);
     if (asSelf && kind !== 'telegram') {
       toast(`Linked — that ${V2_CHAN_LABEL[kind] || kind} account is you on this agent.`, 6000);
@@ -259,7 +263,8 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '') {
       toast('Linked — this Telegram is you now. Every agent you make admits you automatically.', 8000);
       loadMyAccount(); // the card + Settings reflect the link immediately
     } else {
-      toast(res.member?.alreadyMember
+      toast(res.member?.linkedInvitee ? `${res.member.displayName} is in — as the person you invited`
+        : res.member?.alreadyMember
         ? `${res.member.displayName} is already a member — access restored`
         : `${res.member?.displayName ?? 'Guest'} is in — now a member`);
     }

@@ -2224,6 +2224,16 @@ const SCENARIOS = String.raw`(() => {
         await submitToken('a1'); await sleep(50);
         eq('a refused token is posted once', window.__calls.filter((c) => c.method === 'POST' && c.path === '/v1/agents/a1/channel-token').length, 1);
         ok('and the refusal is said', /not accepted by Telegram/.test(document.getElementById('tokerr-a1')?.textContent ?? ''));
+        // HB-1417: Telegram itself not answering is waited out for a minute (2, 4, 8 s, then every 15 s), and said so.
+        window.__answer['POST /v1/agents/a1/channel-token'] = Array.from({ length: 8 }, () => ({ status: 503, body: { error: 'Telegram did not answer, so the token could not be checked. Try again in a moment.' } }));
+        window.__calls.length = 0;
+        const said = new Set();
+        const watch = new MutationObserver(() => said.add(document.getElementById('tokerr-a1')?.textContent ?? ''));
+        watch.observe(document.getElementById('tokerr-a1'), { childList: true, characterData: true, subtree: true });
+        await submitToken('a1'); await sleep(50);
+        watch.disconnect();
+        eq('seven posts over the minute, not four', window.__calls.filter((c) => c.method === 'POST' && c.path === '/v1/agents/a1/channel-token').length, 7);
+        ok('said while it waits: ' + [...said].join(' | '), said.has("Telegram isn't answering, still trying (again in 15 s)…"));
       } finally {
         delete window.__answer['POST /v1/agents/a1/channel-token'];
         delete window.__override['/v1/agents'];
@@ -11133,6 +11143,98 @@ const SCENARIOS = String.raw`(() => {
   // Deep audit of v2.177.0 (made-up data): a reply lands on the agent, draft or request it was for, and is read in full;
   // a value typed for one agent stays with it; a saved edit does not hold the sheet back.
   Object.assign(T, {
+    rebuildEveryNDays: async () => {
+      // HB-1611: Settings → Hosts → Automatic rebuilds says how old an agent's container gets before it is rebuilt, and sets it.
+      const sel = $('rbMaxAge'), note = $('rbMaxAgeNote');
+      try {
+        renderRebuildMaxAge({ policy: 'required-only', quietHours: '3-5', maxAgeDays: 30 });
+        eq('the usual choices, and Never', [...sel.options].map((o) => o.value), ['7', '14', '30', '60', '90', '0']);
+        ok('30 days chosen, and said: ' + note.textContent, sel.value === '30' && /30 days back is rebuilt in the quiet hours \(3-5h\)/.test(note.textContent) && !sel.closest('.pair').hidden);
+        renderRebuildMaxAge({ policy: 'auto', quietHours: '3-5', maxAgeDays: 45 });
+        ok('a value from .env that is none of them is offered too', sel.value === '45' && [...sel.options].some((o) => o.value === '45'));
+        renderRebuildMaxAge({ policy: 'manual', quietHours: '3-5', maxAgeDays: 30 });
+        ok('under "Only when I press Rebuild" it says it does not apply: ' + note.textContent, /nothing happens on its own/.test(note.textContent));
+        renderRebuildMaxAge({ policy: 'auto', quietHours: '3-5', maxAgeDays: 0 });
+        ok('Never is said', sel.value === '0' && /No agent is rebuilt for its age alone/.test(note.textContent));
+        renderRebuildMaxAge({ policy: 'auto', quietHours: '3-5' });
+        ok('a server from before the limit shows no such row', sel.closest('.pair').hidden);
+        window.__answer = { ...(window.__answer || {}), 'PUT /v1/rebuild-policy': [{ status: 200, body: { policy: 'required-only', maxAgeDays: 60 } }] };
+        window.__calls.length = 0;
+        await setRebuildMaxAge('60');
+        const sent = window.__calls.find((c) => c.method === 'PUT' && c.path === '/v1/rebuild-policy');
+        eq('choosing sends the days alone', sent?.body, { maxAgeDays: 60 });
+      } finally { delete window.__answer?.['PUT /v1/rebuild-policy']; }
+    },
+    knockMayBeTheInvitee: async () => {
+      // HB-1519: a knock while a named invite waits asks whether it is that person; Yes sends them as the invitee, Someone else as before.
+      const a = agents.find((x) => v2Mine(x) && !x.ops);
+      const had = pairings[a.id];
+      try {
+        pairings[a.id] = [
+          { code: 'K1', kind: 'telegram', id: '77', meta: { firstName: 'Rosa' }, invitee: { userId: 'u-rosa', name: 'Aunt Rosa' } },
+          { code: 'K2', kind: 'telegram', id: '78', meta: { firstName: 'Ben' } }];
+        renderV2Joins();
+        const rows = [...document.querySelectorAll('#v2JoinList .v2join')];
+        const text = (r) => r.textContent.replace(/\s+/g, ' ');
+        ok('the first asks, by the name on the invite: ' + text(rows[0]), /is this Aunt Rosa, whom you invited\?/.test(text(rows[0])));
+        const labels = (r) => [...r.querySelectorAll('button')].map((b) => b.textContent.trim());
+        ok('with Yes and Someone else: ' + labels(rows[0]).join(' | '), labels(rows[0]).includes("Yes, it's Aunt Rosa") && labels(rows[0]).includes('Someone else') && !labels(rows[0]).includes('Let them in'));
+        ok('a knock with no such invite is asked nothing: ' + labels(rows[1]).join(' | '), labels(rows[1]).includes('Let them in') && !/whom you invited/.test(text(rows[1])));
+        window.__answer = { ...(window.__answer || {}), ['POST /v1/agents/' + a.id + '/pairing/approve']: [{ status: 200, body: { approved: true, member: { userId: 'u-rosa', displayName: 'Aunt Rosa', alreadyMember: false, linkedInvitee: true } } }] };
+        window.__calls.length = 0;
+        [...rows[0].querySelectorAll('button')].find((b) => b.textContent.trim() === "Yes, it's Aunt Rosa").click();
+        const sent = await until(() => window.__calls.find((c) => c.method === 'POST' && c.path === '/v1/agents/' + a.id + '/pairing/approve'));
+        eq('Yes names the invitee', [sent.body.code, sent.body.asMember, sent.body.asSelf], ['K1', 'u-rosa', undefined]);
+        await until(() => /as the person you invited/.test($('toast').textContent));
+      } finally {
+        delete window.__answer?.['POST /v1/agents/' + a.id + '/pairing/approve'];
+        if (had) pairings[a.id] = had; else delete pairings[a.id];
+        renderV2Joins();
+      }
+    },
+    rebuildWithoutBasePackages: async () => {
+      // HB-1562: an imported derived image's base packages can be let go of from its row; one without any has no such button.
+      const wasConfirm = window.confirm;
+      const asked = [];
+      window.__override['/v1/images'] = { images: [
+        { name: 'imported-tools', tag: 'hatchabot-runtime:derived-imported-tools', status: 'READY', dockerfile: 'RUN true', basePackages: ['jq', 'g++'], base: 'hatchabot-runtime:2026.9.8', builtAt: '2026-10-01T00:00:00Z', pinnedBy: 0 },
+        { name: 'plain', tag: 'hatchabot-runtime:derived-plain', status: 'READY', dockerfile: 'RUN true', basePackages: [], base: 'hatchabot-runtime:2026.9.8', builtAt: '2026-10-01T00:00:00Z', pinnedBy: 0 } ] };
+      try {
+        await openAiDlg('derived');
+        await until(() => document.querySelectorAll('#derivedList tbody tr:not(.rt-under)').length === 2);
+        const buttons = () => [...document.querySelectorAll('#derivedList button')].filter((b) => /Without base packages/.test(b.textContent));
+        eq('offered only on the image that has them', buttons().length, 1);
+        window.confirm = (m) => { asked.push(m); return false; };
+        window.__calls.length = 0;
+        buttons()[0].click(); await sleep(30);
+        ok('asked first, naming them: ' + asked[0], asked.length === 1 && /jq, g\+\+/.test(asked[0]) && /gone from it for good/.test(asked[0]));
+        eq('declined: nothing is sent', window.__calls.filter((c) => c.method === 'POST').length, 0);
+        window.confirm = () => true;
+        window.__answer = { ...(window.__answer || {}), 'POST /v1/images/imported-tools/rebuild': [{ status: 202, body: { building: true, droppedBasePackages: ['jq', 'g++'] } }] };
+        buttons()[0].click();
+        const sent = await until(() => window.__calls.find((c) => c.method === 'POST' && c.path === '/v1/images/imported-tools/rebuild'));
+        ok('confirmed: the rebuild is asked without them', sent?.body?.withoutBasePackages === true);
+      } finally {
+        window.confirm = wasConfirm;
+        try { aiDlg.close(); } catch {}
+        delete window.__answer?.['POST /v1/images/imported-tools/rebuild'];
+        delete window.__override['/v1/images'];
+      }
+    },
+    imagePinForAMember: async () => {
+      // HB-1454: only the machine's owner pins an image; anyone else sees which one, nothing to press, and whom to ask.
+      const owner = myAccount.hostOwner;
+      try {
+        editAgentId = 'a1';
+        myAccount.hostOwner = false;
+        await populateImagePicker('');
+        ok('a member: the picker is read only and Pin is gone', $('editImage').disabled && $('imageBtn').hidden);
+        ok('told whom to ask, not where the owner looks', !$('imagePinAsk').hidden && $('imagePinHelp').hidden && /machine's owner/.test($('imagePinAsk').textContent) && !/host owner only/.test($('imagePinRow').textContent));
+        myAccount.hostOwner = true;
+        await populateImagePicker('');
+        ok("the machine's owner: the picker, Pin and where the images are", !$('editImage').disabled && !$('imageBtn').hidden && !$('imagePinHelp').hidden && $('imagePinAsk').hidden);
+      } finally { myAccount.hostOwner = owner; await populateImagePicker(''); }
+    },
     repliesStayWithTheirAgent: async () => {
       // HB-0583, HB-0584, HB-0591: A's image list and A's folder, answered after B's sheet opened, land on A alone.
       const h = auditHold();
@@ -16031,6 +16133,14 @@ const SCENARIOS = String.raw`(() => {
         v2Readiness = null; v2ReadinessAt = 0; v2Machine = was; await refresh(false); v2PaintMachine();
       }
     },
+    handoverCutOffIsAnAlert: async () => {
+      // HB-1481: an agent a bot handover stopped, cut off by a restart, says so in Alerts; nothing did.
+      const a = agents.find((x) => x.id === 'a1');
+      const line = (x) => agentAttention(x).find((i) => i.key.startsWith('handover-cut:'));
+      ok('no line without the mark', !line({ ...a, state: 'STOPPED' }));
+      const said = line({ ...a, state: 'STOPPED', handoverCutOff: true });
+      ok('the line says what happened and what to do: ' + said?.why, !!said && /cut off by a restart/.test(said.why) && /press Start/.test(said.why));
+    },
     budgetClassLineOwnKey: async () => {
       // HB-1477 review: the line a class's move to another source leaves has an Alerts key of its own, so an owner who
       // cleared the budget's earlier "Over" line still sees it, and again once it is judged on the new source.
@@ -16039,6 +16149,9 @@ const SCENARIOS = String.raw`(() => {
       const over = { month: '2026-11', level: 100, usd: 20, atLimit: 'cheaper', line: 'Over its $20 budget for November: $25.00 so far' };
       const plain = keyOf(over), pending = keyOf({ ...over, classMovedSource: 'pending' }), cheapest = keyOf({ ...over, classMovedSource: 'cheapest' });
       ok('each its own: ' + [plain, pending, cheapest].join(' '), !!plain && !!pending && !!cheapest && new Set([plain, pending, cheapest]).size === 3);
+      // HB-1549: the model the switch is on is in the key, so a second switch, to another model, shows after the first was cleared.
+      const onHaiku = keyOf({ ...over, downgraded: { at: 'now', to: 'anthropic/claude-haiku-4-5' } }), onSonnet = keyOf({ ...over, downgraded: { at: 'now', to: 'claude-sonnet-5' } });
+      ok('a switch to another model has a key of its own: ' + [onHaiku, onSonnet].join(' '), !!onHaiku && !!onSonnet && new Set([plain, onHaiku, onSonnet]).size === 3 && onHaiku.endsWith(':to-claude-haiku-4-5'));
     },
     machineLineKeepsFocus: async () => {
       // HB-1463 review: renderV2 paints the machine line on every refresh; the same markup is left alone, so its

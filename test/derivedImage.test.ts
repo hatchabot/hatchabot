@@ -869,6 +869,26 @@ describe('POST /v1/images', () => {
     } finally { await f.close(); }
   });
 
+  it('a Rebuild asked to goes without its base packages, and they leave the record; not asked, or with none, nothing changes (HB-1562)', async () => {
+    const { store, f, asked } = await world();
+    try {
+      store.upsertDerivedImage({ name: 'media', tag: deriveTag('media'), base: 'hatchabot-runtime:latest', basePackages: ['jq', 'g++'], dockerfile: 'RUN true', createdBy: OWNER });
+      store.setDerivedImageStatus('media', 'READY');
+      // Was: no way to let go of them but deriving again under a new name.
+      const res = await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: true } });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toEqual({ building: true, droppedBasePackages: ['jq', 'g++'] });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(asked.at(-1)).toMatchObject({ name: 'media', dockerfile: 'RUN true' });
+      expect(asked.at(-1)!.basePackages ?? []).toEqual([]);
+      expect(store.getDerivedImage('media')).toMatchObject({ status: 'READY', basePackages: [], dockerfile: 'RUN true' });
+      // With none to let go of, it is a plain Rebuild.
+      const again = await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: true } });
+      expect(again.json()).toEqual({ building: true });
+      expect((await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: 'yes' } })).statusCode).toBe(400);
+    } finally { await f.close(); }
+  });
+
   // Lines saved before a rule (a COPY --from, HB-1473) were marked building,
   // with the new base, and then FAILED by the build's refusal, with no log
   // of why: a move then said the image "has not built", and an export lost

@@ -20,6 +20,13 @@
  * own: `required-only` (the default) rebuilds required ones once the agent is
  * idle; `auto` also does recommended ones in the quiet hours; `manual` only
  * shows them.
+ *
+ * And a limit on age (HATCHABOT_REBUILD_MAX_AGE_DAYS, 30 by default, 0 for
+ * none): a container older than that is rebuilt in the quiet hours under any
+ * policy but `manual`, whatever its signals say. A recommended rebuild
+ * waited for its owner for ever under the default policy, and a change
+ * marked optional reached an agent only when something else rebuilt it: an
+ * agent nobody touched never got either (HB-1611, the owner's decision).
  */
 
 export type RebuildLevel = 'required' | 'recommended';
@@ -104,6 +111,25 @@ export function inQuietHours(now: Date, spec = process.env.HATCHABOT_REBUILD_QUI
   return from <= to ? h >= from && h < to : h >= from || h < to;
 }
 
+export const REBUILD_MAX_AGE_DEFAULT = 30;
+export const REBUILD_MAX_AGE_MOST = 365;
+/** Days a container may reach before it is rebuilt on the machine's own initiative; 0 = no limit. A value that is none of those is the default. */
+export function rebuildMaxAgeDays(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.HATCHABOT_REBUILD_MAX_AGE_DAYS ?? '').trim();
+  const n = Number(raw);
+  return raw && Number.isInteger(n) && n >= 0 && n <= REBUILD_MAX_AGE_MOST ? n : REBUILD_MAX_AGE_DEFAULT;
+}
+/** Whole days since the container was made; undefined when that is not known. */
+export function containerAgeDays(createdAt: string | undefined, now: Date): number | undefined {
+  const at = createdAt ? Date.parse(createdAt) : NaN;
+  return Number.isNaN(at) ? undefined : Math.floor((now.getTime() - at) / 86_400_000);
+}
+/** Older than the limit: due a rebuild in the quiet hours. Never when its age is not known, or with no limit. */
+export function overdueByAge(createdAt: string | undefined, now: Date, days = rebuildMaxAgeDays()): boolean {
+  const age = containerAgeDays(createdAt, now);
+  return days > 0 && age !== undefined && age >= days;
+}
+
 export interface RebuildCandidate {
   id: string;
   need?: RebuildNeed;
@@ -119,6 +145,9 @@ export interface RebuildCandidate {
   /** Its memory search engine was switched and the rebuild is still owed: done
    *  in the quiet hours under any policy but manual (the owner asked for it). */
   switchPending?: boolean;
+  /** Its container is older than the machine's limit (overdueByAge): rebuilt
+   *  in the quiet hours under any policy but manual. */
+  overdue?: boolean;
 }
 
 /**
@@ -137,9 +166,9 @@ export function pickAutoRebuilds(
   const quiet = opts.quiet ?? inQuietHours(now);
   const idleMs = (opts.idleMinutes ?? 10) * 60_000;
   const due = candidates.filter((c) => {
-    if ((!c.need && !c.switchPending) || c.ops || c.busy || c.state !== 'RUNNING' || !c.activityRead) return false;
+    if ((!c.need && !c.switchPending && !c.overdue) || c.ops || c.busy || c.state !== 'RUNNING' || !c.activityRead) return false;
     if (c.lastActiveAt && now.getTime() - Date.parse(c.lastActiveAt) < idleMs) return false;
-    if (c.switchPending && quiet) return true;
+    if ((c.switchPending || c.overdue) && quiet) return true;
     return !!c.need && (c.need.level === 'required' || (policy === 'auto' && quiet));
   });
   // Required first; then the longest idle.

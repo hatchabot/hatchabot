@@ -15,7 +15,7 @@ import { AgentBusyError, isBusy, markBusy, whileBusy } from '../../orchestrator/
 import { pairingKind } from '../../orchestrator/channels/knocks.js';
 import { claimFirstContact, isKnockWindow } from '../../orchestrator/members/claim.js';
 import { parkDiscordBot, poolRef, publicDiscordBot, type DiscordBotRow } from '../../orchestrator/channels/discordPool.js';
-import { admitMember, AdmitError, allowlistScrubScript, announceToMembers, denyPairing, inChannelConfigTurn, PRESS_WAIT_MS, scrubChannelAllowlist } from '../../orchestrator/members/members.js';
+import { admitMember, AdmitError, allowlistScrubScript, announceToMembers, denyPairing, inChannelConfigTurn, PRESS_WAIT_MS, scrubChannelAllowlist, waitingInvitee } from '../../orchestrator/members/members.js';
 import { rethrowIfCrash } from '../../orchestrator/lifecycle/operations.js';
 import { stopAndConfirm } from '../../orchestrator/lifecycle/quiesce.js';
 import { SecretNotFoundError } from '../../secrets/secretStore.js';
@@ -44,6 +44,8 @@ const ApprovePairing = z.object({
   code: z.string().optional(),
   kind: z.string().optional(),
   asSelf: z.boolean().optional(),
+  /** "Yes, it's <invitee>": the member a named invite still waits for (members.ts waitingInvitee, HB-1519). */
+  asMember: z.string().min(1).max(200).optional(),
 });
 
 /** POST /v1/agents/:id/pairing/deny (HB-0814): the request's code and its channel. */
@@ -85,7 +87,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   const { operationRefuses, busyNow, kickRebuild, rebuildOrOwe } = ctx;
   const {
     connectorFor, connectorList, imageChannelsFor, priorChatIdsOf, renameChannelBot, dmChannelPeople,
-    parkedBotToTake, stopForBotHandover, owedAfterHandover, botDisplayNameFor, rememberBotName, forgetBotName,
+    parkedBotToTake, stopForBotHandover, owedAfterHandover, noteHandoverStop, botDisplayNameFor, rememberBotName, forgetBotName,
     startRecheck, endRecheck, botSecretRefs,
   } = ctx.channels.bots;
   const { kindForCode, cachedKnocks, forgetKnocks, restDoor, openDoor, openDoorWhenFree } = ctx.channels.knocks;
@@ -461,7 +463,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
           trace(agent.id)('channel.stop_failed', { error: String(err).slice(0, 200) });
           return 'It did not stop, so its bot stays with it for now. Try again when its machine answers.';
         }
-        if (now.state === 'RUNNING') store.setAgentState(agent.id, 'STOPPED');
+        if (now.state === 'RUNNING') { store.setAgentState(agent.id, 'STOPPED'); noteHandoverStop(agent.id); }
         // Its rebuild is owed from here, before its bot goes anywhere (chatBots.ts owedAfterHandover, HB-0830).
         owedAfterHandover(agent.id);
         const pool = (deps.channel as { pool?: { owns(u: string): boolean; addToPool(u: string, t: string, o?: string | null): Promise<void> } }).pool;
@@ -1456,7 +1458,12 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef || !store.listChannelsForAgent(agent.id).length) return reply.code(404).send({ error: 'Not found' });
     if (agent.state !== 'RUNNING') return [];
-    return cachedKnocks(agent);
+    // A knock that may be the person a named invite still waits for, writing
+    // from another account: the card asks, and Yes links them to that seat (HB-1519).
+    return (await cachedKnocks(agent)).map((k) => {
+      const invitee = k.kind === 'telegram' ? waitingInvitee(store, agent.id, 'telegram', k.id) : undefined;
+      return invitee ? { ...k, invitee: { userId: invitee.userId, name: invitee.displayName } } : k;
+    });
   });
 
   // Every pending "wants to join" request across the caller's RUNNING agents,
@@ -1518,6 +1525,8 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
         // "That's me — link & approve" (owner-only by construction: ownedAgent
         // gates this route). Binds the owner seat + links the account's Telegram.
         const asSelf = sent.data.asSelf === true;
+        const asMember = !asSelf && kind === 'telegram' ? sent.data.asMember : undefined;
+        if (sent.data.asMember && !asMember) return reply.code(400).send({ error: asSelf ? 'Either this is you, or the person invited: not both.' : 'Only a Telegram request can be linked to an invite.' });
         if (!channel) return reply.code(404).send({ error: 'Not found' });
         // Linking yourself is fine; letting anyone else into it is not (2026-09-30).
         if (agent.ops && !asSelf) return reply.code(400).send({ error: OPS_ALONE });
@@ -1532,13 +1541,14 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
             agentName: agent.name,
             sharedMemory: agent.sharedMemory,
             asSelf,
+            ...(asMember ? { asMember } : {}),
           },
         );
         // The Telegram invite's knock window has done its job once its person
         // is in: the one that named them, or else one that named nobody —
         // left open, it kept showing strangers for the rest of the half hour
         // (2026-09-30).
-        if (kind === 'telegram' && !asSelf) {
+        if (kind === 'telegram' && !asSelf && !admitted.linkedInvitee) {
           const knockWins = store.pairingWindows(agent.id).filter((w) => w.seat.startsWith('telegram:') && isKnockWindow(w));
           const handle = normalizeHandle(admitted.username);
           const answered = knockWins.find((w) => w.expect && (w.expect === handle || w.expect === normalizeHandle(admitted.channelUserId)))

@@ -1496,6 +1496,8 @@ export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec)
   // volume (applyModelNow) makes no container, and the old one still lacks the
   // change, a bot it gave back among them (HB-0411).
   if (spec && agent?.rebuildOnStart) store.setRebuildOnStart(agentId, null);
+  // Rebuilt: a bot handover a restart cut off is behind it (chatBots.ts handoversCutOff, HB-1481).
+  if (spec) store.clearAgentHold(agentId, 'bot-handover');
   // Nor does its class's model wait for the image that can run it any more
   // (lifecycle/classChanges.ts), once its runtime runs that model. A
   // container made from a spec rendered before the class wrote it (a rebuild

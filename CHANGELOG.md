@@ -2,6 +2,26 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.199.0] — 2026-12-01
+
+### Added
+- **Agents are rebuilt on their own every 30 days.** An agent whose last rebuild is that far back is rebuilt in the quiet hours, once it is idle, whatever else it needs: it picks up the current image and setup, so nothing waits on an agent nobody touches. Change the number of days, or turn it off, under ⚙ Settings → Hosts → Automatic rebuilds → **Rebuild every**, with `hatchabot rebuild-policy --max-age <days>`, or `HATCHABOT_REBUILD_MAX_AGE_DAYS` (0 for never). Not while "Only when I press Rebuild" is chosen; never a stopped agent or the Hatchabot agent. On an install with older agents, expect them to be rebuilt over the first few nights after upgrading.
+- Alerts asks whether someone knocking is the person you invited. When a person invited by their Telegram handle writes from another account, the card asks "is this <name>, whom you invited?": **Yes** lets them in on the invite's own seat, so Members shows them once and no "never messaged" note follows.
+- A derived image imported with base packages can be rebuilt without them: **↻ Without base packages** on its row.
+
+### Fixed
+- "Anyone can knock" turned on while an agent was stopped now takes effect a few minutes after it starts. The door stayed shut until the agent's next rebuild.
+- An agent left stopped because Hatchabot restarted in the middle of a Detach or Change bot says so, on its timeline and in Alerts, with what to do.
+- Asking an agent something no longer marks its older unread activity as read.
+- A budget's second switch to a cheaper model shows in Alerts again after the first was cleared.
+- An agent set back to "follow the default" while a source's new default was being applied now takes the new default, after the same runtime check as the agents ticked.
+
+### Changed
+- When Telegram does not answer while a bot token is checked, the page and the command line keep trying for a minute and say so, where they gave up after 14 seconds.
+- The owner of an agent on a shared AI source is told on its timeline when another account's change of the default kept it on its model.
+- A member's Advanced tab shows which image an agent runs without the controls only the machine's owner can use.
+- `HATCHABOT_PUBLIC_FAILS_CEILING` is held to 10000: a higher value is taken as 10000.
+
 ## [2.198.1] — 2026-12-01
 
 ### Fixed

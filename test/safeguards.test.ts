@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { adminAccounts, evaluateSafeguards, failingSafeguards, publicConfig, type SafeguardFacts } from '../src/api/safeguards.js';
+import { adminAccounts, evaluateSafeguards, failingSafeguards, publicConfig, SIGNIN_COUNTS_KEPT, type SafeguardFacts } from '../src/api/safeguards.js';
 import { autoUpgradeStatus, realProbes, type AutoUpgradeProbes } from '../src/ops/autoUpgrade.js';
 import { doctorReport, publicAccessLines, type DoctorFacts } from '../src/doctor.js';
 
@@ -65,6 +65,12 @@ describe('the public-access setting', () => {
   it('bad numbers fall back to the defaults, not to zero or infinity', () => {
     const c = publicConfig({ HATCHABOT_PUBLIC_IDLE_MINUTES: '0', HATCHABOT_PUBLIC_STEPUP_MINUTES: 'never', HATCHABOT_PUBLIC_FUNNEL_PORT: '80', HATCHABOT_PUBLIC_PORT: 'x', HATCHABOT_PUBLIC_FAILS_CEILING: '' } as never);
     expect(c).toMatchObject({ idleMs: 720 * 60_000, stepUpMs: 10 * 60_000, funnelPort: 8443, port: 8092, failsCeiling: 100 });
+  });
+  it('the ceiling is held to the number of sign-in counts kept: above it, the bound dropped a real first strike (HB-1442)', () => {
+    expect(SIGNIN_COUNTS_KEPT).toBe(10_000);
+    for (const [set, held] of [['100000', 10_000], ['10001', 10_000], ['10000', 10_000], ['9999', 9_999], ['5', 5], ['4', 100]] as const) {
+      expect(publicConfig({ HATCHABOT_PUBLIC_FAILS_CEILING: set } as never).failsCeiling, set).toBe(held);
+    }
   });
 });
 

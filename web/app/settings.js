@@ -1206,7 +1206,30 @@ async function loadRebuildPolicy() {
     const sel = $('rbPolicy'); if (!sel) return;
     sel.value = r.policy;
     $('rbPolicyNote').textContent = REBUILD_POLICY_TEXT[r.policy] + (r.policy === 'auto' ? ` Quiet hours: ${r.quietHours}h.` : '');
+    renderRebuildMaxAge(r);
   } catch { /* older server — leave the default */ }
+}
+/** How old a container gets before the machine rebuilds it on its own, in the quiet hours (HB-1611). */
+function renderRebuildMaxAge(r) {
+  const sel = $('rbMaxAge'), note = $('rbMaxAgeNote');
+  if (!sel || !note) return;
+  const known = typeof r.maxAgeDays === 'number';
+  sel.closest('.pair').hidden = !known; // a server from before the limit
+  if (!known) return;
+  // The usual choices, and whatever .env says when it is none of them.
+  const days = [...new Set([7, 14, 30, 60, 90, r.maxAgeDays].filter((d) => d > 0))].sort((a, b) => a - b);
+  sel.innerHTML = days.map((d) => `<option value="${d}">${d} days</option>`).join('') + '<option value="0">Never</option>';
+  sel.value = String(r.maxAgeDays);
+  note.textContent = r.policy === 'manual' ? 'Not while "Only when I press Rebuild" is chosen: nothing happens on its own.'
+    : r.maxAgeDays > 0 ? `An agent whose last rebuild is ${r.maxAgeDays} days back is rebuilt in the quiet hours (${r.quietHours}h), once it is idle: it picks up the current image and setup. Never a stopped agent or the Hatchabot agent.`
+    : 'No agent is rebuilt for its age alone.';
+}
+async function setRebuildMaxAge(days) {
+  try {
+    await api('/v1/rebuild-policy', { method: 'PUT', body: { maxAgeDays: Number(days) } });
+    toast(Number(days) > 0 ? `Agents are rebuilt every ${days} days` : 'Agents are not rebuilt for their age');
+  } catch (e) { toast(e.message, 12000); }
+  loadRebuildPolicy();
 }
 async function loadRebuildAtOnce() {
   try {

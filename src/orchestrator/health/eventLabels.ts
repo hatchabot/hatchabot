@@ -63,7 +63,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'rebuild.abandoned': 'rebuild abandoned (the agent is being deleted)',
   'rebuild.owed': 'a change is waiting: applied when it next starts',
   'rebuild.on_wake': (d) => `rebuilt on waking, to apply a change that was waiting: ${String(d.why ?? '')}`.trim(),
-  'rebuild.auto': 'rebuilt by the machine on its own',
+  'rebuild.auto': (d) => (d.level === 'age' && Array.isArray(d.reasons) && d.reasons[0] ? `rebuilt by the machine on its own: ${String(d.reasons[0])}` : 'rebuilt by the machine on its own'),
   'provision.failed': (d) => `setup failed: ${String(d.reason ?? d.error ?? '')}`.trim(),
   'embed.baked_instead': (d) => `built on its own memory engine — ${String(d.why ?? '')}`,
   'embed.forced_shared': 'its image has no memory engine: using the shared service',
@@ -101,6 +101,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'channel.reassigned_marked': (d) => `${String(d.kind ?? 'discord')}: ${Number(d.told) || 0} people told this bot now serves this agent`,
   'members.announced': (d) => `${Number(d.sent) || 0} of ${Number(d.of) || 0} people told on ${String(d.kind ?? 'telegram')}`,
   'agent.allow_knocks': (d) => (d.on ? 'anyone may knock now' : 'invite only now'),
+  'agent.knock_door_opened': (d) => `its door was opened where it runs, as "Anyone can knock" is on: it had stayed shut${d.kind && d.kind !== 'telegram' ? ` on ${String(d.kind)}` : ''} (the setting was turned on while it was stopped, or an earlier write did not land)`,
   // Whatever held it (a rebuild, a start, a wake, a move), the door was written once it was free (HB-1156).
   'agent.knock_door_failed': (d) => `anyone may knock, but its ${({ telegram: 'Telegram bot', discord: 'Discord bot', slack: 'Slack app' } as Record<string, string>)[String(d.kind)] ?? 'chat app'} did not take the change once the agent was free again${d.why ? ` (${String(d.why)})` : ''} — new people are turned away there until you Rebuild it`,
   'agent.hibernated': (d) => `asleep — ${String(d.why ?? 'idle')}; it wakes on a message`,
@@ -108,6 +109,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'hibernate.failed': (d) => `could not put it to sleep: ${String(d.error ?? '')}`.trim(),
   'hibernate.wake_failed': (d) => `could not wake it: ${String(d.error ?? '')}`.trim(),
   'image.repinned': (d) => `the move did not happen, so it keeps its image ${String(d.image ?? '')}`.trim(),
+  'channel.handover_cut_off': () => 'a change of its chat bot was cut off by a restart of Hatchabot, and it is stopped: look at its chat apps, repeat the change if it did not go through, then press Start',
   'channel.stop_failed': (d) => `could not stop it before handing its bot on, so the bot was not put back in the pool: ${String(d.error ?? '')}`,
   'claim.seat_gone': () => 'the invitation was withdrawn before they wrote, so the door closed again',
   'channel.unlink_scrub_failed': (d) => `could not take the unlinked ${String(d.kind ?? '')} account out of its allowlist; it may still be let in until its next rebuild`,
@@ -263,6 +265,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'datasource.git_sync_failed': (d) => `data folder did not sync: ${String(d.mountName ?? d.error ?? '')}`.trim(),
   'datasource.git_sync_skipped': (d) => `data folder not synced: it was removed meanwhile ${String(d.mountName ?? '')}`.trim(),
   'definition.pushed': (d) => `definition pushed to ${Number(d.count ?? d.to ?? 0) || 'its'} children`,
+  'derived.base_packages_dropped': (d) => `derived image ${String(d.name ?? '')} rebuilt without the base packages it was imported with`,
   'derived.remove_failed': 'Docker would not remove the image',
   'embed.default_set': 'default memory search engine set',
   'embed.auto_started': (d) => String(d.by ?? '').startsWith('boot')
@@ -284,6 +287,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'installdocs.error': 'install notes did not sync',
   'installdocs.failed': 'install notes did not sync',
   'member.added_known': (d) => `${String(d.displayName ?? d.name ?? 'someone known')} added`,
+  'member.invitee_linked': (d) => `${String(d.displayName ?? 'the person invited')} let in, on the seat their invite made: they wrote from another account than the one it named`,
   'member.admitted': (d) => `${String(d.displayName ?? d.name ?? 'someone')} let in`,
   'member.allowlist_granted': 'someone was allowed on the door',
   'member.allowlist_scrubbed': 'old approvals cleared from the door',
@@ -328,6 +332,8 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     }
   },
   'model.apply_failed': (d) => `its class's model ${String(d.model ?? '')} did not go on: the rebuild it waited for did not put it on, nor did a try after it — Rebuild it to apply`,
+  // Another account changed the default of a source this agent uses, and it could not follow (HB-1577).
+  'model.held_on_default_change': (d) => `kept on ${String(d.kept ?? 'its model').replace(/^.*\//, '')}: ${d.why === 'late' ? `it joined its AI source too late to be checked for the source's new default ${String(d.to ?? '').replace(/^.*\//, '')}` : `its runtime is too old for its AI source's new default ${String(d.to ?? '').replace(/^.*\//, '')}`}`,
   'model.changed': (d) => `model changed: ${String(d.from ?? 'unknown')} → ${String(d.to ?? '')}`,
   'model.guard_proposed': (d) => `Hatchabot suggests switching back to ${String(d.to ?? 'the previous model')}: it did worse on ${String(d.from ?? 'the new one')}`,
   'model.ledger_backfilled': 'earlier model changes recorded in the ledger',
@@ -383,6 +389,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'proposal.merges_reopened': (d) => `${String(d.count ?? '')} proposal merge(s) cut off by a restart put back to wait`.trim(),
   'rebuild.concurrency_set': (d) => `rebuild at once set to ${String(d.value ?? d.concurrency ?? '')}`.trim(),
   'rebuild.on_start': 'rebuilt at start-up',
+  'rebuild.max_age_set': (d) => (Number(d.days) > 0 ? `agents are rebuilt on their own every ${String(d.days)} days` : 'agents are no longer rebuilt on their own for their age'),
   'rebuild.policy_set': (d) => `automatic rebuilds: ${String(d.policy ?? d.mode ?? 'changed')}`,
   'backup.drill_schedule_set': (d) => `automatic restore drills: ${String(d.every ?? 'changed')}`,
   'backup.drill_finished': (d) => `restore drill ${d.status === 'ok' ? 'passed' : 'failed'}${d.set ? ` on the ${String(d.set)} backup` : ''}`,

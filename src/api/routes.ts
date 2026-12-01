@@ -806,7 +806,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // on one, and what a source can switch between: the AI sources service
   // (orchestrator/sources/aiSources.ts). Its routes are in aiSourceRoutes.ts.
   const sources = createAiSources({
-    store, providerFor, agentGone, kickRebuild, oweRebuild,
+    store, providerFor, trace, agentGone, kickRebuild, oweRebuild,
     // A recovery chained after a switch's rebuild takes its slot in
     // `recovering`, the memory service's (built further down; called only by
     // a request): one Set for Recover context and the switch.
@@ -1198,6 +1198,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     ensureAwake: (agent, why) => ensureAwake(agent, why),
     tell: (ownerId, agent, text) => tellUsageSpike(ownerId, agent, text),
     forgetSessions: (id) => conversations.forget(id),
+    unreadNow: (agent, ownerId) => conversations.unreadNow(agent, ownerId),
     inFlight,
     withCoreFilesTurn, freshRunning,
     askTimeoutMs: ASK_TIMEOUT_MS,
@@ -2110,6 +2111,8 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
       // while a change held it), whose wait the restart cut off: opened once
       // the agent's own operations are settled and its container is up (HB-1264).
       try { channels.knocks.resumeKnockDoors(pass?.settledFor, bootUpWait); } catch (err) { app.log.error({ err: String(err) }, 'doors to open could not be taken up'); }
+      // A bot handover that stopped a running agent and never reached its rebuild: said on the agent (HB-1481).
+      try { channels.bots.handoversCutOff(); } catch (err) { app.log.error({ err: String(err) }, 'bot handovers cut off could not be looked for'); }
       // Six agents at a time, each once its own operations are settled.
       const afterStartOwed = sixAtATimeWhenReady(runningAtBoot, (was) => pass!.settledFor(was.id), async (was) => {
         const now = store.getAgent(was.id);

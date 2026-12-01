@@ -75,7 +75,7 @@ export const ENV_SETTINGS: EnvSetting[] = [
   s('public', 'HATCHABOT_PUBLIC_STEPUP_MINUTES', '10', 'Machine-level and dangerous actions at the public address need the second factor given within this many minutes.'),
   s('public', 'HATCHABOT_PUBLIC_REQS_PER_MIN', '3000', 'Requests a minute the public address answers, all visitors together.'),
   s('public', 'HATCHABOT_PUBLIC_REQS_PER_MIN_PER_ADDRESS', '600', 'Requests a minute from one address.'),
-  s('public', 'HATCHABOT_PUBLIC_FAILS_CEILING', '100', 'Failed sign-ins per window at the public address, all visitors together, before every public sign-in is refused for the rest of the window.'),
+  s('public', 'HATCHABOT_PUBLIC_FAILS_CEILING', '100', 'Failed sign-ins per window at the public address, all visitors together, before every public sign-in is refused for the rest of the window. At most 10000: a higher value is taken as 10000.'),
 
   // Data and backups
   s('data', 'HATCHABOT_DB', null, 'The registry and secret store (SQLite). Unset: data/hatchabot.sqlite in this folder. Production keeps it outside the checkout.'),
@@ -105,6 +105,7 @@ export const ENV_SETTINGS: EnvSetting[] = [
   s('agents', 'HATCHABOT_HIBERNATE_AFTER', null, 'Put agents to sleep after this long without use, e.g. 36h (90m, 6h, 2d). Unset: they never sleep.'),
   s('agents', 'HATCHABOT_REBUILD_POLICY', 'required-only', 'What the machine rebuilds on its own: required-only, auto (also recommended ones, in the quiet hours) or manual.'),
   s('agents', 'HATCHABOT_REBUILD_QUIET_HOURS', '3-5', 'Local hours for automatic rebuilds, "from-to" (wraps midnight).'),
+  s('agents', 'HATCHABOT_REBUILD_MAX_AGE_DAYS', '30', 'Days after which an agent is rebuilt on its own, in the quiet hours; 0 for never (also Settings → Hosts → Automatic rebuilds).'),
   s('agents', 'HATCHABOT_REBUILD_CONCURRENCY', '6', 'Rebuilds at once, 1 to 12 (also Settings → Hosts → Automatic rebuilds).'),
   s('agents', 'HATCHABOT_CHECKPOINT_CONCURRENCY', '2', 'Conversations saved to memory at once before rebuilds.'),
   s('agents', 'HATCHABOT_A2A_MAX_CONCURRENT', '8', 'Agent-to-agent consults running at once.'),

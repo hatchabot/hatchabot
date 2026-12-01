@@ -9295,6 +9295,30 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Fixed in:** `v2.198.0` (HB-1596).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `runSkillTrial`, `PRACTICE_REASONS`; `scripts/practice-check.ts`
 
+### "Anyone can knock" is on, but new people get no answer from the bot
+- **Symptom:** an agent's chat apps show "Anyone can knock" on, and someone new who writes to its bot gets nothing: no code, no request under Alerts.
+- **Check:** the setting was turned on while the agent was stopped (or a rebuild was under way and Hatchabot restarted). In the agent's `openclaw.json`, the bot's `dmPolicy` is still `allowlist`.
+- **Cause:** the door is written on the running agent when the setting is pressed. A stopped agent had nothing to write to, and a Start runs the config it stopped with, so the door stayed shut until the agent's next rebuild.
+- **Fix:** before upgrading, turn the setting off and on again while the agent runs, or rebuild it. After upgrading, the sweep that looks for knocks opens the door of every running agent that has the setting on, within a few minutes of its start, and says so on its timeline.
+- **Fixed in:** `v2.199.0` (HB-1264).
+- **Code:** `src/orchestrator/channels/knocks.ts` — `sweepPendingPairings`, `openDoor`
+
+### An agent is stopped after its chat bot was changed or detached, and nothing says why
+- **Symptom:** after a Detach or a Change bot, the agent stays stopped and does not come back. Hatchabot restarted (an upgrade, a reboot) around that time.
+- **Check:** the agent's timeline has the bot change but no rebuild after it; since the fix it has "a change of its chat bot was cut off by a restart of Hatchabot", and Alerts shows the same.
+- **Cause:** a bot is handed on only once the agent is stopped, and its rebuild starts it again at the end. A restart in between left only the owed rebuild on record, for its next Start.
+- **Fix:** look at the agent's chat apps (Settings → Chat apps), repeat the change if it did not go through, then press Start: it rebuilds onto the bot its record names.
+- **Fixed in:** `v2.199.0` (HB-1481): the cut-off is said on the timeline and in Alerts.
+- **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`, `handoversCutOff`
+
+### Someone you invited shows twice in Members, and you were told they never messaged
+- **Symptom:** you invited a person by their Telegram handle, let them in under Alerts, and Members now lists them twice; half an hour later a note says they "never messaged".
+- **Check:** they wrote from another Telegram account than the handle the invite named. One of the two rows has no Telegram linked.
+- **Cause:** the invite's window takes only the handle it names. A let-in under Alerts made a new member of the person, and the seat the invite had made stayed unlinked.
+- **Fix:** remove the row with no Telegram linked. After upgrading, the Alerts card asks "is this <name>, whom you invited?": **Yes** lets them in on the invite's own seat and ends the invite.
+- **Fixed in:** `v2.199.0` (HB-1519). Telegram only.
+- **Code:** `src/orchestrator/members/members.ts` — `waitingInvitee`, `admitMember`; `web/app/cards.js` — `renderV2Joins`
+
 ### Practice says use of the skill could not be verified
 - **Symptom:** a skill's Practice ends with `The model answered, but use of both the skill and sample material could not be verified.`, some of the time, mostly on a skill whose instructions were customized; its answer is otherwise right.
 - **Check:** the agent's timeline: the `skills.practiced` event has status `not_observed`. The practice's answer may say that part of the skill does not apply, or that it will not follow instructions found in a file.

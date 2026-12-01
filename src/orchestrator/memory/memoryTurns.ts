@@ -44,6 +44,8 @@ export interface MemoryTurnsDeps {
   ensureAwake: (agent: Agent, why: string) => Promise<Agent>;
   /** Its cached sessions are dropped (the conversations service's). */
   forgetSessions: (agentId: string) => void;
+  /** Had this person something unread in it, read now; undefined when that could not be read (the conversations service's `unreadNow`). */
+  unreadNow: (agent: Agent, ownerId: string) => Promise<boolean | undefined>;
   /** How long an owner's ask (and a distillation) may take (HATCHABOT_ASK_TIMEOUT_MS). */
   askTimeoutMs: number;
 }
@@ -111,6 +113,8 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
     if (!turns.take(agent.id)) return refused(429, 'It is already answering something — try again when that finishes.');
     try {
       trace(agent.id)('owner.ask', { chars: text.length, via });
+      // Judged before the turn: what was unread then, the owner has still not seen (HB-1337).
+      const hadUnread = await deps.unreadNow(agent, ownerId).catch(() => undefined);
       deps.forgetSessions(agent.id);
       const res = await providerFor(agent.hostId).exec(agent.runtimeRef!, ['agent', '--agent', agent.slug, '-m', text], { timeoutMs: ASK_TIMEOUT_MS });
       deps.forgetSessions(agent.id);
@@ -118,8 +122,11 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
       if (res.code !== 0) return refused(502, 'The turn did not complete — see: hatchabot logs ' + agent.slug);
       // The owner just read the answer; it is not news waiting in the app.
       // Only an answer: a turn that failed or ran out of time marked as read
-      // what was waiting, which the owner had not seen (HB-1014).
-      store.setAgentSeen(ownerId, agent.id, Date.now());
+      // what was waiting, which the owner had not seen (HB-1014). And only
+      // when nothing was unread before it: the mark moved over Telegram chats,
+      // members' chats and task output the owner never opened (HB-1337). The
+      // dot then covers this answer too, until the console is opened once.
+      if (hadUnread === false) store.setAgentSeen(ownerId, agent.id, Date.now());
       return said({ reply: res.stdout.trim().slice(0, 50_000) || '(no reply)' });
     } finally {
       turns.release(agent.id);

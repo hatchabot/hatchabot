@@ -42,6 +42,8 @@ interface World {
   /** Each agent's files, by their path in the container. */
   files: Map<string, string>;
   turns: string[]; shells: string[]; fileTurns: string[]; told: string[];
+  /** What the conversations service says was unread before an ask (undefined: it could not be read). */
+  unread?: boolean;
   /** What a turn in a container answers. */
   answer: (slug: string, argv: string[]) => Promise<ExecResult>;
   /** What staging a recovery finds. */
@@ -70,7 +72,7 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAIProfile({ id: 'local', ownerId: OWNER, name: 'Local', vendor: 'local', kind: 'api_key', model: 'small', secretRef: 'ai/local', createdAt: 'now' } as never);
   }
-  const w = { store, files: from?.files ?? new Map(), turns: [], shells: [], fileTurns: [], told: [], traced: [], rebuilding: new Map() } as unknown as World;
+  const w = { store, files: from?.files ?? new Map(), turns: [], shells: [], fileTurns: [], told: [], traced: [], rebuilding: new Map(), unread: false } as unknown as World;
   w.restart = () => world({ db, files: w.files });
   w.answer = async () => ({ code: 0, stdout: 'DONE', stderr: '' });
   w.staged = { conversations: 2, messages: 12 };
@@ -118,6 +120,7 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
     ensureAwake: async (a) => store.setAgentState(a.id, 'RUNNING'),
     tell: async (_o, _a, text) => { w.told.push(text); return true; },
     forgetSessions: () => {},
+    unreadNow: async () => w.unread,
     inFlight: (id) => w.rebuilding.get(id),
     withCoreFilesTurn: (id, fn) => { w.fileTurns.push(id); return fn(); },
     freshRunning: (id, notRunning) => {
@@ -206,6 +209,24 @@ describe('the turns in an agent\'s conversation', () => {
     const before = Date.now();
     expect(await w.m.turns.ask(a, 'hi', 'password', OWNER)).toEqual({ ok: true, body: { reply: 'Hello there' } });
     expect(w.store.getAgentSeen(OWNER, 'a')).toBeGreaterThanOrEqual(before);
+  });
+
+  it('an answered ask leaves the mark where it is when something was unread before it, or when that could not be read (HB-1337)', async () => {
+    const w = world();
+    const a = w.agent('a');
+    w.store.setAgentSeen(OWNER, 'a', 1);
+    w.answer = async () => ({ code: 0, stdout: 'Hello there', stderr: '' });
+    // Was: the mark moved to now, over Telegram chats and task output the owner never opened.
+    for (const unread of [true, undefined]) {
+      w.unread = unread;
+      expect(await w.m.turns.ask(a, 'hi', 'password', OWNER)).toMatchObject({ ok: true });
+      expect(w.store.getAgentSeen(OWNER, 'a')).toBe(1);
+    }
+    // Judged before the turn: what the turn itself adds does not count.
+    w.unread = false;
+    w.answer = async () => { w.unread = true; return { code: 0, stdout: 'Hello', stderr: '' }; };
+    expect(await w.m.turns.ask(a, 'hi', 'password', OWNER)).toMatchObject({ ok: true });
+    expect(w.store.getAgentSeen(OWNER, 'a')).toBeGreaterThan(1);
   });
 
   it('a checkpoint says when it saved, when nothing could be saved, and when nothing was new', async () => {

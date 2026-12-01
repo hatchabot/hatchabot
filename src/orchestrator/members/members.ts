@@ -164,6 +164,36 @@ export interface AdmitOptions {
    * Telegram profile, and the account-level link never formed.
    */
   asSelf?: boolean;
+  /**
+   * "Yes, it's <invitee>": the requester is the person an open, named invite
+   * on this agent and app still waits for (waitingInvitee), writing from
+   * another account than the one the invite named. They are linked to that
+   * person's own seat and its window is closed, where a plain let-in made a
+   * second member of them and left the first to be reported as someone who
+   * "never messaged" (HB-1519). Telegram only.
+   */
+  asMember?: string;
+}
+
+/**
+ * The one person an open, named invite on this agent and app still waits
+ * for, whom this knock may be: their seat active and not linked on the app,
+ * their window open, and this id not one the window passed over (people who
+ * had written before the join, HB-1221). Nobody when two such invites are
+ * open: the card then asks nothing, and a let-in works as before.
+ */
+export function waitingInvitee(store: Store, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
+  const found: Array<{ userId: string; displayName: string; seat: string }> = [];
+  for (const w of store.pairingWindows(agentId)) {
+    const userId = w.openedFor;
+    if (!userId || userId === 'owner' || userId.startsWith('knock:') || !w.expect || !w.seat.startsWith(`${kind}:`)) continue;
+    if ((w.excludeIds ?? []).includes(channelUserId)) continue;
+    const m = store.getMembership(agentId, userId);
+    // Linked on the app already (Telegram's id is on the seat itself; another app's among its identities).
+    if (m?.status !== 'active' || m.role === 'owner' || (kind === 'telegram' && m.channelUserId) || store.memberIdentities(agentId, userId)[kind]) continue;
+    found.push({ userId, displayName: m.displayName ?? userId, seat: w.seat });
+  }
+  return found.length === 1 ? found[0] : undefined;
 }
 
 export interface AdmitResult {
@@ -171,6 +201,8 @@ export interface AdmitResult {
   displayName: string;
   channelUserId: string;
   alreadyMember: boolean;
+  /** Linked to the seat of the person a named invite waited for (AdmitOptions.asMember). */
+  linkedInvitee?: true;
   /** Their @handle on the app, when it gave one — which invite window they answered. */
   username?: string;
 }
@@ -254,6 +286,10 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
     if (refusal) throw new AdmitError(refusal);
   }
 
+  // "Yes, it's <invitee>": still the one that invite waits for, or nothing is approved (HB-1519).
+  const INVITE_GONE = 'That invite is no longer waiting for its person. Refresh, and let them in as someone else if it is still them.';
+  if (opts.asMember && !bindingOwner && waitingInvitee(store, opts.agentId, 'telegram', req.id)?.userId !== opts.asMember) throw new AdmitError(INVITE_GONE);
+
   if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code))) {
     throw new AdmitError("Couldn't approve the request — try again.");
   }
@@ -318,22 +354,37 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
     };
   }
 
-  const displayName =
-    ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
-      req.meta?.username ||
-      `Member ${req.id}`).slice(0, 64);
-  const userId = `member-${randomUUID()}`;
-  store.insertMembership({
-    id: randomUUID(),
-    agentId: opts.agentId,
-    userId,
-    role: 'user',
-    displayName,
-    channelUserId: req.id,
-    status: 'active',
-    joinedAt: new Date().toISOString(),
-  });
-  log('member.admitted', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
+  // The invitee's own seat, as its window would have linked them had they
+  // written from the account it named; the window has then done its job.
+  // Read again: the window may have ended, or claimed someone, meanwhile.
+  const invitee = opts.asMember ? waitingInvitee(store, opts.agentId, 'telegram', req.id) : undefined;
+  if (opts.asMember && invitee?.userId !== opts.asMember) return refuseApprovedIdentity(deps, opts, req.id, INVITE_GONE);
+  let userId: string, displayName: string;
+  if (invitee) {
+    if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
+      return refuseApprovedIdentity(deps, opts, req.id, "Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
+    }
+    store.closePairingWindow(opts.agentId, invitee.seat);
+    ({ userId, displayName } = invitee);
+    log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
+  } else {
+    displayName =
+      ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
+        req.meta?.username ||
+        `Member ${req.id}`).slice(0, 64);
+    userId = `member-${randomUUID()}`;
+    store.insertMembership({
+      id: randomUUID(),
+      agentId: opts.agentId,
+      userId,
+      role: 'user',
+      displayName,
+      channelUserId: req.id,
+      status: 'active',
+      joinedAt: new Date().toISOString(),
+    });
+    log('member.admitted', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
+  }
 
   // Welcome + disclosure. Best-effort: the membership is already real, and
   // they'll see the agent respond to their held message either way.
@@ -359,7 +410,7 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
     log('member.welcome_failed', { agentId: opts.agentId, userId, stderr: sent.stderr });
   }
 
-  return { userId, displayName, channelUserId: req.id, alreadyMember: false, username: req.meta?.username };
+  return { userId, displayName, channelUserId: req.id, alreadyMember: false, username: req.meta?.username, ...(invitee ? { linkedInvitee: true as const } : {}) };
 }
 
 /**

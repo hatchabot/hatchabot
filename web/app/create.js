@@ -438,10 +438,16 @@ async function handOverBot(id, body, say) {
     if (open(a)) throw e;
     return {};
   };
-  for (const wait of [2000, 4000, 8000, null]) {
+  // Telegram itself not answering (the server's 503) is waited out for longer: after
+  // those three, every 15 s until a minute from the first post, and said so. A token
+  // is never taken unchecked (HB-1417). The CLI's HANDOVER_TELEGRAM_* are the same.
+  const firstAt = Date.now();
+  for (let attempt = 0; ; attempt++) {
     sentAt = Date.now();
     try { return await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body }); }
     catch (e) {
+      const telegram = e.status === 503;
+      const wait = [2000, 4000, 8000][attempt] ?? (telegram && Date.now() - firstAt + 15000 <= 60000 ? 15000 : null);
       // Sent again after no answer, and refused for the agent's state ("A bot
       // token came in already"): the first may have been taken, and setup
       // may hold it now.
@@ -451,7 +457,7 @@ async function handOverBot(id, body, say) {
       // agent took the bot offline (HB-1277).
       if (wait === null && noAnswer(e)) return takenOrNot(e);
       if (wait === null || !noAnswer(e)) throw e;
-      say(`${e.message} Trying again in ${wait / 1000} s…`);
+      say(telegram ? `Telegram isn't answering, still trying (again in ${wait / 1000} s)…` : `${e.message} Trying again in ${wait / 1000} s…`);
       await new Promise(r => setTimeout(r, wait));
       resent = true;
     }

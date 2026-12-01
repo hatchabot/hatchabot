@@ -24,7 +24,8 @@ const BuildBase = z.object({
 });
 
 /** POST /v1/images/:name/rebuild (HB-0814): another base to build on. */
-const RebuildImage = z.object({ base: z.string().optional() });
+/** `withoutBasePackages`: the packages an import laid on its base are let go of, and it is built from its lines alone (HB-1562). */
+const RebuildImage = z.object({ base: z.string().optional(), withoutBasePackages: z.boolean().optional() });
 
 /**
  * Runtime images: the routes (HB-0808).
@@ -411,13 +412,20 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // the record, its base and its status stay as they were. Marked
       // building first, a refused build marked a working image FAILED, with
       // no log of why (review of HB-1473).
-      const buildErr = derivedBuildProblem(rec.dockerfile, rec.basePackages);
+      // Its base packages (an import's, laid on the base before its lines by
+      // every build) could not be let go of but by deriving again under a new
+      // name: asked for here, they leave the record with this build (HB-1562).
+      const had = rec.basePackages ?? [];
+      const drop = body.data.withoutBasePackages === true && had.length > 0;
+      const buildErr = derivedBuildProblem(rec.dockerfile, drop ? [] : rec.basePackages);
       if (buildErr) return reply.code(400).send({ error: buildErr });
       store.upsertDerivedImage({
         name: rec.name, tag: rec.tag, base, dockerfile: rec.dockerfile, createdBy: rec.createdBy,
+        ...(drop ? { basePackages: [] } : {}),
       });
+      if (drop) trace()('derived.base_packages_dropped', { name: rec.name, packages: had.length });
       kickImageBuild(rec.name);
-      return reply.code(202).send({ building: true });
+      return reply.code(202).send({ building: true, ...(drop ? { droppedBasePackages: had } : {}) });
     },
   );
 

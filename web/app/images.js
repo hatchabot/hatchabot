@@ -356,6 +356,11 @@ let imagePickGen = 0;
 async function populateImagePicker(current) {
   const sel = $('editImage');
   if (!sel) return;
+  // Only the machine's owner pins an image (and has ⚙ Settings → Advanced): anyone else is
+  // shown which one it runs, with nothing to press and whom to ask (HB-1454).
+  const mayPin = !!myAccount?.hostOwner;
+  sel.disabled = !mayPin;
+  for (const [id, hide] of [['imageBtn', !mayPin], ['imagePinHelp', !mayPin], ['imagePinAsk', mayPin]]) { const el = $(id); if (el) el.hidden = hide; }
   const pin = current ?? sel.value ?? '';
   const gen = ++imagePickGen, r = sheetRead(() => gen === imagePickGen);
   // While the list loads only the pin is offered, and Pin waits (saveImagePin): not another
@@ -446,6 +451,7 @@ async function loadDerivedImages() {
         <td><div class="rt-acts">
           <button ${onAction('click', 'toggleDerivedLines', [`${img.name ?? ''}`, `${key}`])} title="The Dockerfile lines in this image">🔎</button>
           <button ${busy ? 'disabled' : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻ Rebuild</button>
+          ${basePkgs.length ? `<button ${busy ? 'disabled' : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`, basePkgs])} title="Build it again from its own lines alone: the base packages it was imported with are let go of">↻ Without base packages</button>` : ''}
           <button ${onAction('click', 'showDerivedLog', [`${img.name ?? ''}`])}>Log</button>
           <button class="danger" ${busy ? 'disabled' : ''} ${onAction('click', 'deleteDerivedImage', [`${img.name ?? ''}`])} title="Delete this derived image">🗑</button>
         </div></td>
@@ -469,10 +475,13 @@ function askMgmtForImage() {
   openGateway(ops.id, ops.slug);
   toast('Ask it for the image — e.g. “build a derived image called media-tools with ffmpeg”.', 9000);
 }
-async function rebuildDerivedImage(name) {
+/** `without`: its base packages (an import's), which every build otherwise lays on again, are let go of (HB-1562). */
+async function rebuildDerivedImage(name, without) {
+  const pkgs = Array.isArray(without) ? without.filter(p => typeof p === 'string' && p) : [];
+  if (pkgs.length && !confirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`)) return;
   try {
-    await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: {} });
-    toast(`Rebuilding ${name}…`);
+    await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: pkgs.length ? { withoutBasePackages: true } : {} });
+    toast(pkgs.length ? `Rebuilding ${name} without its base packages…` : `Rebuilding ${name}…`);
     await loadDerivedImages();
     pollDerivedBuild(name);
   } catch (e) { toast(e.message); }

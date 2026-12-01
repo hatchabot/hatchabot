@@ -570,7 +570,8 @@ Settings: the "Public access" group of `.env` (`src/config/envCatalog.ts`).
   a handful of addresses trip the ceiling that refuses every public sign-in
   for the rest of the window. Neither touches the private address or
   sessions already signed in. (The ceiling is what bounds password guessing
-  spread across accounts; `HATCHABOT_PUBLIC_FAILS_CEILING` sets it.)
+  spread across accounts; `HATCHABOT_PUBLIC_FAILS_CEILING` sets it, to 10,000
+  at most: as many sign-in counts as are kept at once.)
 - **A stolen signed-in device.** A browser already signed in, within its idle
   time, is that person. The step-up limits what it can do without the second
   factor: credentials (also the agent's Files tab, whose home holds its

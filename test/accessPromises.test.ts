@@ -110,6 +110,28 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
     expect(w.policies().at(-1)).toBe('allowlist'); // back to silence
   });
 
+  it("a knock while a named invite's own seat waits is marked with that person; Yes links them to it, and it cannot be both them and you (HB-1519)", async () => {
+    const w = await world();
+    // A person who joined with an account here, named by their handle, and not yet linked on Telegram: their window is open.
+    w.store.insertMembership({ id: 'm-rosa', agentId: 'a1', userId: 'u-rosa', role: 'user', displayName: 'Aunt Rosa', status: 'active' });
+    w.store.openPairingWindow('a1', new Date(Date.now() + 30 * 60_000).toISOString(), 'u-rosa', { expect: 'rosa_made_up', kind: 'telegram' });
+    // They write from another account than the one the invite named.
+    w.knocks([{ id: tgId(6), code: 'ROSA2', meta: { username: 'another_handle', firstName: 'Rosa' } }]);
+    // Shown in Alerts because anyone may knock here (a window shows only the handle it names).
+    w.store.setAllowKnocks('a1', true);
+    const pending = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/pairing', headers: H })).json();
+    expect(pending.map((p: { code: string; invitee?: unknown }) => [p.code, p.invitee])).toEqual([['ROSA2', { userId: 'u-rosa', name: 'Aunt Rosa' }]]);
+    const both = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/pairing/approve', headers: H, payload: { code: 'ROSA2', kind: 'telegram', asSelf: true, asMember: 'u-rosa' } });
+    expect(both.statusCode).toBe(400);
+    const yes = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/pairing/approve', headers: H, payload: { code: 'ROSA2', kind: 'telegram', asMember: 'u-rosa' } });
+    expect(yes.statusCode, yes.body).toBe(200);
+    expect(yes.json().member).toMatchObject({ userId: 'u-rosa', displayName: 'Aunt Rosa', linkedInvitee: true });
+    // One row for her, on her own seat; was: a second member-<uuid> row, and "never messaged" at the window's end.
+    expect(w.store.listMemberships('a1').filter((m) => m.status === 'active').map((m) => m.userId).sort()).toEqual(['u-rosa', w.store.getAgent('a1')!.ownerId].sort());
+    expect(w.store.getActiveMembershipByChannelUser('a1', tgId(6))?.userId).toBe('u-rosa');
+    expect(w.store.pairingWindows('a1')).toEqual([]);
+  });
+
   it('refuses a code of another agent, a web-chat invite, and an agent that is not running', async () => {
     const w = await world();
     const post = (code: string) => w.f.inject({ method: 'POST', url: `/v1/agents/a1/invites/${code}/knock-window`, headers: H });

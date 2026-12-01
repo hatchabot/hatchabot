@@ -254,6 +254,33 @@ describe('the chat bots', () => {
     expect(w.traced.some((t) => t.agentId === 'a2' && t.event === 'channel.stop_failed')).toBe(true);
   });
 
+  it('a running agent stopped for a handover that a restart cut off says so at the next start, once; one that was started or rebuilt since says nothing (HB-1481)', async () => {
+    const w = world();
+    const held = () => w.store.agentHolds('bot-handover').map((h) => [h.agentId, h.value]);
+    const cutOff = () => w.traced.filter((t) => t.event === 'channel.handover_cut_off').map((t) => t.agentId);
+    // a1: stopped for its handover, its rebuild owed, and the process ends there.
+    for (const id of ['a1', 'a2', 'a3']) { expect(await w.channels.bots.stopForBotHandover(w.agent(id))).toBe(true); w.store.setRebuildOnStart(id, new Date().toISOString()); }
+    expect(held()).toEqual([['a1', 'open'], ['a2', 'open'], ['a3', 'open']]);
+    // a2 was rebuilt since (its owed rebuild cleared); a3 was started again by the route.
+    w.store.setRebuildOnStart('a2', null);
+    w.store.setAgentState('a3', 'RUNNING');
+    // The next process: only a1 was cut off. Was: stopped, with nothing saying why.
+    expect(w.channels.bots.handoversCutOff()).toEqual(['a1']);
+    expect(cutOff()).toEqual(['a1']);
+    expect(held()).toEqual([['a1', 'cut-off']]);
+    // A later start of the process does not say it again; started by its owner, the note goes.
+    expect(w.channels.bots.handoversCutOff()).toEqual([]);
+    expect(cutOff()).toEqual(['a1']);
+    w.store.setAgentState('a1', 'RUNNING');
+    expect(w.channels.bots.handoversCutOff()).toEqual([]);
+    expect(held()).toEqual([]);
+    // An agent already stopped when its bot was handed on was not stopped by the handover: no note.
+    const b = w.agent('a4');
+    w.store.setAgentState('a4', 'STOPPED');
+    expect(await w.channels.bots.stopForBotHandover(b)).toBe(true);
+    expect(held()).toEqual([]);
+  });
+
   it('a Discord rename refused for the hour is kept, retried when its time comes, and no longer pending once done', async () => {
     const w = world();
     const a = w.agent('a1');
@@ -714,6 +741,28 @@ describe('knocks', () => {
 
     await sweepPendingPairings();
     expect(w.pushes).toHaveLength(1); // told once
+  });
+
+  it('the sweep opens the door of a running agent with "Anyone can knock" on, once, and of no other (HB-1264)', async () => {
+    const w = world();
+    // Turned on while it was stopped: nothing was written, and a Start runs the config it stopped with.
+    w.agent('k1', { allowKnocks: true });
+    w.channel('k1', 'telegram', 'KnockBot');
+    w.agent('k2', { allowKnocks: true, state: 'STOPPED' });
+    w.channel('k2', 'telegram', 'AsleepBot');
+    w.agent('k3');
+    w.channel('k3', 'telegram', 'ShutBot');
+    const opened = () => w.volumeScripts.filter((x) => x.includes('"policy":"pairing"')).length;
+    const { sweepPendingPairings } = w.channels.knocks;
+    await sweepPendingPairings();
+    // Was: left shut until its next build, with nothing saying so.
+    expect(opened()).toBeGreaterThan(0);
+    expect(w.traced.filter((t) => t.event === 'agent.knock_door_opened').map((t) => [t.agentId, t.detail])).toEqual([['k1', { kind: 'telegram' }]]);
+    // Open now: not written again, and not said again.
+    const after = opened();
+    await sweepPendingPairings();
+    expect(opened()).toBe(after);
+    expect(w.traced.filter((t) => t.event === 'agent.knock_door_opened')).toHaveLength(1);
   });
 
   it('a read that fails or prints nothing keeps what the owner was told: the same knock is not pushed again (HB-1050)', async () => {

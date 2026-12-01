@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { inQuietHours, pickAutoRebuilds, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
+import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
 
 /**
  * Releases can now say "every agent needs a rebuild", and the machine acts on
@@ -98,6 +98,26 @@ describe('pickAutoRebuilds', () => {
     expect(pickAutoRebuilds(list, 'auto', now, { quiet: false })).toEqual([]);
     expect(pickAutoRebuilds(list, 'auto', now, { quiet: true })).toEqual(['r']);
   });
+  it('one only too old is rebuilt in the quiet hours under any policy but manual, and never mid-conversation (HB-1611)', () => {
+    const old = [c('old', { need: undefined, overdue: true }), c('young', { need: undefined })];
+    for (const policy of ['required-only', 'auto'] as const) {
+      expect(pickAutoRebuilds(old, policy, now, { quiet: true })).toEqual(['old']);
+      expect(pickAutoRebuilds(old, policy, now, { quiet: false })).toEqual([]);
+    }
+    expect(pickAutoRebuilds(old, 'manual', now, { quiet: true })).toEqual([]);
+    expect(pickAutoRebuilds([c('chatting', { need: undefined, overdue: true, lastActiveAt: ago(3) }), c('unread', { need: undefined, overdue: true, activityRead: false })], 'auto', now, { quiet: true })).toEqual([]);
+    // A required one still goes first, and at any hour.
+    expect(pickAutoRebuilds([c('old', { need: undefined, overdue: true }), c('req')], 'required-only', now, { quiet: true })).toEqual(['req', 'old']);
+  });
+  it('the age limit: 30 days unless set, 0 for none, a value that is no whole number of days up to a year is the default; an unknown age is never too old', () => {
+    for (const [set, days] of [[undefined, 30], ['', 30], ['45', 45], ['0', 0], ['365', 365], ['366', 30], ['-1', 30], ['2.5', 30], ['soon', 30]] as const) {
+      expect(rebuildMaxAgeDays({ ...(set === undefined ? {} : { HATCHABOT_REBUILD_MAX_AGE_DAYS: set }) }), String(set)).toBe(days);
+    }
+    const made = (daysAgo: number) => new Date(now.getTime() - daysAgo * 86_400_000).toISOString();
+    expect(containerAgeDays(made(30.5), now)).toBe(30);
+    expect([overdueByAge(made(29.9), now, 30), overdueByAge(made(30), now, 30), overdueByAge(made(400), now, 0), overdueByAge(undefined, now, 30), overdueByAge('not a date', now, 30)])
+      .toEqual([false, true, false, false, false]);
+  });
   it('manual does nothing; a few at a time, required first, longest idle first', () => {
     expect(pickAutoRebuilds([c('a')], 'manual', now)).toEqual([]);
     expect(pickAutoRebuilds([
@@ -156,6 +176,56 @@ describe('over the API', () => {
     expect(await sweep()).toEqual(['old']);
     await new Promise((r) => setTimeout(r, 50));
     expect(b.provision.mock.calls.map((c) => c[0].agentId)).toEqual(['old']);
+  });
+
+  it('the sweep rebuilds an agent whose container is past the age limit, in the quiet hours only, and says why; not under manual, not with no limit (HB-1611)', async () => {
+    const b = await box();
+    b.agent('aged'); b.agent('recent'); b.agent('unknown'); b.agent('parked', 'STOPPED');
+    const night = new Date(2026, 8, 23, 3, 30), noon = new Date(2026, 8, 23, 12, 0);
+    const made = (daysAgo: number) => new Date(night.getTime() - daysAgo * 86_400_000).toISOString();
+    b.provider.infoOverride.set('docker://aged', { onAgentNetwork: true, containerCreatedAt: made(31) });
+    b.provider.infoOverride.set('docker://parked', { onAgentNetwork: true, containerCreatedAt: made(90) });
+    b.provider.infoOverride.set('docker://recent', { onAgentNetwork: true, containerCreatedAt: made(3) });
+    b.provider.infoOverride.set('docker://unknown', { onAgentNetwork: true });
+    b.provider.execShell = async () => ({ code: 0, stdout: '', stderr: '' }); // its conversations: none, so idle
+    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    try {
+      // Nothing it needs by any signal: before the limit it waited for ever.
+      expect(await sweep(noon)).toEqual([]);
+      process.env.HATCHABOT_REBUILD_POLICY = 'manual';
+      expect(await sweep(night)).toEqual([]);
+      delete process.env.HATCHABOT_REBUILD_POLICY;
+      process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS = '0';
+      expect(await sweep(night)).toEqual([]);
+      process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS = '60';
+      expect(await sweep(night)).toEqual([]);
+      delete process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS;
+      // The default policy and limit, at night: the aged one alone, never the stopped one.
+      expect(await sweep(night)).toEqual(['aged']);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(b.provision.mock.calls.map((c) => c[0].agentId)).toEqual(['aged']);
+      const said = b.store.listEvents(['aged']).find((e) => e.event === 'rebuild.auto');
+      expect(said?.detail).toMatchObject({ level: 'age', reasons: ['its container is 31 days old, and this machine rebuilds each agent every 30 days'] });
+    } finally { delete process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS; }
+  });
+
+  it('the age limit is read and set with the policy: alone or together, checked before anything is written (HB-1611)', async () => {
+    const b = await box();
+    const dir = mkdtempSync(join(tmpdir(), 'hb-rebuild-age-'));
+    process.env.HATCHABOT_ENV_FILE = join(dir, '.env');
+    writeFileSync(join(dir, '.env'), '# made up\n');
+    try {
+      expect((await b.f.inject({ method: 'GET', url: '/v1/rebuild-policy', headers: H })).json()).toMatchObject({ policy: 'required-only', maxAgeDays: 30, maxAgeMost: 365 });
+      for (const bad of [{ maxAgeDays: -1 }, { maxAgeDays: 366 }, { maxAgeDays: 1.5 }, { maxAgeDays: '45' }, { maxAgeDays: 45, policy: 'sometimes' }, {}]) {
+        expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: bad })).statusCode, JSON.stringify(bad)).toBe(400);
+      }
+      expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('# made up\n');
+      expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: { maxAgeDays: 45 } })).json()).toEqual({ policy: 'required-only', maxAgeDays: 45 });
+      expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: { policy: 'auto', maxAgeDays: 0 } })).json()).toEqual({ policy: 'auto', maxAgeDays: 0 });
+      expect(readFileSync(join(dir, '.env'), 'utf8')).toMatch(/HATCHABOT_REBUILD_MAX_AGE_DAYS=0[\s\S]*HATCHABOT_REBUILD_POLICY=auto/);
+      // The policy alone, as before.
+      expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: { policy: 'manual' } })).json()).toEqual({ policy: 'manual', maxAgeDays: 0 });
+    } finally { delete process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS; rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('an idle agent waiting for a required rebuild is not put to sleep before the sweep rebuilds it, unless rebuilds are manual (HB-0034)', async () => {
@@ -281,7 +351,7 @@ describe('over the API', () => {
     expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: { 'x-hatchabot-owner': 'someone-else' }, payload: { policy: 'manual' } })).statusCode).toBe(403);
     expect((await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: { policy: 'whenever' } })).statusCode).toBe(400);
     const ok = await b.f.inject({ method: 'PUT', url: '/v1/rebuild-policy', headers: H, payload: { policy: 'auto' } });
-    expect(ok.json()).toEqual({ policy: 'auto' });
+    expect(ok.json()).toEqual({ policy: 'auto', maxAgeDays: 30 });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE, 'utf8')).toMatch(/^HATCHABOT_REBUILD_POLICY=auto$/m);
     expect((await b.f.inject({ method: 'GET', url: '/v1/rebuild-policy', headers: H })).json().policy).toBe('auto');
   });

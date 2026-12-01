@@ -264,6 +264,26 @@ describe('the unread mark and Recent', () => {
     expect(w.store.getAgentSeen(STRANGER, 'a1')).toBeUndefined();
   });
 
+  it('unreadNow reads its conversations now, past the cache, and does not know when they cannot be read (HB-1337)', async () => {
+    const w = world();
+    const a = w.agent('a1');
+    // Never looked at: nothing is flagged, and nothing is read or marked.
+    expect(await w.c.unreadNow(a, OWNER)).toBe(false);
+    expect(w.store.getAgentSeen(OWNER, 'a1')).toBeUndefined();
+    w.store.setAgentSeen(OWNER, 'a1', Date.now());
+    w.sessions = () => ({ code: 0, stdout: at(Date.now() - 60_000), stderr: '' });
+    expect(await w.c.unreadFor(a, OWNER)).toBe(false);
+    expect(await w.c.unreadNow(a, OWNER)).toBe(false);
+    // Something new since the list cached them: the cache still says nothing, a read now says so.
+    w.sessions = () => ({ code: 0, stdout: at(Date.now() + 60_000), stderr: '' });
+    expect(await w.c.unreadFor(a, OWNER)).toBe(false);
+    expect(await w.c.unreadNow(a, OWNER)).toBe(true);
+    // A read that fails is not "nothing unread".
+    w.sessions = () => ({ code: 1, stdout: '', stderr: 'no such container' });
+    expect(await w.c.unreadNow(a, OWNER)).toBeUndefined();
+    expect(await w.c.unreadNow(a, STRANGER)).toBe(false);
+  });
+
   it("lists the agents this person can open, with the owner's alerts, and nobody else's agents", async () => {
     const w = world();
     w.agent('a1');

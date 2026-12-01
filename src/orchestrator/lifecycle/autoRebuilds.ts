@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import type { Agent } from '../../domain/types.js';
-import { pickAutoRebuilds, rebuildNeed, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
+import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -30,6 +30,8 @@ export interface AutoRebuilds {
   concurrencyView(): { atOnce: number; queued: number; running: number; max: number };
   /** Write how many rebuild at once to .env, and use it at once; `error` when .env could not be written. */
   setAtOnce(n: number): Promise<{ ok: boolean; error?: string }>;
+  /** Write the age at which a container is rebuilt on its own (days; 0 = never) to .env, and use it from now. */
+  setMaxAgeDays(days: number): Promise<{ ok: boolean; error?: string }>;
   stop(): void;
 }
 
@@ -93,6 +95,16 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
     trace()('rebuild.concurrency_set', { atOnce: n });
     return { ok: true };
   };
+  const setMaxAgeDays = async (days: number): Promise<{ ok: boolean; error?: string }> => {
+    const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
+    const wrote = await writeEnvVar(envFile, 'HATCHABOT_REBUILD_MAX_AGE_DAYS', String(days), () => true,
+      'Written by Hatchabot: the age in days at which an agent is rebuilt on its own, 0 for never (Settings → Hosts → Automatic rebuilds).')
+      .catch((err: unknown) => ({ ok: false, error: String(err) }));
+    if (!wrote.ok) return wrote;
+    process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS = String(days); // live: the sweep reads it each time
+    trace()('rebuild.max_age_set', { days });
+    return { ok: true };
+  };
   const setPolicy = async (policy: RebuildPolicy): Promise<{ ok: boolean; error?: string }> => {
     const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env'); // (tests point it elsewhere)
     const wrote = await writeEnvVar(envFile, 'HATCHABOT_REBUILD_POLICY', policy, () => true,
@@ -129,11 +141,17 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
     // Six agents at a time: each look is a docker inspect (or ssh) and maybe
     // an exec, and every running agent's at once was a burst the size of the
     // fleet (HB-1128).
+    const quiet = inQuietHours(now), maxAge = rebuildMaxAgeDays();
     const candidates = await sixAtATime(agents, async (a) => {
-      const need = await rebuildNeedOf(a).then((r) => r?.need, () => undefined);
+      const looked = await rebuildNeedOf(a).catch(() => undefined);
+      const need = looked?.need;
       const switchPending = switchPendingFor(a);
-      // Asking an agent when it last talked is a docker exec: only for the ones that matter.
-      const activity = need || switchPending ? await activityEvidence(a) : { read: false };
+      // Its container older than the machine's limit (HB-1611): due in the quiet hours, whatever else it needs.
+      const age = containerAgeDays(looked?.running.containerCreatedAt, now);
+      const overdue = overdueByAge(looked?.running.containerCreatedAt, now, maxAge);
+      // Asking an agent when it last talked is a docker exec: only for the ones that matter
+      // (one only overdue matters in the quiet hours alone).
+      const activity = need || switchPending || (overdue && quiet) ? await activityEvidence(a) : { read: false };
       return {
         id: a.id,
         state: a.state,
@@ -141,6 +159,8 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
         busy: isBusy(a.id) || isInFlight(a.id) || renderRefusedRecently(a.id),
         need,
         switchPending,
+        overdue,
+        age,
         lastActiveAt: activity.lastActiveAt,
         activityRead: activity.read,
       };
@@ -159,7 +179,13 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
         trace(id)('rebuild.skipped', { why: cur?.state === 'STOPPED' ? 'stopped before it was queued' : 'it changed before it was queued' });
         continue;
       }
-      trace(id)('rebuild.auto', { level: c.need?.level ?? 'switch', reasons: c.need?.reasons ?? ['memory search engine switch'], policy });
+      // Why, in the order the pick weighs them: what it needs; else a switch owed; else its age alone.
+      const byAge = !c.need && !c.switchPending && c.overdue;
+      trace(id)('rebuild.auto', {
+        level: c.need?.level ?? (c.switchPending ? 'switch' : 'age'),
+        reasons: c.need?.reasons ?? (byAge ? [`its container is ${c.age ?? maxAge} days old, and this machine rebuilds each agent every ${maxAge} days`] : ['memory search engine switch']),
+        policy,
+      });
       kickRebuild(id);
       kicked.push(id);
     }
@@ -173,7 +199,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
   }
 
   return {
-    rebuildNeedOf, rebuildSweep, setPolicy, setAtOnce,
+    rebuildNeedOf, rebuildSweep, setPolicy, setAtOnce, setMaxAgeDays,
     concurrencyView: () => ({ atOnce: deps.queueAtOnce(), ...deps.queueCounts(), max: MAX_REBUILD_CONCURRENCY }),
     stop: () => { if (sweepTimer) clearInterval(sweepTimer); sweepTimer = undefined; },
   };

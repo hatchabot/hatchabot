@@ -134,6 +134,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     // Moved to a cheaper model by the machine's budget: said on its tile too,
     // with the model and the 1st it ends on; that pause's line was all
     // there was, and a move is not a pause (HB-1315), so it showed nowhere (HB-1422).
+    // Stopped for a bot handover that a restart cut off (chatBots.ts handoversCutOff, HB-1481).
+    const handoverCut = new Set(store.agentHolds('bot-handover').filter((h) => h.value === 'cut-off').map((h) => h.agentId));
     const machineCheaper = new Map<string, { to: string; classModel: boolean; ended?: EndedSwitch }>(store.listBudgetPauses({ open: true, month: budgetMonth })
       .filter((p) => p.scope === MACHINE && p.kind === 'cheaper' && !!p.toModel).map((p) => [p.agentId, { to: p.toModel!, classModel: p.fromModel === p.toModel }]));
     const machineUntil = `${monthName(nextMonth(budgetMonth))} 1`;
@@ -269,6 +271,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           // `ended`: an earlier month's, its own model not back yet: no "until", and its line (HB-1496).
           ...(role === 'owner' && machineCheaper.has(a.id) && machineCheaper.get(a.id)!.to === a.model ? { budgetCheaper: { scope: 'machine', to: machineCheaper.get(a.id)!.to,
             ...(machineCheaper.get(a.id)!.ended ? { ended: machineCheaper.get(a.id)!.ended, line: endedSwitchLine(machineCheaper.get(a.id)!.ended!) } : machineCheaper.get(a.id)!.classModel ? { classModel: true } : { until: machineUntil }) } } : {}),
+          /** A change of its chat bot was cut off by a restart and it is still stopped (owner only): Alerts (HB-1481). */
+          ...(role === 'owner' && a.state === 'STOPPED' && handoverCut.has(a.id) ? { handoverCutOff: true } : {}),
           ...(role === 'owner' && stepOf(a.id) ? { spendStep: stepOf(a.id) } : {}),
           /** It used far more than its usual day in the last 24 hours (owner only): an Alerts line. */
           ...(role === 'owner' && spikeBy.has(a.id) ? { spike: spikeBy.get(a.id) } : {}),

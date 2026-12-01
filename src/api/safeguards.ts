@@ -47,6 +47,13 @@ export interface PublicConfig {
   failsCeiling: number;
 }
 
+/**
+ * How many sign-in counts (misses, and the strikes of lockouts) are kept at
+ * once (auth.ts `bound`), and so the most the public ceiling can be set to: a
+ * ceiling above it let the bound drop a real first strike before the ceiling
+ * was reached (HB-1442).
+ */
+export const SIGNIN_COUNTS_KEPT = 10_000;
 const num = (v: string | undefined, dflt: number, min: number, max: number): number => {
   const n = Number(v);
   return v !== undefined && v.trim() !== '' && Number.isFinite(n) && n >= min && n <= max ? n : dflt;
@@ -68,7 +75,7 @@ export function publicConfig(env: NodeJS.ProcessEnv = process.env): PublicConfig
     stepUpMs: num(env.HATCHABOT_PUBLIC_STEPUP_MINUTES, 10, 1, 120) * 60_000,
     requestsPerMinute: num(env.HATCHABOT_PUBLIC_REQS_PER_MIN, 3000, 10, 1_000_000),
     requestsPerMinutePerAddress: num(env.HATCHABOT_PUBLIC_REQS_PER_MIN_PER_ADDRESS, 600, 5, 1_000_000),
-    failsCeiling: num(env.HATCHABOT_PUBLIC_FAILS_CEILING, 100, 5, 100_000),
+    failsCeiling: Math.min(num(env.HATCHABOT_PUBLIC_FAILS_CEILING, 100, 5, Number.MAX_SAFE_INTEGER), SIGNIN_COUNTS_KEPT),
   };
 }
 

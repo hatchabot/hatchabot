@@ -10,7 +10,7 @@ import { safeEqual } from '../../util/safeEqual.js';
 import { registerOriginCheck } from '../requestOrigin.js';
 import { addressBucket, forwardedBucket, isPublic, proxiedClientAddress, publicClientAddress } from '../trust.js';
 import { registerPublicAccess } from '../publicAccess.js';
-import { publicConfig } from '../safeguards.js';
+import { publicConfig, SIGNIN_COUNTS_KEPT } from '../safeguards.js';
 import { registerSecondFactorRoutes } from './secondFactor.js';
 import type { Store } from '../../store/store.js';
 import {
@@ -334,7 +334,7 @@ function keep(k: string, was: { n: number; until: number } | undefined, cur: { n
  * most MADE_UP_NAMES_KEPT made-up ones).
  */
 function bound(m: Map<string, Count>, now: number): void {
-  if (m.size <= 10_000) return;
+  if (m.size <= SIGNIN_COUNTS_KEPT) return;
   for (const [k, f] of m) if (now > f.until) m.delete(k);
   if (m.size > 8_000) {
     const accounts = accountNameKeys();

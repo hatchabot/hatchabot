@@ -355,6 +355,28 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     // rebuild, which is the thing nobody wants to do to 45 agents. Idempotent:
     // setDmPolicy reports "unchanged" and writes nothing.
     for (const agent of live) await restDoor(agent).catch(() => {});
+    // And the other way (HB-1264): "Anyone can knock" on, and its running
+    // config still shut. Turned on while it was stopped, nothing was written
+    // (a Start runs the config it stopped with), and the door stayed shut
+    // until its next build with nothing saying so; a write the press's own
+    // try and the hold's missed ended the same way. Opened here, where it
+    // stands. A door already open is asked once in this process and then not
+    // again (writeDmPolicy's dmPolicyAsserted), and is never rewritten.
+    for (const agent of live) await keepDoorOpen(agent).catch(() => {});
+  };
+  const keepDoorOpen = async (was: Agent): Promise<void> => {
+    const on = () => { const a = store.getAgent(was.id); return !!a?.allowKnocks && !!a.runtimeRef && a.state === 'RUNNING'; };
+    if (!on()) return;
+    for (const ch of store.listChannelsForAgent(was.id)) {
+      const doorDeps = { store, provider: providerFor(was.hostId), log: trace(was.id) };
+      const door = { agentId: was.id, runtimeRef: was.runtimeRef!, kind: ch.kind, accountId: ch.kind === 'telegram' ? ch.accountId : CHANNEL_ACCOUNT };
+      // Turned off while it waited its turn: nothing is written.
+      const out = await writeDmPolicy(doorDeps, { ...door, policy: 'pairing', onlyIf: on }).catch(() => 'failed' as const);
+      if (out !== 'set') continue;
+      trace(was.id)('agent.knock_door_opened', { kind: ch.kind });
+      // Turned off during that write: put back to rest, as every write of the door looks again.
+      await doorAsItIs(doorDeps, { ...door, hostId: was.hostId }, 'pairing').catch(() => undefined);
+    }
   };
   const sweepFirst = deps.sweepEveryMs > 0
     ? setTimeout(() => { void sweepPendingPairings().catch(() => {}); }, 60_000).unref()

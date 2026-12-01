@@ -105,6 +105,7 @@ describe('the image picker: A, then B while its list loads, then A again: Pin se
     const lists: Array<ReturnType<typeof gate<string>>> = [];
     const { c, $, calls, toasts } = page(['populateImagePicker', 'saveImagePin'], {
       imagePickGen: 0, confirmRebuild: () => true,
+      myAccount: { hostOwner: true },
       imageOptionsHtml: () => { const g = gate<string>(); lists.push(g); return g.p; },
     });
     c.api = async (url: string, init: Init) => { calls.push({ url, ...init }); return {}; };
@@ -130,6 +131,7 @@ describe('the image picker: filled again for the same agent (a pin moved elsewhe
     const lists: Array<ReturnType<typeof gate<string>>> = [];
     const { c, $, calls, toasts } = page(['populateImagePicker', 'saveImagePin'], {
       imagePickGen: 0, confirmRebuild: () => true,
+      myAccount: { hostOwner: true },
       imageOptionsHtml: () => { const g = gate<string>(); lists.push(g); return g.p; },
     });
     c.api = async (url: string, init: Init) => { calls.push({ url, ...init }); return {}; };
@@ -152,6 +154,7 @@ describe('the image picker: a list for the agent opened before lands nowhere (HB
     const lists = new Map<string, ReturnType<typeof gate<string>>>();
     const { c, $ } = page(['populateImagePicker'], {
       imagePickGen: 0,
+      myAccount: { hostOwner: true },
       imageOptionsHtml: (pin: string) => { const g = gate<string>(); lists.set(pin, g); return g.p; },
     });
     const a = c.populateImagePicker('hatchabot/runtime:trial');

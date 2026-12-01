@@ -507,12 +507,15 @@ function agentAttention(a) {
   // Budgets (budgets.ts): from 80%, and a pause; keyed on the month, level and
   // amount, so a cleared line comes back at 100% or with a new budget, and when a
   // class's move to another source ends its switch (HB-1477 review).
+  // The model a switch is on is part of the key too: a later switch to another model is news again (HB-1549).
   // Only a budget at 100% (paused, moved, or over) is an Alert; 80% is a Recommended item (v2.158.0).
   // A pause of a month that is over, still owed its start (HB-1011): no Recommended item, since nothing is left to raise.
   if (a.budget?.line && a.budget.paused?.ended) out.push({ key: `budget-owed:${a.budget.paused.ended.month}`, icon: '⏸', sev: 85, why: a.budget.line });
   // A switch to a cheaper model of a month that is over, its own model not back yet (HB-1496): nothing to raise either.
   else if (a.budget?.line && a.budget.downgraded?.ended) out.push({ key: `budget-switch-owed:${a.budget.downgraded.ended.month}`, icon: '💵', sev: 85, why: a.budget.line });
-  else if (a.budget?.line && (a.budget.level === 100 || a.budget.paused || a.budget.downgraded)) out.push({ key: `budget:${a.budget.month}:${a.budget.level}:${a.budget.usd}${a.budget.paused ? ':p' : ''}${a.budget.classMovedSource ? ':class-' + a.budget.classMovedSource : ''}`, icon: a.budget.paused ? '⏸' : '💵', sev: 85, rec: 'budget:' + a.id, why: a.budget.line + ' (Usage → Recommended)' });
+  else if (a.budget?.line && (a.budget.level === 100 || a.budget.paused || a.budget.downgraded)) out.push({ key: `budget:${a.budget.month}:${a.budget.level}:${a.budget.usd}${a.budget.paused ? ':p' : ''}${a.budget.classMovedSource ? ':class-' + a.budget.classMovedSource : ''}${a.budget.downgraded?.to ? ':to-' + String(a.budget.downgraded.to).replace(/^.*\//, '') : ''}`, icon: a.budget.paused ? '⏸' : '💵', sev: 85, rec: 'budget:' + a.id, why: a.budget.line + ' (Usage → Recommended)' });
+  // Stopped for a change of its chat bot that a restart of Hatchabot cut off (HB-1481): nothing else says why it no longer runs.
+  if (a.handoverCutOff) out.push({ key: 'handover-cut:' + a.id, icon: '⏹', sev: 88, why: 'a change of its chat bot was cut off by a restart of Hatchabot, and it is stopped — look at its chat apps (Settings → Chat apps), repeat the change if it did not go through, then press Start' });
   // It can still reach something it should not (access overview: Sharing → Access).
   if (a.accessAlert?.line) out.push({ key: a.accessAlert.key, icon: '🔑', why: a.accessAlert.line });
   // "Tell me every $X" steps are the information the owner asked for: their message, the tooltip and Usage say them, not Alerts (v2.158.0).

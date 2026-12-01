@@ -74,6 +74,7 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'docs-sync': { fate: 'keep', why: 'the managed AGENTS.md sections to write again: late, harmless (it writes what the record says now), and needed' },
   'download-stop': { fate: 'drop', why: 'served, it starts the agent: days late, a Stop by hand since would be undone' },
   'knock-door': { fate: 'drop', why: 'served, it writes the agent\'s door open on its runtime: after a rollback it is left to the next build, which writes the door from the setting' },
+  'bot-handover': { fate: 'keep', why: 'a note that a running agent was stopped to hand its bot on: served, it only says so on the agent when a restart cut that off, and its next start or rebuild clears it' },
   'ops-tools-restart': { fate: 'drop', why: 'served, it starts the manager: an older release may have accepted a deliberate Stop without knowing this hold' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */

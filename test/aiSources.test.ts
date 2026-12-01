@@ -29,6 +29,8 @@ interface World {
   sources: AiSources;
   /** What the service asked for, in order. */
   asked: string[];
+  /** What it wrote on agents' timelines. */
+  traced: Array<{ agentId?: string; event: string; detail: Record<string, unknown> }>;
   /** What the source-switch runtime check answers (and how long it waits). */
   runtime: { dropPin?: boolean; problem?: string; wait?: Promise<void> };
   /** What the subscription check answers per agent id, and what it waits for first. */
@@ -51,8 +53,10 @@ function world(): World {
   store.insertAIProfile({ id: 'p2', ownerId: OWNER, name: 'Other key', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, secretRef: 'ai/p2', createdAt: 'now' });
   const holds = createSourceHolds();
   const w = { store, provider, holds, asked: [] as string[], runtime: {} as World['runtime'], tooOld: new Map<string, string>(), rebuildQueued: true } as World;
+  w.traced = [];
   w.sources = createAiSources({
     store,
+    trace: (agentId) => (event, detail) => { w.traced.push({ agentId, event, detail }); },
     secretOf: async (ref) => `secret-for-${ref}`,
     providerFor: (hostId) => { if (hostId !== 'h1') throw new Error(`no host ${hostId}`); return provider; },
     agentGone: (id) => { const state = store.getAgent(id)?.state; return !state || state === 'DELETED' || state === 'DELETING'; },
@@ -444,6 +448,31 @@ describe('applyDefaultModel', () => {
     expect(w.store.getAgent('n9')!.model).toBe(DEFAULT);
     // Was: counted with the one too old, and the app said both were too old.
     expect(out).toMatchObject({ othersHeld: 2, othersUnchecked: 1 });
+    // Each is told on its own timeline, with why (HB-1577): its owner did not make the change.
+    expect(w.traced.filter((t) => t.event === 'model.held_on_default_change').map((t) => [t.agentId, t.detail])).toEqual(expect.arrayContaining([
+      ['n8', { kept: DEFAULT, to: 'claude-sonnet-5', why: 'runtime' }],
+      ['n9', { kept: DEFAULT, to: 'claude-sonnet-5', why: 'late' }],
+    ]));
+    expect(w.traced.filter((t) => t.event === 'model.held_on_default_change')).toHaveLength(2);
+  });
+
+  it('one not ticked, set back to follow the default while this applies, takes the new default after its own check; too old or too late, it is held and named (HB-1181)', async () => {
+    const w = world();
+    w.agent('a1', { name: 'Ticked' });
+    for (const id of ['a2', 'a3', 'a4']) w.agent(id, { name: `Own ${id}`, model: OTHER });
+    // In the order the apply reads them: the first is set back too late, the second in time, the third in time and too old.
+    const [late, fine, old] = w.store.listAgents(OWNER).map((a) => a.id).filter((id) => id !== 'a1') as [string, string, string];
+    w.tooOld.set(old, 'needs OpenClaw 2026.9 or later');
+    // During the ticked one's check two are set back; during the first of their own checks, the one already passed over.
+    const steps = [() => { w.store.setAgentModel(fine, null); w.store.setAgentModel(old, null); }, () => w.store.setAgentModel(late, null)];
+    w.tooOldWait = { then: (done: () => void) => { steps.shift()?.(); done(); } } as never;
+    const out = await w.sources.applyDefaultModel(w.store.getAIProfile('p1')!, OWNER, { model: 'claude-sonnet-5', apply: ['a1'] }, () => {});
+    expect(out).toMatchObject({ applied: 2, held: 2 });
+    expect((out as { notSwitched: Array<{ id: string; why: string }> }).notSwitched.map((n) => [n.id, n.why])).toEqual([[late, 'late'], [old, 'runtime']]);
+    // The one in time follows the new default; the two held are pinned to what they ran. Was: all three pinned.
+    expect(w.store.getAgent(fine)!.model).toBeUndefined();
+    expect([late, old].map((id) => w.store.getAgent(id)!.model)).toEqual([DEFAULT, DEFAULT]);
+    expect(w.store.getAIProfile('p1')!.model).toBe('claude-sonnet-5');
   });
 
   it('an agent being deleted is neither pinned nor switched, whoever it belongs to (HB-0907)', async () => {
