@@ -6,6 +6,7 @@
  * a whole, and says what did not take. Each test asserts the corrected
  * behaviour; the data is made up.
  */
+import { dayKey, machineTz } from '../src/orchestrator/usage/budgets.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
 import { Broker } from '../src/mgmt/broker.js';
@@ -330,7 +331,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
 
   it.each(['different model', 'same model', 'source', 'no edit'] as const)('HB-0581: failed cheaper reapply preserves a concurrent %s', async (choice) => {
     const { w, id } = await setup();
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     expect((await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: 20, atLimit: 'cheaper' })).statusCode).toBe(200);
     expect(w.store.getAgent(id)?.model).toBe(HAIKU);
     // The harder machine limit restores its own model before trying a stop.
@@ -376,7 +377,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
 
   it('HB-0581: an owner choice during the failed stop also prevents a later cheaper reapply', async () => {
     const { w, id } = await setup();
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: 20, atLimit: 'cheaper' });
     const gate = deferred(), reached = deferred();
     w.provider.stop = async () => { reached.resolve(); await gate.promise; throw new Error('made-up stop refusal'); };
@@ -396,7 +397,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
     w.store.setAgentAIProfile(id, 'p1');
     w.store.setAIProfileModels('p1', [HAIKU, SONNET]);
     w.store.setAgentApplied(id, 'p1', 'claude-opus-4-8');
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     const gate = deferred(), reached = deferred();
     const exec = w.provider.exec.bind(w.provider);
     const set: string[] = [];
@@ -425,7 +426,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
     w.store.setAgentAIProfile(id, 'p1');
     w.store.setAIProfileModels('p1', [HAIKU, SONNET]);
     w.store.setAgentApplied(id, 'p1', 'claude-opus-4-8');
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     const gate = deferred(), reached = deferred();
     const exec = w.provider.exec.bind(w.provider);
     const set: string[] = [];
@@ -454,7 +455,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
     w.store.setAgentAIProfile(id, 'p1');
     w.store.setAIProfileModels('p1', [HAIKU, SONNET]);
     w.store.setAgentApplied(id, 'p1', 'claude-opus-4-8');
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     const gate = deferred(), reached = deferred();
     const exec = w.provider.exec.bind(w.provider);
     w.provider.exec = async (ref, args, opts) => {
@@ -476,7 +477,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
   async function switchDownHeld(w: World, id: string) {
     w.store.setAgentAIProfile(id, 'p1');
     w.store.setAIProfileModels('p1', [HAIKU, SONNET]);
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     const gate = deferred(), reached = deferred();
     const exec = w.provider.exec.bind(w.provider);
     let first = true;
@@ -519,7 +520,7 @@ describe('models and budgets (HB-0565, HB-0581)', () => {
     w.store.upsertAgentClass({ id: 'c-tier', ownerId: w.owner, name: 'Tier', model: SONNET });
     w.store.setAgentClassIf(id, w.store.getAgent(id)?.classId ?? null, 'c-tier');
     w.store.setAgentModel(id, SONNET);
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     // While the edit checks it, its budget switches it to the cheapest model.
     holdChecks(w, ref, 1, async () => {
       const b = await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: 20, atLimit: 'cheaper' });
@@ -1365,7 +1366,7 @@ describe('the class fixes, reviewed', () => {
     w.store.upsertAgentClass({ id: 'c-tier', ownerId: w.owner, name: 'Tier', model: SONNET });
     w.store.setAgentClassIf(id, null, 'c-tier');
     w.store.setAgentModel(id, SONNET);
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     expect((await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: 20, atLimit: 'cheaper' })).statusCode).toBe(200);
     expect(w.store.getAgent(id)!.model).toBe(HAIKU);
     const patched = await send(w, 'PATCH', `/v1/agents/${id}`, { image: NEW_IMAGE });
@@ -1378,7 +1379,7 @@ describe('the class fixes, reviewed', () => {
     w.store.upsertAgentClass({ id: 'c-tier', ownerId: w.owner, name: 'Tier', model: SONNET });
     w.store.setAgentClassIf(id, null, 'c-tier');
     w.store.setAgentModel(id, SONNET);
-    w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
     const gate = deferred(), reached = deferred();
     const exec = w.provider.exec.bind(w.provider);
     let first = true;

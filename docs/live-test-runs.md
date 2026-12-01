@@ -276,3 +276,15 @@ tests that run on their own.
 | 2026-11-30 | candidate-gate | pass | v2.197.0 | 2 | OpenClaw 2026.9.8 |
 | 2026-11-30 | regress-autonomous | pass | v2.197.0 | 6 | OpenClaw 2026.9.8 |
 | 2026-11-30 | restore-drill | pass | v2.197.0 | 4 | OpenClaw 2026.9.8 |
+| 2026-12-01 | privacy | pass | v2.198.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-01 | runner-scenarios | skip | v2.198.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-01 | transfer | pass | v2.198.0 | 8 | OpenClaw 2026.9.8 |
+| 2026-12-01 | apps | pass | v2.198.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-01 | console | pass | v2.198.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-01 | browser | pass | v2.198.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-01 | google-plain-request | pass | v2.198.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-01 | skills | fail | v2.198.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-01 | core-features | pass | v2.198.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-01 | telegram | skip | v2.198.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-01 | candidate-gate | pass | v2.198.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-01 | regress-autonomous | pass | v2.198.0 | 6 | OpenClaw 2026.9.8 |

@@ -197,6 +197,20 @@ describe('the generated runner against an isolated CLI shim', () => {
     expect(existsSync(saved.workspace)).toBe(false);
     expect(existsSync(saved.configPath)).toBe(false);
   });
+  it('its files hold only the marks; the request asks for them, so a model that follows no instruction found in a file still shows what it read (HB-1596)', () => {
+    const s = sandbox();
+    s.run();
+    const saved = JSON.parse(readFileSync(s.capture, 'utf8'));
+    // A line that told the model to append a mark was dropped with a skill's last
+    // section when that did not apply, or refused as an injected instruction.
+    expect(saved.content.slice(skill.content.length)).toMatch(/^\n\n\[skill-check:[a-f0-9]{32}\]\n$/);
+    expect(saved.facts).toMatch(/\n\n\[sample-check:[a-f0-9]{32}\]\n$/);
+    for (const text of [saved.content.slice(skill.content.length), saved.facts]) expect(text).not.toMatch(/append|final answer/i);
+    const asked = saved.argv[2];
+    expect(asked).toContain('[skill-check:…]');
+    expect(asked).toContain('[sample-check:…]');
+    expect(asked).toMatch(/Copy both lines, exactly, to the end of your answer\.$/);
+  });
   it('preserves an explicit direct-tool mode and its separate evidence', () => {
     const s = sandbox({ codeMode: false });
     expect(s.run().evidence.codeMode).toBe(false);
@@ -273,8 +287,10 @@ describe('what a practice run spent, read before its folder goes, counted once (
     expect(existsSync(JSON.parse(readFileSync(s.capture, 'utf8')).workspace)).toBe(false);
     // The agent's own transcripts: its call from before and the one it made meanwhile, not the run's.
     expect(s.sampler()['claude-opus-4-8']).toMatchObject({ calls: 2, input: 5_777 });
-    // Its prompt goes as it is: nothing marks it for finding elsewhere.
-    expect(JSON.parse(readFileSync(s.capture, 'utf8')).argv[2]).toBe(describeSkillTrial(skill.id).prompt);
+    // Its prompt is the same words on every run: nothing of this run marks it for finding elsewhere.
+    const asked = JSON.parse(readFileSync(s.capture, 'utf8')).argv[2];
+    expect(asked.startsWith(describeSkillTrial(skill.id).prompt + ' So that I can see which files you read:')).toBe(true);
+    expect(asked).not.toMatch(/[a-f0-9]{16}/);
   });
   it.each(['db', 'jsonl'] as const)('the agent’s own transcripts (%s) are never taken as the practice’s: a conversation of its own that quotes its codes stays its own (review P2)', (own) => {
     const s = sandbox({ mode: 'spend-own-quotes', own });

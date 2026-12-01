@@ -2,6 +2,14 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.198.1] — 2026-12-01
+
+### Fixed
+- **A skill's Practice sometimes ended with "use of both the skill and sample material could not be verified"**, mostly on a skill with customized instructions, though the answer was right. Practice showed what the model read by lines in its copies of the files that told the model to add a mark to its answer; a model could skip such a line, or refuse it as an instruction found in a file. The copies now hold only the marks, and the practice's own request asks for them.
+
+### For developers
+- Two budget test files dated their spend by the UTC day and failed in the last local hours of a month.
+
 ## [2.198.0] — 2026-11-30
 
 ### Fixed

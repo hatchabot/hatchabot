@@ -9295,6 +9295,14 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Fixed in:** `v2.198.0` (HB-1596).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `runSkillTrial`, `PRACTICE_REASONS`; `scripts/practice-check.ts`
 
+### Practice says use of the skill could not be verified
+- **Symptom:** a skill's Practice ends with `The model answered, but use of both the skill and sample material could not be verified.`, some of the time, mostly on a skill whose instructions were customized; its answer is otherwise right.
+- **Check:** the agent's timeline: the `skills.practiced` event has status `not_observed`. The practice's answer may say that part of the skill does not apply, or that it will not follow instructions found in a file.
+- **Cause:** Practice proved its reads by lines it added to its copies of the skill and the sample, telling the model to append a mark to its answer. A model dropped the skill's line together with a last section that did not apply to the practice task, or refused both lines as instructions injected through a file.
+- **Fix:** upgrade. The copies hold only the marks, and the practice's own request asks the model to copy them. Before upgrading, press Practice again: most runs pass.
+- **Fixed in:** `v2.198.1` (HB-1609).
+- **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`
+
 ### After hatchabot adopt --reuse-bot the bot is silent and the agent is gone
 - **Symptom:** `hatchabot adopt --reuse-bot` (or with a pasted token) ends with `@<bot> was not taken over: "<name>" could not start: …` and `was cleaned up`, and the bot no longer answers.
 - **Check:** the agent is gone from the list, and the old instance's Telegram account is off.

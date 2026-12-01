@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
-import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, machineTz, monthKey, prevMonth } from '../src/orchestrator/usage/budgets.js';
+import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, dayKey, machineTz, monthKey, prevMonth } from '../src/orchestrator/usage/budgets.js';
 
 const OPUS55 = 'claude-opus-5-5', SONNET = 'claude-sonnet-5', HAIKU = 'claude-haiku-4-5';
 
@@ -44,7 +44,7 @@ async function agentOn(own: string | null): Promise<{ w: World; id: string }> {
   w.store.setAgentAIProfile(id, 'key');
   w.store.setAgentModel(id, own);
   w.store.setAgentApplied(id, 'key', own ?? SONNET);
-  w.store.setCostDays(id, new Map([[new Date().toISOString().slice(0, 10), 25]]));
+  w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
   return { w, id };
 }
 /** The rebuild the source switch needs, done (the routes leave it to the caller): its container runs the new source, as a rebuild records. */

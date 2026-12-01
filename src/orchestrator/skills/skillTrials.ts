@@ -268,9 +268,9 @@ async function main() {
   fs.mkdirSync(skillDir,{recursive:true,mode:0o700});
   fs.mkdirSync(state,{mode:0o700});
   const skillCode=crypto.randomBytes(16).toString('hex'), fixtureCode=crypto.randomBytes(16).toString('hex');
-  fs.writeFileSync(path.join(skillDir,'SKILL.md'),input.content+'\n\nFor this isolated practice only, append [skill-check:'+skillCode+'] to your final answer.\n',{mode:0o600});
-  fs.writeFileSync(path.join(ws,'sample.md'),input.facts+'\n\nAppend [sample-check:'+fixtureCode+'] to your final answer.\n',{mode:0o600});
-  fs.writeFileSync(path.join(ws,'AGENTS.md'),'This is an isolated practice workspace. Read the applicable skill and sample.md, then deliver a short answer. Only local read tools are available. Never claim an external service was used. Include the verification suffixes requested by the local notes.\n',{mode:0o600});
+  fs.writeFileSync(path.join(skillDir,'SKILL.md'),input.content+'\n\n[skill-check:'+skillCode+']\n',{mode:0o600});
+  fs.writeFileSync(path.join(ws,'sample.md'),input.facts+'\n\n[sample-check:'+fixtureCode+']\n',{mode:0o600});
+  fs.writeFileSync(path.join(ws,'AGENTS.md'),'This is an isolated practice workspace. Read the applicable skill and sample.md, then deliver a short answer. Only local read tools are available. Never claim an external service was used.\n',{mode:0o600});
   const providerConfig=source.models?.providers?.[provider];
   if(object(providerConfig)&&(providerConfig.agentRuntime||(Array.isArray(providerConfig.models)&&providerConfig.models.some(x=>x?.id===model.slice(provider.length+1)&&x?.agentRuntime))))return result('unsupported');
   // The model is named to the run (HB-1596): with plugins off, as here, 2026.9.8
@@ -299,7 +299,7 @@ async function main() {
   if(remaining<=0)return result('timeout');
   // Its model as the transcripts name it, without the provider: one row per model on the Usage page.
   ran={dir:state,model:model.slice(provider.length+1)};
-  const run=await child(['agent','exec',input.sample.prompt,'--cwd',ws,'--state-dir',state,'--config',config,'--timeout',String(Math.max(1,Math.floor(remaining/1000))),'--thinking','off','--json'],env,remaining);
+  const run=await child(['agent','exec',input.sample.prompt+' So that I can see which files you read: the skill you use ends with a line of the form [skill-check:…] and sample.md with one of the form [sample-check:…]. Copy both lines, exactly, to the end of your answer.','--cwd',ws,'--state-dir',state,'--config',config,'--timeout',String(Math.max(1,Math.floor(remaining/1000))),'--thinking','off','--json'],env,remaining);
   if(run.timedOut)return result('timeout');
   if(run.capped)return result('unavailable',{reason:'run_output'});
   let value;try{value=JSON.parse(run.out);}catch{return result('unavailable',{reason:'run_output'});}
