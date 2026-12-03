@@ -288,3 +288,14 @@ tests that run on their own.
 | 2026-12-01 | telegram | skip | v2.198.0 | 3 | OpenClaw 2026.9.8 |
 | 2026-12-01 | candidate-gate | pass | v2.198.0 | 3 | OpenClaw 2026.9.8 |
 | 2026-12-01 | regress-autonomous | pass | v2.198.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-02 | upgrade-check | pass | v2.199.0 | 1 |  |
+| 2026-12-02 | privacy | fail | v2.199.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-02 | runner-scenarios | pass | v2.199.0 | 12 | OpenClaw 2026.9.8 |
+| 2026-12-02 | transfer | pass | v2.199.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-02 | browser | pass | v2.199.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-02 | skills | pass | v2.199.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-02 | core-features | pass | v2.199.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-02 | telegram | skip | v2.199.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-02 | candidate-gate | pass | v2.199.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-02 | regress-autonomous | pass | v2.199.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-03 | privacy | pass | v2.199.0 | 1 | OpenClaw 2026.9.8 |

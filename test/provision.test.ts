@@ -85,6 +85,17 @@ async function world(opts: { failOn?: 'provision' | 'start'; parkFirst?: boolean
 
 const INPUT = { ownerId: 'o', name: 'Kitchen', aiProfileId: 'p1', hostId: 'h1' };
 
+it('keeps an optional setup failure in the agent event trail (HB-1603)', async () => {
+  const w = await world();
+  const { agent } = await provisionAgent(w.deps, INPUT);
+  const log = vi.fn();
+  const runtimeSpec = await buildRuntimeSpec({ ...w.deps, log }, agent.id);
+  runtimeSpec.onSetupWarning?.('openclaw doctor');
+  expect(log).toHaveBeenCalledWith('runtime.setup_warning', { agentId: agent.id, step: 'openclaw doctor' });
+  expect(eventLabel('runtime.setup_warning', { step: 'openclaw doctor' }))
+    .toBe('optional setup step failed: openclaw doctor; setup continued');
+});
+
 describe('curated selections are applied only with the accepted runtime spec', () => {
   it('leaves the legacy default unknown and ignores library choices for the manager', async () => {
     const w = await world();

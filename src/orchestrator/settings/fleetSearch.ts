@@ -108,6 +108,8 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
       // The key its container was built with: Brave is what its searches should use, unless the fleet has moved off Brave.
       const built = store.appliedSearchKey(agent.id);
       const expectsBrave = built === 'own' || (built === 'fleet' && searchWatch.state().active === 'brave');
+      const ownsBrave = async () => built ? built === 'own'
+        : (await ownSearchKey(store, secrets, agent.id)) ?? store.listAgentEnv(agent.id).some((e) => e.name === 'BRAVE_API_KEY');
       // Its running gateway first, as a conversation's search goes (HB-1598): a new process loads plugins the
       // gateway may not have, and said "works" for an agent that could not search. An OpenClaw that cannot be
       // asked that way is asked by a new process, as before.
@@ -125,15 +127,17 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
         // Brave on the agent's own key is its own bill, as its other searches
         // are (sourceUsage.ts, attributeBrave): the key its container was built
         // with, else its saved key. It was counted as the fleet key's (HB-0999).
-        const own = answered === 'brave' && (built ? built === 'own'
-          : (await ownSearchKey(store, secrets, agent.id)) ?? store.listAgentEnv(agent.id).some((e) => e.name === 'BRAVE_API_KEY'));
+        const own = answered === 'brave' && await ownsBrave();
         store.addSearch(SEARCH_CHECKS, own ? OWN_BRAVE : answered, new Date().toISOString());
       }
       // On its timeline either way it went wrong: a refusal, or a search that works on a provider other than the Brave it has a key for.
       const wrongProvider = out.ok && expectsBrave && out.via === 'gateway' && out.provider !== 'brave' && out.provider !== 'unknown';
       if (!out.ok) {
         trace(agent.id)('search.test_failed', { why: out.why, via: out.via, ...(out.provider ? { provider: out.provider } : {}), stderr: out.via === 'gateway' ? '' : (res.stderr || res.stdout).slice(-300) });
-        if (out.why === 'quota' || out.why === 'key') searchWatch.nudge();
+        // A refusal on another provider or the agent's own key says nothing
+        // about the fleet key. Checking it would spend a fleet query (HB-1394).
+        if ((out.why === 'quota' || out.why === 'key') && out.provider === 'brave'
+          && built !== 'none' && !await ownsBrave()) searchWatch.nudge();
       } else if (wrongProvider) trace(agent.id)('search.test_failed', { why: 'not-brave', via: out.via, provider: out.provider });
       return out;
     },

@@ -235,6 +235,122 @@ describe('a failed seed names the step it died in (To Do Agent, 2026-09-25)', ()
   });
 });
 
+
+describe('HB-1603: optional setup failures are visible and chat routes are required', () => {
+  // Run only the selected generated steps, with every persistent path rebased
+  // into the fixture and only the required executables on PATH.
+  function stepSandbox(script: string, matches: (line: string) => boolean) {
+    const root = mkdtempSync(join(tmpdir(), 'hb-optional-seed-'));
+    const bin = join(root, 'bin');
+    execFileSync('mkdir', ['-p', bin, join(root, '.openclaw')]);
+    for (const tool of ['bash', 'node', 'cat', 'touch', 'tail', 'ls', 'grep']) {
+      const path = tool === 'node' ? process.execPath : execFileSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
+      execFileSync('ln', ['-s', path, join(bin, tool)]);
+    }
+    const lines = script.split('\n');
+    const picked: string[] = [lines.find((l) => l.startsWith('hb_already()'))!];
+    for (let i = 0; i < lines.length; i++) if (lines[i]!.startsWith('__hb_step=') && matches(lines[i]!)) {
+      picked.push(lines[i]!, lines[i + 1]!);
+      if (lines[i + 2]?.includes('The chat-app route was not saved')) picked.push(lines[i + 2]!);
+    }
+    const body = picked.join('\n').replaceAll('/home/node', root).replaceAll('/opt/hatchabot', join(root, 'opt'));
+    return {
+      root,
+      run: (stub: string) => spawnSync('bash', ['-c', `set -euo pipefail\nopenclaw() { ${stub}; }\n${body}\necho continued`], { encoding: 'utf8', env: { HOME: root, PATH: bin } }),
+    };
+  }
+
+  it('warns for both failed doctor passes, retries them, and marks only success', async () => {
+    await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', openclawVersion: '2026.9.8' } } }) as any);
+    const box = stepSandbox(seed(), (s) => s.includes('openclaw doctor'));
+    try {
+      const failed = box.run('return 4');
+      expect(failed.status, failed.stderr).toBe(0);
+      expect(failed.stdout).toContain('continued');
+      expect(failed.stderr.match(/__hb_seed_optional_failed__/g)).toHaveLength(2);
+      expect(existsSync(join(box.root, '.openclaw/.hb-doctor'))).toBe(false);
+      const fixed = box.run('echo called; return 0');
+      expect(fixed.status, fixed.stderr).toBe(0);
+      expect(fixed.stdout.match(/called/g)).toHaveLength(2);
+      expect(readFileSync(join(box.root, '.openclaw/.hb-doctor'), 'utf8')).toBe('2026.9.8');
+      expect(box.run('echo called; return 1').stdout).not.toContain('called');
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it.each(['telegram', 'slack', 'discord'])('%s cannot finish setup with a missing chat route, even if bind exits zero', async (kind) => {
+    const patch: any = { agentId: 'kitchen-helper', authMode: 'api-key', channelPlugins: ['slack', 'discord'] };
+    if (kind === 'telegram') patch.telegram = { accountId: 'fixturebot', botToken: 'fixture-secret', dmPolicy: 'pairing' };
+    if (kind === 'slack') patch.slack = { botToken: 'fixture-secret', appToken: 'fixture-app', rooms: { mode: 'off' }, allowFrom: [] };
+    if (kind === 'discord') patch.discord = { token: 'fixture-secret', applicationId: 'fixture-app', rooms: { mode: 'off' }, allowFrom: [] };
+    await provider.provision(spec({ workspace: { files: {}, configPatch: patch } }) as any);
+    const box = stepSandbox(seed(), (s) => s.includes('openclaw agents bind') && s.includes(`${kind}:`));
+    try {
+      const refused = box.run('return 0');
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain('The chat-app route was not saved');
+      expect(refused.stdout).not.toContain('continued');
+      // A route already present is verified, with no unnecessary CLI invocation.
+      const accountId = kind === 'telegram' ? 'fixturebot' : 'hatchabot';
+      writeFileSync(join(box.root, '.openclaw/openclaw.json'), JSON.stringify({ bindings: [{ agentId: 'kitchen-helper', match: { channel: kind, accountId } }] }));
+      const ready = box.run('echo called; return 1');
+      expect(ready.status, ready.stderr).toBe(0);
+      expect(ready.stdout).not.toContain('called');
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('reports a failed plugin install through its output pipeline and an unreadable baked package', async () => {
+    await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', channelPlugins: ['discord'], pluginInstall: 'npm', discord: { token: 'fixture-secret', applicationId: 'fixture-app', rooms: { mode: 'off' }, allowFrom: [] } } } }) as any);
+    const box = stepSandbox(seed(), (s) => s.includes('/plugins/discord/'));
+    try {
+      const missing = box.run('echo called; return 0');
+      expect(missing.status).toBe(0);
+      expect(missing.stderr).toContain('__hb_seed_optional_failed__');
+      expect(missing.stdout).not.toContain('called');
+      const pkg = join(box.root, 'opt/plugins/discord/node_modules/@openclaw/discord');
+      execFileSync('mkdir', ['-p', pkg]);
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ version: '2026.9.8' }));
+      const failed = box.run('echo refused; return 6');
+      expect(failed.status).toBe(0);
+      expect(failed.stderr).toContain('__hb_seed_optional_failed__');
+      expect(failed.stdout).toContain('continued');
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('warns when old-token logout fails and does not stamp the failure as completed', async () => {
+    await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } } }) as any);
+    const box = stepSandbox(seed(), (s) => s.includes('.hb-no-token'));
+    try {
+      const failed = box.run('echo called; return 3');
+      expect(failed.status).toBe(0);
+      expect(failed.stderr).toContain('__hb_seed_optional_failed__');
+      expect(existsSync(join(box.root, '.openclaw/.hb-no-token'))).toBe(false);
+      const fixed = box.run('return 0');
+      expect(fixed.status).toBe(0);
+      expect(fixed.stderr).not.toContain('__hb_seed_optional_failed__');
+      expect(existsSync(join(box.root, '.openclaw/.hb-no-token'))).toBe(true);
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('reports a fixed step name from successful and failed seeds, never command arguments or output', async () => {
+    const input = spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', displayName: 'private fixture value' } } });
+    await provider.provision(input as any);
+    const identity = seed().split('\n').find((l) => l.includes("'set-identity'"))!;
+    const mark = identity.match(/__hb_seed_optional_failed__: \d+/)![0];
+    const root = mkdtempSync(join(tmpdir(), 'hb-seed-warning-'));
+    try {
+      const docker = join(root, 'docker');
+      for (const code of [0, 1]) {
+        writeFileSync(docker, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo 'private fixture value'; echo '${mark}' >&2; echo '__hb_seed_optional_failed__: 999999' >&2; echo '__hb_seed_optional_failed__: private fixture value' >&2; exit ${code};; esac\nexit 0\n`, { mode: 0o755 });
+        const warning = vi.fn();
+        const result = new LocalDockerProvider({ docker, image: 'test-image:latest' }).provision({ ...input, onSetupWarning: warning } as any);
+        if (code) await expect(result).rejects.toThrow('seed failed');
+        else await result;
+        expect(warning.mock.calls).toEqual([['openclaw agents set-identity']]);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe('container and volume shape', () => {
   it('publishes the gateway port on loopback only', async () => {
     await provider.provision(spec({ ports: [{ host: 19100, container: 18789 }] }) as any);

@@ -483,7 +483,11 @@ function v2SkillsPaintAvailability(ctx) {
     browser: { present: 'Browser enabled in the runtime; running it and its permissions were not tested.', missing: 'Browser is not enabled in the runtime.', unchecked: 'Browser configuration was not checked.' },
     web_tools: { present: 'Web tools reported available; no search was tested.', missing: 'Web tools reported unavailable.', unchecked: 'Web tools were not checked; availability varies by conversation.' },
     jira_access: { unchecked: 'Jira connector or browser sign-in was not checked; open this skill’s preview for setup.' },
-    image_generation: { unchecked: 'Image-generation provider access was not checked; open this skill’s preview for setup.' },
+    image_generation: {
+      present: 'The runtime reports a configured image-generation provider; no image was generated. Provider access and quota were not tested.',
+      missing: 'Photo and painting generation is unavailable with this runtime’s current tools and provider configuration. Open this skill’s preview for setup. The machine owner can save a shared Gemini key in Settings → Connections → Voice & media; it applies on Rebuild.',
+      unchecked: 'Photo and painting generation was not checked; open this skill’s preview for setup.',
+    },
   };
   const rows = new Map(r.skills.filter(s => s && typeof s.id === 'string').map(s => [s.id, s]));
   const checked = Number.isFinite(Date.parse(r.checkedAt)) ? `<div>Checked ${esc(new Date(r.checkedAt).toLocaleString())}.</div>` : '';
@@ -493,7 +497,7 @@ function v2SkillsPaintAvailability(ctx) {
       .flatMap(([key, noun]) => { const n = status.missing?.[key]; return Number.isInteger(n) && n > 0 ? [`${n} ${noun}${n === 1 ? '' : 's'}`] : []; });
     const deps = (Array.isArray(status.dependencies) ? status.dependencies : []).filter(d => d && Object.hasOwn(prerequisite, d.kind));
     return `<div style="margin-top:10px"><b>${esc(skill.name)}: ${words}</b>${missing.length ? '<div>Missing: ' + missing.join(', ') + '.</div>' : ''}
-      ${deps.map(d => `<div>${Object.hasOwn(prerequisite[d.kind], d.status) ? prerequisite[d.kind][d.status] : prerequisite[d.kind].unchecked}${d.kind === 'google_accounts' ? ' <button data-skills-setup="google_accounts" ' + onAction('click', 'v2SkillsSetup', ['google_accounts']) + '>Connections</button>' : d.kind === 'browser' ? ' <button data-skills-setup="browser" ' + onAction('click', 'v2SkillsSetup', ['browser']) + '>Browser settings</button>' : ''}</div>`).join('')}</div>`;
+      ${deps.map(d => `<div>${Object.hasOwn(prerequisite[d.kind], d.status) ? prerequisite[d.kind][d.status] : prerequisite[d.kind].unchecked}${d.kind === 'image_generation' ? ' Diagrams, charts and SVG artwork written as code need no image-provider key.' : ''}${d.kind === 'google_accounts' ? ' <button data-skills-setup="google_accounts" ' + onAction('click', 'v2SkillsSetup', ['google_accounts']) + '>Connections</button>' : d.kind === 'browser' ? ' <button data-skills-setup="browser" ' + onAction('click', 'v2SkillsSetup', ['browser']) + '>Browser settings</button>' : ''}</div>`).join('')}</div>`;
   }).join('');
 }
 async function v2SkillsCheck() {

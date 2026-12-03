@@ -26,39 +26,45 @@ class MemSecrets implements SecretStore {
 }
 
 interface World {
-  store: Store; secrets: MemSecrets; c: Consults;
+  db: Database.Database; store: Store; secrets: MemSecrets; c: Consults;
   turns: string[]; warned: string[]; woken: string[];
   /** What a turn in a container does: answer, or wait for `release`. */
   answer: (slug: string, text: string) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
-  wake: (a: Agent) => Agent;
+  wake: (a: Agent) => Agent | Promise<Agent>;
+  unread: (a: Agent) => Promise<boolean>;
+  recovering: Set<string>;
+  dispatched: Array<{ host: string; ref: string }>;
+  events: Array<{ event: string; detail: Record<string, unknown> }>;
   agent(id: string, o?: { owner?: string; state?: Agent['state']; ops?: boolean }): Agent;
   /** The call token an agent holds (minted for it at run time). */
   tokenOf(id: string): string;
 }
 
 function world(opts: { maxConcurrent?: number; perHour?: number } = {}): World {
-  const store = new Store(new Database(':memory:'));
+  const db = new Database(':memory:');
+  const store = new Store(db);
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const secrets = new MemSecrets();
-  const w = { store, secrets, turns: [], warned: [], woken: [] } as unknown as World;
+  const w = { db, store, secrets, turns: [], warned: [], woken: [], recovering: new Set(), dispatched: [], events: [] } as unknown as World;
   w.answer = async (slug) => ({ code: 0, stdout: `answer from ${slug}\n`, stderr: '' });
   w.wake = (a) => a;
-  const provider = {
-    exec: async (_ref: string, argv: string[]) => { w.turns.push(argv[2]!); return w.answer(argv[2]!, argv[4]!); },
-  };
+  w.unread = async () => false;
   const tokens = new Map<string, string>();
   w.tokenOf = (id) => {
     if (!tokens.has(id)) tokens.set(id, store.createAgentCallToken(id, store.getAgent(id)!.ownerId));
     return tokens.get(id)!;
   };
   w.c = createConsults({
-    store, secrets, providerFor: () => provider as never, trace: () => () => {},
+    store, secrets, providerFor: (host) => ({
+      exec: async (ref: string, argv: string[]) => { w.dispatched.push({ host, ref }); w.turns.push(argv[2]!); return w.answer(argv[2]!, argv[4]!); },
+    }) as never, trace: () => (event, detail) => { w.events.push({ event, detail }); },
     agentGone: (id) => !store.getAgent(id) || store.getAgent(id)!.state === 'DELETED',
     warn: (_d, msg) => { w.warned.push(msg); },
     ensureAwake: async (a) => { w.woken.push(a.id); return w.wake(a); },
     forgetSessions: () => {},
-    unreadFor: async () => false,
+    unreadFor: (a) => w.unread(a),
+    alsoAnswering: (id) => w.recovering.has(id),
     maxConcurrent: opts.maxConcurrent ?? 8, perHour: opts.perHour ?? 60, timeoutMs: 120_000,
   });
   w.agent = (id, o = {}) => {
@@ -240,6 +246,145 @@ describe('a consult', () => {
     w.store.setAgentPeers('a', ['b']);
     w.wake = (b) => b;
     expect(await w.c.consult(w.tokenOf('a'), 'b', 'hi')).toMatchObject({ status: 409, error: 'That agent is not running.' });
+  });
+
+  it.each(['stopped', 'busy', 'revoked', 'recovering', 'wake error', 'unread error'] as const)('a %s refusal spends no hourly consult (HB-1173)', async (why) => {
+    const w = world({ perHour: 1 });
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    w.wake = (b) => {
+      if (why === 'stopped') return w.store.setAgentState('b', 'STOPPED');
+      if (why === 'busy') markBusy('b');
+      if (why === 'revoked') w.store.setAgentPeers('a', []);
+      if (why === 'recovering') w.recovering.add('b');
+      if (why === 'wake error') throw new Error('fixture wake failed');
+      return b;
+    };
+    if (why === 'unread error') w.unread = async () => { throw new Error('fixture unread failed'); };
+    try {
+      if (why === 'wake error') await expect(w.c.consult(w.tokenOf('a'), 'b', 'one')).rejects.toThrow('fixture wake failed');
+      else expect(await w.c.consult(w.tokenOf('a'), 'b', 'one')).toMatchObject({ ok: false });
+      expect(w.store.rateHitsSince('a2a:a', 0)).toEqual([]);
+      expect(w.turns).toEqual([]);
+    } finally { clearBusy('b'); }
+    w.wake = (b) => b;
+    w.unread = async () => false;
+    w.recovering.clear();
+    w.store.setAgentPeers('a', ['b']);
+    if (why === 'stopped') w.store.setAgentState('b', 'RUNNING');
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'retry')).toMatchObject({ ok: true });
+    expect(w.store.rateHitsSince('a2a:a', 0)).toHaveLength(1);
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'too many')).toMatchObject({ status: 429, error: expect.stringContaining('consult limit') });
+  });
+
+  it('reserves the hour while waking, refunds a refusal and counts each dispatched turn once (HB-1173)', async () => {
+    const w = world({ perHour: 2 });
+    w.agent('a'); w.agent('b'); w.agent('c'); w.agent('d');
+    w.store.setAgentPeers('a', ['b', 'c', 'd']);
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    w.wake = async b => { if (b.id === 'b') { await gate; return w.store.setAgentState('b', 'STOPPED'); } return b; };
+    const refusedWake = w.c.consult(w.tokenOf('a'), 'b', 'waking');
+    const turn = held();
+    w.answer = () => turn.promise;
+    const running = w.c.consult(w.tokenOf('a'), 'c', 'running');
+    await new Promise(r => setImmediate(r));
+    expect(w.store.rateHitsSince('a2a:a', 0)).toHaveLength(1);
+    expect(await w.c.consult(w.tokenOf('a'), 'd', 'full')).toMatchObject({ status: 429, error: expect.stringContaining('consult limit') });
+    release();
+    expect(await refusedWake).toMatchObject({ status: 409 });
+    w.answer = async () => ({ code: 1, stdout: '', stderr: '' });
+    expect(await w.c.consult(w.tokenOf('a'), 'd', 'room again')).toMatchObject({ status: 502 });
+    expect(w.store.rateHitsSince('a2a:a', 0)).toHaveLength(2);
+    turn.release();
+    expect(await running).toMatchObject({ ok: true });
+    expect(await w.c.consult(w.tokenOf('a'), 'd', 'full again')).toMatchObject({ status: 429, error: expect.stringContaining('consult limit') });
+  });
+
+  it.each(['before wake', 'during wake', 'during unread'] as const)('says Recover context is running %s (HB-1174)', async when => {
+    const w = world({ perHour: 1 });
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    if (when === 'before wake') w.recovering.add('b');
+    if (when === 'during wake') w.wake = b => { w.recovering.add('b'); return b; };
+    if (when === 'during unread') w.unread = async () => { w.recovering.add('b'); return false; };
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'one')).toEqual({
+      ok: false, status: 429, error: 'That agent is restoring its earlier conversations — try again when that finishes.',
+    });
+    expect(w.turns).toEqual([]);
+    expect(w.store.rateHitsSince('a2a:a', 0)).toEqual([]);
+    expect(w.c.turns.inFlight('a')).toBe(false);
+  });
+
+  it('uses the current machine after a wake returns an agent moved to another host', async () => {
+    const w = world();
+    w.agent('a'); w.agent('b');
+    w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'runner', provider: 'mock', name: 'runner', settings: {}, createdAt: 'now' } as never);
+    w.store.setAgentPeers('a', ['b']);
+    w.wake = b => {
+      w.store.setAgentHost(b.id, 'h2');
+      w.store.setAgentRuntimeRef(b.id, 'ref-new');
+      return w.store.getAgent(b.id)!;
+    };
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'one')).toMatchObject({ ok: true });
+    expect(w.dispatched).toEqual([{ host: 'h2', ref: 'ref-new' }]);
+  });
+
+  it.each(['wake', 'unread'] as const)('does not dispatch a stale runtime changed during %s', async when => {
+    const w = world({ perHour: 1 });
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    if (when === 'wake') w.wake = b => { w.store.setAgentRuntimeRef(b.id, 'ref-new'); return b; };
+    else w.unread = async b => { w.store.setAgentRuntimeRef(b.id, 'ref-new'); return false; };
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'one')).toMatchObject({ status: 409, error: expect.stringContaining('changed while') });
+    expect(w.dispatched).toEqual([]);
+    expect(w.store.rateHitsSince('a2a:a', 0)).toEqual([]);
+    expect(w.c.turns.inFlight('a')).toBe(false);
+    expect(w.c.turns.inFlight('b')).toBe(false);
+    w.wake = b => b;
+    w.unread = async () => false;
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'retry')).toMatchObject({ ok: true });
+    expect(w.dispatched).toEqual([{ host: 'h1', ref: 'ref-new' }]);
+  });
+
+  it.each(['peer grant', 'call token', 'owner', 'manager status'] as const)('rechecks %s after reading unread state (HB-1616)', async changed => {
+    const w = world({ maxConcurrent: 1, perHour: 1 });
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    const bearer = w.tokenOf('a');
+    w.unread = async () => {
+      if (changed === 'peer grant') w.store.setAgentPeers('a', []);
+      if (changed === 'call token') w.store.createAgentCallToken('a', OWNER);
+      if (changed === 'owner') w.db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('other-owner', 'b');
+      if (changed === 'manager status') w.store.setAgentOps('b', true);
+      return false;
+    };
+    expect(await w.c.consult(bearer, 'b', 'one')).toEqual({ ok: false, status: 403, error: 'Not allowed to consult that agent.' });
+    expect(w.dispatched).toEqual([]);
+    expect(w.events).toEqual([]);
+    expect(w.store.rateHitsSince('a2a:a', 0)).toEqual([]);
+    expect(w.c.turns.inFlight('a')).toBe(false);
+    expect(w.c.turns.inFlight('b')).toBe(false);
+    // Both the hourly reservation and the owner's concurrent slot are free.
+    w.unread = async () => false;
+    w.store.setAgentPeers('a', ['b']);
+    w.db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(OWNER, 'b');
+    w.store.setAgentOps('b', false);
+    const fresh = w.store.createAgentCallToken('a', OWNER);
+    expect(await w.c.consult(fresh, 'b', 'retry')).toMatchObject({ ok: true });
+  });
+
+  it('uses the current action permission after reading unread state (HB-1616)', async () => {
+    const w = world();
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b'], ['b']);
+    w.unread = async () => { w.store.setAgentPeers('a', ['b'], []); return false; };
+    let prompt = '';
+    w.answer = async (_slug, text) => { prompt = text; return { code: 0, stdout: 'ok', stderr: '' }; };
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'one')).toMatchObject({ ok: true });
+    expect(prompt).toContain('Do NOT take actions');
+    expect(prompt).not.toContain('AUTHORIZED');
+    expect(w.events.find(e => e.event === 'a2a.consult')?.detail.actionsAllowed).toBe(false);
   });
 
   it('refuses a busy peer, and never hands a failed turn on as an answer', async () => {

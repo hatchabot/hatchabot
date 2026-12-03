@@ -106,15 +106,29 @@ export function createConsults(deps: ConsultsDeps): Consults {
   /** In a turn (a2aInFlight, or a recovery's), or waiting on a consult of its own. */
   const held = (id: string): boolean => a2aInFlight.has(id) || (a2aCallerHolds.get(id) ?? 0) > 0 || !!deps.alsoAnswering?.(id);
   const a2aOwnerLive = new Map<string, number>();
+  // Consults admitted but not yet sent. A refusal after waking spends no
+  // model turn; its reservation still prevents parallel wakes exceeding the
+  // hourly cap. A restart may discard these: no exec has begun yet.
+  const a2aRateWaiting = new Map<string, number>();
   // Kept in SQLite (rate_hits) since 2026-09-30: in memory, every restart
   // (every deploy) reset the hour.
-  const a2aRateOk = (callerId: string): boolean => {
+  const a2aRateOk = (callerId: string): { commit(): void; release(): void } | undefined => {
     const now = Date.now();
     const bucket = `a2a:${callerId}`;
-    if (store.rateHitsSince(bucket, now - 3_600_000 + 1).length >= A2A_PER_HOUR) return false;
-    store.addRateHit(bucket, now);
-    return true;
+    const waiting = a2aRateWaiting.get(callerId) ?? 0;
+    if (store.rateHitsSince(bucket, now - 3_600_000 + 1).length + waiting >= A2A_PER_HOUR) return undefined;
+    a2aRateWaiting.set(callerId, waiting + 1);
+    let reserved = true;
+    const release = () => {
+      if (!reserved) return;
+      reserved = false;
+      const left = (a2aRateWaiting.get(callerId) ?? 1) - 1;
+      if (left > 0) a2aRateWaiting.set(callerId, left); else a2aRateWaiting.delete(callerId);
+    };
+    return { release, commit: () => { store.addRateHit(bucket, Date.now()); release(); } };
   };
+  const recoveryRefusal = (id: string) => deps.alsoAnswering?.(id)
+    ? refused(429, 'That agent is restoring its earlier conversations — try again when that finishes.') : undefined;
 
   const turns: AgentTurns = {
     inFlight: held,
@@ -144,13 +158,16 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // nothing, used to start a sleeping peer each time for free (night review).
     const text = String(sent ?? '').trim().slice(0, 8000);
     if (!text) return refused(400, 'Empty message.');
+    const recovering = recoveryRefusal(target.id);
+    if (recovering) return recovering;
     if (held(target.id)) {
       return refused(429, 'That agent is already answering a consult, or waiting on one of its own — refusing (this also breaks consult loops).');
     }
     if ((a2aOwnerLive.get(caller.ownerId) ?? 0) >= A2A_MAX_CONCURRENT) {
       return refused(429, 'Too many consults in flight for this account — try again shortly.');
     }
-    if (!a2aRateOk(caller.agentId)) {
+    const rate = a2aRateOk(caller.agentId);
+    if (!rate) {
       return refused(429, `This agent has hit its consult limit (${A2A_PER_HOUR}/hour).`);
     }
     // The owner's place is taken with the check, before the first wait: two
@@ -158,15 +175,16 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // the account ran more than its limit (HB-0885). Given back on every way out.
     a2aOwnerLive.set(caller.ownerId, (a2aOwnerLive.get(caller.ownerId) ?? 0) + 1);
     try {
-      return await consultHeld(bearer, caller, target, text);
+      return await consultHeld(bearer, caller, target, text, rate.commit);
     } finally {
+      rate.release();
       const n = (a2aOwnerLive.get(caller.ownerId) ?? 1) - 1;
       if (n <= 0) a2aOwnerLive.delete(caller.ownerId); else a2aOwnerLive.set(caller.ownerId, n);
     }
   };
 
   /** The consult once the owner's place is taken: the wake, the checks again after it, the turn, and the answer. */
-  const consultHeld = async (bearer: string, caller: { agentId: string; ownerId: string }, target: Agent, text: string): Promise<Answer<{ reply: string }>> => {
+  const consultHeld = async (bearer: string, caller: { agentId: string; ownerId: string }, target: Agent, text: string, countTurn: () => void): Promise<Answer<{ reply: string }>> => {
     // A sleeping peer is woken for the consult, as it is for an ask (30th audit).
     const awake = await ensureAwake(target, 'a consult from another agent');
     if (awake.state !== 'RUNNING' || !awake.runtimeRef) {
@@ -182,7 +200,13 @@ export function createConsults(deps: ConsultsDeps): Consults {
       || targetNow.ownerId !== callerNow.ownerId || !store.agentMayCall(caller.agentId, target.id)) {
       return refused(403, 'Not allowed to consult that agent.');
     }
+    const runtimeChanged = (current: Agent | undefined) => !current || current.state !== 'RUNNING'
+      || current.hostId !== awake.hostId || current.runtimeRef !== targetRef || current.slug !== awake.slug;
+    if (runtimeChanged(targetNow)) return refused(409, 'That agent changed while the consult was waiting — try again shortly.');
+    target = targetNow;
     if (isBusy(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
+    const recovering = recoveryRefusal(target.id);
+    if (recovering) return recovering;
     if (held(target.id)) {
       return refused(429, 'That agent is already answering a consult — refusing (this also breaks consult loops).');
     }
@@ -193,6 +217,24 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // finish must not un-hold it while the second still waits (regression review).
     a2aCallerHolds.set(caller.agentId, (a2aCallerHolds.get(caller.agentId) ?? 0) + 1);
     try {
+      // A consult lands in the peer's main conversation. It is machine talk:
+      // if the owner had nothing unread there, keep it that way afterwards.
+      deps.forgetSessions(target.id);
+      const hadUnread = await unreadFor(target, target.ownerId);
+      // Reading unread state may wait on the gateway too. A stop, move or
+      // rebuild during that wait must not dispatch to the stale runtime.
+      // The unread request is an await too: revoking a grant or rotating a
+      // call token there must take effect before any text reaches the peer.
+      const callerReady = store.agentForCallToken(bearer);
+      const targetReady = store.getAgent(target.id);
+      const dispatchAllowed = !!callerReady && callerReady.agentId === caller.agentId
+        && callerReady.ownerId === caller.ownerId && !!targetReady && !targetReady.ops
+        && targetReady.ownerId === callerReady.ownerId && store.agentMayCall(caller.agentId, target.id);
+      if (!dispatchAllowed) return refused(403, 'Not allowed to consult that agent.');
+      if (runtimeChanged(targetReady)) return refused(409, 'That agent changed while the consult was waiting — try again shortly.');
+      if (isBusy(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
+      const recoveringNow = recoveryRefusal(target.id);
+      if (recoveringNow) return recoveringNow;
       const fromName = store.getAgent(caller.agentId)?.name ?? 'another agent';
       // The relayed text is whatever the CALLER's model chose to send — and the
       // caller may itself be repeating a chat member's instructions. Frame it as
@@ -218,11 +260,9 @@ export function createConsults(deps: ConsultsDeps): Consults {
       // actionsAllowed rides the timeline: a consult that could CHANGE things
       // must be distinguishable from one that could only answer.
       trace(target.id)('a2a.consult', { from: caller.agentId, fromName, actionsAllowed: mayAct, text: text.slice(0, 1000), chars: text.length });
-      // A consult lands in the peer's main conversation. It is machine talk:
-      // if the owner had nothing unread there, keep it that way afterwards.
-      deps.forgetSessions(target.id);
-      const hadUnread = await unreadFor(target, target.ownerId);
-      const res = await providerFor(target.hostId).exec(targetRef, ['agent', '--agent', target.slug, '-m', framed], { timeoutMs: A2A_TIMEOUT_MS });
+      const provider = providerFor(target.hostId);
+      countTurn();
+      const res = await provider.exec(targetRef, ['agent', '--agent', target.slug, '-m', framed], { timeoutMs: A2A_TIMEOUT_MS });
       deps.forgetSessions(target.id);
       if (!hadUnread) store.setAgentSeen(target.ownerId, target.id, Date.now());
       trace(target.id)('a2a.consulted', { from: caller.agentId, ok: res.code === 0 && !res.timedOut, timedOut: !!res.timedOut });

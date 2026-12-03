@@ -61,7 +61,8 @@ export function createHomeIcons(deps: HomeIconsDeps): HomeIcons {
       const written: typeof picks = [];
       for (const p of picks) {
         const now = store.getAgent(p.id), was = had.get(p.id);
-        if (!now || !was || now.icon !== was.icon || now.iconColor !== was.color) continue;
+        if (!now || !was || now.ownerId !== ownerId || now.state === 'DELETED' || now.state === 'DELETING'
+          || now.icon !== was.icon || now.iconColor !== was.color) continue;
         store.setAgentIcon(p.id, p.icon, p.color);
         written.push(p);
       }

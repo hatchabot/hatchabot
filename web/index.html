@@ -1944,13 +1944,19 @@
     </details>
 
     <details class="sec-drawer" id="mediaKeyDrawer">
-      <summary><b>🎙 Voice &amp; media</b> <span class="sub">— shared key for Telegram voice notes</span></summary>
+      <summary><b>🎙 Voice &amp; media</b> <span class="sub">— shared Gemini key for voice notes and generated images</span></summary>
       <div class="sub" style="margin-top:8px">
         A <b>Gemini API key</b> can provide transcription for <b>Telegram voice notes</b>:
         audio is sent to Gemini, then the agent answers using its own AI source.
         Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com</a>.
         Saving does not test the key or change running agents. Existing agents receive it on their next
         <b>Rebuild</b>, unless their Gemini AI source supplies its own key.
+        <b>Photos and paintings:</b> a compatible Google image-generation model can use this key too,
+        when the provider grants access; generation may incur charges. Select <b>Image generation</b> in the agent's
+        <b>Skills</b>, save the selection and <b>Rebuild</b>, then use <b>Skills → Check availability</b>.
+        That checks image-provider configuration,
+        without generating an image or testing provider access and quota.
+        Diagrams, charts and SVG artwork written as code need no image-provider key.
         <b>Browser Talk</b> uses separate voice settings. After Rebuild, the agent's
         Advanced → Voice → <b>Set up Talk</b> can use this key for Google voice.
         Setting it up does not start a call. <b>Shared credential:</b>

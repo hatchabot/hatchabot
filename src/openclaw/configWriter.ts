@@ -59,6 +59,10 @@ export interface ConfigCommand {
    * rebuild and cost the owner their agent over a label.
    */
   optional?: boolean;
+  /** Fixed, secret-free name for an optional raw-shell step. */
+  name?: string;
+  /** Config condition that must hold after the step, including when it was skipped. */
+  verify?: string;
   /**
    * Skip the command when this JavaScript expression, run against the
    * parsed openclaw.json as `c`, is true: the thing is already so. On 2026.9
@@ -445,12 +449,14 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       }
       : {
         argv: [],
-        rawShell: `if ls /home/node/.openclaw/npm/projects/openclaw-brave-plugin-* >/dev/null 2>&1; then V=$(${bakedVersion}) && H=$(${installedVersion}) && if [ "$H" != "$V" ]; then ${install}; fi; fi || true`,
+        name: 'Brave plugin upgrade', optional: true,
+        rawShell: `if ls /home/node/.openclaw/npm/projects/openclaw-brave-plugin-* >/dev/null 2>&1; then V=$(${bakedVersion}) && H=$(${installedVersion}) && if [ "$H" != "$V" ]; then ${install}; fi; fi`,
       });
   }
   const channelPlugin = (kind: 'slack' | 'discord'): ConfigCommand => npmMode
     ? {
       argv: [],
+      name: `${kind} plugin install`, optional: true,
       // Installed once; reinstalled (--force) only when the image's baked
       // version moved, so a rebuild onto a newer image does not keep an old
       // copy (28th audit). The probe for the installed version is one node
@@ -461,7 +467,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       // 2026.9 agent failed, with a stale stderr line as the only clue (To
       // Do Agent, 2026-09-25). A rebuild after a hand install passed, since
       // the probe then found a file.
-      rawShell: `V=$(node -p 'require("/opt/hatchabot/plugins/${kind}/node_modules/@openclaw/${kind}/package.json").version'); H=$(node -e 'const fs=require("fs");const d="/home/node/.openclaw/npm/projects";let v="";try{for(const n of fs.readdirSync(d).sort()){if(!n.startsWith("openclaw-${kind}-"))continue;try{v=JSON.parse(fs.readFileSync(d+"/"+n+"/node_modules/@openclaw/${kind}/package.json","utf8")).version||""}catch{}}}catch{}process.stdout.write(v)'); if [ "$H" != "$V" ]; then openclaw plugins install "@openclaw/${kind}@$V" --force --accept-capabilities --acknowledge-install-policy-warning --pin 2>&1 | tail -1; fi || true`,
+      rawShell: `V=$(node -p 'require("/opt/hatchabot/plugins/${kind}/node_modules/@openclaw/${kind}/package.json").version') && H=$(node -e 'const fs=require("fs");const d="/home/node/.openclaw/npm/projects";let v="";try{for(const n of fs.readdirSync(d).sort()){if(!n.startsWith("openclaw-${kind}-"))continue;try{v=JSON.parse(fs.readFileSync(d+"/"+n+"/node_modules/@openclaw/${kind}/package.json","utf8")).version||""}catch{}}}catch{}process.stdout.write(v)') && if [ "$H" != "$V" ]; then openclaw plugins install "@openclaw/${kind}@$V" --force --accept-capabilities --acknowledge-install-policy-warning --pin 2>&1 | tail -1; fi`,
     }
     : link(channelPluginDir(kind));
   // 2026.8+ images bake the DuckDuckGo plugin (no longer bundled with
@@ -961,7 +967,8 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     });
   }
   if (patch.telegram) {
-    cmds.push({ argv: ['agents', 'bind', '--agent', patch.agentId, '--bind', `telegram:${patch.telegram.accountId}`], optional: true, skipIf: hasBinding(patch.agentId, 'telegram', patch.telegram.accountId) });
+    const binding = hasBinding(patch.agentId, 'telegram', patch.telegram.accountId);
+    cmds.push({ argv: ['agents', 'bind', '--agent', patch.agentId, '--bind', `telegram:${patch.telegram.accountId}`], optional: true, skipIf: binding, verify: binding });
   }
   // The owner is the owner: written every build (a plain set, so it rides the
   // batch that runs anyway), so OpenClaw's pairing never promotes the first
@@ -978,6 +985,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     cmds.push({
       argv: ['agents', present ? 'bind' : 'unbind', '--agent', patch.agentId, '--bind', `${kind}:${CHANNEL_ACCOUNT}`],
       optional: !present,
+      ...(present ? { verify: hasBinding(patch.agentId, kind, CHANNEL_ACCOUNT) } : {}),
       // Already bound (or already not): nothing to do.
       skipIf: present ? hasBinding(patch.agentId, kind, CHANNEL_ACCOUNT) : `!(${hasBinding(patch.agentId, kind, CHANNEL_ACCOUNT)})`,
     });
@@ -1037,7 +1045,8 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     const slug = patch.agentId.replace(/[^A-Za-z0-9._-]/g, '');
     cmds.push({
       argv: [],
-      rawShell: `if [ ! -f /home/node/.openclaw/.hb-no-token ] || grep -qs '"anthropic:manual"' /home/node/.openclaw/openclaw.json; then openclaw models auth --agent ${slug} logout anthropic:manual --yes >/dev/null 2>&1 || true; openclaw models auth --agent main logout anthropic:manual --yes >/dev/null 2>&1 || true; touch /home/node/.openclaw/.hb-no-token 2>/dev/null || true; fi`,
+      name: 'old sign-in token removal', optional: true,
+      rawShell: `if [ ! -f /home/node/.openclaw/.hb-no-token ] || grep -qs '"anthropic:manual"' /home/node/.openclaw/openclaw.json; then __hb_logout=0; openclaw models auth --agent ${slug} logout anthropic:manual --yes >/dev/null 2>&1 || __hb_logout=$?; openclaw models auth --agent main logout anthropic:manual --yes >/dev/null 2>&1 || __hb_logout=$?; if [ "$__hb_logout" = 0 ]; then touch /home/node/.openclaw/.hb-no-token 2>/dev/null || true; else false; fi; fi`,
     });
     cmds.push({
       argv: [],

@@ -11065,3 +11065,106 @@ The fixes made after 2.192.0.
 - **Fix:** as the test says; a Rebuild puts the agent's search provider back as Hatchabot sets it. The alert goes when its searches work again (a day without more failures than successes), or cleared, until the next day.
 - **Fixed in:** not a defect: said since `v2.197.0` (HB-1599).
 - **Code:** `src/orchestrator/settings/searchUsage.ts` — `searchTroubleOf`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`; `web/app/operations.js` — `agentAttention`
+
+
+### Browsers on later machines are not started or cleaned up after a sweep fails
+- **Symptom:** browser containers on some runners remain missing or unused containers linger, while the service reports a browser sweep failure.
+- **Check:** look for "browser sweep failed" in the service log and a provider lookup or store-read failure on an earlier machine. A controlled failing-provider test can confirm that later machines are still swept.
+- **Cause:** a failure outside the individual browser calls aborted the entire pass (HB-1474).
+- **Fix:** upgrade to the fix. Each machine is attempted, failures are reported together, and the failed machine is retried on the next pass. On an older version, resolve the failing machine's connection or store error first.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/console/browser.ts` — `browserSweep`; `test/browser.test.ts`
+
+### Draining a runner lets an already-stopped agent start again after recovery
+- **Symptom:** a runner is drained, but a stopped agent starts later when interrupted work resumes.
+- **Check:** the agent was already stopped at drain time and still had a start owed by an adoption, interrupted download, or manager tools refresh. Busy agents explicitly named as skipped are a separate case.
+- **Cause:** drain considered only running agents, leaving recovery starts owed on stopped agents (HB-1571).
+- **Fix:** upgrade to the fix and drain again. Drain cancels owed starts on non-busy agents on that machine, including ones already stopped. Retry skipped agents once their work finishes.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/machines/hosts.ts` — `drain`; `src/orchestrator/lifecycle/operations.ts` — `settleStartsOwedOn`; `test/machinesService.test.ts`
+
+### Testing an agent's own search key spends a fleet Brave query after a refusal
+- **Symptom:** Test web search on an agent with its own key also triggers a fleet search check; a refusal from another provider can do the same.
+- **Check:** compare the provider named by the agent's failed test with the key ownership applied at its last build. A saved key change awaiting rebuild does not change the key already in the container.
+- **Cause:** every quota or key refusal nudged the fleet Brave check, even when the fleet key was not involved (HB-1394).
+- **Fix:** upgrade to the fix. Only a named Brave refusal using the fleet key requests a fleet recheck. Rebuild after changing an agent's key to apply the new ownership.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/settings/fleetSearch.ts` — `agentTest`; `test/machineSettingsService.test.ts`
+
+### Release errors or Brave checks keep unused response bodies open
+- **Symptom:** repeated release-mirror errors or search checks retain HTTP connection resources until transport cleanup.
+- **Check:** reproduce with a controlled streaming error response from a mirror, or a streamed Brave probe response; verify that its body is cancelled before the request finishes or retries.
+- **Cause:** release responses other than HTTP 200 and header-only Brave probes were returned without consuming or cancelling their bodies (HB-1158, HB-1613).
+- **Fix:** upgrade to the fix. Unused bodies are cancelled, including Brave's first HTTP 429 before retry. The original status is kept even if cancellation fails.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/providers/releaseManifest.ts` — `defaultFetchText`; `src/orchestrator/settings/webSearch.ts` — `probeBrave`; `test/releaseManifestInstall.test.ts`; `test/webSearch.test.ts`
+
+
+### Refused consults exhaust an agent's hourly allowance
+- **Symptom:** a consult refused after waking its target still reduces the caller's hourly allowance, even though the peer answered nothing.
+- **Check:** with a controlled target that cannot wake or becomes busy during wake, compare the caller's rate-hit count before and after the refusal. A dispatched turn that fails or times out still counts.
+- **Cause:** the hourly hit was saved before waking the peer (HB-1173).
+- **Fix:** upgrade to the fix. Pending consults reserve capacity to enforce the limit during concurrent wakes, but only dispatch saves a hit. Refusals give back their reservations. On an older version, wait for the hour's hits to expire.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/consult/consults.ts` — `a2aRateOk`, `consultHeld`; `test/consultService.test.ts`
+
+### A consult says the peer is answering another consult while Recover context runs
+- **Symptom:** a consult is refused as already answering or waiting on a consult, although the peer is restoring its earlier conversations.
+- **Check:** the peer's Recover context operation is running when the refusal appears.
+- **Cause:** conversation recovery shared the generic busy-turn wording (HB-1174).
+- **Fix:** wait for Recover context to finish. The fix names recovery in the refusal, including when it starts during a consult's wait.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/consult/consults.ts` — `recoveryRefusal`; `test/consultService.test.ts`
+
+### A consult reaches an old runtime after its peer moves or rebuilds
+- **Symptom:** a consult waiting for wake or unread-state lookup tries the peer's old machine or container, or dispatches after the peer was stopped.
+- **Check:** reproduce with a controlled move, rebuild or stop held across either wait; check which runtime receives the consult.
+- **Cause:** the consult retained its original machine and slug, and did not validate the runtime again after the unread-state wait (HB-1614).
+- **Fix:** upgrade to the fix. Consults use the current target after wake and refuse with a retry message when its runtime changes during a wait. Retry once the move or rebuild finishes.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/consult/consults.ts` — `consultHeld`; `test/consultService.test.ts`
+
+
+### Setup succeeds without mentioning an optional step that failed
+- **Symptom:** setup appears successful even though an optional doctor, plugin, identity or token-cleanup command failed; a chat-app bind can also leave messages routed to the default agent.
+- **Check:** after the fix, inspect Setup log or Activity for "Optional setup step failed" and the safe step name. A required chat-app route missing after setup now ends the rebuild with "The chat-app route was not saved".
+- **Cause:** optional exit statuses were discarded. Several shell steps suppressed their own failures, and token cleanup could record success even after logout failed (HB-1603).
+- **Fix:** upgrade and rebuild. Repair any named optional failure that persists; warnings contain step names without command values or raw output. Telegram, Slack and Discord bindings must be present before setup succeeds. Failed token cleanup remains eligible for retry.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/providers/localDockerProvider.ts` — `SEED_OPTIONAL_MARK`; `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/lifecycle/provision.ts` — `buildRuntimeSpec`; `test/localDockerProvider.test.ts`; `test/configWriter.test.ts`; `test/provision.test.ts`
+
+
+### Automatic icon suggestions finish after an agent was deleted or handed over
+- **Symptom:** an automatic icon request reports a pick for an agent deleted while its AI request was pending, or changes an agent now owned by someone else.
+- **Check:** hold an automatic icon suggestion pending while deleting or handing over its target, then let the suggestion finish.
+- **Cause:** the returned pick was saved without rechecking the agent's current lifecycle and owner (HB-1395).
+- **Fix:** upgrade to the fix. Delayed automatic picks skip deleted, deleting and ownership-changed agents.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/homeScreen/homeIcons.ts` — `auto`; `test/homeScreenService.test.ts`
+
+
+### The Images skill is enabled but the agent cannot generate an image
+- **Symptom:** the agent can draft an image brief but lacks an image tool or usable provider, or setting its default image model is refused.
+- **Check:** use Skills → Check availability for the selected Image generation skill, or ask the running agent to inspect image_generate with action list. A configured provider is not proof of billing or generation; an unreadable or refused inspection stays unchecked. Check its provider authentication and installed configuration schema; passing Practice only proves brief drafting. A real image request and an attachment that opens are needed to prove generation.
+- **Cause:** selecting the skill supplies instructions, not provider access. Claude chat credentials alone do not enable image generation. The previous skill also named a legacy configuration setting on OpenClaw 2026.9.8 (HB-1615).
+- **Fix:** configure supported provider authentication through managed AI/media settings or the runtime's auth setup. On 2026.9.8 choose a default under agents.defaults.mediaModels.image.primary; on 2026.7 use the older imageGenerationModel.primary under agents.defaults. Check the runtime schema first and do not write both. Use Update instructions to get Images version 1.0.1 for an untouched bundled copy; review customized instructions before choosing Replace with catalog. See docs/skills.md for the live check.
+- **Fixed in:** `v2.200.0` (the configuration guidance; real provider access remains required).
+- **Code:** `src/openclaw/skills.ts`; `src/orchestrator/skills/skillTrials.ts`; `src/orchestrator/skills/skillsStatus.ts`; `test/curatedSkills.test.ts`; `docs/skills.md`
+
+
+### A waiting consult still goes through after its access was withdrawn
+- **Symptom:** a consult waiting on unread-state lookup reaches its peer after sharing was revoked, its token rotated or ownership changed; action permission withdrawn during the wait can also retain the old authorized-action instructions.
+- **Check:** hold the unread-state lookup in a controlled test, withdraw access, then release it. The peer must receive no exec for revoked access, and current action permission must govern any allowed dispatch.
+- **Cause:** access and action framing were captured before the final asynchronous lookup (HB-1616).
+- **Fix:** upgrade to the fix. Access is rechecked just before dispatch and the instructions use current action permission. A refusal releases the pending hourly slot. A consult already dispatched cannot be recalled by this check.
+- **Fixed in:** `v2.200.0`.
+- **Code:** `src/orchestrator/consult/consults.ts` — `consultHeld`; `test/consultService.test.ts`; `scripts/public-access-mutants.mjs`
+
+
+### Claude refuses a diagram or SVG because no image provider is configured
+- **Symptom:** an agent offers only an image brief or asks for a provider key when asked for a chart, diagram or SVG artwork it could write as code.
+- **Check:** distinguish the requested code-created visual from a model-generated photograph or painting. Inspect whether the agent's bundled Images instructions predate version 1.0.1.
+- **Cause:** the old instructions directed all image creation to image_generate, without a separate code/file route (HB-1617).
+- **Fix:** update the Images instructions, reviewing any customized copy first. Ask the agent to save a static SVG and provide its location; open it through Files → Open in a tab. The Files pane shows SVG/HTML source. PNG can preview directly. Interactive HTML scripts are blocked in the file viewer, so prefer static SVG or a PNG/PDF rendered with tools the agent actually has. This route needs no image-provider key.
+- **Fixed in:** `v2.200.0` (bundled Images instructions 1.0.1).
+- **Code:** `src/openclaw/skills.ts`; `src/orchestrator/files/agentFiles.ts` — `inlineType`; `test/curatedSkills.test.ts`; `docs/skills.md`

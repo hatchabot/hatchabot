@@ -24,3 +24,5 @@ Money
 # The name Hatchabot itself gives a member who joins without one
 # (src/orchestrator/members/invite.ts), and a word all over its code (HB-0682).
 Guest
+# An everyday word that a test's made-up name used in older versions (HB-1612).
+diary

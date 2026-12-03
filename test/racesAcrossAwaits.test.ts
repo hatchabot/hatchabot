@@ -1712,7 +1712,7 @@ describe('peers changed while an agent was down (HB-0465)', () => {
   it('connected in bulk while asleep: the answer says it takes the change at its next Start or Rebuild', async () => {
     const w = await world();
     await addAgent(w, 'b9', 'star-chart', 'STOPPED');
-    await addAgent(w, 'b10', 'cloud-diary', 'RUNNING');
+    await addAgent(w, 'b10', 'cloud-b10', 'RUNNING');
     w.store.setHibernated('b9', new Date().toISOString());
     const r = await w.inject('POST', '/v1/agent-peers/mesh', { agentIds: ['b9', 'b10'], connect: true });
     expect(r.statusCode, r.body).toBe(200);

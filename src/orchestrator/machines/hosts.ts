@@ -51,7 +51,7 @@ export interface Hosts {
    * `already`: the same address, however written, was added while this one was probed (HB-1119).
    */
   add(o: { ownerId: string; name: string; dockerHost: string }): Promise<{ host: Host; ping: RunnerPing; twins: Host[] } | { already: Host }>;
-  /** Stop every running agent on the host; a busy one is skipped and named, one that left it or stopped meanwhile is neither. */
+  /** Stop running agents and cancel owed starts on the host; busy agents are skipped and named. */
   drain(host: Host): Promise<{ stopped: number; skipped: string[] }>;
   /** Why the host cannot be removed now, or undefined. */
   inUse(hostId: string): HostInUse | undefined;
@@ -207,12 +207,12 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
   };
 
   const drain: Hosts['drain'] = async (host) => {
-    const running = store
+    const agents = store
       .listAllActiveAgents()
-      .filter((a) => a.hostId === host.id && a.state === 'RUNNING' && a.runtimeRef);
+      .filter((a) => a.hostId === host.id);
     let stopped = 0;
     const skipped: string[] = [];
-    for (const listed of running) {
+    for (const listed of agents) {
       if (isBusy(listed.id)) { skipped.push(listed.name); continue; }
       try {
         // Hold the busy flag for the stop so an export/migrate can't start
@@ -223,7 +223,15 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
           // there), stopped or been rebuilt. Stopped by the old listing, its
           // new home's row was marked STOPPED while it ran there (HB-0904).
           const a = store.getAgent(listed.id);
-          if (!a || a.hostId !== host.id || a.state !== 'RUNNING' || !a.runtimeRef) return false;
+          if (!a || a.hostId !== host.id) return false;
+          // Already stopped agents may still owe an adopt/download/manager
+          // restart. A drain takes over that intent too (HB-1571), without
+          // counting them as newly stopped or asking Docker to stop them.
+          if (a.state !== 'RUNNING' || !a.runtimeRef) {
+            disownPauseOnStop(a.id);
+            settleStartsOwedOn(store, a.id, 'host-drain');
+            return false;
+          }
           // The stop is the owner's in the store before its docker stop, as
           // an owner's Stop is (HB-1480): a restart during that stop left the
           // budget's pause the budget's, and its end started the agent again

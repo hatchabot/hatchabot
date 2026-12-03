@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CURATED_SKILL_IDS } from '../src/openclaw/skills.js';
 import { readSkillsStatus } from '../src/orchestrator/skills/skillsStatus.js';
+import { imageAvailabilityShell } from '../src/orchestrator/skills/imageGenerationStatus.js';
 import type { ExecResult } from '../src/providers/provider.js';
 
 const SLUG = 'test-agent';
@@ -15,7 +16,8 @@ const report = (skills: unknown[] = CURATED_SKILL_IDS.map((id) => entry(id))) =>
 function reader(value: unknown = report()) {
   return {
     exec: vi.fn(async (_ref: string, args: string[]): Promise<ExecResult> => args[0] === 'config' ? success(true) : success(value)),
-    execShell: vi.fn(async (): Promise<ExecResult> => success({ accounts: [{ email: 'fixture@example.com' }] })),
+    execShell: vi.fn(async (_ref: string, command: string): Promise<ExecResult> => command.startsWith('SLUG=')
+      ? success({ status: 'present' }) : success({ accounts: [{ email: 'fixture@example.com' }] })),
   };
 }
 afterEach(() => vi.useRealTimers());
@@ -30,12 +32,14 @@ describe('readSkillsStatus', () => {
     expect(p.exec).toHaveBeenCalledWith(REF, ['gateway', 'call', 'skills.status', '--params', JSON.stringify({ agentId: SLUG }), '--json'], { timeoutMs: 30_000 });
     expect(p.exec).toHaveBeenCalledWith(REF, ['config', 'get', 'browser.enabled', '--json'], { timeoutMs: 15_000 });
     expect(p.execShell).toHaveBeenCalledWith(REF, '~/.local/bin/gog auth list --json 2>/dev/null || gog auth list --json 2>/dev/null', { timeoutMs: 15_000 });
+    expect(p.execShell).toHaveBeenCalledWith(REF, imageAvailabilityShell(SLUG, 15_000), { timeoutMs: 15_000 });
     expect(status.status).toBe('checked');
     expect(status.skills.map((skill) => skill.id)).toEqual(CURATED_SKILL_IDS);
     expect(status.skills.every((skill) => skill.status === 'available')).toBe(true);
     expect(status.skills.find((skill) => skill.id === 'gog')?.dependencies).toEqual([{ kind: 'google_accounts', status: 'present' }]);
     expect(status.skills.find((skill) => skill.id === 'hatchabot-browser')?.dependencies).toEqual([{ kind: 'browser', status: 'present' }]);
     expect(status.skills.find((skill) => skill.id === 'hatchabot-research')?.dependencies).toEqual([{ kind: 'web_tools', status: 'unchecked' }]);
+    expect(status.skills.find((skill) => skill.id === 'hatchabot-images')?.dependencies).toEqual([{ kind: 'image_generation', status: 'present' }]);
     expect(JSON.stringify(status)).not.toMatch(/private|fixture@example|custom-private|PRIVATE_ENV/);
     expect(p.exec.mock.calls.some(([, args]) => args.includes('tools.effective') || args.includes('tools.invoke'))).toBe(false);
   });
@@ -160,7 +164,7 @@ describe('readSkillsStatus', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('runs independent dependency reads together and bounds both by the remaining overall deadline', async () => {
+  it('runs independent dependency reads together and bounds all by the remaining overall deadline', async () => {
     vi.useFakeTimers();
     const p = reader();
     p.exec.mockImplementation(async (_ref, args) => {
@@ -171,7 +175,8 @@ describe('readSkillsStatus', () => {
     p.execShell.mockImplementation(() => new Promise(() => {}));
     const pending = readSkillsStatus(p, REF, SLUG);
     await vi.advanceTimersByTimeAsync(25_000);
-    expect(p.execShell).toHaveBeenCalledTimes(1);
+    expect(p.execShell).toHaveBeenCalledTimes(2);
+    expect(p.execShell).toHaveBeenCalledWith(REF, imageAvailabilityShell(SLUG, 5000), { timeoutMs: 5000 });
     expect(p.exec).toHaveBeenCalledWith(REF, ['config', 'get', 'browser.enabled', '--json'], { timeoutMs: 5000 });
     await vi.advanceTimersByTimeAsync(5000);
     const status = await pending;
@@ -214,5 +219,25 @@ describe('readSkillsStatus', () => {
     expect(status.status).toBe('checked');
     expect(status.skills.flatMap((skill) => skill.dependencies).every((check) => check.status === 'unchecked')).toBe(true);
     expect(JSON.stringify(status)).not.toMatch(/private/);
+  });
+
+  it.each(['present', 'missing', 'unchecked'])('projects the image probe %s while keeping its instructions available', async (imageStatus) => {
+    const p = reader(report([entry('hatchabot-images')]));
+    p.execShell.mockResolvedValue(success({ status: imageStatus }));
+    const status = await readSkillsStatus(p, REF, SLUG);
+    expect(status.skills.find((skill) => skill.id === 'hatchabot-images')).toMatchObject({ status: 'available', dependencies: [{ kind: 'image_generation', status: imageStatus }] });
+  });
+
+  it.each([
+    success({ status: 'present', secret: 'private' }), success({ status: 'unknown' }), success({ providers: [] }),
+    { ...success({ status: 'present' }), code: 1 }, { ...success({ status: 'present' }), timedOut: true },
+    { ...success({ status: 'present' }), unreachable: true }, { ...success({ status: 'present' }), signalled: true },
+    { ...success({ status: 'present' }), volumeMissing: true },
+  ])('does not trust failed or unexpected image probe output', async (output) => {
+    const p = reader(report([entry('hatchabot-images')]));
+    p.execShell.mockResolvedValue(output);
+    const status = await readSkillsStatus(p, REF, SLUG);
+    expect(status.skills.find((skill) => skill.id === 'hatchabot-images')?.dependencies).toEqual([{ kind: 'image_generation', status: 'unchecked' }]);
+    expect(JSON.stringify(status)).not.toContain('private');
   });
 });

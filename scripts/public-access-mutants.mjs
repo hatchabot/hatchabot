@@ -57,6 +57,7 @@ const HANDLES = 'test/accessPromises.test.ts';
  * of test names (vitest -t) when only part of a slow file watches the guard.
  */
 const MUTANTS = [
+  ['consult: a revoked grant or token is accepted after reading unread state', 'src/orchestrator/consult/consults.ts', "if (!dispatchAllowed) return refused(403, 'Not allowed to consult that agent.');", '', ['test/consultService.test.ts'], undefined, 'HB-1616'],
   ['trust: nothing is ever public', 'src/api/trust.ts', "if (socket && publicSockets.has(socket)) return true;", '', [GATE, TRUST]],
   ['trust: a replay of a public request is private', 'src/api/ops/mgmtChat.ts', 'Object.assign(headers, publicReplayHeaders(req));', '', [TRUST]],
   ['trust: public traffic counts as "on this machine"', 'src/api/signIn/accountsAuth.ts', "  if (isPublic(req)) return false;\n  // Nor anything on the proxy's listener", "  // Nor anything on the proxy's listener", [TRUST]],

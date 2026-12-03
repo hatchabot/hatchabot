@@ -675,6 +675,7 @@ read, as before), so no `stop()`.
 | --- | --- | --- | --- |
 | `a2aInFlight` | `consults.ts` | lock | Nothing: the one turn per agent (`turns`: a consult answered, an ask, a checkpoint, a distillation; a consult waited on is `a2aCallerHolds`'s, each role letting go of its own hold only; a Recover context turn running counts too, read from `recovering`). A turn cut off by a restart ends with the process: its caller had no answer, and asks again. |
 | `a2aCallerHolds`, `a2aOwnerLive` | `consults.ts` | lock | Nothing: how many consults each caller waits on, and each owner's consults in flight. A consult cut off is gone with them. The hourly count per caller is in the store (`rate_hits`). |
+| `a2aRateWaiting` | `consults.ts` | lock | Nothing: hourly slots reserved for admitted consults that have not reached exec. Refusals release them; dispatch records the hit in the store before releasing the slot. No model turn has begun for a reservation lost on restart. |
 | `callTokenMints` | `peers.ts` | lock | Nothing: a call token is minted again when its two halves disagree. |
 
 It was the route registry's closure (one copy per `registerRoutes`, as

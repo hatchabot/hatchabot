@@ -93,6 +93,27 @@ describe('the bundled curated catalog', () => {
     expect(skill.content).toContain('does not authorize repeated batches');
     expect(skill.content).toContain('do not claim an image\n   exists');
     expect(skill.content).toContain('Do not use JPEG for a transparent background');
+    expect(skill.version).toBe('1.0.1');
+    expect(skill.content).toContain('OpenClaw 2026.9.8 uses\n`agents.defaults.mediaModels.image.primary`');
+    expect(skill.content).toContain('OpenClaw 2026.7 uses the older\n`agents.defaults.imageGenerationModel.primary`');
     expect(skill.content).toContain('agents.defaults.imageGenerationModel.primary');
+    expect(skill.content).toContain('do not write both');
+    expect(skill.setup!.join(' ')).toContain('2026.9.8 uses agents.defaults.mediaModels.image.primary');
+  });
+
+  it('supports code-created visuals without an image provider and promises only actual deliverables (HB-1617)', () => {
+    const skill = CURATED_SKILLS.find((item) => item.id === 'hatchabot-images')!;
+    expect(skill.requirements[0]).toContain('no image-provider key is needed');
+    expect(skill.description).toContain('diagrams, charts and SVG artwork with code');
+    expect(skill.examples!.some((prompt) => prompt.includes('SVG diagram') && prompt.includes('without using an image provider'))).toBe(true);
+    expect(skill.content).toContain('`image_generate` tool must not block these tasks');
+    expect(skill.content).toContain('Save the actual SVG, HTML or chart file');
+    expect(skill.content).toContain('do not invent measurements');
+    expect(skill.content).toContain('without claiming a file was created');
+    expect(skill.content).toContain('Do not promise Claude-app inline previews');
+    expect(skill.content).toContain('prefer static SVG or PNG');
+    expect(skill.content).toContain('sandbox does not\nrun JavaScript-driven HTML');
+    expect(skill.content).toContain('provider workflow applies to raster\ngeneration, not code-created visuals');
+    expect(skill.content.indexOf('They need no image-provider key')).toBeLessThan(skill.content.indexOf('catalog.search("image_generate")'));
   });
 });

@@ -340,31 +340,48 @@ does not claim that Hatchabot bundles an Atlassian connector.
   {
     id: 'hatchabot-images',
     name: 'Image generation',
-    description: 'Prepare clear image briefs, generate or edit images with a configured provider, and verify the resulting artifact.',
-    requirements: ['For generation: a granted image_generate tool and a supported provider with image-generation credentials and billing.', 'Reference images for edits. Drafting an image brief needs no image provider.'],
-    setup: ['Have an administrator configure an image-generation provider and credentials for this agent. Chat-model access alone does not guarantee image-generation access.', 'Inspect image_generate with action list for the runtime’s providers, models and authentication status. Its result does not prove a generation succeeded.', 'An administrator can set agents.defaults.imageGenerationModel.primary to a supported provider/model in OpenClaw. Selecting this pack neither changes configuration nor incurs a generation charge.'],
-    examples: ['Draft an image brief for a square illustration of a community garden; do not generate it yet.', 'Generate one square illustration of a community garden using the configured image provider.'],
-    version: '1.0.0',
+    description: 'Create diagrams, charts and SVG artwork with code, or generate and edit raster images with a configured provider; deliver the actual artifact.',
+    requirements: ['For diagrams, charts, SVG and HTML: available file-writing or code-execution tools; no image-provider key is needed.', 'For model-generated raster images: a granted image_generate tool and a supported provider with image-generation credentials and billing.', 'Reference images for edits. Drafting an image brief needs no image provider.'],
+    setup: ['Diagrams, charts, SVG artwork and HTML visuals use the agent’s available file or execution tools without an image provider. Chat-model usage still follows its normal billing.', 'For model-generated raster images, have an administrator configure an image-generation provider and credentials for this agent. Chat-model access alone does not guarantee image-generation access.', 'Inspect image_generate with action list for the runtime’s providers, models and authentication status. Its result does not prove a generation succeeded.', 'Before choosing a raster-generation default, inspect the installed OpenClaw config schema: 2026.9.8 uses agents.defaults.mediaModels.image.primary; 2026.7 uses agents.defaults.imageGenerationModel.primary. Use only the setting supported by that runtime, with a supported provider/model. Selecting this pack neither changes configuration nor incurs a generation charge.'],
+    examples: ['Create an SVG diagram showing how rain reaches a garden water barrel; save the file without using an image provider.', 'Draft an image brief for a square illustration of a community garden; do not generate it yet.', 'Generate one square illustration of a community garden using the configured image provider.'],
+    version: '1.0.1',
     content: `---
 name: hatchabot-images
-description: Prepare image briefs and generate or edit images through an available image-generation tool, preserving reference requirements and reporting actual artifacts.
+description: Create diagrams, charts and SVG artwork with code, or generate and edit raster images through an available image provider, delivering actual artifacts.
 ---
 
 # Image generation
 
-Use the granted \`image_generate\` tool and its current schema for creating
-or editing images. The \`image\` tool analyzes existing images; it is not a
+Choose the method that fits the requested visual. Diagrams, charts, SVG artwork
+and HTML visuals can be created as code using available file-writing or
+code-execution tools. They need no image-provider key. A missing
+\`image_generate\` tool must not block these tasks. Use supplied data for charts;
+do not invent measurements. Save the actual SVG, HTML or chart file, inspect it
+with available tools, and deliver its real attachment or file reference. A code
+block alone is not a saved file. If file tools are unavailable, say so and provide
+source code the user can save, without claiming a file was created. Rendering a
+PNG from code also needs no image provider, but does require an available local
+renderer. Do not promise Claude-app inline previews in an OpenClaw conversation;
+deliver the artifact through whatever attachment or file access it supports.
+For charts viewed in Hatchabot, prefer static SVG or PNG. The Files pane shows
+SVG/HTML source; Open in a tab can render static SVG, but its sandbox does not
+run JavaScript-driven HTML. Offer the saved file for download when needed.
+
+For model-generated raster images such as photos or painted illustrations, use
+the granted \`image_generate\` tool and its current schema. The \`image\` tool analyzes existing images; it is not a
 substitute for generation. Read the tool's schema before selecting options.
 In Code Mode, discover the tool through \`catalog.search("image_generate")\`
 when needed, inspect the returned handle's \`describe()\`, then call the
-handle. Do not invent a tool or assume that chat-model credentials can generate.
+handle. Do not invent a tool or assume that chat-model credentials include
+image-provider access. The following provider workflow applies to raster
+generation, not code-created visuals:
 
 1. Identify the intended use, subject, style, composition, aspect ratio, important
    text and output needs. For edits, inspect the supplied reference and state
    what must change and what must stay. Use only the reference files the user
    supplied or authorized; do not send unrelated workspace images to a provider.
 2. For a brief-only request, deliver the prompt and proposed settings without
-   invoking generation. For a generation request, check available providers with
+   invoking generation. For a raster-generation request, check available providers with
    \`image_generate\` action \`list\` if needed. A missing provider or denied
    tool is a setup gap: explain it, offer a draft brief, and do not claim an image
    exists. Never put API keys in this skill, prompts, reports or chat.
@@ -388,9 +405,13 @@ handle. Do not invent a tool or assume that chat-model credentials can generate.
    remains a separate action requiring authorization.
 
 The owner or administrator configures provider credentials using the runtime's
-supported secret/auth setup and may choose a default in
-\`agents.defaults.imageGenerationModel.primary\`. Selecting this skill does not
-configure a provider, grant tool access, or prove that billing is available.
+supported secret/auth setup. Before choosing a default, inspect the installed
+runtime's config schema: OpenClaw 2026.9.8 uses
+\`agents.defaults.mediaModels.image.primary\`; OpenClaw 2026.7 uses the older
+\`agents.defaults.imageGenerationModel.primary\`. Use only the setting supported
+by that runtime; do not write both. An older saved setting may need the runtime's
+doctor migration after an upgrade. Selecting this skill does not configure a
+provider, grant tool access, or prove that billing is available.
 `,
   },
 ];

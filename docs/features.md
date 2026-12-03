@@ -2461,7 +2461,11 @@ read and is not counted. Practice waits while the
 agent is paused by its budget, and from the moment a budget that pauses it (its
 own, or this Hatchabot's) is reached, before the pause is made. Unsupported runtimes or model harnesses report that
 limitation. A practice result does not prove Google, Jira, browser or image-provider
-access. See [Skills setup and examples](skills.md).
+access. For photos and paintings, **Check availability** asks the running
+gateway for configured image providers, without generating an image. A shared
+Gemini key can be configured by the machine owner under **Settings → Connections
+→ Voice & media**, then applied with Rebuild; the chat model can remain Claude.
+Code-created diagrams and SVG need no image-provider key. See [Skills setup and examples](skills.md).
 
 The managed Installing tools section of the agent's instructions now explains
 skill discovery and tool calls under Code Mode, including the difference

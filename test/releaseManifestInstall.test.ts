@@ -675,6 +675,26 @@ describe('releaseManifest / publishedRuntimeImage (#47)', () => {
     };
     const lookup = () => releaseManifest({ version: '2.0.1', dataDir: temp('hb-mf-data-'), base: 'https://example.invalid/dl' });
 
+    it.each([201, 404, 500])('cancels an unused HTTP %i body without reading it (HB-1158)', async (status) => {
+      let cancelled = false;
+      let pulled = 0;
+      vi.stubGlobal('fetch', async () => new Response(new ReadableStream<Uint8Array>({
+        pull(c) { pulled++; c.enqueue(new Uint8Array(CHUNK)); },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), { status }));
+      const result = await lookup();
+      expect(result).toEqual(status === 404 ? { kind: 'none' } : { kind: 'error', problem: `Could not fetch the release manifest of v2.0.1 (HTTP ${status}).` });
+      expect(cancelled).toBe(true);
+      expect(pulled).toBe(0);
+    });
+
+    it('keeps the HTTP failure when its body cannot be cancelled (HB-1158)', async () => {
+      vi.stubGlobal('fetch', async () => new Response(new ReadableStream<Uint8Array>({
+        cancel() { throw new Error('stream already failed'); },
+      }, { highWaterMark: 0 }), { status: 503 }));
+      expect(await lookup()).toEqual({ kind: 'error', problem: 'Could not fetch the release manifest of v2.0.1 (HTTP 503).' });
+    });
+
     it('one that does not say its size: cancelled just past 64 KiB', async () => {
       const seen = huge();
       expect(await lookup()).toEqual({ kind: 'error', problem: 'The release manifest of v2.0.1 is not readable: it is too large.' });

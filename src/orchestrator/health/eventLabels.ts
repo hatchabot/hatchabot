@@ -10,6 +10,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     ? 'writing its settings and running OpenClaw\'s upgrade migrations (minutes on an agent with a long history)'
     : 'writing its settings into the volume',
   'runtime.provisioned': 'container created',
+  'runtime.setup_warning': (d) => `optional setup step failed: ${String(d.step ?? 'setup')}; setup continued`,
   'runtime.started': 'container started, waiting for the gateway',
   'runtime.healthy': 'gateway answered',
   'runtime.syncing': 'syncing data folders, connections and skills',

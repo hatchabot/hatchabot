@@ -16,6 +16,8 @@ export interface RuntimeSpec {
    * is responsible for getting these onto the runtime's persistent volume.
    */
   workspace: WorkspaceSeed;
+  /** An optional setup step failed. The provider supplies a fixed step name, never arguments or command output. */
+  onSetupWarning?: (step: string) => void;
   /** Environment injected at boot — resolved secrets live here, briefly. */
   env: Record<string, string>;
   /** Container hostname (`<agent>.<host>`), so "where am I running?" asked of

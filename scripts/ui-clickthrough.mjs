@@ -4281,6 +4281,30 @@ const SCENARIOS = String.raw`(() => {
         ok('reopening starts unchecked', text().includes('Not checked')); eq('reopening does not probe', checks(), count);
       } finally { v2Close(); delete window.__override[path]; delete window.__override[statusPath]; window.__answer = {}; }
     },
+    imageAvailabilitySeparatesCredentialsFromGeneration: async () => {
+      const path = '/v1/agents/a1/skills', statusPath = path + '/status';
+      const selected = skillReply();
+      selected.skills.push({ id: 'hatchabot-images', name: 'Image generation', description: 'Create visuals.', requirements: [], version: '1', selected: false, applied: false });
+      window.__override[path] = selected;
+      const text = () => $('skillsAvailability').textContent;
+      try {
+        openV2Agent('a1', 'advanced'); await v2SkillsOpen('a1');
+        const writes = calls('POST', /./).length + calls('PUT', /./).length;
+        for (const [status, words] of [
+          ['present', 'reports a configured image-generation provider'],
+          ['missing', 'unavailable with this runtime’s current tools and provider configuration'],
+          ['unchecked', 'generation was not checked'],
+        ]) {
+          window.__override[statusPath] = { status: 'checked', skills: [{ id: 'hatchabot-images', status: 'available', dependencies: [{ kind: 'image_generation', status }] }] };
+          await v2SkillsCheck();
+          ok(status + ' has its own availability explanation', text().includes(words));
+          ok(status + ' leaves code-created visuals available without an image key', text().includes('Diagrams, charts and SVG artwork written as code need no image-provider key'));
+          if (status === 'present') ok('configuration never implies successful generation', text().includes('no image was generated') && text().includes('Provider access and quota were not tested'));
+          if (status === 'missing') ok('missing credentials name the machine owner’s setup and rebuild path', text().includes('The machine owner can save') && text().includes('Settings → Connections → Voice & media') && text().includes('applies on Rebuild'));
+        }
+        eq('checking images never starts generation or saves a setting', calls('POST', /./).length + calls('PUT', /./).length, writes);
+      } finally { v2Close(); delete window.__override[path]; delete window.__override[statusPath]; }
+    },
     skillsAvailabilitySetupLinks: async () => {
       const path = '/v1/agents/a1/skills', statusPath = path + '/status';
       window.__override[path] = skillReply(); window.__override[statusPath] = skillAvailabilityReply();
@@ -14881,6 +14905,10 @@ const SCENARIOS = String.raw`(() => {
         await loadMediaKey();
         const help = $('mediaKeyDrawer').textContent;
         ok('the drawer names Telegram and separates Browser Talk', help.includes('Telegram voice notes') && help.includes('Browser Talk') && help.includes('separate voice settings'));
+        ok('the same shared key has a conditional image-generation setup path', help.includes('Photos and paintings:') && help.includes('compatible Google image-generation model') && help.includes('when the provider grants access') && help.includes('Skills → Check availability'));
+        ok('the installed skill is named, selected and rebuilt before checking', help.includes('Image generation') && help.includes('save the selection and Rebuild'));
+        ok('images are not claimed tested or free', help.includes('generation may incur charges') && help.includes('without generating an image or testing provider access and quota'));
+        ok('code-created artwork needs no image key', help.includes('Diagrams, charts and SVG artwork written as code need no image-provider key'));
         ok('saving is not a test or an immediate apply', help.includes('Saving does not test the key or change running agents'));
         ok('no price promise', !/free tier|free for|plenty for/i.test(help));
         ok('an absent shared key does not rule out other keys', status().includes('No shared Gemini key saved') && status().includes('own key') && status().includes('previous shared key'));

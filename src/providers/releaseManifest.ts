@@ -99,7 +99,13 @@ async function defaultFetchText(url: string): Promise<{ status: number; text: st
     try { return { status: 200, text: await readFile(fileURLToPath(url), 'utf8') }; } catch { return { status: 404, text: '' }; }
   }
   const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(20_000) });
-  const text = res.ok ? await boundedText(res, MAX_BYTES) : '';
+  if (res.status !== 200) {
+    // No manifest will be read from this response, including another 2xx.
+    // Release its connection instead of waiting for garbage collection.
+    await res.body?.cancel().catch(() => {});
+    return { status: res.status, text: '' };
+  }
+  const text = await boundedText(res, MAX_BYTES);
   return { status: res.status, text };
 }
 

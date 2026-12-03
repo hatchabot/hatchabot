@@ -1106,14 +1106,17 @@ export class LocalDockerProvider implements RuntimeProvider {
         // Secrets reach openclaw through builtins and a private file, never
         // its command line (seedInvocation, 2026-09-30).
         const base = seedInvocation(cmd);
-        let line = cmd.optional ? `${base} || true` : base;
+        // The marker carries only an index. Resolve its name from our own
+        // commands afterwards: stdout/stderr and argument values can be secret.
+        const warning = `echo '${SEED_OPTIONAL_MARK}${i}' >&2`;
+        let line = cmd.optional ? `${base} || ${warning}` : base;
         if (cmd.marker) {
           const f = shq(cmd.marker.file), v = shq(cmd.marker.value);
           // Written only after the step worked; a non-optional failure still
           // ends the seed (set -e applies inside the then-block).
           // A marker that cannot be written only means the step runs again next time.
           const mark = `{ printf %s ${v} > ${f}; } 2>/dev/null || true`;
-          const run = cmd.optional ? `if ${base}; then ${mark}; fi` : `${base}; ${mark}`;
+          const run = cmd.optional ? `if ${base}; then ${mark}; else ${warning}; fi` : `${base}; ${mark}`;
           line = `if [ "$(cat ${f} 2>/dev/null)" != ${v} ]; then ${run}; fi`;
         }
         if (cmd.skipIf) line = `if hb_already ${shq(cmd.skipIf)}; then :; else ${line}; fi`;
@@ -1122,6 +1125,7 @@ export class LocalDockerProvider implements RuntimeProvider {
             ? `if [ ! -d ${shq(workspaceDir)} ]; then ${line}; fi`
             : line,
         );
+        if (cmd.verify) script.push(`if hb_already ${shq(cmd.verify)}; then :; else echo 'The chat-app route was not saved. Rebuild the agent before using this chat app.' >&2; false; fi`);
       }
       script.push('__hb_step=workspace', `mkdir -p ${shq(workspaceDir)}`);
       for (const name of Object.keys(spec.workspace.files)) {
@@ -1173,6 +1177,15 @@ export class LocalDockerProvider implements RuntimeProvider {
           'run', '--rm', ...flags, '--network', 'none', '-v', `${volume}:/home/node`, '-v', `${seedDir}:/seed:ro`,
           spec.image ?? this.image, 'bash', '/seed/seed.sh',
         ], { volume, timeoutMs: IO_TIMEOUT_MS });
+      }
+      for (const line of res.stderr.split('\n')) {
+        if (!line.startsWith(SEED_OPTIONAL_MARK)) continue;
+        const index = line.slice(SEED_OPTIONAL_MARK.length);
+        if (!/^\d+$/.test(index)) continue;
+        const cmd = cmds[Number(index)];
+        if (!cmd?.optional) continue;
+        const name = cmd.name ?? `openclaw ${cmd.argv.slice(0, 2).filter((v) => !v.startsWith('--')).join(' ')}`;
+        spec.onSetupWarning?.(name);
       }
       if (res.code !== 0) {
         // The failure text is recorded as an event every member of the agent
@@ -3651,6 +3664,8 @@ export function redact(text: string, secrets: string[]): string {
 
 /** Prefix of the stderr line the seed's ERR trap writes: the step it died in. */
 export const SEED_STEP_MARK = '__hb_seed_step_failed__: ';
+/** An optional step failed; the number indexes the commands built for this seed. */
+export const SEED_OPTIONAL_MARK = '__hb_seed_optional_failed__: ';
 
 /** A step's name for the trap line: the redacted log form, one line, short. */
 export function seedStepLabel(described: string): string {

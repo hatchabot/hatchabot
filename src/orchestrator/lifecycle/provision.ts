@@ -832,6 +832,7 @@ export async function buildRuntimeSpec(
   const spec: RuntimeSpec = {
     agentId,
     slug: agent.slug,
+    onSetupWarning: (step) => deps.log?.('runtime.setup_warning', { agentId, step }),
     isolated: agent.ops || undefined,
     // Pinned image, when the agent has one — a candidate under test, or a
     // derived image with extra system packages. Absent = provider default.

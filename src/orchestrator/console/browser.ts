@@ -94,6 +94,7 @@ export async function browserSweep(deps: {
 }, only?: string): Promise<{ started: string[]; removed: string[]; failed: string[] }> {
   const out = { started: [] as string[], removed: [] as string[], failed: [] as string[] };
   const st = deps.state ?? sharedState;
+  const hostFailures: Error[] = [];
   const sweepOne = async (hostId: string, waitTurn: boolean) => {
     const busy = st.sweeping.get(hostId);
     if (busy && !waitTurn) return;
@@ -102,12 +103,18 @@ export async function browserSweep(deps: {
       await sweepHost(deps, st, hostId, out, only);
     })();
     st.sweeping.set(hostId, run);
-    try { await run; } finally { if (st.sweeping.get(hostId) === run) st.sweeping.delete(hostId); }
+    try { await run; }
+    catch (cause) { hostFailures.push(new Error(`Browser sweep failed on machine ${hostId}`, { cause })); }
+    finally { if (st.sweeping.get(hostId) === run) st.sweeping.delete(hostId); }
   };
   const hosts = deps.hostIds();
   const own = only ? deps.store.getAgent(only)?.hostId : undefined;
   if (own && hosts.includes(own)) await sweepOne(own, true);
   for (const hostId of hosts) if (hostId !== own) await sweepOne(hostId, false);
+  // A provider lookup or store read can fail outside the individual browser
+  // calls' catches. Still sweep the other machines, then report the failures
+  // through browsersNow's existing warning rather than silently losing them.
+  if (hostFailures.length) throw new AggregateError(hostFailures, 'Browser sweep failed on some machines');
   return out;
 }
 

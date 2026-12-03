@@ -111,7 +111,13 @@ export async function probeBrave(key: string, deps: { fetchImpl?: typeof fetch; 
   const f = deps.fetchImpl ?? fetch;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
-  const ask = () => f(BRAVE_URL, { headers: { accept: 'application/json', 'x-subscription-token': key }, signal: AbortSignal.timeout(15_000) });
+  const ask = async () => {
+    const response = await f(BRAVE_URL, { headers: { accept: 'application/json', 'x-subscription-token': key }, signal: AbortSignal.timeout(15_000) });
+    // Only the status and quota headers are needed. Release the body on every
+    // answer, including the first 429 before waiting and trying again.
+    await response.body?.cancel().catch(() => {});
+    return response;
+  };
   let r: Response;
   try {
     r = await ask();

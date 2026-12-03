@@ -63,6 +63,24 @@ const running = (id: string, more: Record<string, unknown> = {}) => ({ id, name:
 const QUOTA = (remaining: number, limit = 2000, reset = 86_400) => ({ 'x-ratelimit-remaining': `1, ${remaining}`, 'x-ratelimit-limit': `1, ${limit}`, 'x-ratelimit-reset': `1, ${reset}` });
 
 describe('asking Brave', () => {
+  it.each([200, 401, 402, 429, 503])('releases a %i response body, including before a 429 retry', async (status) => {
+    const released: number[] = [];
+    let requests = 0;
+    const fetchImpl = (async () => {
+      const n = ++requests;
+      // An open response stream: checking its headers must not leave the
+      // connection waiting for a body this probe will never consume.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{')); },
+        cancel() { released.push(n); },
+      });
+      return new Response(body, { status: n === 1 ? status : 200, headers: QUOTA(100) });
+    }) as typeof fetch;
+    const out = await probeBrave('made-up', { fetchImpl, sleep: async () => { expect(released).toEqual([1]); } });
+    expect(out.status).toBe(status === 200 || status === 429 ? 'ok' : status === 401 ? 'rejected' : status === 402 ? 'exhausted' : 'busy');
+    expect(released).toEqual(status === 429 ? [1, 2] : [1]);
+  });
+
   it('reads the monthly window of its quota headers', async () => {
     const { fetchImpl } = net([{ status: 200, headers: QUOTA(1500) }]);
     const p = await probeBrave('made-up', { fetchImpl, now: () => T0 });

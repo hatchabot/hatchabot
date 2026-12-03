@@ -736,7 +736,8 @@ echo "Installed plugin: brave"
   it('without a Brave key nothing is installed on a volume that never had it; an image without Brave or a link image installs none either way', () => {
     const without = buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo', 'brave'] }).find((c) => c.rawShell?.includes('brave-plugin'))!;
     expect(without.rawShell).toMatch(/^if ls [^;]*openclaw-brave-plugin-\*/);
-    expect(without.rawShell!.trimEnd().endsWith('|| true')).toBe(true);
+    expect(without.optional).toBe(true);
+    expect(without.rawShell!.trimEnd().endsWith('|| true')).toBe(false);
     expect(buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo'], needsBrave: true }).some((c) => c.rawShell?.includes('brave-plugin'))).toBe(false);
     expect(buildConfigCommands({ ...base, openclawVersion: '2026.7.1-2', bakedPlugins: ['brave'], needsBrave: true }).some((c) => c.rawShell?.includes('brave-plugin'))).toBe(false);
   });

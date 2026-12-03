@@ -2,6 +2,25 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.200.0] — 2026-12-02
+
+### Upgrading
+- Existing agents using the bundled Image generation skill can use **Update instructions** to receive version 1.0.1; review customized copies before replacing them. Rebuild affected agents to apply the setup repairs below or a changed shared Gemini key. The new setup generation is optional and does not force an immediate fleet rebuild.
+
+### Added
+- **Image generation availability:** Skills → Check availability asks the running gateway whether it has a configured provider for photos and paintings, without generating an image or exposing credentials. Timeouts, unsupported runtimes and refused checks stay unchecked. A configured provider is not proof of billing, quota or successful generation.
+- Settings → Connections → Voice & media explains how the machine owner can supply a shared Gemini key for image generation while an agent keeps Claude as its chat model.
+
+### Fixed
+- The Image generation instructions distinguish diagrams, charts and SVG artwork made as code, which need no image-provider key, from provider-generated photos and paintings. They also name the current default-model setting on OpenClaw 2026.9.8 while preserving guidance for older runtimes.
+- Optional setup failures now appear by safe step name in Setup log and Activity. Missing Telegram, Slack or Discord bindings fail setup; failed old-token cleanup remains retryable instead of recording success.
+- A browser sweep continues on other machines when one machine's sweep fails, then reports the failures.
+- Draining a runner cancels owed starts on agents already stopped there, so interrupted work cannot start them again later. Busy agents remain explicitly skipped.
+- Refused consults no longer spend the caller's hourly allowance. Reservations still enforce the limit while concurrent requests wait for wake, and Recover context receives a specific refusal message.
+- Consults recheck their target runtime and access after waiting. A stopped, moved or rebuilt target cannot receive a stale dispatch, and revoked tokens, sharing grants or action permissions take effect before a pending consult runs.
+- Failed search tests on an agent's own Brave key, or another provider, no longer trigger a fleet Brave query. Header-only Brave probes and unsuccessful release-manifest responses release their unused response bodies.
+- Automatic icon suggestions no longer write to agents deleted or handed to another owner while the suggestion was pending.
+
 ## [2.199.0] — 2026-12-01
 
 ### Added

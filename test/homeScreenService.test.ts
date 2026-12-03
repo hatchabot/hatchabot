@@ -212,6 +212,29 @@ describe('the home screen\'s icons', () => {
     w.ai = undefined;
     expect((await w.h.icons.suggest(a, OWNER, { exclude: ['🍳'] }, warn(w))).ok).toBe(true);
   });
+
+  it.each(['DELETING', 'DELETED', 'another owner'] as const)('does not write a delayed pick after the agent becomes %s (HB-1395)', async changed => {
+    const w = world();
+    w.agent('a', 'Kitchen helper');
+    let answer!: (text: string) => void;
+    w.ai = () => new Promise<string>(resolve => { answer = resolve; });
+    const pending = w.h.icons.auto(OWNER, {}, warn(w));
+    if (changed === 'another owner') {
+      const read = w.store.getAgent.bind(w.store);
+      vi.spyOn(w.store, 'getAgent').mockImplementation(id => {
+        const a = read(id);
+        return a ? { ...a, ownerId: NEIGHBOUR } : a;
+      });
+    } else {
+      w.store.setAgentState('a', 'DELETING');
+      if (changed === 'DELETED') w.store.setAgentState('a', 'DELETED');
+    }
+    const write = vi.spyOn(w.store, 'setAgentIcon');
+    answer('[{"id":"a","icon":"🍳","color":"#e0a13a"}]');
+    expect(await pending).toMatchObject({ ok: true, body: { assigned: 0, icons: [] } });
+    expect(write).not.toHaveBeenCalled();
+    expect(w.store.getAgent('a')!.icon).toBeUndefined();
+  });
 });
 
 describe('planned agents', () => {

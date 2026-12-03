@@ -285,7 +285,42 @@ describe('an agent\'s search test', () => {
     expect(w.store.searchHours('0000', '9999', SEARCH_CHECKS).map((h) => `${h.provider}:${h.n}`).sort()).toEqual(['brave:1', 'duckduckgo:1']);
   });
 
-  it('a refusal for quota is on the agent\'s trail and has the fleet checked again', async () => {
+  it.each([
+    { name: 'built with its own key, since removed', built: 'own', saved: undefined, provider: 'brave', status: 429, nudges: false },
+    { name: 'built with the fleet key, own key pending rebuild', built: 'fleet', saved: 'own', provider: 'brave', status: 429, nudges: true },
+    { name: 'older build with a saved own key', built: undefined, saved: 'own', provider: 'brave', status: 401, nudges: false },
+    { name: 'older build with the fleet key saved on the agent', built: undefined, saved: 'fleet', provider: 'brave', status: 401, nudges: true },
+    { name: 'older build with an unreadable own key', built: undefined, saved: 'unreadable', provider: 'brave', status: 429, nudges: false },
+    { name: 'built without a Brave key', built: 'none', saved: undefined, provider: 'brave', status: 401, nudges: false },
+    { name: 'Gemini refused while Brave is configured', built: 'fleet', saved: undefined, provider: 'gemini', status: 402, nudges: false },
+    { name: 'the provider is unknown', built: 'fleet', saved: undefined, provider: undefined, status: 429, nudges: false },
+  ] as const)('only a fleet Brave refusal checks the fleet: $name (HB-1394)', async ({ built, saved, provider, status, nudges }) => {
+    const w = world({ recheckOn: () => false });
+    const fleetKey = madeUpKey('fleet-brave');
+    await w.secrets.put(SEARCH_KEY_REF, fleetKey);
+    const a = await w.agent('a1');
+    if (built) w.store.recordAppliedSearchKey(a.id, built);
+    if (saved) {
+      const ref = 'env/a1/brave';
+      if (saved !== 'unreadable') await w.secrets.put(ref, saved === 'fleet' ? fleetKey : madeUpKey('own-brave'));
+      w.store.insertAgentEnv({ id: 'env-a1', agentId: a.id, name: 'BRAVE_API_KEY', secretRef: ref, createdAt: 'now' });
+    }
+    const nudge = vi.spyOn(w.svc.search.watch, 'nudge');
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider, toolError: `API error (${status})` }), stderr: '' });
+    const out = await w.svc.search.agentTest(a as Agent & { runtimeRef: string });
+    expect(out).toMatchObject({ ok: false, why: status === 401 ? 'key' : 'quota', via: 'gateway' });
+    expect(w.traced).toEqual(['search.test_failed']);
+    expect(nudge).toHaveBeenCalledTimes(nudges ? 1 : 0);
+    if (nudges) {
+      await vi.waitFor(() => expect(w.braveAsked).toBe(1));
+      await w.svc.search.watch.idle();
+    } else {
+      expect(w.braveAsked).toBe(0);
+      expect(w.store.searchHours('0000', '9999', SEARCH_CHECKS)).toEqual([]);
+    }
+  });
+
+  it('a CLI refusal for fleet quota is on the agent\'s trail and has the fleet checked again', async () => {
     const w = world({ recheckOn: () => false });
     await w.secrets.put(SEARCH_KEY_REF, madeUpKey('brave'));
     const a = await w.agent('a1');

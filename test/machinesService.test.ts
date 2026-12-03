@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { markBusy, clearBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { beginOperation, newBootForTests } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation, newBootForTests, oweStart } from '../src/orchestrator/lifecycle/operations.js';
 import { createMachines, type Machines } from '../src/orchestrator/machines/machines.js';
 import { createImageInstalls } from '../src/orchestrator/machines/imageInstalls.js';
 import { registerMachineRoutes } from '../src/api/machine/machineRoutes.js';
@@ -296,6 +296,30 @@ describe('the machines', () => {
     expect(w.machines.h1!.stopped).toEqual([]);
     expect(w.store.getAgent('a2')).toMatchObject({ hostId: 'h1', state: 'RUNNING' });
     expect(w.disowned).toEqual(['a1', 'a3']);
+  });
+
+  it('drain cancels recovery starts on stopped agents, keeping busy agents and other hosts untouched (HB-1571)', async () => {
+    const w = world();
+    for (const id of ['a1', 'a2', 'a3']) {
+      agent(w, id, { hostId: id === 'a3' ? 'h1' : 'h2', state: 'STOPPED' });
+      const op = beginOperation(w.store, 'adopt-workspace', id, {});
+      oweStart(w.store, op.id);
+      op.done('Adopted.');
+      w.store.setAgentHold(id, 'download-stop', JSON.stringify({ runtimeRef: `mock://${id}` }));
+      w.store.setAgentHold(id, 'ops-tools-restart', JSON.stringify({ runtimeRef: `mock://${id}` }));
+    }
+    markBusy('a2');
+    try {
+      expect(await w.svc.hosts.drain(host(w, 'h2'))).toEqual({ stopped: 0, skipped: ['Agent a2'] });
+    } finally { clearBusy('a2'); }
+    newBootForTests();
+    expect(w.store.operationsOwingStart().map((op) => op.agentId).sort()).toEqual(['a2', 'a3']);
+    expect(w.store.agentHold('a1', 'download-stop')).toBeUndefined();
+    expect(w.store.agentHold('a1', 'ops-tools-restart')).toBeUndefined();
+    expect(w.store.agentHold('a2', 'download-stop')).toBeDefined();
+    expect(w.store.agentHold('a3', 'ops-tools-restart')).toBeDefined();
+    expect(w.machines.h2!.stopped).toEqual([]);
+    expect(w.disowned).toEqual(['a1']);
   });
 
   it('a host is not removed while an agent runs on it, a move to or from it is not over, or another removal holds it', async () => {

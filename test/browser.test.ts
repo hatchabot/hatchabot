@@ -113,6 +113,47 @@ describe('a legacy agent (docker://<uuid>) gets its browser beside its real cont
   });
 });
 
+describe('a failed machine does not prevent other browser sweeps (HB-1474)', () => {
+  it.each(['provider lookup', 'store read'] as const)('%s failure is reported after later machines are swept, and releases its turn', async (failure) => {
+    const db = new Database(':memory:');
+    const store = new Store(db);
+    try {
+      for (const hostId of ['h1', 'h2']) {
+        store.insertHost({ id: hostId, ownerId: 'o', kind: hostId === 'h1' ? 'local' : 'runner', provider: 'mock', name: hostId, settings: {}, createdAt: '1' } as never);
+        store.insertAgent({ id: hostId, ownerId: 'o', name: hostId, slug: hostId, state: 'RUNNING', aiProfileId: 'p', hostId, persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+        store.setAgentRuntimeRef(hostId, `docker://hatchabot-${hostId}`);
+        store.setAgentBrowser(hostId, true);
+      }
+      const first = new MockProvider(), second = new MockProvider();
+      second.browsers.set('hatchabot-gone', true);
+      const state = { sweeping: new Map(), buildFailed: new Map() };
+      let fail = true;
+      const cause = new Error('machine lookup unavailable');
+      const getHost = store.getHost.bind(store);
+      vi.spyOn(store, 'getHost').mockImplementation((id) => {
+        if (fail && id === 'h1' && failure === 'store read') throw cause;
+        return getHost(id);
+      });
+      const deps = {
+        store, state, hostIds: () => ['h1', 'h2'],
+        providerFor: (id: string) => {
+          if (fail && id === 'h1' && failure === 'provider lookup') throw cause;
+          return id === 'h1' ? first : second;
+        },
+      };
+      await expect(browserSweep(deps)).rejects.toMatchObject({
+        message: 'Browser sweep failed on some machines',
+        errors: [expect.objectContaining({ message: 'Browser sweep failed on machine h1', cause })],
+      });
+      expect([...second.browsers.keys()]).toEqual(['hatchabot-h2']);
+      expect(state.sweeping.size).toBe(0);
+      fail = false;
+      expect(await browserSweep(deps)).toMatchObject({ started: ['hatchabot-h1'], failed: [] });
+      expect([...first.browsers.keys()]).toEqual(['hatchabot-h1']);
+    } finally { db.close(); }
+  });
+});
+
 describe('sweeps do not pile up (2026-10-09)', () => {
   function world() {
     const store = new Store(new Database(':memory:'));

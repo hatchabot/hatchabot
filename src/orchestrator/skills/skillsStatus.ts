@@ -1,5 +1,6 @@
 import { CURATED_SKILL_IDS } from '../../openclaw/skills.js';
 import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
+import { imageAvailabilityShell } from './imageGenerationStatus.js';
 
 export type SkillInstructionStatus = 'available' | 'disabled' | 'blocked' | 'missing_requirements' | 'not_installed' | 'unavailable';
 export type SkillDependencyKind = 'google_accounts' | 'browser' | 'web_tools' | 'jira_access' | 'image_generation';
@@ -155,6 +156,15 @@ export async function readSkillsStatus(provider: Reader, runtimeRef: string, slu
         ['config', 'get', 'browser.enabled', '--json'], { timeoutMs }), timeoutMs);
       const value = payload(result);
       if (typeof value === 'boolean') skill.dependencies[0]!.status = value ? 'present' : 'missing';
+    })());
+    if (skill.id === 'hatchabot-images') tasks.push((async () => {
+      const result = await bounded(() => provider.execShell(runtimeRef,
+        imageAvailabilityShell(slug, timeoutMs), { timeoutMs }), timeoutMs);
+      const value = payload(result);
+      if (record(value) && Object.keys(value).length === 1 &&
+          (value.status === 'present' || value.status === 'missing' || value.status === 'unchecked')) {
+        skill.dependencies[0]!.status = value.status;
+      }
     })());
   }
   await Promise.all(tasks);
