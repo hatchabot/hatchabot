@@ -6,10 +6,8 @@
 async function renderPeers() {
   try {
     const peers = await api('/v1/peers');
-    $('peerList').innerHTML = peers.length
-      ? peers.map(p => `<div class="pair"><span class="grow">🖥 <b>${esc(p.name)}</b> <span style="color:var(--dim)">${esc(p.url)}</span></span>
-          <button class="danger" ${onAction('click', 'delPeer', [`${p.id}`, `${p.name ?? ''}`])}>×</button></div>`).join('')
-      : '<div class="sub">None yet.</div>';
+    $('peerList').innerHTML = peers.length ? html`${peers.map(p => html`<div class="pair"><span class="grow">🖥 <b>${p.name}</b> <span style="color:var(--dim)">${p.url}</span></span>
+          <button class="danger" ${onAction('click', 'delPeer', [`${p.id}`, `${p.name ?? ''}`])}>×</button></div>`)}` : '<div class="sub">None yet.</div>';
   } catch { /* listing is best-effort */ }
 }
 

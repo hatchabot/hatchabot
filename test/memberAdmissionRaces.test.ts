@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { registerRoutes } from '../src/api/routes.js';
 import type { IdentityVerifier } from '../src/api/signIn/identity.js';
-import { isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { checkInvite, createInvite } from '../src/orchestrator/members/invite.js';
 import { inChannelConfigTurn } from '../src/orchestrator/members/members.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';

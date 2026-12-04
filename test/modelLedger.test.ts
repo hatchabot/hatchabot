@@ -11,7 +11,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { HOUR_FIELDS, USAGE_READER_SCRIPT, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
-import { priceMix } from '../src/orchestrator/sources/modelOptions.js';
+import { priceMix } from '../src/domain/modelOptions.js';
 import {
   assessModelChange, backfillModelLedger, evaluateModelChanges, fileGuardProposals, judge, recordChange, rightSizeSavings,
   type ChangeMeta, type ModelFigures,

@@ -6,7 +6,7 @@ import net from 'node:net';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { buildRuntimeSpec } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { createOpsServer, getOpsHandlers, OpsAuthError } from '../src/ops/opsServer.js';
 import { OPS_TOOLS_DENY, buildConfigCommands } from '../src/openclaw/configWriter.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';

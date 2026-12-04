@@ -10,7 +10,7 @@ import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
 import { installErrorHandler } from '../src/api/errorHandler.js';
 import { viaServe } from './helpers/viaServe.js';
 import { computePosture } from '../src/orchestrator/health/posture.js';
-import { markBusy, clearBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { markBusy, clearBusy } from '../src/orchestrator/coordination/busy.js';
 
 /**
  * 26th audit (2026-09-23): what the seven antagonistic reviews found and

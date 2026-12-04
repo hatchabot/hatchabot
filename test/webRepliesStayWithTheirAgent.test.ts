@@ -11,6 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
+import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { webcrypto } from 'node:crypto';
 import { readPage } from '../scripts/page-source.mjs';
 
@@ -22,8 +23,9 @@ function source(name: string): string {
   if (!m) throw new Error(`no function ${name} in web/index.html`);
   return m[0];
 }
-/** The page's own onAction (its event-action attributes), with esc as the sandboxes stub it. */
-const onAction = vm.runInNewContext(`(${source('onAction')})`, { esc: (v: unknown) => String(v ?? '') });
+/** The page's own markup helpers (html`…`, raw) and onAction (its event-action attributes), with esc as the sandboxes stub it. */
+const markup = pageMarkup((v: unknown) => String(v ?? ''));
+const onAction = vm.runInNewContext(`(${source('onAction')})`, markup);
 /** A top-level `const name = …;` of the page (to the first line that ends with ";"). */
 function constant(name: string): string {
   const m = new RegExp(`^const ${name} = [\\s\\S]*?;$`, 'm').exec(js);
@@ -44,7 +46,7 @@ function element(id = ''): El {
     childElementCount: 0, options: [], focus() {}, querySelectorAll: () => [], closest: () => null, contains: () => false,
     get innerHTML() { return inner; },
     set innerHTML(v: string) {
-      inner = v;
+      inner = String(v); // as a browser's does: html`…` is a String object (web/app/core.js)
       // A <select>'s options are what it holds, and its value follows its selected option, as a browser's does.
       const options = [...v.matchAll(/<option value="([^"]*)"([^>]*)>/g)];
       el.options = options.map((o) => ({ value: o[1]!, defaultSelected: /selected/.test(o[2]!) }));
@@ -71,22 +73,23 @@ function gate<T = unknown>() {
 /** The named page functions (and one-line consts) in a context of their own, with `extra` as its globals. */
 function page(names: string[], extra: Record<string, unknown> = {}, consts: string[] = []) {
   const nodes = new Map<string, El>();
-  const $ = (id: string) => { if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id)!; };
+  // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
+  const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id)!; };
   const calls: Call[] = [];
   const toasts: string[] = [];
   const noop = () => {};
   const c = vm.createContext({
     $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON, Map, Set, Number, Array, Object, crypto: webcrypto, Uint8Array,
     agents: AGENTS.map((a) => ({ ...a })), profiles: [], agentClasses: [], appConfig: {},
-    cronRead: 0, cronTriggerWrite: 0,
     sharingEpoch: 0, sharingView: 0, sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
     api: async (url: string, init?: Init) => { calls.push({ url, ...init }); return {}; },
     confirm: () => true, toast: (t: string) => { toasts.push(t); }, refresh: async () => {},
-    esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, fmtBytes: String,
+    ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, fmtBytes: String,
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), onRepoPublic: noop, onParamTypeChange: noop,
     v2CtlDrawn: (el: { defaultValue?: string }) => el.defaultValue ?? '', editAgentId: 'a1', v2AgentId: null, editParamsFills: 0,
     editLoaded: null, peersLoadedFor: null, peersCurrent: null, sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
     v2AgentDlg: { open: false }, editDlg: { open: false },
+    latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
   // One "Its name: " helper for every answer about an agent (HB-0584, HB-0587, HB-0590), and one
@@ -104,7 +107,7 @@ describe('the image picker: A, then B while its list loads, then A again: Pin se
   it("A's picker is drawn again for A, and Pin waits for A's own list", async () => {
     const lists: Array<ReturnType<typeof gate<string>>> = [];
     const { c, $, calls, toasts } = page(['populateImagePicker', 'saveImagePin'], {
-      imagePickGen: 0, confirmRebuild: () => true,
+      confirmRebuild: () => true,
       myAccount: { hostOwner: true },
       imageOptionsHtml: () => { const g = gate<string>(); lists.push(g); return g.p; },
     });
@@ -130,7 +133,7 @@ describe('the image picker: filled again for the same agent (a pin moved elsewhe
   it('only the new pin is offered while the list loads, Pin waits, and the answer brings the list', async () => {
     const lists: Array<ReturnType<typeof gate<string>>> = [];
     const { c, $, calls, toasts } = page(['populateImagePicker', 'saveImagePin'], {
-      imagePickGen: 0, confirmRebuild: () => true,
+      confirmRebuild: () => true,
       myAccount: { hostOwner: true },
       imageOptionsHtml: () => { const g = gate<string>(); lists.push(g); return g.p; },
     });
@@ -153,7 +156,6 @@ describe('the image picker: a list for the agent opened before lands nowhere (HB
   it("A's list, answered after B's sheet opened, leaves B's pin; while B's loads, only B's pin is offered", async () => {
     const lists = new Map<string, ReturnType<typeof gate<string>>>();
     const { c, $ } = page(['populateImagePicker'], {
-      imagePickGen: 0,
       myAccount: { hostOwner: true },
       imageOptionsHtml: (pin: string) => { const g = gate<string>(); lists.set(pin, g); return g.p; },
     });
@@ -773,7 +775,8 @@ describe('a value typed for one agent and not added does not carry to the next (
 
 describe("Bulk actions' result line, part by part (faResultLine)", () => {
   const none = { ok: 0, memoryLater: 0, skipped: 0, atRebuild: 0, notApplied: [], nothingNew: 0, nextStart: 0, marked: 0, notRebuilt: 0, notSaved: 0, failed: 0 };
-  const line = (n: Record<string, unknown>) => page(['faResultLine', 'reasonFor']).c.faResultLine({ ...none, ...n });
+  // Its markup as text: the line is html`…`, a String object (web/app/core.js).
+  const line = (n: Record<string, unknown>) => String(page(['faResultLine', 'reasonFor']).c.faResultLine({ ...none, ...n }));
   it('each count in its words, one and many, in order, and the noughts left out', () => {
     expect(line({ ok: 2 })).toBe('✓ 2 done.');
     expect(line({ ok: 1, memoryLater: 1 })).toBe('✓ 1 done (its memory limits at its next rebuild).');
@@ -1025,7 +1028,7 @@ describe('the AI sources: the poll reads the Costs charts again (HB-0474)', () =
       loadSpendChart: async (el: { i: number }, reread: boolean) => { if (reread) read.push(el.i); },
       api: async () => ({ sources: [] }), aiDlg: { open: true, getBoundingClientRect: () => ({ top: 50, bottom: 750 }) }, aiChartsAt: 0,
     });
-    p.c.$ = (id: string) => id === 'aiList' ? aiList : element(id);
+    p.c.$ = (id: string) => id === 'aiList' ? aiList : id === 'aiDlg' ? p.$(id) : element(id);
     return { ...p, read, aiList };
   };
   it('only charts in an open drawer and on screen, at most once a minute', async () => {
@@ -1052,7 +1055,7 @@ describe('the AI sources: the poll reads the Costs charts again (HB-0474)', () =
       let inner = '<svg>the week</svg>';
       return {
         dataset: { source: 'p1' } as Record<string, string>, isConnected: true,
-        get innerHTML() { return inner; }, set innerHTML(v: string) { inner = v; },
+        get innerHTML() { return inner; }, set innerHTML(v: string) { inner = String(v); },
         querySelector: (sel: string) => sel === 'svg' ? (inner.includes('<svg') ? {} : null)
           : sel === '.spendstale' && inner.includes('spendstale') ? { remove: () => { inner = inner.replace(/<div class="sub spendstale">.*?<\/div>/, ''); } } : null,
         insertAdjacentHTML: (_where: string, html: string) => { inner += html; },
@@ -1088,7 +1091,7 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
       V2_EMBED: { personality: [] }, V2_SELF_LOADING: {}, v2RenderSheet: () => { redraws++; }, v2RenderSheetBar() {},
       document: { activeElement: null }, v2SheetNotes: new Map(), v2SheetFills: new WeakMap(), cronEditingId: null, editParams: [], editParamsSaved: '[]',
     }, ['V2_CONTROLS', 'v2CtlValue', 'v2SheetEdits', 'v2SheetControlsOf', 'v2SheetCounts']);
-    p.c.$ = (id: string) => id === 'v2Pane' ? pane : id === 'cronBody' ? cronBody : ctls[id] ?? element(id);
+    p.c.$ = (id: string) => id === 'v2Pane' ? pane : id === 'cronBody' ? cronBody : id === 'v2AgentDlg' ? p.$(id) : ctls[id] ?? element(id);
     p.c.v2SheetBaseline('editName', 'editDesc', 'pathNew'); // as prepareEdit fills them
     const type = (id: string, value: string) => { ctls[id]!.value = value; };
     return { ...p, ctls, type, pane, cronBody, redraws: () => redraws };
@@ -1165,7 +1168,7 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
 
 describe('a file that would not load: the file chosen is noted with its empty editor (HB-0475)', () => {
   const failing = (noted: string[][], shown: boolean) => page(['loadEditFile'], {
-    editLoaded: null, editLoadGen: 0, editReverting: new Set(), EDIT_REVERTING: 'Reverting…', editDlg: { open: shown },
+    editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…', editDlg: { open: shown },
     v2SheetBaseline: (...ids: string[]) => noted.push(ids), api: async () => { throw new Error('MEMORY.md is over the size limit.'); },
   });
   it('the failure baselines the file picker as well as the editor', async () => {

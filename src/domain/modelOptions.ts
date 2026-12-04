@@ -1,4 +1,4 @@
-import type { AIProfile } from '../../domain/types.js';
+import type { AIProfile } from './types.js';
 
 /**
  * The models an agent can be moved between, with their API prices and one
@@ -13,6 +13,10 @@ import type { AIProfile } from '../../domain/types.js';
  *
  * `tier` orders capability (1 smallest). It is a coarse guide, not a
  * benchmark: within a tier the newer model is the better buy.
+ *
+ * Data and pure rules, so the sources, usage, lifecycle and memory features
+ * read one catalog without importing each other (HB-1620: it was
+ * src/orchestrator/sources/modelOptions.ts).
  */
 export interface ModelOption {
   id: string;

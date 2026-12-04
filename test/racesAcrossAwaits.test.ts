@@ -11,11 +11,11 @@ import { join } from 'node:path';
 import { importTemplate } from '../src/orchestrator/transfer/template.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { clearBusy, isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
 import { agentMemoryLimits } from '../src/domain/swap.js';
 import { GOOGLE_CLIENT_REF, materializeConnections } from '../src/orchestrator/google/googleConnections.js';
-import { beginOperation, filesReplacingCount, noteFilesReplacing } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation, filesReplacingCount, noteFilesReplacing } from '../src/orchestrator/coordination/operations.js';
 
 /**
  * A check made before an await reserves nothing: each of these held one

@@ -5,7 +5,7 @@ import type { TokenHealthRaw } from './usage.js';
 import { agentCost, costsFor } from './agentCosts.js';
 import { budgetLine, budgetView, MACHINE, monthElapsed, monthKey, monthName, monthSpend, stepView, suggestBudget, type BudgetView } from './budgets.js';
 import { assessModelChange, type ModelFigures } from './modelLedger.js';
-import { modelOption } from '../sources/modelOptions.js';
+import { modelOption } from '../../domain/modelOptions.js';
 import { practiceMixes } from './practiceUsage.js';
 import { buildScorecard, type StoredProfile } from './modelScorecard.js';
 import { summarizeSourceUsage } from './sourceUsage.js';

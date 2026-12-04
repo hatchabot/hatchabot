@@ -97,7 +97,7 @@ describe('a saved local URL does not hide a PORT or bind change in the .env', ()
       // Any object's PORT: process.env's, a .env read (the CLI's dotenv, doctor's env).
       for (const m of readFileSync(file, 'utf8').matchAll(/.{0,30}\.PORT\b.{0,30}/g)) forms.push(`${file.split('/src/')[1]}: ${m[0].trim()}`);
     }
-    // index.ts, routes.ts, reachRoutes.ts, publicAccess.ts, provision.ts, proxyListener.ts, doctor.ts; cli.ts asks servicePort.
+    // index.ts, routes.ts, reachRoutes.ts, publicAccess.ts, runtimeSpec.ts, proxyListener.ts, doctor.ts; cli.ts asks servicePort.
     expect(forms.length).toBeGreaterThanOrEqual(7);
     for (const line of forms) expect(line, line).toMatch(/Number\((?:process\.env|env|dotenv)\.PORT(?: \?\? 8080)?\) \|\| 8080\b/);
     // And what that reads, value by value, is doctor's port.

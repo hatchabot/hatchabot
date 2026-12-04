@@ -3,7 +3,7 @@ import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { keyedLock } from '../../util/queues.js';
-import { rethrowIfCrash } from '../lifecycle/operations.js';
+import { rethrowIfCrash } from '../coordination/operations.js';
 
 /**
  * Platform-managed Google connections (docs/connections-design.md, Phase 2 —
@@ -255,7 +255,7 @@ export interface ConnectionSyncDeps {
   log?: (event: string, detail: Record<string, unknown>) => void;
 }
 
-/** Where gog keeps an agent's Google accounts, on its volume: the agent container's GOG_HOME (provision.ts sets it from this). */
+/** Where gog keeps an agent's Google accounts, on its volume: the agent container's GOG_HOME (provisioning/runtimeSpec.ts sets it from this). */
 export const GOG_HOME = '/home/node/.openclaw/connections/gog';
 
 /**

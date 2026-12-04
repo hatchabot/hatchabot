@@ -4,7 +4,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { backupRunState, backupsDir, listBackups } from './backupFiles.js';
 import { DRILL_HOURS, drillDue, drillEvery, drillRunState, listDrills, startDrill, type DrillEvery, type DrillRecord, type DrillRunState } from './drills.js';
-import { beginOperation, type OpHandle } from '../lifecycle/operations.js';
+import { beginOperation, type OpHandle } from '../coordination/operations.js';
 import { computeReadiness, type HostView } from './recoveryReadiness.js';
 
 /**

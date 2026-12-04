@@ -3,10 +3,10 @@ import type { Agent, AIProfile } from '../../domain/types.js';
 import type { ModelChangeRow, Store } from '../../store/store.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
 import { HOUR_FIELDS, type HourField, type WindowModelStats } from './usage.js';
-import { modelKey, modelOption, priceMix, type TokenMix } from '../sources/modelOptions.js';
+import { modelKey, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { scoreAgent, type StoredProfile } from './modelScorecard.js';
 import { runningModelOf } from './tokenHealth.js';
-import { effectiveModel } from '../lifecycle/provision.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
 import { hourDays, machineTz, monthKey } from './budgets.js';
 
 /**

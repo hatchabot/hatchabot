@@ -2,6 +2,17 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.201.0] — 2026-12-04
+
+### Changed
+- Settings asks its yes-or-no questions in the app's own dialog instead of the browser's box: revoking a command-line token, removing the shared Gemini key or the search key, deleting a spare bot or app from a pool, and draining or removing a runner. The words are the same; Cancel or Esc says no, OK (focused, so Enter) says yes.
+
+### Security
+- Text that agents, members and guests write (chat, files, task messages, app output, names) can no longer set off the app's buttons, even when it contains markup, and every screen escapes it the same way: names and messages with `&`, quotes or `<` show exactly as typed.
+
+### For developers
+- The server's structure was reworked with no change to what it does: the agent build is a folder of its own (`provision.ts` is gone), shared locks and operations are a folder no feature owns, no two service folders import each other, the channel changes and many rules moved from the route handlers and the start-up wiring into their services, and new tests hold each of these from getting worse. The web app draws every screen through one escaping helper and gained shared "newest answer wins", polling, confirm and busy-button helpers, each held by a `check-web` ceiling.
+
 ## [2.200.0] — 2026-12-02
 
 ### Upgrading

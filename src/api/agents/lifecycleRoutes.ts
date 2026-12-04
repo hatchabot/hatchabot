@@ -3,14 +3,13 @@ import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
 import { REBUILD_MAX_AGE_MOST, REBUILD_POLICIES, rebuildMaxAgeDays, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { canTransition } from '../../domain/stateMachine.js';
-import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { machineTz, monthKey, startedOverCutOffPause } from '../../orchestrator/usage/budgets.js';
 import { NoLongerSleepy } from '../../orchestrator/lifecycle/hibernate.js';
-import type { AgentLifecycle } from '../../orchestrator/lifecycle/agentLifecycle.js';
 import { AgentEditBody } from '../../orchestrator/lifecycle/agentEdits.js';
 import { MAX_REBUILD_CONCURRENCY } from '../../orchestrator/lifecycle/rebuildQueue.js';
 import { snapshotModels } from '../../orchestrator/usage/modelLedger.js';
-import { publicOperation, settleStartsOwedOn } from '../../orchestrator/lifecycle/operations.js';
+import { publicOperation, settleStartsOwedOn } from '../../orchestrator/coordination/operations.js';
 import { RecoverError } from '../../orchestrator/lifecycle/operationsResume.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, queryLimit, zodMessage, type RouteContext } from '../routeContext.js';
@@ -226,9 +225,6 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     }
     return { policy: rebuildPolicy(), maxAgeDays: rebuildMaxAgeDays() };
   });
-
-  // For tests: one pass of the machine's own rebuilds.
-  (app as unknown as { rebuildSweep?: AgentLifecycle['rebuilds']['rebuildSweep'] }).rebuildSweep = ctx.lifecycle.rebuilds.rebuildSweep;
 
   /** An operation the caller may see: on an agent they own. Members see nothing. */
   const ownedOperation = (req: FastifyRequest, id: string) => {

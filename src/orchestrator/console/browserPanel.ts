@@ -25,6 +25,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { BrowserPanelChannel, PanelMethod } from '../../providers/browserPanelRelay.js';
+import { revisions } from '../../util/queues.js';
 
 /** A panel with no input for this long closes (design: ten minutes). */
 export const PANEL_IDLE_MS = 10 * 60_000;
@@ -193,8 +194,12 @@ class Panel {
   #size: PanelSize;
   /** Back and Forward not yet taken, in order: one at a time (HB-1037). */
   #steps: number[] = [];
-  /** The step under way, by number: a reply to an older one does nothing. */
-  #stepTurn = 0;
+  /**
+   * The step under way, newest wins (one key, `step`): a reply to an older
+   * one does nothing. Never ended, as the counter it replaced: a late reply
+   * to the last step, with none begun after it, still takes that step.
+   */
+  readonly #stepTurns = revisions();
   #stepping = false;
   closed = false;
 
@@ -281,9 +286,9 @@ class Panel {
     const step = this.#steps.shift();
     if (step === undefined) return;
     this.#stepping = true;
-    const turn = ++this.#stepTurn;
+    const turn = this.#stepTurns.begin('step');
     const done = () => {
-      if (turn !== this.#stepTurn || !this.#stepping) return;
+      if (!turn.current() || !this.#stepping) return;
       clearTimeout(timer);
       this.#stepping = false;
       this.#step();
@@ -291,7 +296,7 @@ class Panel {
     const timer = setTimeout(done, HISTORY_STEP_MS);
     timer.unref();
     this.#send('Page.getNavigationHistory', {}, (m) => {
-      if (turn !== this.#stepTurn) return;
+      if (!turn.current()) return;
       const r = m.result as { currentIndex?: number; entries?: Array<{ id?: number }> } | undefined;
       const to = r?.entries?.[(r.currentIndex ?? -2) + step]?.id;
       if (typeof to === 'number') this.#send('Page.navigateToHistoryEntry', { entryId: to }, done);

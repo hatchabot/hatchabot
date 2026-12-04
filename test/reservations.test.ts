@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentBusyError, forgetReservation, freeWithin, heldFor, isReserved, PURPOSES, reserve, waitersFor, whenFree, whileReserved } from '../src/orchestrator/lifecycle/reservations.js';
-import { isBusy, markBusy, whileBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { AgentBusyError, forgetReservation, freeWithin, heldFor, isReserved, PURPOSES, reserve, waitersFor, whenFree, whileReserved } from '../src/orchestrator/coordination/reservations.js';
+import { isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { workspacePath } from '../src/orchestrator/files/snapshots.js';
 import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 
 /**
- * One reservation per agent (src/orchestrator/lifecycle/reservations.ts,
+ * One reservation per agent (src/orchestrator/coordination/reservations.ts,
  * HB-1465 step 4): the busy flag, with what it was taken for, and `reuse`
  * in place of `busyHeld`. busy.ts is its facade: test/busy.test.ts holds the
  * flag's own rules through it. Ids are made up.
@@ -190,8 +190,8 @@ describe('every take in src names what it is for', () => {
   const files: string[] = [];
   const walk = (d: string) => { for (const f of readdirSync(d)) { const p = join(d, f); if (statSync(p).isDirectory()) walk(p); else if (p.endsWith('.ts')) files.push(p); } };
   walk('src');
-  const FACADE = join('src', 'orchestrator', 'lifecycle', 'busy.ts');
-  const MODULE = join('src', 'orchestrator', 'lifecycle', 'reservations.ts');
+  const FACADE = join('src', 'orchestrator', 'coordination', 'busy.ts');
+  const MODULE = join('src', 'orchestrator', 'coordination', 'reservations.ts');
   const callers = files.filter((f) => f !== FACADE && f !== MODULE);
   const TAKE = /\b(whileBusy|markBusy)\(/g;
   const NAMED = /\b(?:whileBusy|markBusy)\([^,()]+, '([a-z-]+)'/g;
@@ -208,7 +208,7 @@ describe('every take in src names what it is for', () => {
       if (withPurpose.length !== all) unnamed.push(`${f}: ${all - withPurpose.length} of ${all}`);
       for (const p of withPurpose) named.add(p);
     }
-    expect(unnamed, 'A take of an agent names its purpose (src/orchestrator/lifecycle/reservations.ts, PURPOSES), on the line it is taken: whileBusy(id, \'rebuild\', fn).').toEqual([]);
+    expect(unnamed, 'A take of an agent names its purpose (src/orchestrator/coordination/reservations.ts, PURPOSES), on the line it is taken: whileBusy(id, \'rebuild\', fn).').toEqual([]);
     expect(takes).toBeGreaterThan(50);
     expect([...named].filter((p) => !(PURPOSES as readonly string[]).includes(p))).toEqual([]);
     expect(PURPOSES.filter((p) => !named.has(p)), 'A purpose no take names: take it out of PURPOSES.').toEqual([]);

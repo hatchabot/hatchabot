@@ -7,7 +7,7 @@ import { registerRoutes } from '../src/api/routes.js';
 import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import { agentCost, COST_BANDS, COST_PERIODS, costsFor, priceParts, SPEND_RANGES, spendSeries, tierOf, TtlCache, windowPricing } from '../src/orchestrator/usage/agentCosts.js';
-import { priceMix } from '../src/orchestrator/sources/modelOptions.js';
+import { priceMix } from '../src/domain/modelOptions.js';
 import { publicClassFor } from '../src/api/publicRoutes.js';
 import { sampleSourceUsage } from '../src/orchestrator/usage/sourceUsage.js';
 

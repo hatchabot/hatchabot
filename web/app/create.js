@@ -12,13 +12,13 @@ $('fabBtn').onclick = () => {
   const cap = appConfig?.maxAgentsPerAccount || 0;
   const live = agents.filter(a => (a.role ? a.role === 'owner' : true) && a.state !== 'ARCHIVED').length;
   $('agentCountNote').innerHTML = cap
-    ? `${live} of ${cap} agents used${live >= cap ? ' — <span style="color:var(--warn)">at the limit; delete or archive one first</span>' : ''}`
+    ? html`${live} of ${cap} agents used${live >= cap ? html` — <span style="color:var(--warn)">at the limit; delete or archive one first</span>` : ''}`
     : '';
   $('agentProfileRow').style.display = profiles.length > 1 ? '' : 'none';
   // The ⭐ default source (if any, and visible to this account) is preselected;
   // the picker still offers everything.
-  $('agentProfile').innerHTML = profiles.map(p =>
-    `<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`).join('');
+  $('agentProfile').innerHTML = html`${profiles.map(p =>
+    html`<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}`;
   // Host picker only when there's somewhere to choose (a runner exists). "Auto"
   // lands on the least-loaded runner.
   const runners = hosts.filter(h => h.kind !== 'local');
@@ -26,9 +26,7 @@ $('fabBtn').onclick = () => {
   if (runners.length) {
     const local = hosts.find(h => h.kind === 'local');
     $('agentHost').innerHTML =
-      (local ? `<option value="${local.id}">🖥️ This machine (Max or API key)</option>` : '') +
-      `<option value="auto">☁️ Auto — least-loaded runner</option>` +
-      runners.map(h => `<option value="${h.id}">☁️ ${esc(h.name)} (${h.agentCount})</option>`).join('');
+      html`${local ? html`<option value="${local.id}">🖥️ This machine (Max or API key)</option>` : ''}<option value="auto">☁️ Auto — least-loaded runner</option>${runners.map(h => html`<option value="${h.id}">☁️ ${h.name} (${h.agentCount})</option>`)}`;
     onHostPicked();
   }
   // Telegram is off until it is asked for (the owner, 2026-11-07: the web
@@ -40,7 +38,7 @@ $('fabBtn').onclick = () => {
   agentTelegramChanged();
   // An app from a repo reads this machine's folders and git login: its owner only.
   $('createFromRepo').hidden = !myAccount?.hostOwner;
-  createDlg.showModal();
+  $('createDlg').showModal();
   if (pendingTodoName) { $('agentName').value = pendingTodoName; pendingTodoName = null; }
   $('agentName').focus();
 };
@@ -111,7 +109,7 @@ async function createAgent() {
       // Said either way: the API's own default (a bot) is for the CLI and scripts.
       telegram: $('agentTelegram').checked,
     }});
-    createDlg.close(); $('agentName').value = ''; $('agentPersona').value = '';
+    $('createDlg').close(); $('agentName').value = ''; $('agentPersona').value = '';
     $('agentTelegram').checked = false; agentTelegramChanged();
     await refresh(false);
   } catch (e) { $('createErr').textContent = e.message; }
@@ -139,8 +137,8 @@ function openAdoptDlg() {
   $('adoptSelCount').textContent = '';
   $('adoptDiscover').textContent = 'Looking for OpenClaw agents…';
   $('adoptProfileRow').style.display = profiles.length > 1 ? '' : 'none';
-  $('adoptProfile').innerHTML = profiles.map(p => `<option value="${p.id}">${sourceOptionLabel(p)}</option>`).join('');
-  adoptDlg.showModal();
+  $('adoptProfile').innerHTML = html`${profiles.map(p => html`<option value="${p.id}">${sourceOptionLabel(p)}</option>`)}`;
+  $('adoptDlg').showModal();
   loadOpenclawAgents();
 }
 
@@ -150,30 +148,30 @@ async function loadOpenclawAgents() {
     ocAgents = agents || [];
     renderDiscovery();
   } catch (e) {
-    $('adoptDiscover').innerHTML = `<div class="sub">Couldn't read OpenClaw agents (${esc(e.message)}). Use the manual path below.</div>`;
+    $('adoptDiscover').innerHTML = html`<div class="sub">Couldn't read OpenClaw agents (${e.message}). Use the manual path below.</div>`;
   }
 }
 
 function renderDiscovery() {
   const el = $('adoptDiscover');
   if (!ocAgents.length) {
-    el.innerHTML = `<div class="sub">No OpenClaw agents found on this machine. Use the manual path below.</div>`;
+    el.innerHTML = html`<div class="sub">No OpenClaw agents found on this machine. Use the manual path below.</div>`;
     return;
   }
-  el.innerHTML = ocAgents.map((a, i) => {
+  el.innerHTML = html`${ocAgents.map((a, i) => {
     const blocked = a.alreadyAdoptedAs || a.problem;
     let status;
-    if (a.alreadyAdoptedAs) status = `already in Hatchabot as “${esc(a.alreadyAdoptedAs)}”`;
-    else if (a.problem) status = esc(a.problem);
-    else if (a.bot && a.bot.enabledInSource) status = `takes over @${esc(a.bot.accountId)} — disabled in OpenClaw for you`;
-    else if (a.bot) status = `@${esc(a.bot.accountId)} · already off in OpenClaw`;
+    if (a.alreadyAdoptedAs) status = `already in Hatchabot as “${a.alreadyAdoptedAs}”`;
+    else if (a.problem) status = a.problem;
+    else if (a.bot && a.bot.enabledInSource) status = `takes over @${a.bot.accountId} — disabled in OpenClaw for you`;
+    else if (a.bot) status = `@${a.bot.accountId} · already off in OpenClaw`;
     else status = 'no bot of its own — comes in without Telegram: talk to it in the web console';
-    return `<label style="display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-top:1px solid var(--line)${blocked ? ';opacity:.55' : ''}">
+    return html`<label style="display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-top:1px solid var(--line)${blocked ? ';opacity:.55' : ''}">
       <input type="checkbox" data-oc="${i}" ${blocked ? 'disabled' : ''} style="width:auto;margin-top:3px" ${onAction('change', 'updateSelCount')}>
-      <span style="flex:1"><b>${esc(a.name)}</b> <span class="sub">— ${status}</span>
-        <span id="ocrow-${i}" class="sub" style="display:block;margin-top:2px${ocRowNotes[a.workspace] ? `;color:${ocRowNotes[a.workspace].color}` : ''}">${esc(ocRowNotes[a.workspace]?.text || '')}</span></span>
+      <span style="flex:1"><b>${a.name}</b> <span class="sub">— ${status}</span>
+        <span id="ocrow-${i}" class="sub" style="display:block;margin-top:2px${ocRowNotes[a.workspace] ? `;color:${ocRowNotes[a.workspace].color}` : ''}">${ocRowNotes[a.workspace]?.text || ''}</span></span>
     </label>`;
-  }).join('');
+  })}`;
   updateSelCount();
 }
 
@@ -250,16 +248,16 @@ async function adoptInspect() {
     const md = p.markdownFiles || [];
     const shown = md.slice(0, 8).join(', ') + (md.length > 8 ? `, +${md.length - 8} more` : '');
     const skip = p.skipped?.length
-      ? `<div class="sub" style="margin-top:4px">Skipping ${esc(p.skipped.join(', '))} — built for this machine; the agent rebuilds them.</div>` : '';
+      ? html`<div class="sub" style="margin-top:4px">Skipping ${p.skipped.join(', ')} — built for this machine; the agent rebuilds them.</div>` : '';
     // Links are not copied (a link means something else inside the agent):
     // named here, so the copy is what this preview shows.
     const links = p.links || [];
     const linkLine = links.length
-      ? `<div class="sub" style="margin-top:4px">Not copied — ${links.length === 1 ? 'a link' : `${links.length} links`}: ${esc(links.slice(0, 6).join(', '))}${links.length > 6 ? `, +${links.length - 6} more` : ''}. Copy what it points at into the folder if the agent needs it.</div>` : '';
+      ? html`<div class="sub" style="margin-top:4px">Not copied — ${links.length === 1 ? 'a link' : `${links.length} links`}: ${links.slice(0, 6).join(', ')}${links.length > 6 ? `, +${links.length - 6} more` : ''}. Copy what it points at into the folder if the agent needs it.</div>` : '';
     $('adoptPreview').innerHTML =
-      `<div style="border:1px solid var(--line);border-radius:8px;padding:10px">
-        <div><b>${esc(p.path)}</b></div>
-        <div class="sub" style="margin-top:2px">${p.files.length} files · ${(p.bytes / 1e6).toFixed(1)} MB · ${md.length} markdown${md.length ? `: ${esc(shown)}` : ''}</div>
+      html`<div style="border:1px solid var(--line);border-radius:8px;padding:10px">
+        <div><b>${p.path}</b></div>
+        <div class="sub" style="margin-top:2px">${p.files.length} files · ${(p.bytes / 1e6).toFixed(1)} MB · ${md.length} markdown${md.length ? `: ${shown}` : ''}</div>
         ${skip}${linkLine}
       </div>`;
     // Suggest a name from the folder: "…/workspace-garden-advisor" → "Garden Advisor".
@@ -293,10 +291,10 @@ function accountOffWords(key) {
 /** The same as a block to copy (`then`: a command after it), or, for a key no command can hold, in words. */
 function accountOffHtml(key, then) {
   if (/^[A-Za-z0-9_-]+$/.test(String(key))) {
-    return `<div class="invite-link" style="margin-top:6px">${esc(accountOffWords(key))}${then ? `\n${esc(then)}` : ''}</div>`;
+    return html`<div class="invite-link" style="margin-top:6px">${accountOffWords(key)}${then ? `\n${then}` : ''}</div>`;
   }
-  return `<div class="sub" style="margin-top:6px">${esc(accountOffWords(key))}${then ? `, then run:` : '.'}</div>`
-    + (then ? `<div class="invite-link" style="margin-top:6px">${esc(then)}</div>` : '');
+  return html`<div class="sub" style="margin-top:6px">${accountOffWords(key)}${then ? `, then run:` : '.'}</div>${
+    then ? html`<div class="invite-link" style="margin-top:6px">${then}</div>` : ''}`;
 }
 
 /** A hand-built agent's bot, by its account's key in OpenClaw's config: no @handle ("default", say) (HB-1300). `start`: a sentence's first words. */
@@ -308,7 +306,7 @@ function renderAdoptBot(bot) {
   const el = $('adoptBotArea');
   // Without Telegram: the web console is how it is talked to, and adopting
   // costs no bot slot (2026-10-08). The default when the workspace has no bot.
-  const web = (checked) => `<label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:8px">
+  const web = (checked) => html`<label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:8px">
       <input type="checkbox" id="adoptWeb" ${checked ? 'checked' : ''} style="width:auto;margin-top:3px" ${onAction('change', 'adoptWebChanged')}>
       <span>No Telegram for now <span class="sub">— talk to it in the web console; a bot can be attached later</span></span>
     </label>`;
@@ -318,8 +316,8 @@ function renderAdoptBot(bot) {
       // Telegram is off for the whole instance, the account is not: switched
       // back on there, it polls this bot again (HB-1031).
       el.innerHTML =
-        `<div style="border:1px solid var(--warn);border-radius:8px;padding:10px">
-          <div>⚠ Telegram is switched off in your hand-built instance's config, but its account <b>“${esc(bot.accountId)}”</b> for “${esc(bot.sourceAgentId)}” is still on.</div>
+        html`<div style="border:1px solid var(--warn);border-radius:8px;padding:10px">
+          <div>⚠ Telegram is switched off in your hand-built instance's config, but its account <b>“${bot.accountId}”</b> for “${bot.sourceAgentId}” is still on.</div>
           <div class="sub" style="margin-top:4px">Switched back on there, Telegram would poll this bot in both copies. Switch that account off too, then Inspect again:</div>
           ${accountOffHtml(bot.accountId)}
         </div>
@@ -329,8 +327,8 @@ function renderAdoptBot(bot) {
       // The old instance is still polling this bot — two pollers on one token
       // silently lose messages. Block reuse and show the hand-over steps.
       el.innerHTML =
-        `<div style="border:1px solid var(--warn);border-radius:8px;padding:10px">
-          <div>⚠ Its bot, Telegram account <b>“${esc(bot.accountId)}”</b>, is still live for “${esc(bot.sourceAgentId)}” in your hand-built instance.</div>
+        html`<div style="border:1px solid var(--warn);border-radius:8px;padding:10px">
+          <div>⚠ Its bot, Telegram account <b>“${bot.accountId}”</b>, is still live for “${bot.sourceAgentId}” in your hand-built instance.</div>
           <div class="sub" style="margin-top:4px">Hand the bot over first (two pollers on one token lose messages), then Inspect again:</div>
           ${accountOffHtml(bot.accountId, gatewayRestartCmd(bot))}
         </div>
@@ -339,15 +337,15 @@ function renderAdoptBot(bot) {
     } else {
       const n = (bot.allowFrom || []).length;
       el.innerHTML =
-        `<div id="adoptBotChoice"><label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
+        html`<div id="adoptBotChoice"><label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
           <input type="checkbox" id="adoptReuse" checked style="width:auto;margin-top:3px" ${onAction('change', 'hideWhenChecked', ["adoptTokenRow", { $: 'checked' }])}>
-          <span>Take over its bot, Telegram account <b>“${esc(bot.accountId)}”</b> <span class="sub">(recommended — no new bot slot; ${n ? `${n} approved member${n === 1 ? '' : 's'} carried, no re-pairing` : 'same conversations kept'})</span></span>
+          <span>Take over its bot, Telegram account <b>“${bot.accountId}”</b> <span class="sub">(recommended — no new bot slot; ${n ? `${n} approved member${n === 1 ? '' : 's'} carried, no re-pairing` : 'same conversations kept'})</span></span>
         </label>
         <div id="adoptTokenRow" style="display:none;margin-top:8px">${adoptTokenField(true)}</div></div>${web(false)}`;
     }
   } else {
     el.innerHTML =
-      `<div id="adoptBotChoice" hidden><div class="sub">This workspace has no bot of its own. The new agent gets one from your pool, or paste a BotFather token:</div>
+      html`<div id="adoptBotChoice" hidden><div class="sub">This workspace has no bot of its own. The new agent gets one from your pool, or paste a BotFather token:</div>
        ${adoptTokenField()}</div>${web(true)}`;
   }
   adoptWebChanged();
@@ -359,8 +357,8 @@ function adoptWebChanged() {
 }
 
 function adoptTokenField(inner) {
-  const field = `<input type="password" id="adoptToken" autocomplete="off" placeholder="BotFather token (optional if you have a pool bot)">`;
-  return inner ? field : `<div style="margin-top:6px">${field}</div>`;
+  const field = html`<input type="password" id="adoptToken" autocomplete="off" placeholder="BotFather token (optional if you have a pool bot)">`;
+  return inner ? field : html`<div style="margin-top:6px">${field}</div>`;
 }
 
 // The command that restarts OpenClaw's gateway on this machine, as Hatchabot's
@@ -381,7 +379,7 @@ async function pollAgent(id, tries = 300) {
   for (let i = 0; i < tries; i++) {
     a = await api(`/v1/agents/${id}`);
     if (a.state === 'RUNNING' || a.state === 'FAILED' || a.pendingAction) return a;
-    await new Promise(r => setTimeout(r, 3000));
+    await sleep(3000);
   }
   // `settingUp`: not yet running when the wait ran out, in whatever state
   // (setting up, rebuilding, stopped), as the CLI's StillWaiting: after a
@@ -432,7 +430,7 @@ async function handOverBot(id, body, say) {
     const left = sentAt + HANDOVER_POST_BOUND_MS - Date.now();
     if (open(a) && left > 0) {
       say(`Waiting ${Math.ceil(left / 1000)} s for the server to finish with the bot hand-over…`);
-      await new Promise(r => setTimeout(r, left));
+      await sleep(left);
       a = await read();
     }
     if (open(a)) throw e;
@@ -458,7 +456,7 @@ async function handOverBot(id, body, say) {
       if (wait === null && noAnswer(e)) return takenOrNot(e);
       if (wait === null || !noAnswer(e)) throw e;
       say(telegram ? `Telegram isn't answering, still trying (again in ${wait / 1000} s)…` : `${e.message} Trying again in ${wait / 1000} s…`);
-      await new Promise(r => setTimeout(r, wait));
+      await sleep(wait);
       resent = true;
     }
   }
@@ -695,7 +693,7 @@ async function runAdopt() {
       bot: adoptInspected.existingBot,
       onStatus: set,
     });
-    adoptDlg.close();
+    $('adoptDlg').close();
     const later = adoptTasksLater(res.crons), changed = adoptTasksChanged(res.crons), carried = adoptTasksCarried(res.crons);
     const cronNote = (carried ? ` Carried ${carried} scheduled task${carried > 1 ? 's' : ''} (disabled — review and enable in its Tasks).` : '')
       + (later ? ` ${later}.` : '') + (changed ? ` ${changed}.` : '') + adoptTasksMissed(res.crons);

@@ -1,20 +1,19 @@
 import type { PeerFetch } from '../util/peerAddress.js';
 import { hostOf, publicConfig } from './safeguards.js';
 import { hostGit } from '../orchestrator/apps/apps.js';
-import { filesMb, type ChannelKindForFiles } from '../domain/filesLimit.js';
 import { claudePlanAllowed } from '../config/claudePlan.js';
 export { claudePlanAllowed };
 import { existsSync } from 'node:fs';
 import { parkDiscordBot } from '../orchestrator/channels/discordPool.js';
 import { defaultDbPath } from '../envCompat.js';
-import { basename, dirname, join, resolve } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import compress from '@fastify/compress';
-import { peersCsv, Store } from '../store/store.js';
+import { Store } from '../store/store.js';
 import type { SecretStore } from '../secrets/secretStore.js';
-import type { RuntimeInfo, RuntimeProvider } from '../providers/provider.js';
+import type { RuntimeProvider } from '../providers/provider.js';
 import { ProviderError } from '../providers/provider.js';
 import { resolveProvider } from '../providers/resolveProvider.js';
 import type { CompositeTelegramProvisioner } from '../channels/composite.js';
@@ -24,35 +23,18 @@ import { hashPassword, newRecoveryCode, normalizeRecoveryCode } from './signIn/a
 import { loopbackIsRemote } from './signIn/auth.js';
 import { proxyListenerState, proxyPort } from './proxyListener.js';
 import { readSessionCookie } from './signIn/sessionCookie.js';
-import { formatMemoryCap } from '../domain/memoryCap.js';
-import { agentMemoryLimits, COMPRESSED_SWAP_FIX, defaultSwapAllowance } from '../domain/swap.js';
 import { APP_VERSION } from '../domain/appVersion.js';
 import { pageScripts, registerJoinPage, registerPageFiles, registerPageRoutes } from './machine/pageRoutes.js';
-import {
-  effectiveModel,
-  forgetEmbedDecision,
-  buildRuntimeSpec,
-  type ProvisionDeps,
-  renderRefusalOf,
-  runOwedRebuildHook,
-  syncDataSourceDocs,
-  scrubRemovedDataSources,
-  SEARCH_KEY_REF,
-} from '../orchestrator/lifecycle/provision.js';
-import { AgentBusyError, freedWithin, isBusy, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../orchestrator/lifecycle/busy.js';
-import { retryPendingSchedulesWhenUp, waitsForItsOwner } from '../orchestrator/lifecycle/provision.js';
-import { containerUp, sleepUnref, UP_TRIES, upEveryMs, type UpWait } from '../orchestrator/lifecycle/afterRestart.js';
-import { listCrons } from '../orchestrator/schedules/crons.js';
-import { TASK_NOTES_PER_HOUR } from '../orchestrator/schedules/taskNotes.js';
+import { SEARCH_KEY_REF } from '../orchestrator/settings/fleetKeys.js';
+import { isBusy } from '../orchestrator/coordination/busy.js';
+import { containerUp, sleepUnref, UP_TRIES, upEveryMs, type UpWait } from '../orchestrator/coordination/afterRestart.js';
 import { stashOldPendingSecrets } from '../orchestrator/apps/appPending.js';
 import { MACHINE } from '../orchestrator/usage/budgets.js';
-import { syncContextCap } from '../orchestrator/memory/compaction.js';
+import { cappedModelOf, syncContextCap } from '../orchestrator/memory/compaction.js';
 import type { OpenclawDistTags } from '../openclaw/npmVersion.js';
 import { completeWithProfile, pickMgmtProfile, runMgmtCompletion } from './ops/mgmtLlm.js';
-import { opsDriftOf } from '../ops/opsDrift.js';
 import { recordChanges, snapshotModels, type ChangeMeta } from '../orchestrator/usage/modelLedger.js';
 import type { PendingConfirm } from '../mgmt/pendingStore.js';
-import { createOpsPush } from '../ops/push.js';
 import { OPS_AGENT_SEARCHES } from '../orchestrator/settings/searchUsage.js';
 import type { IconCompleter } from '../orchestrator/homeScreen/agentIcons.js';
 import { interruptedConfirmsNote, registerMgmtChat, type InterruptedConfirm } from './ops/mgmtChat.js';
@@ -95,6 +77,7 @@ import { registerModelChangeRoutes } from './usage/modelChangeRoutes.js';
 import { createModelChanges } from '../orchestrator/usage/modelChanges.js';
 import { createMemorySearch } from '../orchestrator/memorySearch/memorySearch.js';
 import { createFiles } from '../orchestrator/files/files.js';
+import { createDocsSync } from '../orchestrator/files/docsSync.js';
 import { createSkills } from '../orchestrator/skills/skills.js';
 import { createAgentVoice } from '../orchestrator/voice/agentVoice.js';
 import { registerMachineSettingsRoutes } from './machine/machineSettingsRoutes.js';
@@ -108,6 +91,11 @@ import { createMachineSettings } from '../orchestrator/settings/machineSettings.
 import { createAgentSettings } from '../orchestrator/lifecycle/agentSettings.js';
 import { createAgentLifecycle } from '../orchestrator/lifecycle/agentLifecycle.js';
 import { createAgentEdits } from '../orchestrator/lifecycle/agentEdits.js';
+import { createFilesCap } from '../orchestrator/lifecycle/filesCap.js';
+import { createAgentView } from '../orchestrator/lifecycle/agentView.js';
+import { createDefaultAliases } from '../orchestrator/lifecycle/defaultAliases.js';
+import { createSelfRestarts } from '../orchestrator/lifecycle/selfRestarts.js';
+import { createAfterStart, type AfterStart } from '../orchestrator/lifecycle/afterStart.js';
 import { registerLifecycleRoutes } from './agents/lifecycleRoutes.js';
 import { createAiSources } from '../orchestrator/sources/aiSources.js';
 import { createWarmLocalModels } from '../orchestrator/sources/warmModels.js';
@@ -117,7 +105,6 @@ import { createAppsAndSources } from '../orchestrator/apps/appsAndSources.js';
 import { createConsoles } from '../orchestrator/console/consoles.js';
 import { createMembersAndInvites } from '../orchestrator/members/membersAndInvites.js';
 import { resumeFirstContacts } from '../orchestrator/members/claim.js';
-import { inChannelConfigTurn } from '../orchestrator/members/members.js';
 import { registerBrowserRoutes } from './console/browserRoutes.js';
 import { consoleSessionWatch, registerConsoleRoutes } from './console/consoleRoutes.js';
 import { createMachines } from '../orchestrator/machines/machines.js';
@@ -129,24 +116,26 @@ import { createConnectionsAndAccess } from '../orchestrator/google/connectionsAn
 import { createProblemReports } from '../orchestrator/diagnostics/problemReports.js';
 import { createHealthChecks } from '../orchestrator/health/healthChecks.js';
 import { createHatchabotAgent } from '../orchestrator/ops/hatchabotAgent.js';
+import { createOwnerNotes, type OwnerNotes } from '../orchestrator/ops/ownerNotes.js';
 import { sixAtATimeWhenReady } from '../util/queues.js';
 import { HOST_GOING, IMAGE_TAG_RE, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, NO_COMPRESS, OPS_ALONE, type RouteContext } from './routeContext.js';
-import { forgetDmPolicy } from '../orchestrator/channels/dmPolicyMemo.js';
-import { GOOGLE_SERVICES, syncConnections } from '../orchestrator/google/googleConnections.js';
-import { verifyAgentAccess } from '../orchestrator/google/accessOverview.js';
+import { GOOGLE_SERVICES } from '../orchestrator/google/googleConnections.js';
 import { ownerChatRoutes, tellOwner } from '../channels/notify.js';
 
 /** The largest file (or folder as .tar.gz) that moves through an agent's Files tab, either way. */
 const FILE_MAX_BYTES = Math.max(1, Number(process.env.HATCHABOT_FILE_MAX_MB ?? 512)) * 1024 * 1024;
-import type { EmbedderService } from '../embedder/embedder.js';
-import { hibernateSweep, wakeAgent, wakeSweep, type HibernateDeps } from '../orchestrator/lifecycle/hibernate.js';
+import { createAgentBusy } from '../orchestrator/lifecycle/agentBusy.js';
+import { createHibernation, type Hibernation } from '../orchestrator/lifecycle/hibernation.js';
 import { clearStaleRuntimePinsWhenUp } from '../orchestrator/sources/runtimePins.js';
 import { rebuildPolicy } from '../domain/rebuildPolicy.js';
-import { holdDeleteEnds, KIND_LABEL, operationRefusal, operationsOverFor, publicOperation, STARTS_IT_AT_ITS_END } from '../orchestrator/lifecycle/operations.js';
+import { KIND_LABEL, publicOperation, STARTS_IT_AT_ITS_END } from '../orchestrator/coordination/operations.js';
 import { recoverOperation, startOperationRetryLoop, startResumeOperations, type ResumeContext, type ResumingOperations } from '../orchestrator/lifecycle/operationsResume.js';
 import type { buildDerivedImage, removeDerivedImage } from '../orchestrator/machines/derivedImage.js';
 import type { Agent, AIProfile, Host } from '../domain/types.js';
 import { ownerIdOf } from './principal.js';
+import { createAgentChecks } from './agentChecks.js';
+import { createOnceHolds } from './requestHolds.js';
+import { latePorts } from './latePorts.js';
 import { registerWebChatRoutes, webChatBusy } from './chat/webChat.js';
 import type { IdentityVerifier } from './signIn/identity.js';
 
@@ -215,6 +204,38 @@ export interface ApiDeps {
   connectors?: Partial<Record<ConnectorKind, ChannelConnector>>;
 }
 
+/**
+ * What registerRoutes builds after a service that needs it: the real cycles
+ * of its wiring (HB-1619). Each is reached through a named port
+ * (src/api/latePorts.ts), filled right where it is built and read only when
+ * the earlier service calls it, never while it is being built
+ * (test/wiringOrder.test.ts). Who reads each one early:
+ */
+type Later = Pick<RouteContext, 'lifecycle' | 'settings' | 'channels' | 'apps' | 'consoles' | 'machines' | 'usage' | 'hatchabotAgent' | 'google' | 'health' | 'transfers' | 'memorySearch' | 'memory'> & {
+  // lifecycle: the agent view, built before it, for an archive's step.
+  // settings: the lifecycle (limits turn, budget note, forgetting) and the agent view.
+  // channels: the lifecycle's reads of an agent's bots.
+  // apps, consoles, machines: the lifecycle (a waiting install, the browsers, peaks and cap hits);
+  //   the after-start (the browser, the console's guests).
+  // usage: the lifecycle and the machines (a pause given up at a stop), the settings (a cheaper model refused).
+  // hatchabotAgent: the machines' notes to the owner.
+  // google, health: the after-start (an agent's Google accounts, its limits).
+  // transfers: the schedules' adopts left for later.
+  // memorySearch: the embedder each setup, restore, move and runner reaches.
+  // memory: the settings (recovery after a rebuild) and the consults (a turn still answering).
+  /** Sleep and wake: the lifecycle's sweeps, and the wake the consoles, members, consults and memory ask. */
+  hibernation: Hibernation;
+  /** The channels service's note on the owner's phone (the owner notes use its connectors). */
+  ownerNotes: OwnerNotes;
+  /** What follows a start or a wake: the lifecycle's Start and wake. */
+  afterStart: AfterStart;
+  /** A switched memory search engine still owed its rebuild: the lifecycle and the memory search service. */
+  switchPendingFor: (a: Agent) => boolean;
+  /** An archived agent's bots parked: the lifecycle's archive. */
+  parkArchivedChannels: (agent: Agent) => Promise<void>;
+  /** The long operations' context: the lifecycle's recovery of a held one. */
+  opsCtx: ResumeContext;
+};
 
 export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promise<RoutesHandle> {
   const { store, secrets } = deps;
@@ -242,6 +263,25 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     customTypes: /^text\/(?!event-stream)|(?:\+|\/)json(?:;|$)|^(?:application|text)\/javascript(?:;|$)|^image\/svg\+xml(?:;|$)/,
     globalDecompression: false,
   });
+
+  /**
+   * Orchestrators already report what they do; this sends it to the log AND
+   * to the agent's timeline, so the app can answer "what happened to this
+   * agent?" instead of only "what state is it in now?".
+   */
+  const trace =
+    (agentId?: string) =>
+    (event: string, detail: Record<string, unknown>): void => {
+      app.log.info(detail, event);
+      const id = agentId ?? (typeof detail.agentId === 'string' ? detail.agentId : undefined);
+      if (id) {
+        try {
+          store.recordEvent(id, event, detail);
+        } catch {
+          /* a timeline write must never break the operation it describes */
+        }
+      }
+    };
 
   // Browser hardening on every response. No other site may frame the app (the
   // session cookie is SameSite=Strict, so a framed copy would be signed out
@@ -275,25 +315,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     return payload;
   });
 
-  /**
-   * Orchestrators already report what they do; this sends it to the log AND
-   * to the agent's timeline, so the app can answer "what happened to this
-   * agent?" instead of only "what state is it in now?".
-   */
-  const trace =
-    (agentId?: string) =>
-    (event: string, detail: Record<string, unknown>): void => {
-      app.log.info(detail, event);
-      const id = agentId ?? (typeof detail.agentId === 'string' ? detail.agentId : undefined);
-      if (id) {
-        try {
-          store.recordEvent(id, event, detail);
-        } catch {
-          /* a timeline write must never break the operation it describes */
-        }
-      }
-    };
-
   // Agent archives arrive as raw bytes (import). The ceiling is what an
   // import can accept at all (transfer.ts's MAX_STATE_BYTES, base64-inflated)
   // — a bigger body only ever sat in memory to be refused (26th audit).
@@ -325,316 +346,9 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     },
   );
 
-  /**
-   * Resolve an agent by id AND check it belongs to the caller. Every by-id
-   * route goes through this — without it, ownerId scoping exists only on the
-   * list endpoints and provides no isolation the moment a second owner exists
-   * (docs/identity.md phase 1).
-   */
-  const ownedAgent = (req: FastifyRequest, id: string): Agent | undefined => {
-    const agent = store.getAgent(id);
-    if (!agent || agent.ownerId !== ownerIdOf(req)) return undefined;
-    return agent;
-  };
-  /**
-   * Deleted or being deleted: nothing more is stored for it. A credential
-   * saved then sat on the tombstone, past the delete's scrub (HB-0322). Asked
-   * again after any wait, since the delete may land during it.
-   */
-  const agentGone = (id: string): boolean => {
-    const state = store.getAgent(id)?.state;
-    return !state || state === 'DELETED' || state === 'DELETING';
-  };
-
-  /**
-   * Phase 4 (docs/identity.md): an agent a member may *see* — theirs by
-   * ownership or by active membership. Read-only surfaces use this; anything
-   * that changes the agent's life (lifecycle, files, members, export, delete)
-   * stays on ownedAgent so a `user` member can't touch it.
-   */
-  const visibleAgent = (req: FastifyRequest, id: string): Agent | undefined => {
-    const agent = store.getAgent(id);
-    if (!agent) return undefined;
-    return store.accessRole(agent.id, ownerIdOf(req)) ? agent : undefined;
-  };
-
-  /**
-   * The only shape an Agent leaves this process in. gatewayToken is a
-   * credential for full agent control (served on demand by /gateway), so
-   * stripping it belongs here rather than in each route's spread — four
-   * mutation routes previously leaked it by returning the raw row.
-   */
-  /**
-   * An agent's swap as the app shows it: the allowance it should have
-   * (`swapAllowanceEffective`, "off" or a size), what its container runs with
-   * (`swapInEffect`), how much of it is in swap now (`swapBytes`), and — when
-   * an allowance is set but the host does not compress swap — why it is
-   * withheld and the fix.
-   */
-  const swapViewOf = async (a: Agent, running?: import('../providers/provider.js').RuntimeInfo): Promise<Record<string, unknown>> => {
-    const lim = agentMemoryLimits(store, a);
-    const out: Record<string, unknown> = { swapAllowanceEffective: lim.swap ?? 'off', swapAllowanceDefault: defaultSwapAllowance() };
-    if (running?.swapBytes !== undefined) out.swapBytes = running.swapBytes;
-    if (running?.memorySwapLimitBytes !== undefined && running.memoryLimitBytes) {
-      const extra = running.memorySwapLimitBytes - running.memoryLimitBytes;
-      out.swapInEffect = running.memorySwapLimitBytes < 0 ? 'unlimited' : extra > 0 ? formatMemoryCap(extra) : 'off';
-    }
-    if (lim.swap) {
-      const host = await providerFor(a.hostId).compressedSwap?.().catch(() => undefined);
-      if (host && !host.compressed) Object.assign(out, { swapWithheld: host.why, swapFix: COMPRESSED_SWAP_FIX });
-    }
-    return out;
-  };
-  /** Being archived right now: the agent lifecycle service's marker (`lifecycle.records`, built below; read when asked). */
-  const isArchiving = (agentId: string): boolean => lifecycle.records.isArchiving(agentId);
-  /**
-   * Its peers are not the ones its last rebuild installed (the call-agent
-   * tool): its card's "peers changed", and Start's judgement
-   * (rebuildOwedAtStart), which keeps no mark that nothing would clear once
-   * the peers went back to what it has (HB-0465). The agent list and the bulk
-   * Connect ask the same of all an owner's agents at once
-   * (store.agentsWithPeersPending, in the same peersCsv form).
-   */
-  const peersNotInstalled = (agentId: string): boolean =>
-    peersCsv(store.listAgentPeers(agentId)) !== store.appliedPeersCsv(agentId);
-  const publicAgent = (agent: Agent, extra: Record<string, unknown> = {}) => {
-    const desired = store.getAIProfile(agent.aiProfileId);
-    // What this agent WILL run: its own override if any, else the profile
-    // default (local ignores the override — effectiveModel handles that).
-    const desiredModel = desired ? effectiveModel(agent, desired) : undefined;
-    const switched =
-      (agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) ||
-      (!!agent.appliedModel && !!desiredModel && agent.appliedModel !== desiredModel);
-    return {
-      ...agent,
-      gatewayToken: undefined,
-      // Keep its logins (HB-0680): whether it does. Its profile's id and the
-      // sites are the owner's, from GET /v1/agents/:id/browser.
-      browserLogins: undefined,
-      browserSites: undefined,
-      // Saved/applied library choices are read only through the owner-scoped
-      // skills route, not the roster and detail views shared with members.
-      curatedSkills: undefined,
-      appliedCuratedSkills: undefined,
-      keepsLogins: agent.browser && agent.browserLogins ? true : undefined,
-      // An answered bot-token step is setup's to take up, not the owner's:
-      // shown as setting up, so no app or CLI reads it as asked again.
-      pendingAction: agent.pendingAction?.received ? undefined : agent.pendingAction,
-      // The raw template layer is bulky file text — the app only needs to know
-      // the values are editable; the PUT /params route re-reads the real thing.
-      paramFiles: undefined,
-      hasParamFiles: !!agent.paramFiles,
-      hasGateway: !!(agent.gatewayPort && agent.gatewayToken),
-      /** What the runtime is actually running right now. */
-      model: agent.appliedModel ?? desiredModel,
-      /** What it WILL run after a rebuild, when that differs from now. */
-      pendingModel: switched ? desiredModel : undefined,
-      /**
-       * That model waits for a rebuild it is owed (a source switch, one due
-       * at its next start, or the image its class's model needs:
-       * modelWaitingForImage), rather than for a runtime that refused it:
-       * the class list counts only the latter as "still on an old model".
-       */
-      rebuildWaits: switched ? !!(agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) || !!agent.rebuildOnStart || (!!desiredModel && settings.classes.modelWaitingForImage(agent.id) === desiredModel) : undefined,
-      /** True when the granted peer set differs from what was installed at the
-       *  last rebuild — the call-agent tool is (re)installed on rebuild, so this
-       *  agent needs one before it can consult its current peers. */
-      peersPending: peersNotInstalled(agent.id),
-      /** The agent's class name (for display/filter), resolved from classId. */
-      className: agent.classId ? store.getAgentClass(agent.classId)?.name : undefined,
-      /** The models this agent could switch to (its profile's menu), so the
-       *  app can offer a per-agent picker without another round-trip. */
-      profileModels: desired && desired.vendor !== 'local'
-        ? [desired.model, ...(desired.models ?? [])].filter((m, i, a) => a.indexOf(m) === i)
-        : [],
-      profileDefaultModel: desired?.model,
-      /** The raw per-agent override (undefined = follows the default), so the
-       *  picker can show which choice is currently in effect. */
-      modelOverride: agent.model,
-      /** Everything this agent can access, unified: legacy read-only folders
-       *  plus richer DataSources. One list so the app can show "what data does
-       *  this agent have" at a glance. */
-      dataSources: dataSourcesFor(agent),
-      dataSummary: dataSummaryFor(agent),
-      /** Per-agent environment variables — names only; the secret values are
-       *  write-only and never leave the SecretStore. */
-      envVars: store.listAgentEnv(agent.id).map((e) => ({ id: e.id, name: e.name, createdAt: e.createdAt })),
-      /** Mid-operation (move, backup, export, adopt…): the state alone reads
-       *  as a lie — a move shows STOPPED for a minute — so the app can show
-       *  "working" instead of leaving the owner to think nothing is happening. */
-      busy: isBusy(agent.id),
-      /** Its long operation that is not over (operations.ts): running, interrupted
-       *  by a restart, or held for the owner's choice — with the choices. */
-      operation: publicOperation(store.activeOperationFor(agent.id)),
-      /** Being archived right now (saving its conversation, then stopping): the step and since when. */
-      archiving: lifecycle.records.archivingNow(agent.id),
-      /** Asleep (hibernate.ts): stopped by the idle rule; a message, its console or an ask wakes it. */
-      hibernatedAt: agent.hibernatedAt,
-      /** A copy was downloaded while it stood stopped: deleting it does not park its bot (web: del). */
-      exportedAt: agent.exportedAt,
-      /** A change is waiting for its next start, which is a rebuild (HB-0411). */
-      rebuildOnStart: agent.rebuildOnStart,
-      hibernate: agent.hibernate,
-      /** The management agent's tool lockdown was loosened: key suspended. */
-      opsDrift: agent.ops ? opsDriftOf(agent.id) : undefined,
-      ...extra,
-      // A member of someone else's agent gets what it can DO, never where the
-      // owner's files live, their env var names, or its gateway port (26th audit).
-      ...((extra.role !== undefined && extra.role !== 'owner') || extra.foreign === true
-        // A legacy folder's id IS its path: renamed for them too (night review).
-        ? { dataSources: dataSourcesFor(agent).map((d) => ({ ...d, hostPath: undefined, ...(d.legacy ? { id: `legacy:${d.mountName}` } : {}) })), envVars: [], gatewayPort: undefined, sharedPaths: undefined,
-          // Why a stopped one did not start names the owner's machines (Store.markNotStarted).
-          stateReason: agent.state === 'FAILED' ? agent.stateReason : undefined,
-          // Members see that it is busy with something, never what or the owner's choices.
-          operation: ((o) => o && { kind: o.kind, kindLabel: o.kindLabel, status: o.status })(publicOperation(store.activeOperationFor(agent.id), { recovery: false })) }
-        : {}),
-    };
-  };
-
-  /** Legacy shared_paths + data_sources, as one uniform list for the app. */
-  const dataSourcesFor = (agent: Agent) => [
-    ...(agent.sharedPaths ?? []).map((p) => ({
-      id: `legacy:${p}`,
-      kind: 'folder' as const,
-      access: 'ro' as const,
-      mountName: basename(p),
-      hostPath: p,
-      legacy: true,
-    })),
-    ...store.listDataSources(agent.id).map((d) => ({
-      id: d.id,
-      kind: d.kind,
-      access: d.access,
-      mountName: d.mountName,
-      hostPath: d.hostPath,
-      mountAtHostPath: d.mountAtHostPath,
-      repoUrl: d.repoUrl,
-      // Public half of the deploy key — safe to show, and the owner needs it to
-      // grant the repo access (as a read, or write for rw, deploy key).
-      pubKey: d.pubKey,
-      /** Why the last clone failed, so the card can say which repo is stuck
-       *  instead of the owner digging through the audit log. */
-      syncError: d.syncError,
-      legacy: false,
-    })),
-  ];
-
-  /** One-line "reads 2 folders · 1 writable folder" for the card. */
-  const dataSummaryFor = (agent: Agent): string | undefined => {
-    const all = dataSourcesFor(agent);
-    if (!all.length) return undefined;
-    const ro = all.filter((d) => d.kind === 'folder' && d.access === 'ro').length;
-    const rw = all.filter((d) => d.kind === 'folder' && d.access === 'rw').length;
-    const git = all.filter((d) => d.kind === 'git').length;
-    const parts: string[] = [];
-    if (ro) parts.push(`reads ${ro} folder${ro > 1 ? 's' : ''}`);
-    if (rw) parts.push(`${rw} writable folder${rw > 1 ? 's' : ''}`);
-    if (git) parts.push(`${git} git repo${git > 1 ? 's' : ''}`);
-    return parts.join(' · ');
-  };
-
-  /**
-   * A moved agent's bot now belongs to another server. Starting, rebuilding
-   * or retrying this copy would put two runtimes on one token and they would
-   * fight over every message — so refuse until the owner explicitly says the
-   * move was undone.
-   */
-  const movedAway = (agent: Agent, reply: any): boolean => {
-    if (!agent.migratedTo) return false;
-    reply.code(409).send({
-      error:
-        `"${agent.name}" was moved to ${agent.migratedTo}. Starting this copy would make two ` +
-        `agents poll the same Telegram bot and messages would go to whichever answers first. ` +
-        `If the move was undone, clear it first (Edit → "Runs here again").`,
-    });
-    return true;
-  };
-
-  /**
-   * A lifecycle request against an agent mid-migrate/adopt/import. Those
-   * operations hold the busy flag precisely because, from the outside, the
-   * agent looks like an ordinary stopped one — and acting on that look is how
-   * a mid-migration Start ends with two runtimes polling one bot token.
-   */
-  /**
-   * A long operation on disk (operations.ts) — running, interrupted by a
-   * restart, or held for the owner's choice — refuses with its own line.
-   * Also what a change only a new container picks up asks first: such an
-   * operation stops the agent for its own reasons and decides what runs next.
-   * Undone, it starts the old container, and that may still hold a bot given
-   * back meanwhile; a change saved under it would be promised for a next start
-   * it never gets (rebuildOrOwe).
-   */
-  const operationRefuses = (agent: Agent, reply: any): boolean => {
-    const onDisk = operationRefusal(store, agent.id);
-    if (!onDisk) return false;
-    reply.code(409).send({ error: onDisk, operation: store.activeOperationFor(agent.id)?.id });
-    return true;
-  };
-  const busyNow = (agent: Agent, reply: any, opts: { deleting?: boolean } = {}): boolean => {
-    // A Delete goes through an adopt held on a torn copy: it removes the files
-    // the hold waits to put right, and records.remove ends the hold (HB-0980).
-    if (!(opts.deleting && holdDeleteEnds(store, agent.id)) && operationRefuses(agent, reply)) return true;
-    // An archive's checkpoint turn runs before the busy flag is taken: a
-    // Rebuild or a move started under it would be cut off by the stop.
-    if (!isBusy(agent.id) && !isArchiving(agent.id)) return false;
-    reply.code(409).send({ error: 'Another operation is already running on this agent.' });
-    return true;
-  };
-
-  /**
-   * May this caller name arbitrary HOST paths (inspect / adopt / sharedPaths /
-   * fromWorkspace)? Only the account that owns the local host — i.e. the
-   * person who set the machine up. Those routes mount or read host
-   * directories at uid 1000; the `sharePathProblem` blocklist protects a few
-   * well-known secrets but is owner-blind, so on a shared box a second
-   * account could otherwise mount another user's home and read it through
-   * their own agent. Refuse rather than widen the blocklist.
-   */
-  const ownsLocalHost = (req: FastifyRequest): boolean => {
-    const ownerId = ownerIdOf(req);
-    const local = store.listHosts(ownerId).find((h) => h.kind === 'local');
-    return !!local && local.ownerId === ownerId;
-  };
   /** Password accounts sign in here: accounts mode, or Google sign-in with them added (docs/identity.md). */
   const localAccountsOn = (): boolean =>
     deps.authMode === 'accounts' || (deps.authMode === 'identity' && process.env.HATCHABOT_LOCAL_ACCOUNTS === '1');
-  /**
-   * Agent caps, checked by EVERY path that creates or revives a live agent
-   * (create, import, restore from file, clone, derive, accept a shared
-   * template, un-archive). ARCHIVED agents don't count — they hold no bot,
-   * container or port. Unset caps = no limit.
-   */
-  // Agents being made right now hold a place each (capacity.ts).
-  // One request at a time for a key (an agent's un-archive, an owner's
-  // manager setup): a double-click ran both, and each made its own (night review).
-  // Held until the request's handler answers, however long its work takes
-  // (HB-0630): its answer is the end of its work, whether or not its caller
-  // is still there to read it. Let go at onSend, which comes with every
-  // answer: onResponse never comes for a caller that hung up (the answer is
-  // never finished), so holds let go there lasted ten more minutes after
-  // the work, and a lapse at ten minutes let a second request in while a
-  // slow first one (a big import, a clone's export) still worked.
-  const onceHeld = new Map<string, string>(); // key → request
-  const holdOnce = (req: FastifyRequest, key: string): boolean => {
-    const holder = onceHeld.get(key);
-    if (holder !== undefined && holder !== req.id) return false;
-    onceHeld.set(key, req.id);
-    return true;
-  };
-  // The agent caps' places (`capHeld`, `capHolds`) are the agent lifecycle
-  // service's (`lifecycle.capacity`, built below; read when a request runs).
-  const releaseHolds = (reqId: string): void => {
-    for (const [k, id] of onceHeld) if (id === reqId) onceHeld.delete(k);
-    lifecycle.capacity.release(reqId);
-  };
-  app.addHook('onSend', async (req, _reply, payload) => { releaseHolds(req.id); return payload; });
-  const capProblem = (req: FastifyRequest): string | undefined =>
-    lifecycle.capacity.claim(req.id, ownerIdOf(req), () => ownsLocalHost(req));
-  // Its row counts itself from the turn it is made (HB-1121).
-  const capRowMade = (req: FastifyRequest): void => { lifecycle.capacity.release(req.id); };
-
-
   // Remote runner providers (Cluster mode) are built per host from its stored
   // Docker endpoint and kept for the process — this cache is that store.
   const remoteProviderCache = deps.remoteProviders ?? new Map<string, RuntimeProvider>();
@@ -662,6 +376,44 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   /** An owner's `ask` can be real work (research, a report): longer than a
    *  consult, and under the 300 s a client's fetch waits for response headers. */
   const ASK_TIMEOUT_MS = Math.max(10_000, envNum('HATCHABOT_ASK_TIMEOUT_MS', 280_000));
+  // The real cycles of the wiring (`Later`, above): each read through its
+  // named port, filled where it is built.
+  const late = latePorts<Later>({
+    lifecycle: true, settings: true, channels: true, apps: true, consoles: true, machines: true, usage: true,
+    hatchabotAgent: true, google: true, health: true, transfers: true, memorySearch: true, memory: true, hibernation: true,
+    ownerNotes: true, afterStart: true, switchPendingFor: true, parkArchivedChannels: true, opsCtx: true,
+  });
+  const later = late.ports;
+  // An agent's sessions read and cached, "last active" and the unread mark:
+  // the conversations service (orchestrator/conversation/; its routes and
+  // section are further down). Built before the agent lifecycle, whose list
+  // and sweeps read it.
+  const conversations = createConversations({ store, providerFor });
+  const { readSessions, newestActivity, lastActiveFor, activityEvidence, unreadFor } = conversations;
+  // What the home screen's Activity order goes by: a conversation, a line on its timeline, or its creation.
+  const lastActivityFor = lastActivityOf(store, lastActiveFor);
+  /**
+   * Which local models are resident right now, per model server, kept 15
+   * seconds; one question at a time per server (src/orchestrator/sources/warmModels.ts).
+   */
+  const warmLocalModels = createWarmLocalModels();
+  // The fleet's default runtime image (the embedding service runs it too).
+  const DEFAULT_BASE = process.env.HATCHABOT_IMAGE ?? 'hatchabot-runtime:latest';
+  // Every tag on a host that is the fleet default's image, cached
+  // (orchestrator/lifecycle/defaultAliases.ts), and a container's restarts by
+  // Docker's policy noted in its Setup log (selfRestarts.ts): the agent list's.
+  const defaultAliasesFor = createDefaultAliases({ providerFor, defaultBase: DEFAULT_BASE });
+  const noteSelfRestart = createSelfRestarts({ trace });
+  // The agent as it leaves this process (orchestrator/lifecycle/agentView.ts):
+  // `publicAgent`, and the parts the agent list and Start read. Its class's
+  // model waiting for an image and its archive's step are read at each call
+  // (the agent settings and agent lifecycle services, built below: their named ports).
+  const agentView = createAgentView({
+    store, providerFor,
+    modelWaitingForImage: (agentId) => later.settings.classes.modelWaitingForImage(agentId),
+    archivingNow: (agentId) => later.lifecycle.records.archivingNow(agentId),
+  });
+  const { publicAgent, peersNotInstalled, swapViewOf } = agentView;
   // ---- the agent lifecycle (HB-0808 step 11) -------------------------------
   // The setup and rebuild queue, the machine's own rebuilds, Start, Stop,
   // sleep and wake, and the owner's choice for a held operation: the agent
@@ -670,53 +422,100 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // the other services, which are told of the queue as functions. Its routes
   // are in lifecycleRoutes.ts; the routes still here reach it through these
   // names, and the context hands the queue's on.
-  const lifecycle = createAgentLifecycle({
+  const lifecycle = late.fill('lifecycle', createAgentLifecycle({
     store, secrets, providerFor, trace,
     channel: deps.channel,
-    // Defined further down (consts in this scope); read only when a setup, a
-    // rebuild, a start, a sweep or a request runs.
-    embedder: () => embedderForProvision,
-    runPendingApp: (agentId) => apps.installed.runPendingApp(agentId),
-    priorChatIdsOf: (username) => channels.bots.priorChatIdsOf(username),
-    browsersNow: (agentId) => consoles.browsers.browsersNow(agentId),
+    // Named ports (`later`: services built further down); read only when a
+    // setup, a rebuild, a start, a sweep or a request runs.
+    embedder: () => later.memorySearch.forProvision,
+    runPendingApp: (agentId) => later.apps.installed.runPendingApp(agentId),
+    priorChatIdsOf: (username) => later.channels.bots.priorChatIdsOf(username),
+    browsersNow: (agentId) => later.consoles.browsers.browsersNow(agentId),
     logError: (detail, msg) => { app.log.error(detail, msg); },
     peersNotInstalled,
-    inLimitsTurn: (agentId, fn) => settings.limits.inLimitsTurn(agentId, fn),
-    applyCurrentLimits: (agentId) => settings.limits.applyCurrentLimits(agentId),
-    tellMemoryBudget: (agentId) => settings.limits.tellMemoryBudget(agentId),
-    clearPinsWhenUp: (a) => clearPinsWhenUp(a),
-    disownPauseOnStop: (agentId) => usage.budgets.disownPauseOnStop(agentId),
-    hibernateDeps: () => hibernateDeps,
-    switchPendingFor: (a) => switchPendingFor(a),
+    inLimitsTurn: (agentId, fn) => later.settings.limits.inLimitsTurn(agentId, fn),
+    applyCurrentLimits: (agentId) => later.settings.limits.applyCurrentLimits(agentId),
+    tellMemoryBudget: (agentId) => later.settings.limits.tellMemoryBudget(agentId),
+    clearPinsWhenUp: (a) => later.afterStart.clearPinsWhenUp(a),
+    disownPauseOnStop: (agentId) => later.usage.budgets.disownPauseOnStop(agentId),
+    hibernateDeps: () => later.hibernation.deps,
+    switchPendingFor: (a) => later.switchPendingFor(a),
     activityEvidence: (a) => activityEvidence(a),
-    recoverOperation: (opId, action) => recoverOperation(opsCtx, opId, action),
+    recoverOperation: (opId, action) => recoverOperation(later.opsCtx, opId, action),
     // Create, archive, unarchive and delete (agentRecords.ts).
     hostGoing: (hostId) => (removingHosts.has(hostId) ? HOST_GOING : undefined),
-    connectorFor: (kind) => channels.bots.connectorFor(kind),
-    dmChannelPeople: (agent, kind, secretRef, text) => channels.bots.dmChannelPeople(agent, kind, secretRef, text),
-    parkArchivedChannels: (agent) => parkArchivedChannels(agent),
-    forgetSettings: (agentId) => settings.forgetAgent(agentId),
-    // Defined further down (a const in this scope); called only by a delete or an archive.
+    connectorFor: (kind) => later.channels.bots.connectorFor(kind),
+    dmChannelPeople: (agent, kind, secretRef, text) => later.channels.bots.dmChannelPeople(agent, kind, secretRef, text),
+    parkArchivedChannels: (agent) => later.parkArchivedChannels(agent),
+    forgetSettings: (agentId) => later.settings.forgetAgent(agentId),
+    // The conversations service (above); called only by a delete or an archive.
     forgetConversations: (agentId) => conversations.forgetAgent(agentId),
     // The agent list (agentList.ts).
-    publicAgent: (agent, extra) => publicAgent(agent, extra),
-    noteSelfRestart: (a, running) => noteSelfRestart(a, running),
-    swapViewOf: (a, running) => swapViewOf(a, running),
-    defaultAliasesFor: (hostId) => defaultAliasesFor(hostId),
+    publicAgent,
+    noteSelfRestart,
+    swapViewOf,
+    defaultAliasesFor,
     lastActiveFor: (a) => lastActiveFor(a),
     lastActivityFor: (a) => lastActivityFor(a),
     unreadFor: (a, ownerId) => unreadFor(a, ownerId),
-    botDisplayNameFor: (agentId, secretRef) => channels.bots.botDisplayNameFor(agentId, secretRef),
+    botDisplayNameFor: (agentId, secretRef) => later.channels.bots.botDisplayNameFor(agentId, secretRef),
     warmLocalModels: (baseUrl) => warmLocalModels(baseUrl),
-    peakSinceClear: (a, kernelPeak, current) => machines.resources.peakSinceClear(a, kernelPeak, current),
-    capHitsSince: (a, raw, startedAt) => machines.resources.capHitsSince(a, raw, startedAt),
-    machineBudgetView: (now) => usage.budgets.machineBudgetView(now),
+    peakSinceClear: (a, kernelPeak, current) => later.machines.resources.peakSinceClear(a, kernelPeak, current),
+    capHitsSince: (a, raw, startedAt) => later.machines.resources.capHitsSince(a, raw, startedAt),
+    machineBudgetView: (now) => later.usage.budgets.machineBudgetView(now),
     warn: (detail, msg) => { app.log.warn(detail, msg); },
     // Off in tests, as before.
     sweepEveryMs: !process.env.VITEST && process.env.NODE_ENV !== 'test' ? Number(process.env.HATCHABOT_REBUILD_SWEEP_MS) || 5 * 60_000 : 0,
-  });
+  }));
   const { kickProvision, provisionWhenFree, kickRebuild, oweRebuild, rebuildOrOwe, inFlight, isInFlight } = lifecycle.queue;
   const { rebuildNeedOf } = lifecycle.rebuilds;
+  /** Being archived right now: the agent lifecycle service's marker. */
+  const isArchiving = (agentId: string): boolean => lifecycle.records.isArchiving(agentId);
+  // The checks a by-id route makes before it acts (src/api/agentChecks.ts):
+  // who may see or change the agent, gone, moved away, under a long
+  // operation, busy, or not running.
+  const checks = createAgentChecks({ store, isArchiving });
+  const { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, busyNow, runningAgent } = checks;
+  // One request at a time for a key (src/api/requestHolds.ts), and the places
+  // the agent caps hold for the requests that make an agent (`capHeld`,
+  // `capHolds`: the agent lifecycle service's `lifecycle.capacity`, above):
+  // a request's holds let go at its onSend, which comes with every answer
+  // (HB-0630). No hook is added between the ones above and this one.
+  const onceHolds = createOnceHolds();
+  const { holdOnce } = onceHolds;
+  app.addHook('onSend', async (req, _reply, payload) => { onceHolds.release(req.id); lifecycle.capacity.release(req.id); return payload; });
+  /**
+   * Agent caps, checked by EVERY path that creates or revives a live agent
+   * (create, import, restore from file, clone, derive, accept a shared
+   * template, un-archive). ARCHIVED agents don't count — they hold no bot,
+   * container or port. Unset caps = no limit. Agents being made right now
+   * hold a place each (capacity.ts), let go at the request's onSend (above).
+   */
+  const capProblem = (req: FastifyRequest): string | undefined =>
+    lifecycle.capacity.claim(req.id, ownerIdOf(req), () => ownsLocalHost(req));
+  // Its row counts itself from the turn it is made (HB-1121).
+  const capRowMade = (req: FastifyRequest): void => { lifecycle.capacity.release(req.id); };
+  // How the app is reached (orchestrator/reach/reach.ts; its section is with
+  // the accounts service, below): its addresses and the tailnet probe's timers.
+  const reach = createReach({
+    publicUrl: () => deps.publicUrl,
+    port: () => Number(process.env.PORT) || 8080,
+    proxyPort: () => proxyPort(),
+    proxyListener: () => proxyListenerState(),
+    envPath: () => join(process.cwd(), '.env'),
+    signinLinkAudience: () => signinLinkAudience(),
+    publicStatus: () => app.publicAccess?.status(),
+    refreshOn: !process.env.VITEST && process.env.NODE_ENV !== 'test',
+    trace,
+    warn: (detail, msg) => app.log.warn(detail, msg),
+    authMode: () => deps.authMode,
+    countLocalAccounts: () => store.countLocalAccounts(),
+    localAccountsOn,
+    loopbackIsRemote,
+    rebuildsAtOnce: () => lifecycle.queue.atOnce(),
+  });
+  // Every feature that makes a link reads these two (one copy, the service's; on the context too).
+  const { appUrl: appUrlFor, linkUrl: linkUrlFor } = reach.address;
 
   // ---- an agent's files and its core-files turn (HB-0808 step 13) ----------
   // The agent files service (orchestrator/files/files.ts) owns the agent's
@@ -732,6 +531,28 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     fileMaxBytes: FILE_MAX_BYTES,
   });
   const { withAgentsMdTurn, withCoreFilesTurn, freshRunning } = files.turns;
+  /** Shutdown has begun (`stop`): the boot's waits for a container, and the docs syncs' waits for a busy agent, end. */
+  const routesStop = new AbortController();
+  /** The boot's wait for a container the record says is running, as the settings service's (afterRestart.ts). */
+  const bootUpWait: UpWait = { tries: UP_TRIES, everyMs: upEveryMs(), sleep: sleepUnref, stopped: () => routesStop.signal.aborted };
+  // The sync of a running agent's managed AGENTS.md sections, owed in the
+  // store until it has run (orchestrator/files/docsSync.ts, HB-0834), in its
+  // AGENTS.md turn: the apps, Google, Hatchabot agent, machine settings and
+  // definition services ask it, and the boot runs each one still owed.
+  const docsSync = createDocsSync({ store, providerFor, trace, withAgentsMdTurn, stopped: routesStop.signal });
+  const { syncDocsHeld, syncDocsFor } = docsSync;
+  // What follows a start or a wake (orchestrator/lifecycle/afterStart.ts): the
+  // lifecycle, a restore and the boot's resume run it. Its reads of the
+  // browser panel, the health checks and the Google service go through their
+  // named ports.
+  const afterStart = late.fill('afterStart', createAfterStart({
+    store, secrets, channel: deps.channel, providerFor, trace, syncDocsHeld, isInFlight, stopped: routesStop.signal,
+    browsersNow: (agentId) => later.consoles.browsers.browsersNow(agentId),
+    limitsCheck: (opts) => later.health.limitsCheck(opts),
+    syncConsoleWhenUp: (agentId) => later.consoles.gateway.consoleAccess.syncWhenUp(agentId),
+    connSyncDeps: (hostId) => later.google.connSyncDeps(hostId),
+  }));
+  const { clearPinsWhenUp, owedAfterStart, afterItsOperation, startHooksFor } = afterStart;
 
   /**
    * The model-change ledger (modelLedger.ts): who made a change and how. A
@@ -788,18 +609,22 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // agent settings service (orchestrator/lifecycle/agentSettings.ts) owns the
   // queues, the holds and the turns. Its routes are in classRoutes.ts and
   // modelRoutes.ts; the routes still here reach it through these names.
-  const settings = createAgentSettings({
+  const settings = late.fill('settings', createAgentSettings({
     store, providerFor, trace, agentGone, withAgentsMdTurn,
     warn: (detail, event) => { app.log.warn(detail, event); },
     inFlight,
     // A budget's switch to a cheaper model the boot's write could not put on
-    // (HB-1404): the usage service, built further down; called only at resume.
-    owedRefused: (id, ask, how) => usage.budgets.cheaperRefused(id, ask, how),
-  });
+    // (HB-1404): the usage service, built further down (its named port); called only at resume.
+    owedRefused: (id, ask, how) => later.usage.budgets.cheaperRefused(id, ask, how),
+  }));
   const { applyModelToRuntime, imagePinCheck, subscriptionRuntimeProblem, finalModelCheck } = settings.models;
   const { inLimitsTurn, applyCurrentLimits, tellMemoryBudget, setMemoryCap, setSwapAllowance } = settings.limits;
   const { detachClassIfDrifted } = settings.classes;
   const { withSourceHold } = settings.sourceHolds;
+  // An agent's file ceiling on each of its chat apps, set live in its limits
+  // turn (orchestrator/lifecycle/filesCap.ts): PATCH, a fleet default and the
+  // schedules' quick pass ask it.
+  const applyFilesCap = createFilesCap({ store, providerFor, trace, inLimitsTurn });
 
   // ---- AI sources (HB-0808) -------------------------------------------------
   // Agents moved onto a source in bulk, a default model applied to the agents
@@ -808,9 +633,9 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   const sources = createAiSources({
     store, providerFor, trace, agentGone, kickRebuild, oweRebuild,
     // A recovery chained after a switch's rebuild takes its slot in
-    // `recovering`, the memory service's (built further down; called only by
+    // `recovering`, the memory service's (built further down, its named port; called only by
     // a request): one Set for Recover context and the switch.
-    recoverAfterRebuild: (id) => memory.history.afterRebuild(id),
+    recoverAfterRebuild: (id) => later.memory.history.afterRebuild(id),
     secretOf: (ref) => secrets.get(ref),
     models: settings.models,
     detachClassIfDrifted, withSourceHold,
@@ -823,7 +648,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // sweep). Its routes are in channelRoutes.ts; the routes still here reach
   // it through these names.
   const offInTests = !!process.env.VITEST || process.env.NODE_ENV === 'test';
-  const channels = createChannels({
+  const channels = late.fill('channels', createChannels({
     store, secrets, providerFor, trace,
     channel: deps.channel,
     connectors: deps.connectors,
@@ -831,13 +656,32 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     // HB-0830). Not said on its timeline: the handover's own lines say what happened.
     oweRebuild: (agentId) => { oweRebuild(agentId, () => {}); },
     nameRetryMs: offInTests ? 0 : 10 * 60_000,
-    ...(deps.oauthFetch ? { telegramFetch: deps.oauthFetch } : {}),
+    // Telegram's Bot API read at each call, as the routes read it per request before HB-1621 (a test's
+    // stand-in, or the global fetch as it is then).
+    telegramFetch: (url, init) => (deps.oauthFetch ?? fetch)(url, init),
     // Told on the owner's phone (opsPush, below): only the sweep pushes, and it starts a minute after this.
-    opsPush: { waiting: (ownerId, headline, detail, opts) => opsPush.waiting(ownerId, headline, detail, opts) },
+    opsPush: { waiting: (ownerId, headline, detail, opts) => later.ownerNotes.opsPush.waiting(ownerId, headline, detail, opts) },
     knockCacheMs: process.env.VITEST ? 0 : Number(process.env.HATCHABOT_KNOCK_CACHE_MS ?? 30_000),
     sweepEveryMs: offInTests ? 0 : Number(process.env.HATCHABOT_PAIRING_SWEEP_MS ?? 5 * 60_000),
-  });
+    // The bot changes and a knock let in (botChanges.ts, pairingChanges.ts):
+    // an archive under way refuses one, a deleted agent gets nothing more
+    // stored, and the rebuild a change asks for is the agent lifecycle's (above).
+    isArchiving: (agentId) => isArchiving(agentId),
+    agentGone,
+    rebuildOrOwe: (was, opts) => rebuildOrOwe(was, opts),
+    kickRebuild: (agentId, opts) => kickRebuild(agentId, opts),
+    warn: (detail, msg) => { app.log.warn(detail, msg); },
+    error: (detail, msg) => { app.log.error(detail, msg); },
+  }));
   const { connectorFor, renameChannelBot, dmChannelPeople, forgetBotName, priorChatIdsOf } = channels.bots;
+  // How Hatchabot reaches an owner personally (orchestrator/ops/ownerNotes.ts):
+  // their own chat on any app, and the notes on their phone through their
+  // management agent's own bot, over the channels' connectors.
+  const ownerNotes = late.fill('ownerNotes', createOwnerNotes({
+    store, secrets, ...(deps.pushFetch ? { pushFetch: deps.pushFetch } : {}),
+    connectorFor, appUrl: () => appUrlFor(), log: (event, detail) => app.log.info(detail, event),
+  }));
+  const { ownerChat, tellUsageSpike, opsPush, taskNotePush, ownerNoteReach } = ownerNotes;
 
   // ---- backups, snapshots and restores (HB-0808) ----------------------------
   // An agent's snapshots, the backup sets and a restore from one, recovery
@@ -847,8 +691,8 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   const backups = createBackups({
     store, secrets, providerFor, trace, agentGone, withCoreFilesTurn,
     channel: deps.channel,
-    // Defined further down (consts in this scope); read only when a restore runs.
-    embedder: () => embedderForProvision,
+    // Named ports (services built further down); read only when a restore runs.
+    embedder: () => later.memorySearch.forProvision,
     afterStart: (agentId) => startHooksFor(agentId),
     inFlight: isInFlight,
     isArchiving,
@@ -863,15 +707,15 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // Its routes are in appRoutes.ts. Setup that finishes (kickProvision) and
   // the boot resume run a waiting install; the boot resume settles an app
   // operation with `appDeps`.
-  const apps = createAppsAndSources({
+  const apps = late.fill('apps', createAppsAndSources({
     store, secrets, providerFor, trace, agentGone, withAgentsMdTurn,
     channel: deps.channel,
     appGit: deps.appGit ?? hostGit,
     appCacheDir: join(dirname(process.env.HATCHABOT_DB ?? defaultDbPath()), 'app-sources'),
     warn: (detail, event) => { app.log.warn(detail, event); },
-    // Defined further down (a const in this scope); called only when a repo is removed.
+    // The docs sync (above); called only when a repo is removed.
     syncDocsHeld: (a, provider) => syncDocsHeld(a, provider),
-  });
+  }));
   const { runPendingApp, appDeps } = apps.installed;
 
   // ---- the console and the browser panel (HB-0808) --------------------------
@@ -882,10 +726,10 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // consoleRoutes.ts and browserRoutes.ts; the routes still here reach it
   // through these names (members and web chat bring a gateway in step; a
   // start, wake or rebuild sweeps the agent's browser).
-  const consoles = createConsoles({
+  const consoles = late.fill('consoles', createConsoles({
     store, providerFor, trace,
-    // Defined further down (a const in this scope); called only when a console wakes a sleeping agent.
-    ensureAwake: (agent, why) => ensureAwake(agent, why),
+    // The hibernation's named port (built further down); called only when a console wakes a sleeping agent.
+    ensureAwake: (agent, why) => later.hibernation.ensureAwake(agent, why),
     // Read at each call: tests and the sign-in set these on the app after this runs.
     cookieSignIn: () => !!app.principalFromCookieHeader,
     signedInAs: (cookie, https) => app.principalFromCookieHeader?.(cookie, https),
@@ -893,7 +737,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     sessionOf: (cookie, https) => readSessionCookie(cookie, https)?.value,
     warn: (detail, event) => { app.log.warn(detail, event); },
     browserSweepEveryMs: offInTests ? 0 : Number(process.env.HATCHABOT_BROWSER_SWEEP_MS) || 60_000,
-  });
+  }));
   const { consoleAccess } = consoles.gateway;
   const { browsersNow } = consoles.browsers;
   const { watchConsoleSession, watchConsoleHttp } = consoleSessionWatch(app, consoles.gateway);
@@ -904,32 +748,30 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // owns the image copies, the stats cache, the builds' state and the base
   // build's ceiling. Its routes are in machineRoutes.ts and imageRoutes.ts.
   // An agent's page reads its peak and cap hits from it.
-  // The fleet's default runtime image (the embedding service runs it too).
-  const DEFAULT_BASE = process.env.HATCHABOT_IMAGE ?? 'hatchabot-runtime:latest';
   // Build logs live beside the database, not in the checkout (prod checkouts have no data/).
   const buildDataDir = dirname(resolve(process.env.HATCHABOT_DB ?? defaultDbPath()));
-  const machines = createMachines({
+  const machines = late.fill('machines', createMachines({
     store, providerFor, trace,
-    // Defined further down (consts in this scope); called only by a request.
-    disownPauseOnStop: (agentId) => disownPauseOnStop(agentId),
+    // The usage service's named port (built further down); called only by a request.
+    disownPauseOnStop: (agentId) => later.usage.budgets.disownPauseOnStop(agentId),
     beginRemoval: (hostId) => { if (removingHosts.has(hostId)) return false; removingHosts.add(hostId); return true; },
     endRemoval: (hostId) => { removingHosts.delete(hostId); },
-    embedderOf: (hostId) => memorySearch.madeFor(hostId) ?? embedderFor(hostId),
-    forgetEmbedder: (hostId) => { memorySearch.forget(hostId); },
+    embedderOf: (hostId) => later.memorySearch.madeFor(hostId) ?? later.memorySearch.serviceFor(hostId),
+    forgetEmbedder: (hostId) => { later.memorySearch.forget(hostId); },
     // Each one's console tunnels end with it: they held a connection to the removed runner until Hatchabot stopped (HB-1030).
     forgetProviders: (hostId) => {
       for (const [k, p] of [...remoteProviderCache]) if (k.startsWith(`${hostId}:`)) { p.dispose?.(); remoteProviderCache.delete(k); }
     },
     defaultBase: DEFAULT_BASE,
     dataDir: buildDataDir,
-    notify: (ownerId, body) => opsNotifier.notify(ownerId, body),
+    notify: (ownerId, body) => later.hatchabotAgent.notifier.notify(ownerId, body),
     log: { info: (detail, msg) => { app.log.info(detail, msg); }, error: (detail, msg) => { app.log.error(detail, msg); } },
     buildImage: deps.buildImage,
     buildBase: deps.buildBase,
     openclawDistTags: deps.openclawDistTags,
-    // Defined further down; asked only as a default base build ends.
-    sharedMemorySearchOn: () => memorySearch.local.enabled || !!memorySearch.local.external,
-  });
+    // The memory search service's named port (built further down); asked only as a default base build ends.
+    sharedMemorySearchOn: () => later.memorySearch.local.enabled || !!later.memorySearch.local.external,
+  }));
 
   // ---- members, invites and web chat (HB-0808) -----------------------------
   // Who may use an agent besides its owner, and how they come to: invites and
@@ -945,10 +787,10 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     consoleAccess,
     restDoor: async (agent) => { await channels.knocks.restDoor(agent); },
     forgetKnocks: (agentId) => channels.knocks.forgetKnocks(agentId),
-    // Told on the owner's phone (opsPush, defined further down: called only once an invitee's window has lapsed).
+    // Told on the owner's phone (the owner notes', above: called only once an invitee's window has lapsed).
     opsPush: { waiting: (ownerId, headline, detail) => opsPush.waiting(ownerId, headline, detail) },
-    // A join to a sleeping agent wakes it (ensureAwake, defined further down: called only after a join).
-    wake: (agent, why) => ensureAwake(agent, why),
+    // A join to a sleeping agent wakes it (the hibernation's named port, built further down: called only after a join).
+    wake: (agent, why) => later.hibernation.ensureAwake(agent, why),
     telegramFetch: (url, init) => (deps.oauthFetch ?? fetch)(url, init),
     logError: (detail, msg) => { app.log.error(detail, msg); },
   });
@@ -961,22 +803,22 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // and the three timers. Its routes are in usageRoutes.ts. A Stop by a
   // person (and a runner's removal, above) disowns a budget's pause through it,
   // and the agent list shows the machine's budget on the manager's tile.
-  const usage = createUsageAndBudgets({
+  const usage = late.fill('usage', createUsageAndBudgets({
     store, secrets, providerFor, trace,
-    // Defined further down (consts in this scope); called only by a pass or a request.
+    // The owner notes (above); called only by a pass or a request.
     tell: (ownerId, agent, text) => tellUsageSpike(ownerId, agent, text),
     chatReaches: (ownerId, agentId) => ownerChatRoutes(ownerChat, ownerId, agentId).length > 0,
     push: (ownerId, headline, detail) => void opsPush.waiting(ownerId, headline, detail),
     startStopped: (agent) => lifecycle.power.startStopped(agent),
     secretOf: (ref) => secrets.get(ref),
     inFlight: isInFlight,
-    applyModelToRuntime, subscriptionRuntimeProblem,
+    applyModelToRuntime, subscriptionRuntimeProblem, cappedModelOf, syncContextCap,
     log: { info: (detail, msg) => { app.log.info(detail, msg); }, warn: (detail, msg) => { app.log.warn(detail, msg); } },
     warn: (detail, msg) => { app.log.warn(detail, msg); },
     // Off in tests, as before; HATCHABOT_USAGE_SAMPLE_MS=0 turns the pass off.
     sampleEveryMs: process.env.VITEST ? 0 : Number(process.env.HATCHABOT_USAGE_SAMPLE_MS ?? 600_000),
     pausedReplyEveryMs: process.env.VITEST ? 0 : 60_000,
-  });
+  }));
   const { disownPauseOnStop } = usage.budgets;
 
   // ---- scheduled tasks (HB-0808) --------------------------------------------
@@ -988,13 +830,13 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // scheduleRoutes.ts; PATCH /v1/agents/:id writes the permission through it.
   const schedules = createSchedules({
     store, providerFor, trace, agentGone, oweRebuild,
-    // Defined further down (consts in this scope); called only by a request or a pass.
+    // The owner notes (above); called only by a request or a pass.
     noteReach: (ownerId) => ownerNoteReach(ownerId),
     taskNotePush: { waiting: (ownerId, headline, detail, opts) => taskNotePush.waiting(ownerId, headline, detail, opts) },
     appUrl: () => appUrlFor(),
     applyFilesCap: (a, kind) => applyFilesCap(a, kind),
-    // The moves, import and export service's, below (a const in this scope); called only by a pass.
-    finishDeferredAdopts: () => transfers.adopts.finishDeferredAdopts(),
+    // The moves, import and export service's named port (built below); called only by a pass.
+    finishDeferredAdopts: () => later.transfers.adopts.finishDeferredAdopts(),
     warn: (detail, msg) => { app.log.warn(detail, msg); },
     sweepsOn: !offInTests,
   });
@@ -1010,17 +852,17 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // way and the pass's timer. Its routes are in googleRoutes.ts. A start or
   // wake syncs an agent's accounts and looks at what it can reach through
   // `connSyncDeps`.
-  const google = createConnectionsAndAccess({
+  const google = late.fill('google', createConnectionsAndAccess({
     store, secrets, providerFor, trace,
     oauthFetch: deps.oauthFetch ?? fetch,
-    // Defined further down (a const in this scope); called only after an attach, a detach or a first import.
+    // The docs sync (above); called only after an attach, a detach or a first import.
     syncDocsHeld: (agent, provider) => syncDocsHeld(agent, provider),
     warn: (detail, msg) => { app.log.warn(detail, msg); },
     // Off in tests, as before.
     sweepEveryMs: !process.env.VITEST && process.env.NODE_ENV !== 'test' ? 10 * 60_000 : 0,
-    // The owner's own chat (`ownerChat`, defined further down; read when a pass gives up on a revoke).
+    // The owner's own chat (`ownerChat`, the owner notes', above; read when a pass gives up on a revoke).
     tellOwner: (ownerId, text) => tellOwner(ownerChat, ownerId, '', text),
-  });
+  }));
   const { connSyncDeps } = google;
 
   // ---- the Hatchabot agent (HB-0808) ----------------------------------------
@@ -1032,9 +874,9 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // doormen's addresses, the profile pushes' chain and the check's timer. Its
   // routes are in opsAgentRoutes.ts; the door (registerMgmtChat), a build's
   // end, a confirmed card and an adopt reach it through these names.
-  const hatchabotAgent = createHatchabotAgent({
+  const hatchabotAgent = late.fill('hatchabotAgent', createHatchabotAgent({
     store, providerFor, trace,
-    // Defined further down (consts in this scope); called only by a turn, a request or a push.
+    // The conversations service (above); called only by a turn, a request or a push.
     forgetSessions: (agentId) => { conversations.forget(agentId); },
     openDoor: () => ensureOpsServer(),
     unjailedOk: () => process.env.NODE_ENV === 'test' || !!deps.allowUnjailedOps,
@@ -1045,7 +887,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     log: { info: (detail, msg) => { app.log.info(detail, msg); }, warn: (detail, msg) => { app.log.warn(detail, msg); } },
     // Not under NODE_ENV=test, as before.
     driftEveryMs: process.env.NODE_ENV !== 'test' ? Number(process.env.HATCHABOT_OPS_DRIFT_MS) || 10 * 60_000 : 0,
-  });
+  }));
   const { notifier: opsNotifier, peerOk: opsPeerOk } = hatchabotAgent;
 
   // ---- Report a problem (HB-0808, docs/field-reports.md) --------------------
@@ -1071,7 +913,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // (orchestrator/health/healthChecks.ts) owns what the limits check has
   // said and its two timers. Its routes are in healthRoutes.ts; a start or
   // wake checks that agent's limits through `limitsCheck`.
-  const health = createHealthChecks({
+  const health = late.fill('health', createHealthChecks({
     store, providerFor, trace, inLimitsTurn,
     inFlight: isInFlight,
     limitsCheckFile: process.env.VITEST ? undefined : join(dirname(resolve(process.env.HATCHABOT_DB ?? defaultDbPath())), 'limits-check.json'),
@@ -1081,7 +923,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
       bootMs: Number(process.env.HATCHABOT_SWAP_BOOT_MS) || 45_000,
       everyMs: Number(process.env.HATCHABOT_SWAP_PROBE_MS) || 10 * 60_000,
     },
-  });
+  }));
   const { limitsCheck } = health;
 
   // ---- moves, import and export (HB-0808 step 12) ---------------------------
@@ -1092,11 +934,11 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // deferred adopts' memory; no timer. Its routes are in transferRoutes.ts
   // and adoptRoutes.ts; the schedules' quick pass gives the deferred adopts
   // their turn.
-  const transfers = createTransfers({
+  const transfers = late.fill('transfers', createTransfers({
     store, secrets, providerFor, trace, agentGone, kickProvision,
     channel: deps.channel,
-    // Defined further down (a const in this scope); read when a move or an import runs.
-    embedder: () => embedderForProvision,
+    // The memory search service's named port (built further down); read when a move or an import runs.
+    embedder: () => later.memorySearch.forProvision,
     isInFlight,
     peerFetch: deps.peerFetch,
     verifyImportedToken: deps.verifyImportedToken,
@@ -1104,7 +946,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     notify: (ownerId, body) => opsNotifier.notify(ownerId, body),
     logError: (detail, msg) => { app.log.error(detail, msg); },
     withCoreFilesTurn,
-  });
+  }));
 
   // ---- keys, web search and the machine's defaults (HB-0808 step 15) --------
   // The fleet's Gemini and Brave keys, which search the fleet uses (the one
@@ -1125,10 +967,11 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     // Not under VITEST, as before (NODE_ENV=test alone keeps it).
     tickEveryMs: process.env.VITEST ? 0 : 10 * 60_000,
     recheckOn: () => !process.env.VITEST,
-    // Defined further down (consts in this scope); read when a default is set.
+    // The docs sync and the files cap (above); read when a default is set.
     syncDocsHeld: (a) => syncDocsHeld(a),
     applyFilesCap: (a, kind) => applyFilesCap(a, kind),
-    embedder: () => embedder,
+    // The memory search service's named port (built further down); read when a default is set.
+    embedder: () => later.memorySearch.local,
   });
   const { watch: searchWatch } = machineSettings.search;
 
@@ -1160,17 +1003,13 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // in skillRoutes.ts and voiceRoutes.ts.
   const skills = createSkills({ store, providerFor, trace, agentGone, isArchiving, oweRebuild, withCoreFilesTurn });
   const voice = createAgentVoice({ store, providerFor, trace, agentGone, isArchiving });
-  const conversations = createConversations({ store, providerFor });
-  const { readSessions, newestActivity, lastActiveFor, activityEvidence, unreadFor } = conversations;
-  // What the home screen's Activity order goes by: a conversation, a line on its timeline, or its creation.
-  const lastActivityFor = lastActivityOf(store, lastActiveFor);
-  const memorySearch = createMemorySearch({
+  const memorySearch = late.fill('memorySearch', createMemorySearch({
     store, secrets, providerFor, trace, dataDir: buildDataDir, defaultBase: DEFAULT_BASE,
-    // Defined further down (consts in this scope); called only by a request or a timer.
-    switchPendingFor: (a) => switchPendingFor(a),
+    // A named port (defined further down); called only by a request or a timer.
+    switchPendingFor: (a) => later.switchPendingFor(a),
     isInFlight, lastActiveFor: (a) => lastActiveFor(a), kickRebuild,
     warn: (detail, msg) => app.log.warn(detail, msg),
-  });
+  }));
   const { local: embedder, serviceFor: embedderFor, forProvision: embedderForProvision } = memorySearch;
   // ---- the agent-to-agent consult, and an agent's memory (HB-0808 step 13) --
   // The consult service (orchestrator/consult/consults.ts) owns the one turn
@@ -1183,26 +1022,26 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   const consults = createConsults({
     store, secrets, providerFor, trace, agentGone,
     warn: (detail, msg) => app.log.warn(detail, msg),
-    // Defined further down (a const in this scope); called only by a request.
-    ensureAwake: (agent, why) => ensureAwake(agent, why),
+    // The hibernation's named port (built further down); called only by a request.
+    ensureAwake: (agent, why) => later.hibernation.ensureAwake(agent, why),
     forgetSessions: (id) => conversations.forget(id),
     unreadFor,
     maxConcurrent: A2A_MAX_CONCURRENT, perHour: A2A_PER_HOUR, timeoutMs: A2A_TIMEOUT_MS,
-    // Defined just below (a const in this scope); called only by a turn.
-    alsoAnswering: (id) => memory.history.answering(id),
+    // The memory service's named port (built just below); called only by a turn.
+    alsoAnswering: (id) => later.memory.history.answering(id),
   });
-  const memory = createAgentMemory({
+  const memory = late.fill('memory', createAgentMemory({
     store, secrets, providerFor, trace,
     turns: consults.turns,
-    // Defined further down (consts in this scope); called only by a request.
-    ensureAwake: (agent, why) => ensureAwake(agent, why),
+    // The hibernation's named port (built further down); called only by a request.
+    ensureAwake: (agent, why) => later.hibernation.ensureAwake(agent, why),
     tell: (ownerId, agent, text) => tellUsageSpike(ownerId, agent, text),
     forgetSessions: (id) => conversations.forget(id),
     unreadNow: (agent, ownerId) => conversations.unreadNow(agent, ownerId),
     inFlight,
     withCoreFilesTurn, freshRunning,
     askTimeoutMs: ASK_TIMEOUT_MS,
-  });
+  }));
   // ---- an agent's definition and its secrets (HB-0808 step 15, part C) -----
   // The definition service (orchestrator/definition/agentDefinition.ts):
   // setup values and a master's push, in each agent's core-files turn. The
@@ -1210,7 +1049,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // environment values and its parked setup's bot token. Neither has state.
   const definition = createAgentDefinition({
     store, providerFor, trace, withCoreFilesTurn, freshRunning,
-    // Defined further down (a const in this scope); called only by a request.
+    // The docs sync (above); called only by a request.
     syncDocsHeld: (a) => syncDocsHeld(a),
   });
   const agentSecrets = createAgentSecrets({ store, secrets, trace, agentGone, channel: deps.channel, provisionWhenFree, ...(deps.oauthFetch ? { telegramFetch: deps.oauthFetch } : {}) });
@@ -1255,26 +1094,8 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // "Forgot password?" by Telegram (its throttles), the CLI tokens and the
   // people roster: the accounts service (orchestrator/accounts/accounts.ts).
   // Their routes are in tailscaleRoutes.ts, configRoutes.ts, accountsRoutes.ts
-  // and pageRoutes.ts.
-  const reach = createReach({
-    publicUrl: () => deps.publicUrl,
-    port: () => Number(process.env.PORT) || 8080,
-    proxyPort: () => proxyPort(),
-    proxyListener: () => proxyListenerState(),
-    envPath: () => join(process.cwd(), '.env'),
-    signinLinkAudience: () => signinLinkAudience(),
-    publicStatus: () => app.publicAccess?.status(),
-    refreshOn: !process.env.VITEST && process.env.NODE_ENV !== 'test',
-    trace,
-    warn: (detail, msg) => app.log.warn(detail, msg),
-    authMode: () => deps.authMode,
-    countLocalAccounts: () => store.countLocalAccounts(),
-    localAccountsOn,
-    loopbackIsRemote,
-    rebuildsAtOnce: () => lifecycle.queue.atOnce(),
-  });
-  // Every feature that makes a link reads these two (one copy, the service's; on the context too).
-  const { appUrl: appUrlFor, linkUrl: linkUrlFor } = reach.address;
+  // and pageRoutes.ts. The reach service is built further up, after the agent
+  // lifecycle: the owner notes and the schedules make links with its address.
   const accounts = createAccounts({
     store, secrets, providerFor, trace,
     warn: (detail, msg) => app.log.warn(detail, msg),
@@ -1301,7 +1122,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     ...(deps.oauthFetch ? { telegramFetch: deps.oauthFetch } : {}),
     withSourceHold, inLimitsTurn, applyCurrentLimits, setMemoryCap, setSwapAllowance, tellMemoryBudget, detachClassIfDrifted,
     oweRebuild, rebuildOrOwe, applyCronTriggers,
-    // A const further down (read at each call).
     applyFilesCap: (a) => applyFilesCap(a),
     forgetBotName, connectorFor, renameChannelBot,
     view: (a, extra) => publicAgent(a, extra),
@@ -1327,8 +1147,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     // The reach service's (above); localAccountsOn is above too.
     appUrlFor, linkUrlFor,
     localAccountsOn,
-    // Defined further down (a const in this scope); read by the usage and schedule routes.
-    runningAgent: (req, id, reply, action) => runningAgent(req, id, reply, action),
+    runningAgent,
     ledgerMeta,
     lifecycle, settings, sources, channels, backups, apps, consoles, machines, members, usage, schedules, google, hatchabotAgent, problemReports, health, transfers,
     files, skills, voice, machineSettings, memorySearch, conversations, consults, memory, definition, agentSecrets,
@@ -1367,57 +1186,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
 
   // ---- profiles & hosts ----------------------------------------------------
 
-  /**
-   * Bring a RUNNING agent's managed AGENTS.md sections up to date (its memory
-   * budget, data sources, operator, peers), held busy like every other change
-   * to its files: the sync reads AGENTS.md, works out its sections, then
-   * writes the whole file, and a save made meanwhile was written over without
-   * a snapshot (audit #096, HB-0230). A save now waits for it ("another
-   * operation"). One refused because the agent is busy waits for it to be
-   * free and tries again, a few times (OWED_BUSY_WAITS), in the background:
-   * the boot's own work for an agent took its flag from the rest, and what
-   * it refused was left for the next restart (HB-0834 review). Best-effort;
-   * never rejects.
-   * Owed in the store from the call until it has run (`agent_holds`,
-   * 'docs-sync', HB-0834): the change that asked for it is stored, and a
-   * restart before the sync ran left the file on the old text until the
-   * agent's next rebuild. Let go only once the sections are on the file
-   * (`syncDocsFor`); one refused (busy) or that failed (its container not
-   * up, its write refused) stays owed, for the next sync of that agent that
-   * runs or the next process, which syncs each agent still owed one
-   * (`resumeOperations`).
-   */
-  /** Shutdown has begun (`stop`): the boot's waits for a container, and the docs syncs' waits for a busy agent, end. */
-  const routesStop = new AbortController();
-  /** The boot's wait for a container the record says is running, as the settings service's (afterRestart.ts). */
-  const bootUpWait: UpWait = { tries: UP_TRIES, everyMs: upEveryMs(), sleep: sleepUnref, stopped: () => routesStop.signal.aborted };
-  const syncDocsHeld = (a: Agent, provider = providerFor(a.hostId)): Promise<void> => {
-    const ask = randomUUID();
-    try { store.setAgentHold(a.id, 'docs-sync', ask); } catch { /* the database is closing: the sync is tried as before */ }
-    return syncDocsFor(a, provider, ask);
-  };
-  /**
-   * The sync for one ask, its hold let go (only if it is still that ask) once
-   * the sections are on the file. Was: let go however the sync ended, and a
-   * refused or failed one was lost (HB-0834 review). Never rejects.
-   */
-  const syncDocsFor = (a: Agent, provider: RuntimeProvider, ask: string, waits = OWED_BUSY_WAITS): Promise<void> =>
-    whileBusy(a.id, 'docs-sync', () => syncDataSourceDocs({ store, secrets, provider, channel: deps.channel, log: trace(a.id) }, a.id, a.runtimeRef!, trace(a.id), { turn: (write) => withAgentsMdTurn(a.id, write) }))
-      .then((current) => { if (current) store.clearAgentHold(a.id, 'docs-sync', ask); })
-      .catch((err: unknown) => {
-        // The sync failed, or the database is closing: still owed. Busy: its turn is waited for.
-        if (err instanceof AgentBusyError && waits > 0) void docsWhenFree(a, provider, ask, waits - 1).catch(() => undefined);
-      });
-  /** A docs sync refused because its agent was busy, run once it is free, for the same ask, if that is still owed. */
-  const docsWhenFree = async (a: Agent, provider: RuntimeProvider, ask: string, waits: number): Promise<void> => {
-    if (!(await freedWithin(a.id, OWED_BUSY_WAIT_MS, routesStop.signal))) return; // still owed, for the next start
-    if (store.agentHold(a.id, 'docs-sync') !== ask) return; // synced since, or asked again: that ask's sync serves it
-    const now = store.getAgent(a.id);
-    // Stopped, rebuilt or moved meanwhile: still owed, for its next start (a rebuild's setup writes the sections).
-    if (now?.state !== 'RUNNING' || now.runtimeRef !== a.runtimeRef || now.migratedTo) return;
-    await syncDocsFor(now, provider, ask, waits);
-  };
-
   // ---- planned agents: with the home screen's routes (homeScreenRoutes.ts) --
 
   // ---- agent classes (model/source tiers): classRoutes.ts ------------------
@@ -1428,18 +1196,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // guard, the token steward, the spike warnings, the budget pass), the cost
   // badges, budgets and Recommended: the usage and budgets service (`usage`,
   // above) owns the passes, the cost cache and the timers. Its routes are in
-  // usageRoutes.ts. The owner's chat stays here: a compaction tells it too.
-  /** The owner's own chat, on any app: from their Hatchabot agent's bot, else from the busy agent's own (channels/notify.ts). */
-  const ownerChat = {
-    store, secrets,
-    ...(deps.pushFetch ? { fetchImpl: deps.pushFetch } : {}),
-    dmFor: (kind: 'discord' | 'slack') => {
-      const conn = connectorFor(kind);
-      return conn?.dm ? (secret: string, userId: string, text: string) => conn.dm!(secret, userId, text) : undefined;
-    },
-  };
-  /** A budget's, a spike's or a loop's message to its owner. */
-  const tellUsageSpike = (ownerId: string, agent: Agent, text: string) => tellOwner(ownerChat, ownerId, agent.id, text);
+  // usageRoutes.ts. The owner's own chat is the owner notes' (`ownerNotes`, above).
   // The model-change ledger at start-up (the model changes service's): seeded
   // once from the set_model cards confirmed before it existed, and changes
   // older than about 13 months forgotten. Then its two reads' routes
@@ -1460,10 +1217,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // service and the guests' keys: the routes are in embedderRoutes.ts, the
   // services and their timers the memory search service's (`memorySearch`,
   // built above the context).
-  (app as unknown as { embedder?: EmbedderService }).embedder = embedder;
-  (app as unknown as { embedderFor?: typeof embedderFor }).embedderFor = embedderFor;
-  /** What provisioning needs of the service: it up, and a key for the agent. (Exposed on app for tests.) */
-  (app as unknown as { embedderForProvision?: typeof embedderForProvision }).embedderForProvision = embedderForProvision;
   registerEmbedderRoutes(app, ctx);
   // At boot, the service's start and then its health loop (off under test).
   if (!process.env.VITEST && process.env.NODE_ENV !== 'test') memorySearch.startTimers();
@@ -1482,155 +1235,32 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // (`consoles`, above the context).
   registerBrowserRoutes(app, ctx);
 
-  // A started or woken agent may carry sessions pinned to a runtime its config
-  // no longer names (runtimePins.ts): once its gateway answers, clear them.
-  // Settles once all it started has (the boot's pass takes six agents at a
-  // time by it); never rejects. Its callers at a start do not wait for it.
-  const clearPinsWhenUp = (a: Agent): Promise<void> => {
-    if (!a.runtimeRef) return Promise.resolve();
-    const jobs: Array<Promise<unknown>> = [];
-    if (a.browser) jobs.push(browsersNow(a.id)); // started or woken: its browser joins its new network
-    forgetDmPolicy(a.id); // started or woken: the door is asserted afresh at the next rest
-    // Its memory and swap limits as the kernel holds them, now that it has a fresh cgroup (limitsCheck).
-    jobs.push(limitsCheck({ agentIds: [a.id] }).catch(() => {}));
-    jobs.push(clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef, a.slug, (e, d) => trace(a.id)(e, d)).catch(() => {}));
-    // Web chat given or taken while it was down: its gateway's list of people
-    // follows now, before anyone opens the console (2026-09-30).
-    jobs.push(consoleAccess.syncWhenUp(a.id).catch(() => {}));
-    // Template tasks still waiting to be added: tried again once it answers (HB-0231).
-    if (store.getPendingSchedules(a.id).length) {
-      jobs.push(retryPendingSchedulesWhenUp({ store, provider: providerFor(a.hostId), stop: routesStop.signal }, a.id, trace(a.id)).catch(() => {}));
-    }
-    // Google accounts attached or detached while it was stopped or asleep take
-    // effect now, not at its next rebuild: a detached account used to stay
-    // usable after Start (night review, 2026-09-28). Only for owners who have any.
-    // Then what it can reach is looked at afresh (access overview): its
-    // last-verified times move on every start and wake, not only on Verify now.
-    const ref = a.runtimeRef;
-    // Moved while stopped: the tools its rebuild hook puts back outside its
-    // home are not in this new container yet (audit #087).
-    if (a.rebuildHookDue) {
-      jobs.push(runOwedRebuildHook({ store, secrets, provider: providerFor(a.hostId), channel: deps.channel }, a.id, ref, trace(a.id)).catch(() => {}));
-    }
-    // A removed repo source whose deploy key could not be scrubbed yet: again now.
-    if (store.dataSourceRemovals(a.id).length) {
-      jobs.push(scrubRemovedDataSources({ store, secrets, provider: providerFor(a.hostId) }, a.id, ref, true, trace(a.id)).catch(() => {}));
-    }
-    const verifyLater = () => verifyAgentAccess(connSyncDeps(a.hostId), a.id, ref).then(() => undefined, () => undefined);
-    if (store.listConnections(a.ownerId).length || store.connectionRemovals(a.id).length) {
-      jobs.push(syncConnections(connSyncDeps(a.hostId), a.id, ref).catch((err: unknown) => trace(a.id)('connection.sync_failed', { error: String(err).slice(0, 200) }))
-        .then(() => syncDocsHeld({ ...a, runtimeRef: ref }, providerFor(a.hostId))) // names the accounts it now holds (HB-0394)
-        .then(verifyLater)
-        .catch(() => {})); // verifyLater throws when the host was removed during the sync (HB-0374)
-    } else jobs.push(verifyLater());
-    return Promise.allSettled(jobs).then(() => undefined);
-  };
-  /**
-   * What of clearPinsWhenUp a start owes this agent on its record, not only
-   * in this process: a Google account detached or a repo source removed
-   * whose scrub is still to come, its rebuild hook, template tasks still to
-   * add (the boot's pass for a start a restart cut off, HB-0833).
-   */
-  const owedAfterStart = (a: Agent): boolean =>
-    !!a.rebuildHookDue || store.connectionRemovals(a.id).length > 0 || store.dataSourceRemovals(a.id).length > 0
-    // Not a task parked as a clash with another of its name, or one the agent
-    // refused: each waits for its owner, and is not owed at every boot (HB-0833 review, HB-1409).
-    || store.getPendingSchedules(a.id).some((s) => !waitsForItsOwner(s.why));
-  /** What follows a start the boot owes an agent, once its own operations are over (resumeOperations). Never rejects. */
-  const afterItsOperation = async (was: Agent): Promise<void> => {
-    if (!(await operationsOverFor(store, was.id, routesStop.signal))) return;
-    const now = store.getAgent(was.id);
-    if (!now || now.state !== 'RUNNING' || now.runtimeRef !== was.runtimeRef || now.migratedTo || isInFlight(now.id) || !owedAfterStart(now)) return;
-    await clearPinsWhenUp(now);
-  };
-  /** The same, for an agent something other than Start brought up (a restore), by id. */
-  const startHooksFor = (agentId: string): void => {
-    const a = store.getAgent(agentId);
-    if (a) clearPinsWhenUp(a);
-  };
-  // Hibernation: the idle sweep and the Telegram wake poll (hibernate.ts).
-  const hibernateDeps: HibernateDeps = {
-    store, secrets, providerFor,
-    // Up again: its budget too, as Start does (a cap changed while it slept).
-    afterWake: (a) => { clearPinsWhenUp(a); void tellMemoryBudget(a.id).catch(() => undefined); },
-    // Its limits in their turn, as Start puts them on (HB-0881).
-    inLimitsTurn, applyCurrentLimits: (agentId) => applyCurrentLimits(agentId),
-    // A change was made while it slept. Refused at render time (a source with no
-    // key, say) it stays down: it is a stopped agent then, with the reason on its
-    // trail, or every message would ask for the same refused rebuild again.
-    rebuildOnWake: (a, why) => {
-      if (!kickRebuild(a.id)) return;
-      trace(a.id)('rebuild.on_wake', { why });
-      void inFlight(a.id)?.then(() => {
-        const now = store.getAgent(a.id);
-        const refused = now?.state === 'STOPPED' && now.hibernatedAt ? renderRefusalOf(a.id) : undefined;
-        if (!refused) return;
-        store.setHibernated(a.id, null);
-        trace(a.id)('hibernate.wake_abandoned', { error: refused, attempts: 1 });
-      }).catch(() => {});
-    },
-    // Read fresh, and a read that fails says so: the list's lastActiveFor
-    // answers "nothing" then, and an agent mid-conversation slept (#99).
-    // readSessions is the conversations service's (built further down; called only at sweep time).
-    lastActiveFor: async (a) => {
-      const sessions = await readSessions(a);
-      if (!sessions) throw new Error('its conversations could not be read');
-      return newestActivity(sessions);
-    },
-    ownCrons: async (a) => (await listCrons(providerFor(a.hostId), a.runtimeRef!, a.slug)).map((c) => ({ enabled: c.enabled, system: c.system })),
-    // Busy is the flag AND a turn in flight: an ask or a consult is not on the
-    // flag, and the idle sweep stopped a container mid-answer (30th audit).
-    // A rebuild waiting for its turn counts too: put to sleep meanwhile, its
-    // rebuild was skipped and the change it carried lost (regression review).
-    // And a long operation on disk (operations.ts): a held move must not be woken by a message.
-    // And a Recover context slot: its turn runs in the background while its
-    // process does (the turn in flight counts it then), and one reserved
-    // for after a switch's rebuild (HB-0887). `settle` looks at that process
-    // first, so a turn that has ended does not refuse a sleep by hand.
-    isBusy: (id) => isBusy(id) || consults.turns.inFlight(id) || memory.history.recovering(id) || isInFlight(id) || webChatBusy(webChatInFlight, id) || !!store.activeOperationFor(id),
+  // ---- hibernation (HB-1619) -------------------------------------------------
+  // Is anything at work on an agent: one answer for every notion of busy
+  // (orchestrator/lifecycle/agentBusy.ts, HB-1622). The hibernation service
+  // (orchestrator/lifecycle/hibernation.ts): what hibernate.ts is handed, a
+  // sleeper woken for whoever wants it now (`ensureAwake`), and the idle
+  // sweep's and the wake poll's timers.
+  const agentBusy = createAgentBusy({
+    store,
+    turnInFlight: (id) => consults.turns.inFlight(id),
+    recovering: (id) => memory.history.recovering(id),
+    queued: (id) => isInFlight(id),
+    webChatTurn: (id) => webChatBusy(webChatInFlight, id),
+  });
+  const hibernation = late.fill('hibernation', createHibernation({
+    store, secrets, providerFor, trace, agentBusy,
     settle: (id) => memory.history.settle(id),
-    // Only when the machine rebuilds on its own: under "manual" it would never sleep.
-    requiredRebuildDue: async (a) => rebuildPolicy() !== 'manual' && (await rebuildNeedOf(a))?.need?.level === 'required',
-    log: (id) => (event, detail) => trace(id)(event, detail ?? {}),
+    afterUp: (a) => clearPinsWhenUp(a),
+    tellMemoryBudget, inLimitsTurn, applyCurrentLimits: (agentId) => applyCurrentLimits(agentId),
+    kickRebuild: (agentId) => kickRebuild(agentId), inFlight, rebuildNeedOf,
+    readSessions, newestActivity,
     fetchImpl: deps.oauthFetch,
-  };
-  /** Wake a sleeping agent and wait for its gateway (a message, a console, an ask). */
-  const ensureAwake = async (agent: Agent, why: string): Promise<Agent> => {
-    if (!agent.hibernatedAt || agent.state !== 'STOPPED') return agent;
-    // Moved away or busy: not ours to start (two gateways on one bot token; a
-    // start under a move). The caller's "not running" answer stands.
-    if (agent.migratedTo || hibernateDeps.isBusy(agent.id)) return agent;
-    const woken = await wakeAgent(hibernateDeps, agent, why);
-    // A 2026.9 gateway takes 20–60 s to answer on a loaded box: the first console
-    // open after a sleep timed out at 45 s (one agent, 2026-09-26).
-    const waitMs = Number(process.env.HATCHABOT_WAKE_TIMEOUT_MS ?? 120_000);
-    // This wake is the rebuild it was owed: done when that is, within the same wait.
-    const rebuilding = woken.state !== 'RUNNING' ? inFlight(agent.id) : undefined;
-    if (rebuilding) {
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([rebuilding, new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
-      if (timer) clearTimeout(timer);
-      return store.getAgent(agent.id) ?? woken;
-    }
-    if (woken.state !== 'RUNNING') return woken;
-    const provider = providerFor(woken.hostId);
-    const deadline = Date.now() + waitMs;
-    while (Date.now() < deadline) {
-      const st = await provider.status(woken.runtimeRef!).catch(() => undefined);
-      if (st?.phase === 'running' && st.healthy) break;
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-    return store.getAgent(woken.id) ?? woken;
-  };
-  (app as unknown as { hibernateDeps?: HibernateDeps; ensureAwake?: typeof ensureAwake }).hibernateDeps = hibernateDeps;
-  (app as unknown as { ensureAwake?: typeof ensureAwake }).ensureAwake = ensureAwake;
+    warn: (detail, msg) => { app.log.warn(detail, msg); },
+    sweepsOn: !process.env.VITEST && process.env.NODE_ENV !== 'test',
+  }));
+  const { ensureAwake } = hibernation;
   if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    setInterval(() => { void hibernateSweep(hibernateDeps).catch((err) => app.log.warn({ err: String(err) }, 'hibernate sweep failed')); },
-      Number(process.env.HATCHABOT_HIBERNATE_SWEEP_MS) || 5 * 60_000).unref();
-    setInterval(() => { void wakeSweep(hibernateDeps).catch((err) => app.log.warn({ err: String(err) }, 'wake sweep failed')); },
-      // Every 20 s: a getUpdates per sleeper is one cheap call, and the reply to
-      // the first message after a sleep is the poll plus the gateway's start.
-      Number(process.env.HATCHABOT_WAKE_POLL_MS) || 20_000).unref();
     // Once per boot, the running fleet on this machine: sessions pinned to a
     // runtime the config no longer names (the agents that switched from a
     // machine login to a setup token kept asking for the CLI; runtimePins.ts).
@@ -1656,11 +1286,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // are the machines service's, ctx.machines.images).
   registerImageRoutes(app, ctx);
 
-  /**
-   * Which local models are resident right now, per model server, kept 15
-   * seconds; one question at a time per server (src/orchestrator/sources/warmModels.ts).
-   */
-  const warmLocalModels = createWarmLocalModels();
 
   // Telegram, Discord and Slack (src/api/chat/channelRoutes.ts, HB-0808): an agent's bots, the spare pools, the bot census, the account's chat identities, and pairing.
   registerChannelRoutes(app, ctx);
@@ -1683,53 +1308,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
 
 
   // Phase C: the web management chat pane — same broker, web transport.
-  /**
-   * "Something is waiting" on the owner's phone, through their management
-   * agent's own Telegram bot — the one thing the retired management bot did
-   * that the app could not. One way only: confirming stays in the app.
-   */
-  const opsPushDeps: Parameters<typeof createOpsPush>[0] = {
-    botToken: async (ownerId) => {
-      const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-      const row = ops && store.getChannelForAgent(ops.id, 'telegram');
-      return row ? await secrets.get(row.secretRef).catch(() => undefined) : undefined;
-    },
-    chatId: (ownerId) => {
-      const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-      // The owner's OWN Telegram on that agent: never a member's.
-      return ops
-        ? store.listMemberships(ops.id).find((m) => m.role === 'owner' && m.status === 'active')?.channelUserId
-        : undefined;
-    },
-    appUrl: () => appUrlFor(),
-    // Discord: the manager's bot DMs the owner's linked Discord identity, from here.
-    sendDiscord: async (ownerId, text, beforeSend) => {
-      const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-      const row = ops && store.getChannelForAgent(ops.id, 'discord');
-      const me = ops && store.memberIdentities(ops.id, ownerId).discord;
-      const conn = connectorFor('discord');
-      if (!row || !me || !conn?.dm) return false;
-      const secret = await secrets.get(row.secretRef).catch(() => undefined);
-      return secret && (!beforeSend || beforeSend()) ? conn.dm(secret, me, text) : false;
-    },
-    discordLinked: (ownerId) => {
-      const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-      return !!(ops && store.getChannelForAgent(ops.id, 'discord') && store.memberIdentities(ops.id, ownerId).discord && connectorFor('discord')?.dm);
-    },
-    ...(deps.pushFetch ? { fetchImpl: deps.pushFetch } : {}),
-    log: (event, detail) => app.log.info(detail, event),
-  };
-  const opsPush = createOpsPush(opsPushDeps);
-  /** A task's run, told on the owner's phone (HB-0537): the same bot, a budget of its own, so a busy morning of reports never uses up the alerts' hour. */
-  const taskNotePush = createOpsPush({ ...opsPushDeps, perHour: TASK_NOTES_PER_HOUR });
-  /** Whether such a note has a way to the owner: their Hatchabot agent's Telegram bot with them linked on it, or its Discord. */
-  const ownerNoteReach = (ownerId: string): boolean => {
-    const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-    if (!ops) return false;
-    if (store.getChannelForAgent(ops.id, 'telegram') && opsPushDeps.chatId(ownerId)) return true;
-    return opsPushDeps.discordLinked?.(ownerId) === true;
-  };
-
   registerMgmtChat(app, {
     store, secrets, opsPeerOk, machineOwner: ownsLocalHost,
     notifyOps: (ownerId, body) => void opsNotifier.notify(ownerId, body),
@@ -1753,18 +1331,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // ---- rebuild policy: which agents need a rebuild, and which the machine
   // does on its own (rebuildPolicy.ts) ---------------------------------------
 
-  /** Every tag on a host that IS the fleet default's image (`:latest` under another name), cached like the image info. */
-  const aliasCache = new Map<string, { at: number; value: Promise<Set<string>> }>();
-  const defaultAliasesFor = (hostId: string): Promise<Set<string>> => {
-    const hit = aliasCache.get(hostId);
-    if (hit && Date.now() - hit.at < 10_000) return hit.value;
-    const value = providerFor(hostId).listImageTags().then((tags) => {
-      const latest = tags.find((t) => t.tag === DEFAULT_BASE)?.imageId;
-      return new Set(latest ? tags.filter((t) => t.imageId === latest).map((t) => t.tag) : []);
-    }).catch(() => new Set<string>());
-    aliasCache.set(hostId, { at: Date.now(), value });
-    return value;
-  };
   /** The owner switched its memory search engine and the rebuild is still owed. */
   const switchPendingFor = (a: Agent): boolean =>
     a.hostId === store.localHostId() && !a.ops && (a.embedMode ?? 'baked') !== (a.appliedEmbedMode ?? 'baked')
@@ -1772,70 +1338,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     // agent's own engine again, so it is never "done" — the quiet-hours sweep
     // rebuilt such an agent every five minutes (night review, 2026-09-28).
     && !((a.embedMode ?? 'baked') === 'shared' && !embedder.enabled && !embedder.external);
-  /**
-   * A container whose process quit on its own and was started again by
-   * Docker's restart policy (RestartCount went up; a rebuild makes a new
-   * container, so it starts from 0) gets a line in its Setup log, with the
-   * exit code — the only trace of an event nothing else records. A trading
-   * agent, 2026-09-24: the gateway quit with code 0 a second
-   * after a message, at a 2 GiB cap it had hit hundreds of times; the
-   * container log had nothing, and neither did Hatchabot. Counts seen since
-   * this process started; a restart while Hatchabot was down is not noticed.
-   */
-  const restartsSeen = new Map<string, number>();
-  const noteSelfRestart = (a: Agent, running: RuntimeInfo) => {
-    const n = running.restartCount;
-    if (n === undefined) return;
-    const prev = restartsSeen.get(a.id);
-    restartsSeen.set(a.id, n);
-    if (prev === undefined || n <= prev) return;
-    trace(a.id)('runtime.self_restarted', { count: n, exitCode: running.lastExitCode, startedAt: running.startedAt });
-  };
-  /**
-   * An agent's file ceiling on each of its apps, set live (OpenClaw hot-reloads
-   * it; a stopped agent's volume is edited). In the agent's limits turn, and
-   * read as it is once that comes: a fleet default's pass, holding an agent
-   * read before its wait for the agents ahead, wrote the default over a
-   * ceiling of its own saved meanwhile (HB-0917). Each write in the agent's
-   * turn at its chat apps' section of openclaw.json too: the CLI writes the
-   * whole file back, and landing in the middle of a member's removal it put
-   * the removed person back on the agent's allowFrom (HB-1554). Where it
-   * runs, and how, read once its turn comes: stopped, rebuilt or moved while
-   * it waited, it wrote to the container it ran on before. `skipped`: it had
-   * nothing to write to (being set up, rebuilt, moved or deleted, then or in
-   * its turn), which says nothing of its machine: a fleet default's pass read
-   * a skip as a runner it could not reach, and passed the runner's other
-   * agents by (HB-1554 review).
-   */
-  const applyFilesCap = (agent: Agent, only?: ChannelKindForFiles): Promise<{ applied: number; gone: boolean; skipped?: true }> => inLimitsTurn(agent.id, async () => {
-    const a = store.getAgent(agent.id);
-    if (!a?.runtimeRef || (a.state !== 'RUNNING' && a.state !== 'STOPPED')) return { applied: 0, gone: false, skipped: true };
-    const provider = providerFor(a.hostId);
-    let n = 0, gone = false, moved = false, failed = false;
-    for (const kind of new Set(store.listChannelsForAgent(a.id).map((c) => c.kind))) {
-      if (kind !== 'telegram' && kind !== 'discord' && kind !== 'slack') continue;
-      if (only && kind !== only) continue;
-      const mb = String(filesMb(kind, a.filesMaxMb));
-      const res = await inChannelConfigTurn(store, a.id, async () => {
-        const now = store.getAgent(a.id);
-        if (!now?.runtimeRef || (now.state !== 'RUNNING' && now.state !== 'STOPPED') || now.hostId !== a.hostId) return 'moved' as const;
-        return now.state === 'RUNNING'
-          ? provider.exec(now.runtimeRef, ['config', 'set', `channels.${kind}.mediaMaxMb`, mb])
-          : provider.execShellOnVolume(now.runtimeRef, `openclaw config set channels.${kind}.mediaMaxMb ${mb} >/dev/null`, { image: now.image ?? undefined });
-      }).catch(() => undefined);
-      // Being set up, rebuilt, moved or deleted meanwhile: the build writes the ceiling from the setting.
-      if (res === 'moved') { moved = true; continue; }
-      if (res?.code === 0) n++;
-      else {
-        failed = true;
-        // Its one agent's loss, not a machine that is asleep (HB-0373).
-        gone ||= res?.volumeMissing === true;
-        trace(a.id)('files.cap_failed', { kind, error: String(res?.stderr ?? 'no answer').slice(0, 200) });
-      }
-    }
-    return { applied: n, gone, ...(moved && !n && !failed ? { skipped: true as const } : {}) };
-  });
-
+  late.fill('switchPendingFor', switchPendingFor);
   // ---- the agent lifecycle's routes (HB-0808 step 11) ----------------------
   // The rebuild policy and how many rebuild at once (machine settings, read as
   // they are set: by the machine owner, HB-0061; a member's page has
@@ -1892,25 +1395,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // The list, a new task, an edit or a switch, run now, its runs, delete, and
   // the template tasks still waiting: scheduleRoutes.ts, over the schedules
   // service (orchestrator/schedules/). It adds no hook. The gateway must be
-  // up, so every route needs RUNNING; the routes still here use this too.
-  const runningAgent = (
-    req: FastifyRequest,
-    id: string,
-    reply: any,
-    action = 'manage its scheduled tasks',
-  ): Agent | undefined => {
-    const agent = ownedAgent(req, id);
-    if (!agent) {
-      reply.code(404).send({ error: 'Not found' });
-      return undefined;
-    }
-    if (agent.state !== 'RUNNING' || !agent.runtimeRef) {
-      reply.code(409).send({ error: agent.hibernatedAt ? `It is asleep — wake it to ${action}.` : `Start the agent to ${action}.` });
-      return undefined;
-    }
-    return agent;
-  };
-
+  // up, so every route needs RUNNING (`runningAgent`, src/api/agentChecks.ts).
   registerScheduleRoutes(app, ctx);
 
   // Per-agent token usage, read from its OpenClaw session store. Accurate usage,
@@ -2006,8 +1491,9 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
       trace(agent.id)('channel.detached', { kind, accountId: dc.accountId, parked: true, told, archived: true });
     }
   };
+  late.fill('parkArchivedChannels', parkArchivedChannels);
 
-  // ---- operations (orchestrator/lifecycle/operations.ts) -----------------------------
+  // ---- operations (orchestrator/coordination/operations.ts) -----------------------------
   // Long changes recorded on disk as they go. A restart in the middle is
   // settled by resumeOperations (index.ts, at boot); one the machine cannot
   // settle by itself is held, and its owner chooses here.
@@ -2038,6 +1524,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     isInFlight,
     parkOtherChannels: parkArchivedChannels,
   };
+  late.fill('opsCtx', opsCtx);
 
 
 
@@ -2049,6 +1536,9 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
 
   // The join page an invite link opens: a page, served with the page's scripts (pageRoutes.ts).
   registerJoinPage(app, { webJoinPath: deps.webJoinPath }, scripts);
+
+  // Every named port is filled by now: one nothing fills fails here, at the start.
+  if (late.unfilled().length) throw new Error(`registerRoutes left named ports unfilled: ${late.unfilled().join(', ')}`);
 
   return {
     /**
@@ -2185,6 +1675,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     /** Ask again, every 10 minutes, the questions a held operation is waiting on. */
     startOperationRetryLoop: (intervalMs?: number) => startOperationRetryLoop(opsCtx, intervalMs),
     clientSecretSweep: google.delivery.clientSecretSweep,
+    services: { lifecycle, consoles, apps, backups, schedules, health, usage, accounts, memorySearch, hibernation },
     /**
      * At shutdown: the services' timers end (HB-0807; each feature's service
      * joins as it moves, HB-0808). Each on its own: one that throws (a build
@@ -2200,7 +1691,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
         ['schedules', () => schedules.stop()], ['google', () => google.stop()], ['hatchabotAgent', () => hatchabotAgent.stop()],
         ['health', () => health.stop()], ['skills', () => skills.stop()], ['files', () => files.stop()],
         ['memorySearch', () => memorySearch.stop()], ['machineSettings', () => machineSettings.stop()], ['reach', () => reach.stop()],
-        ['accounts', () => accounts.stop()],
+        ['accounts', () => accounts.stop()], ['hibernation', () => hibernation.stop()],
       ];
       for (const [service, stopIt] of stops) {
         try { stopIt(); } catch (err) { app.log.error({ service, err: String((err as Error)?.message ?? err) }, 'shutdown: a service did not stop'); }
@@ -2218,6 +1709,16 @@ export interface RoutesHandle {
   startOperationRetryLoop(intervalMs?: number): NodeJS.Timeout;
   /** The pass for a new Google client secret still owed (HB-0463): run every 10 minutes here, and by tests. */
   clientSecretSweep(): Promise<{ pushing: number; waiting: number } | undefined>;
+  /**
+   * The services it built that src/index.ts (the daily storage measurement,
+   * `health.diskSweep`) and the tests (a sweep run on demand, a service's
+   * state read) reach (HB-1619): they were values stashed on the Fastify
+   * instance through casts, set by the route files.
+   */
+  services: RouteServices;
   /** Stop the services registerRoutes built (their timers and waits): called once, at shutdown. */
   stop(): void;
 }
+
+/** The services on the handle, as the route context carries them, and the hibernation's sweeps and wake. */
+export type RouteServices = Pick<RouteContext, 'lifecycle' | 'consoles' | 'apps' | 'backups' | 'schedules' | 'health' | 'usage' | 'accounts' | 'memorySearch'> & { hibernation: Hibernation };

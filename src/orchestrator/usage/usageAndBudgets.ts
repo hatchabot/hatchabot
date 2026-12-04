@@ -27,8 +27,8 @@ import { createUsageSampler, type UsageSampler, type UsageSamplerDeps } from './
  *
  * The rules themselves are their own modules, used beyond this feature:
  * sourceUsage.ts (the reading), budgets.ts, tokenWatch.ts and
- * usageAlerts.ts, modelLedger.ts (the guard), compaction.ts (the cap),
- * agentCosts.ts, fleetUsage.ts and recommendations.ts.
+ * usageAlerts.ts, modelLedger.ts (the guard), memory/compaction.ts (the
+ * cap, handed in), agentCosts.ts, fleetUsage.ts and recommendations.ts.
  */
 export interface UsageAndBudgets {
   sampler: UsageSampler;

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { busyWaiters, isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { busyWaiters, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent, viaGlobalFetch, type World } from './support/world.js';
 import { telegramRefuses } from './support/telegramStandIn.js';
 

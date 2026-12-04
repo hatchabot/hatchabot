@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createMemorySearch, type MemorySearch } from '../src/orchestrator/memorySearch/memorySearch.js';
-import { markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
 
 /**

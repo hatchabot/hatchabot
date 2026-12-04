@@ -8,10 +8,10 @@
  * sweep timings) stay out of this list on purpose: they are install
  * decisions, not things an owner tunes because of what their agents do.
  */
-import { hibernateAfterMs } from '../lifecycle/hibernate.js';
+import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
 import { formatMemoryCap, MEMORY_CAP_CEILING_BYTES, MEMORY_CAP_MIN_BYTES, parseMemoryCap } from '../../domain/memoryCap.js';
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
-import { MAX_BUDGET, MIN_BUDGET, parseNewAgentBudget, parseStep } from '../usage/budgets.js';
+import { MAX_BUDGET, MIN_BUDGET, parseNewAgentBudget, parseStep } from '../../domain/budgetRules.js';
 import { FILES_MB_DEFAULT, FILES_MB_MAX, filesEnv, type ChannelKindForFiles } from '../../domain/filesLimit.js';
 
 export type DefaultKey = 'sleepAfter' | 'agentMemory' | 'agentSwap' | 'engineMemory' | 'filesTelegram' | 'filesDiscord' | 'filesSlack' | 'newBudget' | 'newAlertEvery';

@@ -1,6 +1,7 @@
 import { CURATED_SKILLS } from '../../openclaw/skills.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { versionBehind } from '../transfer/migrate.js';
+import type { PracticeSpent } from '../../domain/practiceSpent.js';
 
 /** Practice exercises use local, invented material. They do not test external accounts. */
 const SAMPLES: Record<string, { title: string; prompt: string; facts: string }> = {
@@ -15,12 +16,6 @@ const SAMPLES: Record<string, { title: string; prompt: string; facts: string }> 
 
 export const SKILL_TRIAL_LIMITS = { timeoutSeconds: 60, maxOutputTokensPerResponse: 512 } as const;
 export type SkillTrialStatus = 'completed' | 'not_observed' | 'timeout' | 'unavailable' | 'unsupported';
-/**
- * What a practice run spent on one model (HB-0933): its calls and their four
- * parts, and `refused`: the calls its source refused (a rate limit), which
- * answered nothing, so they are in no other count (HB-1497).
- */
-export interface PracticeSpent { model: string; calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; refused?: number }
 /**
  * Which step failed when Practice could not finish (HB-1596): a fixed word,
  * never anything the model or the CLI said. Beside `unavailable` in the

@@ -13,7 +13,7 @@ import { internalHeaders, ownerIdOf } from '../principal.js';
 import { OpsAuthError, setOpsHandlers } from '../../ops/opsServer.js';
 import { makeOpsWeb, type OpsWebDeps } from '../../ops/opsWeb.js';
 import { opsDoorTools } from '../../ops/opsTools.js';
-import { SEARCH_KEY_REF } from '../../orchestrator/lifecycle/provision.js';
+import { SEARCH_KEY_REF } from '../../orchestrator/settings/fleetKeys.js';
 import { voiceNetworkHosts } from '../../orchestrator/voice/voiceNetwork.js';
 import { keyedLock } from '../../util/queues.js';
 

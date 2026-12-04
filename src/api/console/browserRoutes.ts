@@ -35,7 +35,6 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     stop: stopPanelSweep,
   } = ctx.consoles.panels;
   // ---- each agent's own browser (src/orchestrator/console/browser.ts) -----------------
-  (app as unknown as { browsersNow?: typeof browsersNow }).browsersNow = browsersNow;
   app.get<{ Params: { id: string } }>('/v1/agents/:id/browser', async (req, reply) => {
     reply.header('cache-control', 'no-store');
     const agent = ownedAgent(req, req.params.id);

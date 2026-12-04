@@ -4,16 +4,17 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { BudgetRow, Store } from '../../store/store.js';
 import {
   MACHINE, budgetView, machinePriceGapNote, machineTz, monthKey, monthSpend, monthUnpriced, pausedReplySweep, priceGapNote,
-  prevMonth, primeSpendAlert, recordCutOffPauses, runBudgets, stepView, type AtLimit, type BudgetView, type StepView,
+  prevMonth, primeSpendAlert, recordCutOffPauses, runBudgets, stepView, type BudgetView, type StepView,
 } from './budgets.js';
-import { AgentBusyError, isBusy, whileBusy } from '../lifecycle/busy.js';
-import { settleStartsOwedOn } from '../lifecycle/operations.js';
-import type { ModelApplied, OwedRefusal } from '../lifecycle/modelRuntime.js';
-import { modelOverrideProblem } from '../lifecycle/modelRuntime.js';
+import type { AtLimit } from '../../domain/budgetRules.js';
+import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
+import { settleStartsOwedOn } from '../coordination/operations.js';
+import { modelOverrideProblem, type ModelApplied, type OwedRefusal } from '../../domain/sourceRules.js';
 import { recordChanges, snapshotModels, type ChangeMeta } from './modelLedger.js';
-import { LOCAL_MODEL, modelOption } from '../sources/modelOptions.js';
-import { effectiveModel, renderRefusedRecently } from '../lifecycle/provision.js';
-import { stopAndConfirm } from '../lifecycle/quiesce.js';
+import { LOCAL_MODEL, modelOption } from '../../domain/modelOptions.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
+import { renderRefusedRecently } from '../coordination/renderRefusals.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 
 /** Said where an alarm is set, when no chat reaches its owner: what still works, and how to hear (HB-0403). */
 export const NO_CHAT_NOTE = 'No chat app can reach you for this, so no message will come. A limit still acts and shows under Alerts at 100%; a step shows only in the tile\'s tooltip. To be told, give your Hatchabot agent a chat app and link yourself on it.';

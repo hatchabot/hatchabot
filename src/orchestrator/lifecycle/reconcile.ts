@@ -2,7 +2,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
-import { isBusy } from './busy.js';
+import { isBusy } from '../coordination/busy.js';
 
 /**
  * Boot-time truth sync: the registry's idea of each agent vs what the runtime

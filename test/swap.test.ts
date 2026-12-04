@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import {
   agentMemoryLimits, defaultSwapAllowance, describeCompressedSwap, dockerMemorySwap, effectiveSwapAllowance,
   formatSwapAllowance, limitsDrift, parseCgroupLimit, parseSwapAllowance, parseSwapProbe, procCgroupPath, SWAP_PROBE_SCRIPT, wantedLimits,
-  type CompressedSwap, type LimitsCheckSummary,
+  type CompressedSwap,
 } from '../src/domain/swap.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -445,7 +445,7 @@ describe('every path that makes or starts a container carries the allowance', ()
   it('wake: a cap saved during its docker update is not written over by the cap it read (HB-0881)', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
-    const deps = (w.f as unknown as { hibernateDeps: HibernateDeps }).hibernateDeps;
+    const deps = w.routes!.services.hibernation.deps;
     await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
     // The wake's docker update is held; it lands only once let go.
     let release!: () => void;
@@ -475,7 +475,7 @@ describe('every path that makes or starts a container carries the allowance', ()
     const id = await seedRunningAgent(w);
     const plain = await seedRunningAgent(w, { id: 'a2', name: 'Plain', slug: 'plain', accountId: 'plainbot' });
     await patch(w, id, { swapAllowance: '2g' });
-    const check = (w.f as unknown as { limitsCheck: (o?: { agentIds?: string[] }) => Promise<LimitsCheckSummary> }).limitsCheck;
+    const check = w.routes!.services.health.limitsCheck;
     w.provider.memoryUpdates.length = 0;
     expect(await check()).toMatchObject({ checked: 2, reasserted: 0 }); // withheld already, nothing to do
     w.provider.swapState = ZSWAP_ON; // the owner ran the script
@@ -580,7 +580,7 @@ exit 0
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
     const ok2 = await seedRunningAgent(w, { id: 'a2', name: 'Fine', slug: 'fine', accountId: 'finebot' });
-    const check = (w.f as unknown as { limitsCheck: (o?: { agentIds?: string[] }) => Promise<LimitsCheckSummary> }).limitsCheck;
+    const check = w.routes!.services.health.limitsCheck;
     const ref = refOf(w, id);
     w.provider.cgroupLimits.set(refOf(w, ok2), { memoryMax: 3 * GiB, swapMax: 0 });
     w.provider.cgroupLimits.set(ref, { memoryMax: 3 * GiB, swapMax: null }); // a daemon-reload happened
@@ -591,7 +591,7 @@ exit 0
     const ev = w.store.listEvents([id]).filter((e) => e.event === 'runtime.swap_reasserted');
     expect(ev).toHaveLength(1);
     expect(ev[0]!.detail).toMatchObject({ reasons: ['cgroup memory.swap.max'], before: { cgroupSwapMax: null, dockerSwap: 0 }, after: { cgroupSwapMax: 0 }, cause: expect.stringMatching(/systemd reload/) });
-    expect((w.f as unknown as { lastLimitsCheck: () => LimitsCheckSummary }).lastLimitsCheck()).toMatchObject({ cgroupDrifted: 1 });
+    expect(w.routes!.services.health.lastLimitsCheck()).toMatchObject({ cgroupDrifted: 1 });
     expect(await check()).toMatchObject({ cgroupDrifted: 0, reasserted: 0 }); // fixed: quiet
     // One that cannot be fixed is counted every time, but on its trail once.
     w.provider.cgroupLimits.set(ref, { memoryMax: 3 * GiB, swapMax: null });

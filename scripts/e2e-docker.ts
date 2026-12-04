@@ -18,7 +18,8 @@ import { Store } from '../src/store/store.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { TelegramManualProvisioner, verifyBotToken } from '../src/channels/telegramManual.js';
-import { provisionAgent, claudeAuthDir } from '../src/orchestrator/lifecycle/provision.js';
+import { provisionAgent } from '../src/orchestrator/provisioning/setup.js';
+import { claudeAuthDir } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { claimFirstContact } from '../src/orchestrator/members/claim.js';
 import { existsSync } from 'node:fs';
 

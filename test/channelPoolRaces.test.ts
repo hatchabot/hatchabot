@@ -157,7 +157,7 @@ describe('two bot swaps at once (HB-0988)', () => {
     try {
       const id = await w.onOld();
       await w.park(B);
-      const { markBusy, clearBusy } = await import('../src/orchestrator/lifecycle/busy.js');
+      const { markBusy, clearBusy } = await import('../src/orchestrator/coordination/busy.js');
       const g = w.hold(`tok-${B}`);
       const swap = Promise.resolve(w.inject('POST', `/v1/agents/${id}/channels/discord/swap`, { pooled: B }));
       await g.reached;

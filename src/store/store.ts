@@ -33,9 +33,9 @@ import { applySchemaSteps, checkSchemaVersion } from './schemaVersion.js';
  *  - `model-apply`: a model stored for it that its runtime has still to be
  *    told; the value names the ask (lifecycle/modelRuntime.ts);
  *  - `embed-reindex`: the memory index to rebuild after a build that changed
- *    its memory search engine, as JSON (provision.ts, reindexMemoryIfSwitched);
+ *    its memory search engine, as JSON (provisioning/memoryIndex.ts, reindexMemoryIfSwitched);
  *  - `skip-pool`: a new agent whose owner declined a pool bot, until its
- *    channel step is parked for a token or has its bot (provision.ts);
+ *    channel step is parked for a token or has its bot (provisioning/setup.ts);
  *  - `pending-joins`: the people who joined it by an invite, each waiting
  *    for their first message, with the up-time their window had left, as
  *    JSON (members/invitations.ts; HB-0992, and one to a running agent too,
@@ -3362,7 +3362,7 @@ export class Store {
 
   /**
    * When provisioning carried on without Telegram because no bot was free
-   * (provision.ts, `telegram.skipped` with auto) — unless a Telegram bot was
+   * (provisioning/setup.ts, `telegram.skipped` with auto) — unless a Telegram bot was
    * attached or detached since, which settles it. Undefined otherwise.
    */
   telegramSkippedForNoBot(agentId: string): string | undefined {
@@ -3453,7 +3453,7 @@ export class Store {
     this.db.prepare(`DELETE FROM agent_events WHERE agent_id = ?`).run(agentId);
   }
 
-  // ---- Operations (orchestrator/lifecycle/operations.ts) ----------------------------
+  // ---- Operations (orchestrator/coordination/operations.ts) ----------------------------
 
   insertOperation(op: OperationRow): void {
     this.db
@@ -5721,7 +5721,7 @@ export class Store {
   /**
    * Template tasks not yet added to the agent; `why` is the last attempt's
    * reason (none before the first); `beside`, the tasks of its name the same
-   * import already added (provision.ts applyPendingSchedules, HB-0962).
+   * import already added (templateTasks.ts applyPendingSchedules, HB-0962).
    */
   getPendingSchedules(id: string): Array<{ name: string; message: string; cron?: string; everyMs?: number; tz?: string; announce?: boolean; why?: string; beside?: Array<{ message: string; cron?: string; everyMs?: number; tz?: string }> }> {
     const r = this.db.prepare(`SELECT pending_schedules FROM agents WHERE id = ?`).get(id) as any;
@@ -7264,7 +7264,7 @@ const cleanupOf = (r: any): ConnectionCleanup => ({
   tries: r.tries, triedAt: r.tried_at ?? null, error: r.error ?? null, givenUpAt: r.given_up_at ?? null,
 });
 
-/** One row of `operations` (orchestrator/lifecycle/operations.ts has the meaning of each field). */
+/** One row of `operations` (orchestrator/coordination/operations.ts has the meaning of each field). */
 export interface OperationRow {
   id: string;
   agentId: string | null;

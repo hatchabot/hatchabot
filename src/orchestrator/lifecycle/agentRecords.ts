@@ -7,15 +7,14 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { dropAppPending } from '../apps/appPending.js';
 import { archiveAgent, ArchiveError, copyElsewhere, leaveBotToCopy } from './archive.js';
-import { AgentBusyError, isBusy, markBusy } from './busy.js';
+import { AgentBusyError, isBusy, markBusy } from '../coordination/busy.js';
 import { parkDiscordBot } from '../channels/discordPool.js';
 import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
-import { forgetFilesReplacing, handleFor, holdDeleteEnds } from './operations.js';
-import { checkpointMemory, createAgentRecord, SKIP_POOL, slugify } from './provision.js';
-import { machineLoginOnly, modelOverrideProblem } from './modelRuntime.js';
-
-/** A Claude Max source on this machine's login cannot reach a runner: create's and PATCH's words. */
-export const MACHINE_LOGIN_NO_RUNNER = "This Claude Max profile uses this machine's login, which can't reach a runner. Run `claude setup-token` and add it as a setup-token AI source, or use an API-key profile.";
+import { forgetFilesReplacing, handleFor, holdDeleteEnds } from '../coordination/operations.js';
+import { checkpointMemory } from '../memory/checkpoint.js';
+import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
+import { slugify } from '../../domain/slug.js';
+import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 
 /** A new agent as the create route's body gives it (`CreateAgent` in src/api/agents/lifecycleRoutes.ts). */
 export interface NewAgent {

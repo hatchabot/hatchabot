@@ -5,7 +5,10 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { buildConfigCommands, memoryKeyPrefix } from '../src/openclaw/configWriter.js';
-import { buildRuntimeSpec, memoryIndexIncomplete, rebuildAgent, recordApplied, reindexMemoryIfSwitched, type ProvisionDeps } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { memoryIndexIncomplete, reindexMemoryIfSwitched } from '../src/orchestrator/provisioning/memoryIndex.js';
+import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
+import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
 import { embedKeyHash } from '../src/embedder/embedder.js';
 
 /**

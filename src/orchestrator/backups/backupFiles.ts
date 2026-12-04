@@ -17,9 +17,9 @@ import { isDiskFull, OneShotNotGoneError, VOLUME_GONE, VolumeGoneError, VolumeUn
 import { DEFAULT_PREFIX, dockerNames } from '../../providers/dockerNames.js';
 import type { Store } from '../../store/store.js';
 import { moveCopyFolder } from '../../store/folderMark.js';
-import { forgetDmPolicy } from '../channels/dmPolicyMemo.js';
+import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import { allowlistScrubScript, DROP_CHAT_ACCOUNTS_SCRIPT, inChannelConfigTurn, keepOnlyTelegramAccountScript, RESTORED_ACCESS_SCRIPT, revokedScrubTargets } from '../members/members.js';
-import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from '../lifecycle/operations.js';
+import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { queueRemovalsSince, removeQueuedOnVolume } from '../google/googleConnections.js';
 import { processAlive } from '../../domain/processAlive.js';
 

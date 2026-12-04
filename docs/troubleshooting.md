@@ -20,7 +20,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** Code Mode exposes JavaScript tool calls. A command-line program must run through the shell exec function inside that JavaScript; its session identifier is different from a waiting Code Mode cell's run identifier. Older managed install notes did not explain this for non-Google tools.
 - **Fix:** rebuild or start the agent to refresh its managed Installing tools section, then use a new conversation. The notes explain skill reads, catalog handles, shell commands and polling. They do not grant missing tools. Scripted tests exercise the pinned protocol; ordinary-model use still requires the live skills acceptance test.
 - **Fixed in:** `v2.187.0`
-- **Code:** `src/openclaw/skills.ts` — `SKILL_TOOL_GUIDANCE`; `src/openclaw/workspace.ts` — `installConventionsSection`, `withInstallSection`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`; `scripts/skills-contract.ts` — `loadPinnedContract`
+- **Code:** `src/openclaw/skills.ts` — `SKILL_TOOL_GUIDANCE`; `src/openclaw/workspace.ts` — `installConventionsSection`, `withInstallSection`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`; `scripts/skills-contract.ts` — `loadPinnedContract`
 
 ### A skill update is refused, or the installed version is unknown
 - **Check:** open Advanced → Skills → Preview, update and try. Compare the installed text, catalog text and version status. Refresh a stale preview. A customized file or one without a matching recorded baseline is deliberately excluded from ordinary updates.
@@ -288,7 +288,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the request was scoped only to the agent ID, not the dialog opening, and opening the picker did not reset its Ideas button.
 - **Fix:** scope suggestions, errors and button cleanup to their opening and signed-in person; the reopened picker can make its own explicit request.
 - **Fixed in:** `v2.188.1`
-- **Code:** `web/app/start.js` — `openV2Icon`, `v2IconIdeas`
+- **Code:** `web/app/start.js` — `openV2Icon`, `v2IconAskIdeas`
 
 ### Connecting a chat app erases a newer agent's setup form
 - **Check:** start connecting an app, then close its dialog and open setup for another agent before the first request completes. A delayed close event or response must not clear the new credentials or replace its form.
@@ -351,7 +351,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the older completion repopulated the policy memo despite concurrent writes or invalidation, so the memo no longer described the file.
 - **Fix:** remember a policy only when its write had no overlap or invalidation. Otherwise the next sweep reasserts the policy on disk.
 - **Fixed in:** `v2.188.1`
-- **Code:** `src/orchestrator/channels/dmPolicyMemo.ts` — `beginDmPolicyAssertion`, `forgetDmPolicy`; `src/orchestrator/members/members.ts` — `setDmPolicy`
+- **Code:** `src/orchestrator/coordination/dmPolicyMemo.ts` — `beginDmPolicyAssertion`, `forgetDmPolicy`; `src/orchestrator/members/members.ts` — `setDmPolicy`
 
 ### Pruning a backup races a backup process taking over a stale lock
 - **Check:** the backup lock names a dead process and another backup starts taking it over while a prune request checks it; an active set can disappear.
@@ -1531,7 +1531,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** on a subscription, OpenClaw presents itself to Anthropic as a fixed Claude Code version, and the newest models refuse an old one. OpenClaw 2026.9.6 says 2.1.278; 2026.9.7 and later say 2.1.280. Measured on 2026.9.6: Opus 5.5 is refused; Sonnet 5.5, Fable 5.1 and Sonnet 5 answer. An API-key source is not affected.
 - **Fix:** switch the conversation back to a model the source accepts (Sonnet 5 or Opus 4.8) in the chat's model menu, or set the agent's model in Hatchabot. To use the newer model: an agent on OpenClaw 2026.9.7 or later (Settings → Advanced → Runtime images: try a newer image on that agent), or an API-key source. Since v2.137.0 Hatchabot refuses that model for such an agent and says why; a choice in OpenClaw's own chat menu still fails this way.
 - **Fixed in:** —
-- **Code:** `docker/Dockerfile.runtime` — `OPENCLAW_VERSION`; `src/orchestrator/sources/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`, `subscriptionModelProblem`
+- **Code:** `docker/Dockerfile.runtime` — `OPENCLAW_VERSION`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`, `subscriptionModelProblem`
 
 ### An AI source shows "rate-limited" hours after the plan's limit reset
 - **Check:** Settings → AI sources shows the source limited with no refused call since.
@@ -1552,7 +1552,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** an agent still points at it or its container still runs on it (a switch without a rebuild). Before v2.89.2 an archived agent also counted forever.
 - **Fix:** move the agents (or, as the machine owner, "↪ Migrate all off…"), rebuild switched agents, then delete.
 - **Fixed in:** `v2.89.2`
-- **Code:** `src/api/routes.ts` — `appliedProfileId`; `web/app/usage.js` — `openMigrate`
+- **Code:** `src/orchestrator/lifecycle/agentView.ts` — `appliedProfileId`; `web/app/usage.js` — `openMigrate`
 
 ### A local model source: "points at this machine's loopback, which an agent container cannot reach" or "Couldn't reach a model server"
 - **Check:** the message when saving the source; `curl http://<docker bridge address>:11434/api/tags` from the machine (`docker network inspect bridge` shows the address).
@@ -1566,7 +1566,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** changing a shared source's default (the "apply default model" step) kept your choice stored but left it off the source's model list, and an agent's choice only counts while it is on that list.
 - **Fix:** upgrade; the owner's next default change keeps every other member's current choice on the list. Until then, ask the source's owner to add the model back to the list, or pick another one.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/api/usage/aiSourceRoutes.ts` — `apply-default-model`; `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `src/orchestrator/lifecycle/provision.ts` — `effectiveModel`
+- **Code:** `src/api/usage/aiSourceRoutes.ts` — `apply-default-model`; `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `src/domain/modelRefs.ts` — `effectiveModel`
 
 ### An agent left unticked when a source's default changed ran on another model after its next rebuild
 - **Check:** the source's default had been changed once before without applying it to that agent (it still ran its old model), then changed again with that agent left unticked; its AI tab now names the earlier, never-applied default as its own model.
@@ -1657,7 +1657,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** choosing that model for the agent itself is refused on such a runtime, but a class gave it without the same check.
 - **Fix:** upgrade: a class whose model the agent's OpenClaw cannot run on a subscription is refused for that agent (it shows under the class change's skipped agents). For one already on it, set its model back in Hatchabot, or move it to a newer runtime image.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`; `src/orchestrator/sources/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
+- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
 
 ### Every message fails with "request format rejected, HTTP 400" after clearing an agent's model, giving it a class with only a source, or pinning it to an older image
 - **Check:** the agent is on a Claude subscription source whose default is claude-opus-5-5 (or it is pinned to that model), it now runs OpenClaw older than 2026.9.7 (Settings → Advanced → Runtime images), and its gateway log has `claude_code_version_too_old`. Just before, its model was cleared (back to the source's default), it was given a class that sets only an AI source, or its image was pinned without changing its model.
@@ -1678,7 +1678,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a busy agent's model is only stored, to be applied later, and the class change counted that as applied.
 - **Fix:** upgrade: such an agent is listed as still on its old model. Change the class again once the agent is free, or Rebuild it, which writes the model from its record. One that was being rebuilt is counted as applied: the rebuild, or a model change right after it, puts the class's model on. If neither does (the rebuild failed), its timeline says so and its class's row counts it as still on an old model. One whose model waits for a rebuild it is owed (a source switch, a rebuild due at its next start, or the new image its class's model needs) is counted apart, as "waiting for a rebuild".
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/routes.ts` — `publicAgent`; `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `modelWaitingForImage`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelToRuntime`; `web/app/usage.js` — `renderClassList`
+- **Code:** `src/orchestrator/lifecycle/agentView.ts` — `publicAgent`; `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `modelWaitingForImage`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelToRuntime`; `web/app/usage.js` — `renderClassList`
 
 ### After Hatchabot restarted, an agent is still in a class it no longer follows, and the class's next change undid a model set by hand
 - **Check:** the agent's model, source or image was changed by hand while a change of its class was being applied (that answer said `classDetached: "pending"`), and Hatchabot restarted before the class change answered. Afterwards the agent still shows the class, and runs something the class does not set. Its timeline has no `class.detached`.
@@ -1699,7 +1699,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** that the model waits for the image was held in memory only.
 - **Fix:** upgrade: it is kept in the database with the class's write, until the next class written to the agent or the rebuild that makes its new container. On an older release nothing is wrong with the agent: Rebuild it and it runs the class's model.
 - **Fixed in:** `v2.191.0`
-- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `modelWaitingForImage`; `src/api/routes.ts` — `publicAgent`; `src/orchestrator/lifecycle/provision.ts` — `recordApplied`
+- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `modelWaitingForImage`; `src/orchestrator/lifecycle/agentView.ts` — `publicAgent`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`
 
 ### A class shows one model and some of its agents another after Hatchabot was killed during a class change
 - **Check:** the service was killed (not stopped) while a class change was being saved: a power cut, an out-of-memory kill. The class's row says the new model, source or image; some agents in it have it and some do not, and none of them left the class.
@@ -1713,7 +1713,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the agent is told its new budget once it is free, and that wait was held in memory. After a restart it was told only at its next start, wake, rebuild or change of cap.
 - **Fix:** upgrade: each start of Hatchabot tells every running agent its budget once; an AGENTS.md that already says the cap is left as it is. On an older release, set the cap again, or stop and start the agent.
 - **Fixed in:** `v2.191.0`
-- **Code:** `src/orchestrator/lifecycle/memoryLimits.ts` — `tellMemoryBudget`, `tellRunning`; `src/orchestrator/lifecycle/provision.ts` — `syncMemoryBudget`
+- **Code:** `src/orchestrator/lifecycle/memoryLimits.ts` — `tellMemoryBudget`, `tellRunning`; `src/orchestrator/files/agentsMd.ts` — `syncMemoryBudget`
 
 ### Two class changes close together leave some of its agents on the earlier settings
 - **Check:** the class shows what you saved last, but an agent in it runs the model from the change before (its page and `openclaw models status` agree on the older one). Or an agent put in the class just as the class was changed has the class's earlier model. The changes were saved moments apart (the page saves each field as it is picked), and the first set a memory cap, which takes a moment per agent.
@@ -1734,7 +1734,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** "Switch these agents" refused such an agent, but a switch of one agent or a class only checked whether it was busy, not for an operation waiting on disk.
 - **Fix:** upgrade: the switch is refused until the operation is settled on its page. If it already happened, settle the operation, then set the source you want and rebuild the agent.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/routes.ts` — `operationRefuses`; `src/orchestrator/lifecycle/agentEdits.ts` — `refusedOnDisk`; `src/api/agents/lifecycleRoutes.ts` — `'/v1/agents/:id'` (PATCH); `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`
+- **Code:** `src/api/agentChecks.ts` — `operationRefuses`; `src/orchestrator/lifecycle/agentEdits.ts` — `refusedOnDisk`; `src/api/agents/lifecycleRoutes.ts` — `'/v1/agents/:id'` (PATCH); `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`
 
 
 ### After changing a Claude plan source's default model and switching agents to it, some of them fail every message with "request format rejected, HTTP 400"
@@ -1771,7 +1771,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a class's model was only checked against its source when the class was given to an agent, not when it was saved.
 - **Fix:** upgrade: the class is refused when it is saved, with the reason. For one saved before, edit the class's model (or add the model to the source's switchable list).
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/api/agents/classRoutes.ts` — `'/v1/agent-classes'`; `src/orchestrator/lifecycle/modelRuntime.ts` — `modelOverrideProblem`
+- **Code:** `src/api/agents/classRoutes.ts` — `'/v1/agent-classes'`; `src/domain/sourceRules.ts` — `modelOverrideProblem`
 
 ### An agent answers on a model you picked earlier, not the one you picked last
 - **Check:** the agent's page shows the model you picked last, but `openclaw models status` in its console names the one before; both changes said they applied live.
@@ -1827,7 +1827,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** from 2026.9, OpenClaw offers an agent only the models on `agents.defaults.modelPolicy.allow`. Its upgrade of an older volume filled that list once, from the models the agent had then. Hatchabot wrote only `agents.defaults.models`, so models added to the source later were never allowed. A model change from the app set the model anyway, so the agent could run a model its own picker did not show.
 - **Fix:** upgrade, then rebuild the agent, change its model in the app, or save its source's model list (each writes the allowlist from the source). Before the fix, set it by hand in the agent's console to the source's models, each with `anthropic/` in front: `openclaw config set agents.defaults.modelPolicy.allow '["anthropic/claude-sonnet-5","anthropic/claude-opus-5-5"]' --replace`, listing every model you want, then check with `openclaw models list`. Older OpenClaw (2026.7 and earlier) has no allowlist and refuses the key; nothing is written there.
 - **Fixed in:** `v2.179.1`
-- **Code:** `src/openclaw/configWriter.ts` — `switchableModelCommands`, `hasModelPolicy`, `buildConfigCommands`; `src/orchestrator/lifecycle/provision.ts` — `switchableModelsFor`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelNow`, `applyModelToRuntime`
+- **Code:** `src/openclaw/configWriter.ts` — `switchableModelCommands`, `hasModelPolicy`, `buildConfigCommands`; `src/orchestrator/lifecycle/modelRuntime.ts` — `switchableModelsFor`, `applyModelNow`, `applyModelToRuntime`
 
 ### A model added to an AI source does not show in a running agent's model picker until it is rebuilt
 - **Check:** the source's list in Settings → AI sources has the model; the agent's `/model` menu, or `openclaw config get agents.defaults.models --json` in its console, does not.
@@ -1841,7 +1841,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the menu listed every id the agent's runtime catalogues, and some models are catalogued twice, with and without a date. Each took a place on the list. The editor did not say when the list was full, and Sync added every model it found.
 - **Fix:** upgrade. The menu offers each model once (the undated id where there is one), says when the list is full, and Sync adds what fits and names the rest. A dated id already on a list stays until you remove it; remove the duplicate by hand to free its place.
 - **Fixed in:** `v2.179.1`
-- **Code:** `src/orchestrator/sources/modelOptions.ts` — `foldDatedIds`; `src/api/usage/aiSourceRoutes.ts` — `'/v1/ai-profiles/:id/available-models'`; `src/orchestrator/sources/aiSources.ts` — `availableModels`; `web/app/usage.js` — `renderExtras`, `syncModels`, `MAX_SOURCE_MODELS`
+- **Code:** `src/domain/modelOptions.ts` — `foldDatedIds`; `src/api/usage/aiSourceRoutes.ts` — `'/v1/ai-profiles/:id/available-models'`; `src/orchestrator/sources/aiSources.ts` — `availableModels`; `web/app/usage.js` — `renderExtras`, `syncModels`, `MAX_SOURCE_MODELS`
 
 ## Telegram, Discord and Slack
 
@@ -1878,7 +1878,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** closing the door switched the policy to allowlist before the list held anyone.
 - **Fix:** upgrade, then rebuild the agent: the policy and its list are now written together.
 - **Fixed in:** `v2.21.1`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `doorFor`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `doorFor`
 
 ### On OpenClaw 2026.9, someone who messages the bot gets only a pairing code; no request appears in the app
 - **Check:** the agent runs OpenClaw 2026.8 or newer; no knock card under the agent's chat-app card.
@@ -2242,7 +2242,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** coming back means leasing a new bot, and none was free. Before 2.142.0 unarchive, clone, derive and template import then parked on the paste-a-token step, though nobody had been asked about Telegram.
 - **Fix:** on an older install, `hatchabot skip-telegram <agent>` (or **Continue without Telegram** on its sheet) finishes it web-only, or paste a @BotFather token. From 2.142.0 it goes on web-only by itself; attach a bot when one is free under its settings → Messaging → Telegram (archive or detach another agent to free one, or paste a token).
 - **Fixed in:** `v2.142.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `provisionChannelOrGoWebOnly`, `webOnlyIfNoBot`; `src/store/store.ts` — `telegramSkippedForNoBot`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `telegramSkipped`
+- **Code:** `src/orchestrator/provisioning/setup.ts` — `provisionChannelOrGoWebOnly`, `webOnlyIfNoBot`; `src/store/store.ts` — `telegramSkippedForNoBot`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `telegramSkipped`
 
 ### @BotFather will not create another bot
 - **Check:** count the bots on that Telegram account (@BotFather `/mybots`; Settings → Messaging → Telegram lists the spares).
@@ -2270,7 +2270,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the swap put a pasted bot back in the pool before the agent stopped, and swapped the row even when the stop failed; a Start could also boot the old container before its rebuild.
 - **Fix:** upgrade. Then stop the agent still holding the old bot and rebuild it.
 - **Fixed in:** `v2.153.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channel/swap'`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildAfterHandover`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channel/swap'`; `src/orchestrator/channels/botChanges.ts` — `swapTelegram`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildAfterHandover`
 
 ### Discord or Slack: "It answers you now" on an agent that is stopped or rebuilding
 - **Check:** the sheet after connecting said **It stays stopped** (or **It restarts now**), and a few seconds later **✓ Linked. It answers you on … now**, while the agent's tile shows it stopped or being rebuilt.
@@ -2319,7 +2319,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the unlink dropped every agent's binding first and then scrubbed the agents' allowlists on their volumes, where the pairing approval lives and survives a rebuild. A scrub that failed was only logged; the binding it needed to retry was gone. And it took one id (the newest binding) and scrubbed that from every agent, so an agent that knew you under another id kept it.
 - **Fix:** upgrade, then unlink again. Each agent is now scrubbed of the id it knows, and its binding goes only once the scrub is done; when an agent cannot be reached the reply names it (`unlinked: false`, `failed`) and the rest are done, so unlinking again finishes it when the machine is awake. On an older version, or for an agent that lost its binding already: remove your Discord id from that agent by hand (Access → the member's channels), or rebuild it after removing the approval from `credentials/discord-*-allowFrom.json` on its volume.
 - **Fixed in:** `v2.166.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — `/v1/account/discord`, `allowlistScrubScript`; `src/store/store.ts` — `unbindMemberIdentity`, `memberIdentities`
+- **Code:** `src/api/chat/channelRoutes.ts` — `/v1/account/discord`; `src/orchestrator/members/roster.ts` — `forgetDiscord`; `src/orchestrator/members/members.ts` — `allowlistScrubScript`; `src/store/store.ts` — `unbindMemberIdentity`, `memberIdentities`
 
 ### Someone removed just as they first messaged the bot can still chat with it
 - **Check:** they are not in the agent's members, yet the bot answers them; the trail shows their removal at the moment their invite's window let them in.
@@ -2422,7 +2422,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the goodbye DMs went out before the removal took the agent's lock and stopped it, so a removal that was then refused had already told everyone.
 - **Fix:** upgrade: the goodbye goes out only once the agent holds still and is stopped, just before its bot is parked. Tell those people it is still there, or remove it again.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`; `src/orchestrator/channels/chatBots.ts` — `dmChannelPeople`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`; `src/orchestrator/channels/botChanges.ts` — `removeApp`; `src/orchestrator/channels/chatBots.ts` — `dmChannelPeople`
 
 ### A new agent on a pool bot answers messages that were sent to the bot's previous agent
 - **Check:** the agent was just created (or brought back) on a bot from the pool that served another agent within the last day; its first replies answer messages sent before it existed. The service log has no `pool.updates_dropped` line for that bot at the lease, or has `pool.updates_not_dropped`.
@@ -2443,14 +2443,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** Detach stopped the container only when the record said RUNNING. A record that had drifted to STOPPED while the container ran was trusted, and the bot went back to the pool with its old agent still polling it.
 - **Fix:** stop the old container (Stop on its tile, or `docker stop` it). Since the fix Detach stops the container whatever the record says and confirms it stopped before the bot goes back; when it cannot, the bot stays and Detach says "It did not stop".
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — the `'/v1/agents/:id/telegram'` delete route, `stopAndConfirm`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/api/chat/channelRoutes.ts` — the `'/v1/agents/:id/telegram'` delete route; `src/orchestrator/channels/botChanges.ts` — `removeTelegram`, `stopAndConfirm`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### The Bot pool lists a bot in use by an agent that was deleted while its Telegram was being added
 - **Check:** Settings → Messaging → Telegram → Bot pool shows a bot leased to an agent that no longer exists; that agent was deleted while Add Telegram was still finding it a bot.
 - **Cause:** the attach checked the agent before it went looking for a bot and not after, so it saved the bot (row and token) on the deleted agent.
 - **Fix:** upgrade; remove the bot from the pool and park it again to free it. Since the fix an attach that finds its agent gone (or no longer running or stopped) connects nothing and sends the bot back, and says so.
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — the `'/v1/agents/:id/telegram'` post route, `attached`
+- **Code:** `src/api/chat/channelRoutes.ts` — the `'/v1/agents/:id/telegram'` post route; `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `attached`
 
 ### "Who can reach it" says Invite only, and strangers can still knock
 - **Check:** reopen the agent's Telegram tab: on an older release a save that failed left the select on your choice, and the tab drawn afresh shows the saved one. A brief error toast came at the time.
@@ -2464,14 +2464,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the connect asked whether the agent could take an app only before the platform checked the token. Deleted meanwhile, the deleted agent got the channel and its stored token, and a parked bot taken for it left the pool.
 - **Fix:** park the bot again with its token under ⚙ Settings → Discord or Slack. Since the fix, the connect asks again once it holds the agent and answers "It was deleted.", and a parked bot stays parked.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'` (POST), `agentGone`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'` (POST); `src/orchestrator/channels/botChanges.ts` — `connectApp`, `agentGone`
 
 ### The Telegram card shows the old bot's name or group warnings after Re-check and Change bot
 - **Check:** the agent's Telegram card shows the old bot's name, or group warnings that are not true of the new bot, and you pressed Re-check just before changing the bot.
 - **Cause:** a re-check that was waiting for Telegram's answer about the old bot wrote it over the new bot's details.
 - **Fix:** press Re-check again. Since the fix, a re-check whose bot was changed meanwhile writes nothing and says "Its Telegram bot changed meanwhile — look again."
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`; `src/orchestrator/channels/chatBots.ts` — `channelRechecks`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`; `src/orchestrator/channels/botChanges.ts` — `recheck`; `src/orchestrator/channels/chatBots.ts` — `channelRechecks`
 
 ### Security → Agent exposure says "low" or "medium" for an agent shared on Discord, Slack or web chat
 - **Check:** ⚙ Settings → Security → Agent exposure names the people on Discord or Slack under "can message it", yet gives no "N people can message it" reason, and an agent that writes a shared folder reads "medium"; people given web chat are marked "invited, not yet linked".
@@ -2499,7 +2499,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the server cleared the "waiting for a bot token" step when the token came in, outside setup. With a setup still running, the new setup was not started; after a restart, the token was gone, as it was held only in memory. Either way the agent was left setting up, with no step and nothing running, and the health sweep failed it.
 - **Fix:** upgrade: the token is held on disk with the agent until setup takes it, and the step stays, marked answered, until then. A token that comes in while a setup or rebuild runs is taken by a setup right after it; so is "go on without one", which then ends web-only. Two answers at once: the first is taken and the other is refused. When another change holds the agent (an import, a move), setup waits for it, up to 30 minutes, rather than failing. After a restart, setup runs again with the held token; an answer whose token never got stored asks again, and the restart's note in Activity says which happened (or that setup goes on without a bot). Deleting the agent, or going on without a bot, drops a held token; a delete that is refused leaves it to setup, and a token posted while the agent is being deleted is told "It is being deleted." Held tokens are kept in memory and read from the store once, at start, all at once; one let go or taken while that read runs is not brought back by it. Adding a bot whose token cannot be stored, or whose setup then fails, lets the pasted token go, from memory and disk, before it answers. A held token also goes once the agent gets a bot another way (attached from the pool, or setup ends with another bot), so it never wins over the pool later. Adding a bot to an agent checks a pasted token (with Telegram, against other agents' bots and the pool's spares) before it is held, so a refused one is never stored. A step asked again after it was answered shows in Alerts again, even if it was cleared before; one put back because the token could not be stored is not asked again, so a Clear stands. On an older release, tap Retry and paste the token again.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `sameTokenAgain`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/channel-token'`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/channels/telegramManual.ts` — `pendingRef`, `loadHeld`, `waitingFor`, `heldBot`, `sameToken`; `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`, `tokenKept`; `src/store/store.ts` — `setAgentPendingAction`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `provisionWhenFree`
+- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `sameTokenAgain`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/channel-token'`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/channels/telegramManual.ts` — `pendingRef`, `loadHeld`, `waitingFor`, `heldBot`, `sameToken`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`, `tokenKept`; `src/store/store.ts` — `setAgentPendingAction`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `provisionWhenFree`
 
 ### Adding a bot, pasting a bot token or importing an agent with a bot waits for minutes, or never answers
 - **Check:** Telegram, or a proxy in the way, was slow or down at the time (`curl -m 10 https://api.telegram.org` from the machine).
@@ -2513,21 +2513,21 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** any answer to the token check that was not a good bot counted as a wrong token: a proxy's 502 page, Telegram's own 5xx or its 429 (too many requests). Adding a bot to the pool also counted a check Telegram never answered as a failed try, so a few tries during an outage locked the person out of token checks for a while. Importing an agent said "Telegram rejected the bot token".
 - **Fix:** upgrade: only Telegram's own "no" (401 or 404) means a wrong token. Anything else answers 503 with "Telegram did not answer, so the token could not be checked. Try again in a moment.", does not count against the person, and an import says to try it again. On an older release, wait until Telegram answers, and wait out "Too many token checks" if it shows.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/channels/telegramManual.ts` — `verifyBotToken`; `src/api/errorHandler.ts` — `installErrorHandler`; `src/api/chat/channelRoutes.ts` — `/v1/pool`; `src/orchestrator/transfer/transfer.ts` — `importAgent`
+- **Code:** `src/channels/telegramManual.ts` — `verifyBotToken`; `src/api/errorHandler.ts` — `installErrorHandler`; `src/api/chat/channelRoutes.ts` — `/v1/pool`; `src/orchestrator/channels/spareBots.ts` — `parkTelegram`; `src/orchestrator/transfer/transfer.ts` — `importAgent`
 
 ### A new agent made without a pool bot took one after its setup was interrupted
 - **Check:** the agent was created with "use a pool bot" unticked, its setup then failed as interrupted ("Setup was interrupted — tap Retry") because Hatchabot restarted moments after it was made, and after Retry it has a bot from the pool instead of asking for a token.
 - **Cause:** that the pool was to be skipped was held in memory until the setup had parked the agent for its token. A restart before that left a Retry that knew nothing of it.
 - **Fix:** upgrade: it is kept in the database with the agent's row until the agent is parked for its token or has its bot. On an older release, remove the pool bot from the agent, which returns it to the pool, and add the bot you made.
 - **Fixed in:** `v2.191.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `provisionChannelOrGoWebOnly`, `SKIP_POOL`; `src/api/agents/lifecycleRoutes.ts` — `'/v1/agents'`
+- **Code:** `src/orchestrator/provisioning/setup.ts` — `provisionChannelOrGoWebOnly`, `SKIP_POOL`; `src/api/agents/lifecycleRoutes.ts` — `'/v1/agents'`
 
 ### After a restart during a bot change, starting the agent brings it up on the bot it gave back
 - **Check:** Hatchabot restarted while an agent's Telegram, Slack or Discord bot was being removed or swapped. The agent is stopped, its page shows no bot (or the new one), and no rebuild is queued. After Start, the old bot answers again, or two agents answer on one bot. `docker exec <its container> openclaw config get channels` still names the old bot.
 - **Cause:** a bot handed on stops the agent, gives the bot back, and then asks for the rebuild that writes the change into a new container. Only that last step said a rebuild was owed. A restart between the bot going back and the rebuild being asked for left a stopped agent with nothing owed, and Start ran its old container, which still held the old bot's token.
 - **Fix:** upgrade: the rebuild is owed on the agent's record from the moment it is stopped for the handover, so its next start is a rebuild whatever happens in between. On an older release, press Rebuild instead of Start; if it was started already, Rebuild it now and check the pool for the bot it gave back.
 - **Fixed in:** `v2.191.0`
-- **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`, `owedAfterHandover`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`, `'/v1/agents/:id/channels/:kind/swap'`; `src/orchestrator/lifecycle/provision.ts` — `recordApplied`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildOrOwe`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
+- **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`, `owedAfterHandover`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`, `'/v1/agents/:id/channels/:kind/swap'`; `src/orchestrator/channels/botChanges.ts` — `removeTelegram`, `swapApp`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildOrOwe`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
 
 ## Agents, builds and rebuilds
 
@@ -2536,7 +2536,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** those paths rebuilt a stopped agent to apply the change, and a rebuild ends with the agent running: answering on its chat apps and able to spend on its source. Nothing warned about it.
 - **Fix:** upgrade, and press Stop if it came up. A stopped or sleeping agent now stays down through such a change: its card says "A change is waiting", and its next Start or wake is a rebuild with the change in it, whatever the Automatic rebuilds policy says. A Rebuild pressed by name still starts it, and says so first. One exception: a sleeping agent given a Discord or Slack bot comes up, since nothing wakes it for those. While a move, an import, a restore or an archive is under way or waiting for your choice, these changes are refused with that operation's line: it stopped the agent, not you, and it decides what runs next. Settle it, then make the change.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/api/routes.ts` — `operationRefuses`; `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/hibernate.ts` — `wakeAgent`, `rebuildOnWake`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildOrOwe`, `oweRebuild`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
+- **Code:** `src/api/agentChecks.ts` — `operationRefuses`; `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/hibernate.ts` — `wakeAgent`, `rebuildOnWake`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildOrOwe`, `oweRebuild`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
 
 ### A move to another Hatchabot is refused: `An agent with id "…" already lives here`, and you have no such agent there
 - **Check:** on that server, another account has an agent with the same id (`hatchabot list --all`, as the host owner). Download a copy and restoring it there, under your account, works.
@@ -2550,7 +2550,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** undoing a failed setup gave the bot back to the pool with the same call Delete uses, and that call says goodbye.
 - **Fix:** upgrade: a failed setup now says nothing to members. On an older version, tell them the notice was wrong and press Retry; the notice cannot be taken back.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`; `src/channels/telegramPool.ts` — `#farewell`, `setup-failed`
+- **Code:** `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/channels/telegramPool.ts` — `#farewell`, `setup-failed`
 
 ### An agent waiting for a bot token turns FAILED with "The agent runtime is missing", again and again, and the pasted token is gone
 - **Check:** the agent's first boot failed once; its trail shows `reconcile.runtime_missing` within a couple of minutes of each Retry, while it showed the token prompt.
@@ -2592,14 +2592,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** an archive's memory turn runs before it takes the agent's lock, and only Rebuild knew to check for it. A move started in that window stopped the agent mid-turn, so the conversation was not saved and the archive was refused.
 - **Fix:** upgrade: a move is refused while the turn runs. On an older version, archive the agent again where it now is; tick the same box, so it saves what the cut-off turn did not.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/api/routes.ts` — `busyNow`; `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/move-host'`, `'/v1/agents/:id/rehost'`
+- **Code:** `src/api/agentChecks.ts` — `busyNow`; `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/move-host'`, `'/v1/agents/:id/rehost'`
 
 ### A stopped agent turned FAILED with "Something went wrong setting up your agent", from pressing Start or Rebuild
 - **Check:** its container is still there and stopped (`docker ps -a`), and its Setup log has `rebuild.failed` with a reason such as a missing key. It had been switched to a source whose key is missing or no longer shared.
 - **Cause:** the check that catches a refused rebuild before anything is touched ran only for a running agent. On a stopped one the refusal landed in the step that marks a rebuild failed, and a FAILED agent cannot be started. Start could do this too, when a required rebuild was due.
 - **Fix:** upgrade. The agent now stays stopped with its container untouched, and the rebuild's operation fails with the reason ("Not rebuilt: … It stays stopped as it was."). Fix the source, then press Start. With nothing owed but a required rebuild, the next Start brings up the container as it is. On an older version, fix the source and press Retry.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `rebuildAgentInner`, `renderedEarly`; `src/orchestrator/lifecycle/power.ts` — `startStopped`, `renderRefusedRecently`
+- **Code:** `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`, `renderedEarly`; `src/orchestrator/lifecycle/power.ts` — `startStopped`, `renderRefusedRecently`
 
 ### I pinned a stopped agent to an image, pressed Start, and it still runs the old image
 - **Check:** the Pinned view names the new image, but `hatchabot list` or the agent's Runtime tab shows the old OpenClaw version; the note under Image said a stopped agent "moves when it starts".
@@ -2620,14 +2620,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** Hatchabot wrote the rules for installing tools (into HOME: `~/.local/bin`, `npm install -g`, `pip install --target ~/.openclaw/pylibs`, `on-rebuild.sh`) into `TOOLS.md`. OpenClaw 2026.9 no longer puts `TOOLS.md` in the prompt (its doctor merges the file into `AGENTS.md` instead), so the agent only knew them if it thought to open the file.
 - **Fix:** upgrade, then rebuild the agent (or wait for its next rebuild). The section is now kept in `AGENTS.md`, which every OpenClaw version reads, once; Hatchabot's copy leaves `TOOLS.md`, and a `TOOLS.md` with nothing else in it is removed. Your own notes in either file stay, including ones the doctor already moved into `AGENTS.md`; OpenClaw's unedited `TOOLS.md` template, if the doctor moved that too, is taken out. On an older version, tell the agent in chat to read its `TOOLS.md` before installing anything.
 - **Fixed in:** `v2.174.0`
-- **Code:** `src/openclaw/workspace.ts` — `withInstallSection`, `toolsMdWithoutInstallSection`, `installConventionsSection`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`, `syncInstallDocs`
+- **Code:** `src/openclaw/workspace.ts` — `withInstallSection`, `toolsMdWithoutInstallSection`, `installConventionsSection`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`, `syncInstallDocs`
 
 ### A rebuild stops with "A shared folder is no longer safe to mount", for a folder brought in from OpenClaw
 - **Check:** the agent's Data lists a folder shared at its own path (brought in with "Bring in from OpenClaw"); the message names it, and says it is a symlink, is or holds a folder that may not be shared, or "would cover" a path such as `/usr`, `/opt` or `/home/node`.
 - **Cause:** every shared folder is checked again at each build, and a folder shared at its own path lands at that same path inside the agent, which may not be on or over the agent's home or the image's system folders. Before v2.169.0 those folders were left out of the check.
 - **Fix:** remove the folder from the agent's Data and share it again at `/data` (without "at its own path"), or share a folder that is safe; then rebuild.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `hostPathTargetProblem`, `sharePathProblem`, `buildRuntimeSpec`
+- **Code:** `src/domain/sharePaths.ts` — `hostPathTargetProblem`, `sharePathProblem`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`
 
 ### A rebuild or setup fails with `seed failed at "<step>": …`
 - **Check:** the agent's Setup log (`rebuild.failed` / `provision.failed`) names the step, then the tail of stderr and stdout.
@@ -2655,7 +2655,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the volume is made before the step that failed, but the agent was given no runtime until that step succeeded, so the rollback had nothing to remove and Delete found nothing to remove either.
 - **Fix:** upgrade; a failed first setup removes the volume it made, or, when it cannot, keeps its name on the agent so Delete removes it. Remove an orphan left by an older version with `docker volume rm <name>` once you are sure no agent uses it.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`; `src/providers/localDockerProvider.ts` — `runtimeRefFor`
+- **Code:** `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/providers/localDockerProvider.ts` — `runtimeRefFor`
 
 ### Archive seems to do nothing: the tile stays "Ready" for about 20 seconds
 - **Check:** the archive dialog had "save the conversation to memory first" ticked, and the Setup log shows "conversation written to memory" (or "could not be written") and then "archived" some seconds after the click.
@@ -2669,21 +2669,21 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** before v2.91.0 the old container was stopped before the refusal.
 - **Fix:** upgrade: a refused rebuild keeps the agent running and says why; fix the named cause, then rebuild.
 - **Fixed in:** `v2.91.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `renderRefused`
+- **Code:** `src/orchestrator/coordination/renderRefusals.ts` — `renderRefused`
 
 ### A rebuild says "Rebuilt", but the agent still runs as before (a new AI source or setting did not take)
 - **Check:** the agent's Setup log has `rebuild.failed` with `keptRunning: true` at that time, and the rebuild's entry under its operations said "Rebuilt.".
 - **Cause:** the new configuration could not be rendered (a missing credential, an un-shared source, an engine-free image with the memory service off), so the rebuild kept the old container running, and its operation was counted a success because the agent was still RUNNING.
 - **Fix:** upgrade: the operation now fails with "Not rebuilt: … It keeps running as it was." Fix the cause it names, then rebuild.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `renderRefusalOf`, `rebuildAgent`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`
+- **Code:** `src/orchestrator/coordination/renderRefusals.ts` — `renderRefusalOf`; `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgent`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`
 
 ### The agent's card says a model or source change landed, but the agent still answers with the old one
 - **Check:** the source's default model (or the agent's source) was changed while the agent was rebuilding or being set up; `openclaw models status` in the container names the old model while the card names the new one.
 - **Cause:** the build recorded as applied what the record said when the container was accepted, not what the container had been seeded with, so a change saved during a slow build was stamped as applied.
 - **Fix:** upgrade, then rebuild the agent once: from v2.168.0 the record keeps the model the container was built with, and the change shows as still to apply.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `recordApplied`, `renderedFrom`, `buildRuntimeSpec`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`, `renderedFrom`, `buildRuntimeSpec`
 
 ### An agent you stopped started again by itself, rebuilt
 - **Check:** its Setup log shows `rebuild.auto` a moment after your Stop, then a rebuild; the machine's rebuild policy is not `manual`.
@@ -2697,14 +2697,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the hook's output went through `tail`, whose zero exit status hid the hook's own, so a failed hook (or one stopped by the 5-minute timeout) was logged as having run, and one that failed silently was not logged at all.
 - **Fix:** upgrade: a failed hook is logged as `rebuild_hook.failed` with its exit code. Fix the hook (`~/.openclaw/on-rebuild.sh`), then rebuild.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `runRebuildHook`
+- **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`
 
 ### After a restart during setup, a new agent runs but its repo data source never cloned
 - **Check:** the agent was being set up when Hatchabot restarted; its setup operation says it was "marked running"; the repo source shows no last sync and no error, and parked scheduled tasks are missing.
 - **Cause:** a setup cut off after the agent's gateway answered was marked running on health alone; the steps after it (git sources, connections, the rebuild hook, scheduled tasks) never ran.
 - **Fix:** upgrade: such a setup's steps run again after the restart, as Retry runs them, keeping the volume. For an agent already affected, rebuild it.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`
 
 ### An agent stays "Setting up" or "Rebuilding" for good after a restart
 - **Check:** `docker inspect -f '{{.State.Status}}' <container>` says `dead` (or another state that is neither running, stopped nor restarting), and the agent's operation failed with "was interrupted by a restart".
@@ -2725,14 +2725,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** OpenClaw's process got SIGBUS. Seen once each on two new agents within 15 minutes of their first start (OpenClaw 2026.9.6), during first-day database maintenance; Docker starts it again and nothing is lost. A chat turn in progress is restarted, and may end without a reply.
 - **Fix:** none needed if it doesn't recur; resend a message that got no answer. If it keeps happening, note what ran just before (a scheduled command, a model call) and rebuild the agent.
 - **Fixed in:** —
-- **Code:** `web/app/home.js` — `v2RuntimeLines`; `src/api/routes.ts` — `lastExitCode`
+- **Code:** `web/app/home.js` — `v2RuntimeLines`; `src/orchestrator/lifecycle/selfRestarts.ts` — `lastExitCode`
 
 ### A new agent ignores what you wrote in "What is it for?"; its SOUL.md is OpenClaw's generic "SOUL.md - Who You Are"
 - **Check:** open the agent's SOUL.md in Files.
 - **Cause:** on OpenClaw 2026.9 the first build let OpenClaw's own scaffold files win over Hatchabot's.
 - **Fix:** upgrade; for an agent already made, paste the description into SOUL.md (or recreate it).
 - **Fixed in:** `v2.112.1`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `replaceScaffold`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `replaceScaffold`
 
 ### The Definition editor shows an empty SOUL.md (or AGENTS.md, MEMORY.md), and Save wiped the real one
 - **Check:** the agent is on a runner that was asleep, or Docker was not answering, when the editor opened; the file came up empty with Save enabled (before v2.166.0). After a Save the agent's file is empty; the `pre-edit` snapshot (Snapshots on the agent's page) has what it held. The same read serves **Push definition**: a master whose files could not be read pushed nothing for that file in silence, and a SOUL.md the owner had emptied on purpose was left as it was on every child while the push said it succeeded.
@@ -2746,7 +2746,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a read was matched to the editor by agent and file name only, so the first SOUL.md read, answering last, matched again and replaced the newer one.
 - **Fix:** revert to the snapshot taken automatically before the save (its History list, under the editor), or put the text back by hand. Since v2.168.0 only the latest read fills the editor.
 - **Fixed in:** `v2.168.0`
-- **Code:** `web/app/connections.js` — `loadEditFile`, `editLoadGen`
+- **Code:** `web/app/connections.js` — `loadEditFile`; `web/app/core.js` — `latest`
 
 ### A master's Proposals list shows another master's proposals, and Dismiss or Merge says it is not found
 - **Check:** you opened one master's 📥 Proposals, then another's before the first list loaded; the list shows the first master's children's proposals under the second master's name.
@@ -2760,7 +2760,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the push checked that each child was RUNNING and not busy in memory; after a restart the in-memory busy flag is empty, while the operation on disk still protects the half-written files. Every other file-writing action also asks the operation on disk.
 - **Fix:** upgrade. A child under an unfinished operation is now refused in the operation's words and named in the push's result while the others are pushed; a master under one is refused up front. Let the operation finish (or choose on its page under Alerts), then push again. For a child already written into, restore its snapshot "before its setup values or definition changed" (one taken on v2.191.0 or older is listed as "manual snapshot", without "kept", before v2.193.0) once the operation is over.
 - **Fixed in:** `v2.166.0`
-- **Code:** `src/api/routes.ts` — `busyNow`; `src/api/agents/definitionRoutes.ts` — `/v1/agents/:id/push-definition`; `src/orchestrator/lifecycle/operations.ts` — `operationRefusal`
+- **Code:** `src/api/agentChecks.ts` — `busyNow`; `src/api/agents/definitionRoutes.ts` — `/v1/agents/:id/push-definition`; `src/orchestrator/coordination/operations.ts` — `operationRefusal`
 
 
 ### After Push definition, a child has the master's old SOUL.md with its new AGENTS.md
@@ -2831,7 +2831,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** Hatchabot restarted after the agent's bot was given back but before the archive finished, and the agent's runtime could not be confirmed stopped afterwards. Before v2.160.0 the failed stop was ignored: the agent was marked archived while its container might still poll a bot that another agent could lease.
 - **Fix:** wake the machine or bring Docker back, then choose **Try again** (`hatchabot ops recover <op-id> retry`). It stops the agent, checks it is down and finishes the archive. On an older version, run `docker stop` on the archived agent's container.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/lifecycle/archive.ts` — `resumeArchive`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/orchestrator/lifecycle/archive.ts` — `resumeArchive`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### An archive of a stopped agent whose copy was downloaded ended "left as it was", and its bot is gone
 - **Check:** the agent was stopped with a downloaded copy (Detach or Archive warned about it); its archive operation says "interrupted by a restart before its bot was given back"; the agent still lists a Telegram bot that the pool no longer has.
@@ -2852,7 +2852,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the consult's permission was checked before waking the sleeping peer, and not again once it was awake; a change made during the wake did not stop it.
 - **Fix:** upgrade; the caller's permission and call token are checked again once the peer is awake.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/api/chat/consultRoutes.ts` — `'/v1/agents/:id/message'`; `src/orchestrator/consult/consults.ts` — `consult`; `src/api/routes.ts` — `ensureAwake`
+- **Code:** `src/api/chat/consultRoutes.ts` — `'/v1/agents/:id/message'`; `src/orchestrator/consult/consults.ts` — `consult`; `src/orchestrator/lifecycle/hibernation.ts` — `ensureAwake`
 
 ### "Connect to each other" failed once, and after trying again the agents still cannot consult ("Agent call token required")
 - **Check:** the agents list each other as peers, but a consult is refused with HTTP 401 "Agent call token required", and the first Connect returned an error.
@@ -2873,7 +2873,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** before v2.169.0 each peer's name went into the section as it was, as bold markdown, so a line break plus `## …` started a heading of its own in the agent's standing instructions.
 - **Fix:** upgrade, then rebuild the agent (or change its peers): each name is written on one line in a code span. Renaming the peer to plain words also fixes it on older versions.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/openclaw/workspace.ts` — `peerToolsSection`, `peerOneLine`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`
+- **Code:** `src/openclaw/workspace.ts` — `peerToolsSection`, `peerOneLine`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`
 
 ### `scripts/release.sh` refuses: "The agents' browser was last refreshed on …, over 14 days ago"
 - **Check:** `grep CHROMIUM_REFRESH docker/Dockerfile.browser` shows a date more than 14 days before today.
@@ -3028,7 +3028,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** where the agent's code fences do not balance, Hatchabot cannot tell whether the section's heading is real or quoted in an example, so it leaves that section as it is rather than risk the agent's own text. Before the fix it did this without saying so.
 - **Fix:** close the code block in AGENTS.md at the line it names (the same backticks it opened with, on a line of their own), or indent the quoted lines of an indented block as far as its fences, then rebuild the agent. The section is then brought up to date. A template export (Share) takes Hatchabot's sections out either way. Pushing a master's definition skips such a child, before any copy is taken, and reports "its AGENTS.md has a code fence that doesn't close above "Data sources"; fix it and push again" (or "Google accounts"): fix it the same way and push again. When it is the master's own AGENTS.md, a child with its own section of that name reports "<the master>'s AGENTS.md has a code fence that doesn't close above …; fix it there and push again"; one without gets the push with every copy of the master's Google accounts taken out.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/openclaw/workspace.ts` — `unsureSections`, `fenceDisagreement`, `readFences`, `fenceMask`, `readSection`, `managedSection`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`; `src/api/agents/definitionRoutes.ts` — `push-definition`
+- **Code:** `src/openclaw/workspace.ts` — `unsureSections`, `fenceDisagreement`, `readFences`, `fenceMask`, `readSection`, `managedSection`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`; `src/api/agents/definitionRoutes.ts` — `push-definition`
 
 ### An agent's AGENTS.md changes on the rebuild after a section was added, with only a blank line removed
 - **Check:** after a section was added to the agent's AGENTS.md (say `## Peers`, when it got its first peer), the next sync wrote the file again, and the only change was the blank line before that section taken out.
@@ -3042,14 +3042,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** before v2.168.0 adding a public repo cloned it and then rewrote AGENTS.md's data-sources section in the background without holding the agent, unlike every other change to its files. The rewrite read AGENTS.md, and a save made before it wrote back was written over with the older text.
 - **Fix:** upgrade: the clone and the rewrite hold the agent, so a save in those seconds is refused with "Another operation is already running on this agent"; save again once it is over. On an older version, write the edit again, and wait for a public repo's clone to finish before editing AGENTS.md.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`; `src/orchestrator/apps/dataSources.ts` — `syncDataSourceDocs`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`
+- **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`; `src/orchestrator/apps/dataSources.ts` — `syncDataSourceDocs`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`
 
 ### An AGENTS.md edit saved just after a memory cap, About you, Push definition or removing a repo is gone
 - **Check:** shortly before the save, the agent's memory cap or the machine's agent memory default was changed, About you (the operator profile) was saved, its master pushed its definition, or a repo was removed from it; the saved text is not in AGENTS.md, which has the text from before the save with its "## Memory budget", "## About the operator" or "## Data sources" section updated.
 - **Cause:** before v2.169.0 those changes rewrote AGENTS.md's managed sections in the background without holding the agent, as adding a public repo did before v2.168.0. The rewrite read AGENTS.md, and a save made before it wrote back was written over with the older text.
 - **Fix:** upgrade: each rewrite holds the agent, so a save in those seconds is refused with "Another operation is already running on this agent"; save again once it is over. An agent busy with something else when the change is made gets its sections at its next start or rebuild. On an older version, write the edit again.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/api/routes.ts` — `syncDocsHeld`; `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/push-definition'`; `src/api/machine/machineSettingsRoutes.ts` — `'/v1/machine-defaults'`; `src/orchestrator/settings/defaults.ts` — `createDefaults`; `src/api/ops/opsAgentRoutes.ts` — `'/v1/operator-profile'`; `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`
+- **Code:** `src/orchestrator/files/docsSync.ts` — `syncDocsHeld`; `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/push-definition'`; `src/api/machine/machineSettingsRoutes.ts` — `'/v1/machine-defaults'`; `src/orchestrator/settings/defaults.ts` — `createDefaults`; `src/api/ops/opsAgentRoutes.ts` — `'/v1/operator-profile'`; `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`
 
 ### An agent's template or downloaded copy will not import: "That template file is malformed or from an incompatible version" or "That export is malformed … (agent.dataSources)"
 - **Check:** the agent has more than 32 data sources (Settings → Data lists them).
@@ -3106,7 +3106,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the guard against overlapping refreshes covered the agent list only: an older refresh's sources, machines or knocks that arrived after a newer one's replaced them.
 - **Fix:** upgrade. Otherwise it corrects itself on the next refresh.
 - **Fixed in:** `v2.162.0`
-- **Code:** `web/app/cards.js` — `refreshNow`, `metaSeq`, `pairSeq`
+- **Code:** `web/app/cards.js` — `refreshNow`; `web/app/core.js` — `latest`
 
 ### After a failed move ("couldn't import it: proxy timed out"), the agent runs on both machines
 - **Check:** both servers list the agent RUNNING after a move that said "couldn't import it … Your agent is unchanged"; the error text is a proxy's timeout, not a Hatchabot reason; messages to the bot are answered twice, or the two copies alternate.
@@ -3384,7 +3384,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** OpenClaw's Code Mode, on by default for those models. The model sees an `exec` tool that takes JavaScript and is told it is not a shell, and searching its tool catalog for `gog` or `gmail` finds nothing, because `gog` is a shell command. Before this fix nothing told the agent an account was attached, and its `openclaw` tool reported none, because accounts are not in OpenClaw's config. The agent may then have saved "no Google account" to its `MEMORY.md`. The sign-in itself is fine.
 - **Fix:** upgrade, then rebuild the agent, or stop and start it. Its `AGENTS.md` then has a **Google accounts** section naming the account and saying how to run `gog`, and telling it that a saved claim to the contrary is out of date. Then type `/new` in its chat and ask in plain words. If it still denies having the account, take the claim out of its `MEMORY.md` and try `/new` again. The plugin it offers is third-party and is not needed. An older agent keeps its old gog skill, because a build never overwrites a skill, and the section is what corrects it.
 - **Fixed in:** `v2.172.1`
-- **Code:** `src/openclaw/workspace.ts` — `googleAccountsSection`; `src/orchestrator/google/googleConnections.ts` — `attachedGoogleAccounts`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`; `src/openclaw/skills.ts` — `GOG_SKILL_MD`
+- **Code:** `src/openclaw/workspace.ts` — `googleAccountsSection`; `src/orchestrator/google/googleConnections.ts` — `attachedGoogleAccounts`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`; `src/openclaw/skills.ts` — `GOG_SKILL_MD`
 
 ### After connecting a Google account again, an agent still fails with the old sign-in, while Connections says every agent is up to date
 - **Check:** Settings → Connections shows the account with no agent needing a re-attach, yet the agent's Google calls fail as before the reconnect (an expired or revoked sign-in); its Setup log has `connection.materialized` for that account a little before the reconnect finished.
@@ -3405,14 +3405,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the source's record was deleted first; if taking the key off the volume (or out of the secret store) then failed, nothing retried it.
 - **Fix:** upgrade; the removal is recorded and retried at the agent's next start, wake or rebuild until the key is gone. Also delete the deploy key on the repo's host (its settings → Deploy keys): a copy outside Hatchabot stays trusted until then.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `scrubRemovedDataSources`; `src/api/data/appRoutes.ts` — `/v1/agents/:id/data-sources/:dsId`; `src/orchestrator/apps/dataSources.ts` — `addDataSourceRemoval`
+- **Code:** `src/orchestrator/apps/gitDataSources.ts` — `scrubRemovedDataSources`; `src/api/data/appRoutes.ts` — `/v1/agents/:id/data-sources/:dsId`; `src/orchestrator/apps/dataSources.ts` — `addDataSourceRemoval`
 
 ### A repo never clones: "The repo rejected this agent's deploy key", though the key is on the repo and Test passes
 - **Check:** the source's card keeps the message after every rebuild, its trail shows `datasource.git_sync_failed` with "Permission denied (publickey)", yet **Test** on the row says the repo answered. In the agent's console: `ssh-keygen -y -f ~/.openclaw/.ssh/<repo>_deploy | ssh-keygen -lf -` and `ssh-keygen -lf ~/.openclaw/.ssh/<repo>_deploy.pub` give different fingerprints (`ssh-keygen -lf` on the key itself reads the .pub, so it shows the wrong one).
 - **Cause:** a `<repo>_deploy.pub` (or `-cert.pub`) left beside the key, from a key made there before. ssh offers the key in the .pub file, not the one given with `-i`, so the host never sees the stored key. Test passes because it writes the key to a fresh folder.
 - **Fix:** upgrade and rebuild: each sync removes the .pub and -cert.pub beside the key. Before upgrading: in the agent's console, `mv ~/.openclaw/.ssh/<repo>_deploy.pub ~/<repo>_deploy.pub.old`, then rebuild.
 - **Fixed in:** `v2.167.0`
-- **Code:** `src/orchestrator/apps/gitSource.ts` — `buildGitSyncScript`, `probeGitSource`; `src/orchestrator/lifecycle/provision.ts` — `syncGitDataSources`
+- **Code:** `src/orchestrator/apps/gitSource.ts` — `buildGitSyncScript`, `probeGitSource`; `src/orchestrator/apps/gitDataSources.ts` — `syncGitDataSources`
 
 ### Deleting an agent fails: "Couldn't remove all of the agent's stored keys"
 - **Check:** the agent shows FAILED with "Delete could not remove all of its stored keys — tap Delete again"; the server log says `secret delete failed during delete`.
@@ -3433,7 +3433,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** before v2.171.0 the dialog's Install read the agent, the repo and the form again after each step it waited on (attaching the Google account, its tests), and a repo read that answered late filled the dialog opened since; so a press finished on whatever the dialog showed by then.
 - **Fix:** upgrade. Stop the app where it does not belong (its page → App → Stop app) and run it again on the agent it is for. Now a press acts on the agent, repo and values it was pressed for, a failure after the dialog closed is said in a toast, and a late read lands nowhere.
 - **Fixed in:** `v2.171.0`
-- **Code:** `web/app/sheet.js` — `appGo`, `appRead`, `appDlgGen`, `appReadGen`
+- **Code:** `web/app/sheet.js` — `appGo`, `appRead`, `appDlgGen`; `web/app/core.js` — `latest`
 
 ### An app's on/off setting was switched on although its default is "false"
 - **Check:** the app's manifest gives a `bool` field a default written as text ("false", "off", "no", "0"), and the "Run an app" form showed it ticked; the app's config holds `true` for it.
@@ -3594,7 +3594,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a class applied the new cap to the container but did not tell the agent; setting its own cap did.
 - **Fix:** upgrade: a running agent whose cap a class moved has its Memory budget section rewritten, and nothing else, without holding up a Rebuild or a model change asked for meanwhile; a save of AGENTS.md made while it works is kept, and the budget is written into the saved file (staged beside it only in the turn a save takes, never left waiting there), every byte outside the section as it was, one that is not UTF-8 included. Written for a change of its cap while it runs, the section says the cap it has now, and that `HATCHABOT_MEMORY_CAP` in its environment keeps the value from its container's last start until a rebuild; a section that already says its cap, in either wording, is left as it is, by this and by other updates of AGENTS.md, and one that does not is written in those live words by any update made while it runs (only a fresh start or a rebuild writes "also in the environment"). One stopped or asleep when its cap changed is told once Start, or a wake, has it up. It is told only when the new limits went on its container, its own cap set by hand included: a cap stored while its container kept the old one (a runner asleep) is not told as its budget. Each agent is told on its own: one busy at the time (a backup, a move) once it is free, for up to 30 minutes (past that, `memory.budget_not_told` in its timeline, and the next change of its cap tells it; one asked while it waited is not dropped), one being rebuilt once the rebuild is done, one waiting to switch source now (the budget is its container's). One that could not be told (its machine gone) has `memory.budget_not_told` in its timeline, and the next change of its cap tells it. Until then, rebuild it, or set and clear its own cap.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withAgentsMdTurn`; `src/orchestrator/lifecycle/classChanges.ts` — `detachClassIfDrifted`; `src/orchestrator/lifecycle/memoryLimits.ts` — `tellMemoryBudget`, `limitsTold`, `capMovedFrom`; `src/orchestrator/lifecycle/busy.ts` — `busyDone`; `src/orchestrator/lifecycle/provision.ts` — `syncMemoryBudget`, `syncDataSourceDocs`; `src/orchestrator/files/snapshots.ts` — `writeFileInAgent`; `src/domain/memoryCap.ts` — `memoryBudgetSection`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
+- **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withAgentsMdTurn`; `src/orchestrator/lifecycle/classChanges.ts` — `detachClassIfDrifted`; `src/orchestrator/lifecycle/memoryLimits.ts` — `tellMemoryBudget`, `limitsTold`, `capMovedFrom`; `src/orchestrator/coordination/busy.ts` — `busyDone`; `src/orchestrator/files/agentsMd.ts` — `syncMemoryBudget`, `syncDataSourceDocs`; `src/orchestrator/files/snapshots.ts` — `writeFileInAgent`; `src/domain/memoryCap.ts` — `memoryBudgetSection`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
 
 
 ### A restored or moved agent has less memory than it had: its class gave it more
@@ -3756,7 +3756,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a wake starts an agent as it is, and the machine's own rebuilds only rebuild running agents idle for 10 minutes; with a short sleep time the agent fell asleep again first, every time.
 - **Fix:** upgrade: an agent waiting for a required rebuild is not put to sleep until the rebuild has run (unless rebuilds are set to manual, where nothing would rebuild it). Before that, press Rebuild on the agent.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/orchestrator/lifecycle/hibernate.ts` — `idleBlocker`, `requiredRebuildDue`; `src/api/routes.ts` — `hibernateDeps`
+- **Code:** `src/orchestrator/lifecycle/hibernate.ts` — `idleBlocker`, `requiredRebuildDue`; `src/orchestrator/lifecycle/hibernation.ts` — `hibernateDeps`
 
 ### An agent set to "Never sleep" was put to sleep anyway
 - **Check:** `agent.hibernated` on the timeline, by the idle sweep (`quiet for … min`), seconds after its sleep setting was changed to never.
@@ -3770,7 +3770,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the ideas came from the AI's reading of the name alone, with no way to say what you wanted; when the AI didn't answer, the keyword table stood in, and it knew no seasonal or everyday words ("Holiday list" matched nothing). A reply that held usable ideas could also be lost: the parser read from the first `[` to the last `]` as one piece of JSON, so a stray bracket, a trailing comma or a cut-off reply gave nothing, and on a Claude plan's source (a setup token or the machine's login) the prompt also told the model about calling tools and replying in plain prose, which goes against "JSON only", and a reply shaped like a tool call came back empty.
 - **Fix:** upgrade, then type what it should show ("a birthday cake") in **What should it show?** and press ✨ (or Enter); that box came in `v2.170.0`. Any emoji can also be pasted straight into the Emoji box. Since the fix the parser reads a reply's entries one by one, from any array in it, and a source with no tools gets no tool protocol. If the note still says no ideas could be read, the log line's shape says what came back: `cutOff` means the reply was too long for its limit (the source's own stop reason says so; with no stop reason, an array ran out at the end of the text); a short `length` with no `bracket` means something other than the ideas came back, so try another model for the source under ⚙ Settings → AI sources.
 - **Fixed in:** `v2.172.0`
-- **Code:** `src/orchestrator/homeScreen/agentIcons.ts` — `suggestIcons`, `pickIcons`, `parseIdeas`, `replyArrays`, `replyShape`, `keywordIcon`; `src/api/ops/cliChatModel.ts` — `completeViaCli`; `src/api/routes.ts` — `iconCompleter`; `web/app/start.js` — `v2IconIdeas`
+- **Code:** `src/orchestrator/homeScreen/agentIcons.ts` — `suggestIcons`, `pickIcons`, `parseIdeas`, `replyArrays`, `replyShape`, `keywordIcon`; `src/api/ops/cliChatModel.ts` — `completeViaCli`; `src/api/routes.ts` — `iconCompleter`; `web/app/start.js` — `v2IconAskIdeas`
 
 ### Two of your agents have the same name, and the command line says the name "matches more than one"
 - **Check:** the app lists two agents of yours with one name (case aside); one was renamed to it, with a memory change in the same save, at about the time the other was renamed to it or made.
@@ -3784,14 +3784,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a rebuild cut off after its new container came up was marked done on the container's health alone, so the steps after health (repos, connections, docs, context cap, rebuild hook, memory index, waiting tasks) never ran.
 - **Fix:** Rebuild the agent. Since the fix the recovery runs those steps first and then marks it running ("the rest of its rebuild ran again").
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/lifecycle/provision.ts` — `finishRebuild`, `finishInterruptedRebuild`
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/provisioning/rebuild.ts` — `finishRebuild`, `finishInterruptedRebuild`
 
 ### "Try again" on a held setup or rebuild always says "It is busy with this already"
 - **Check:** Alerts shows the agent's setup or rebuild held with "Putting it right after a restart failed", its container is up and healthy (`docker ps`), and every Try again answers "It is busy with this already — wait a moment."
 - **Cause:** Try again runs under the agent's busy flag, and the restart rule for a setup (and a rebuild) whose container is up took that flag a second time, so it refused itself.
 - **Fix:** Retry the setup, or Rebuild the agent, from its page. Since the fix Try again settles it.
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `recoverOperation`, `resumeBackground`; `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`, `finishInterruptedRebuild`
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `recoverOperation`, `resumeBackground`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/provisioning/rebuild.ts` — `finishInterruptedRebuild`
 
 ### A folder in the Data tab says "is a file, not a folder" when tested
 - **Check:** Settings → Data → Test on the folder answers "… is a file, not a folder"; the path it names is a single file.
@@ -3804,7 +3804,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the sync had read the deploy key before the removal and wrote it to the volume after the removal had scrubbed it, and nothing was left to retry the scrub.
 - **Fix:** upgrade. A sync and a removal of one agent's repos now take turns, and a sync writes a key only for a source still there. For a key left by this, add the repo again and remove it once more (or in the agent, `rm -f ~/.openclaw/.ssh/<mount>_deploy*`), and delete the deploy key on the git host as the page says.
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `inGitAccessTurn`, `syncGitDataSources`, `scrubRemovedDataSources`
+- **Code:** `src/orchestrator/apps/gitDataSources.ts` — `inGitAccessTurn`, `syncGitDataSources`, `scrubRemovedDataSources`
 
 ### After moving an agent to another machine, a git data source removed earlier still has its deploy key there
 - **Check:** removing the repo said its key could not be taken off yet (the agent was restarting or its machine not answering), so `data_source_removals` in the store still lists it; the agent was then moved, and on the new machine `ls ~/.openclaw/.ssh/<mount>_deploy` in the agent still finds the key.
@@ -3846,7 +3846,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the Clear was stored by kind (`failed`, `pending`, `opsDrift`, `restart:1`), and nothing removed it when the thing ended, so the next one of that kind counted as already cleared.
 - **Fix:** upgrade: a Clear now ends with what it cleared. A failure ends when the agent leaves that state or fails anew, a waiting step when it is done, and restarts, memory hits and changed safety settings when a new container is made. On a release before this, or for a Clear left from one, press **Show again**.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/store/store.ts` — `dropAttentionAckKeys`; `src/orchestrator/lifecycle/provision.ts` — `recordApplied`; `web/app/operations.js` — `attentionCleared`, `attentionFingerprint`
+- **Code:** `src/store/store.ts` — `dropAttentionAckKeys`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`; `web/app/operations.js` — `attentionCleared`, `attentionFingerprint`
 
 ### Archive said "its bot is back in the pool", and the pool does not have it
 - **Check:** the agent had a copy downloaded and stood stopped since (Settings → Messaging → Telegram → Bot pool does not list its bot). Or it never had a bot: it was web-only.
@@ -3909,14 +3909,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** taking a snapshot reads the files one at a time and did not wait for an edit that writes several. Until 2.192.0 an adopt's re-point also rewrote SOUL.md, AGENTS.md and MEMORY.md one at a time, each in place, outside the agent's files turn, and the adopt's first snapshot was taken outside that turn too: a snapshot, template export or share during the re-point, or that first snapshot while setup values, a push or a restore wrote the files, could hold some files from before and some from after.
 - **Fix:** take the snapshot again, and don't restore the mixed one. Since the fix, a snapshot taken by hand and a change that writes core files (setup values applied, a definition pushed to the agent, a snapshot restored, a file saved, a proposal merged into a master's playbook) take turns: each waits for the other to finish, and a snapshot after such a change holds its setup values and layer with its files. A snapshot that waited looks at the agent again: one archived, stopped or deleted meanwhile is refused in those words. The changes that waited do too: Apply values renders from the files, fields and values as they are when its turn comes (a SOUL.md saved meanwhile is kept, and a field a push added meanwhile keeps its value, a reset too: a reset puts back only the fields it showed), a pushed definition keeps the values a child was given meanwhile, and a restore of an agent moved meanwhile is refused ("It moved while this waited; restore again."). One that waits more than two minutes is refused ("Another change to its files is still running; try again when it ends.") and does not run later; a push works on four children at a time, waits for their turns until one deadline two minutes from its start, and reports a child it could not reach as not pushed; a child waiting for one of the four does not hold its files up meanwhile. A snapshot asked for during a change that replaces its files (a rebuild, a move, an archive, a restore, an app update or rollback), when they may be half replaced, is refused ("It is busy (a rebuild); take the snapshot when that ends.", or the change's own words) and takes nothing. Other work on the agent, such as a backup, a task switched on or an app install, does not hold a snapshot up. A change that replaces the files and begins while a snapshot taken by hand reads them (a Rebuild pressed then) goes ahead, and the snapshot is not stored ("A rebuild or restore started while the snapshot read its files; take it again."). One started again after a restart counts the same. A file saved while a snapshot reads waits for it, so the snapshot keeps each file with the layer it goes with.
 - **Fixed in:** `v2.178.0`; the adopt's re-point and first snapshot in `v2.192.0` (HB-0629): they run in the agent's files turn, each file is replaced whole through a new file renamed over it, and an adopt whose snapshot can't get the turn in time is refused with nothing changed.
-- **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withCoreFilesTurn`, `freshRunning`; `src/api/data/fileRoutes.ts` — `'/v1/agents/:id/files/:name'` (PUT); `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/params'`, `'/v1/agents/:id/push-definition'`; `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `src/orchestrator/memory/proposals.ts` — `merge`; `src/api/data/backupRoutes.ts` — `'/v1/agents/:id/snapshots'` (POST), `'/v1/agents/:id/snapshots/:snapId/restore'`; `src/orchestrator/backups/agentSnapshots.ts` — `take`, `restore`; `src/orchestrator/lifecycle/operations.ts` — `FILES_REPLACED_BY`, `noteFilesReplacing`, `filesReplacingCount`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`; `src/orchestrator/files/snapshots.ts` — `captureSnapshot`; `src/orchestrator/transfer/adopts.ts` — `repointAdopted`, `snapshotBefore`
+- **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withCoreFilesTurn`, `freshRunning`; `src/api/data/fileRoutes.ts` — `'/v1/agents/:id/files/:name'` (PUT); `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/params'`, `'/v1/agents/:id/push-definition'`; `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `src/orchestrator/memory/proposals.ts` — `merge`; `src/api/data/backupRoutes.ts` — `'/v1/agents/:id/snapshots'` (POST), `'/v1/agents/:id/snapshots/:snapId/restore'`; `src/orchestrator/backups/agentSnapshots.ts` — `take`, `restore`; `src/orchestrator/coordination/operations.ts` — `FILES_REPLACED_BY`, `noteFilesReplacing`, `filesReplacingCount`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`; `src/orchestrator/files/snapshots.ts` — `captureSnapshot`; `src/orchestrator/transfer/adopts.ts` — `repointAdopted`, `snapshotBefore`
 
 ### A stopped agent connected to others still cannot consult them after Start
 - **Check:** you connected agents to each other (the bulk Connect, or an agent's Peers tab without its Rebuild), or deleted one it could consult, while it was stopped or asleep, and after you started it its icon still says it needs a rebuild for its peers.
 - **Cause:** the page promised that a stopped agent picks the change up when it next starts, but nothing marked its next start as the rebuild that installs it.
 - **Fix:** rebuild that agent. Since the fix, when you press Start it rebuilds any agent whose peers are not the ones it has installed, however they changed (connected or removed while it was stopped, a peer deleted, a change made during an operation); peers put back as they were mean a plain start. A sleeping agent is different, by design: it wakes for a message as it was, so the message is answered at once, and an agent a budget pause lets go of starts as it was too. It takes new peers at its next Start or Rebuild; until then its card says its peers changed, and the bulk Connect's answer names it as asleep. An agent deleted, or being deleted, while the bulk Connect works is not named at all.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/routes.ts` — `peersNotInstalled`; `src/api/chat/consultRoutes.ts` — `'/v1/agent-peers/mesh'`, `'/v1/agents/:id/peers'`; `src/orchestrator/consult/peers.ts` — `mesh`; `src/store/store.ts` — `peersCsv`, `agentsWithPeersPending`; `src/orchestrator/lifecycle/power.ts` — `rebuildOwedAtStart`, `startStopped`
+- **Code:** `src/orchestrator/lifecycle/agentView.ts` — `peersNotInstalled`; `src/api/chat/consultRoutes.ts` — `'/v1/agent-peers/mesh'`, `'/v1/agents/:id/peers'`; `src/orchestrator/consult/peers.ts` — `mesh`; `src/store/store.ts` — `peersCsv`, `agentsWithPeersPending`; `src/orchestrator/lifecycle/power.ts` — `rebuildOwedAtStart`, `startStopped`
 
 ### A master's playbook has the same distilled learning twice
 - **Check:** the master's AGENTS.md has two `<!-- distilled from … -->` blocks with the same text. The first merge failed with an error (its machine was slow, or its link dropped), and the merge was tried again.
@@ -4037,7 +4037,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the door's key file listed only running agents, and a rebuild replaced the key before the new container existed.
 - **Fix:** upgrade; then rebuild the agent once.
 - **Fixed in:** `v2.43.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `commitEmbedToken`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `commitEmbedToken`
 
 ### The memory search engine is killed at its memory limit, and some agents come up without an index
 - **Check:** Resources shows the engine (`-embedder`) at its cap; it happened while many agents were rebuilt or moved at once.
@@ -4162,7 +4162,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** changing the engine means the index has to be built again, which a rebuild does as one of its last steps. That this build had changed the engine was held in memory from the moment the new container was accepted, so a build resumed after a restart skipped the step.
 - **Fix:** upgrade: it is kept in the database until the step has ended. On an older release, Rebuild the agent once more with the memory search service running, or run `openclaw memory index --force --agent <slug>` in its container.
 - **Fixed in:** `v2.191.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `recordApplied`, `reindexMemoryIfSwitched`, `finishInterruptedRebuild`; `src/store/store.ts` — `setAgentHold`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`; `src/orchestrator/provisioning/memoryIndex.ts` — `reindexMemoryIfSwitched`; `src/orchestrator/provisioning/rebuild.ts` — `finishInterruptedRebuild`; `src/store/store.ts` — `setAgentHold`
 
 ## Console and web chat
 
@@ -4474,7 +4474,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** tools installed outside the agent's home come from the image and are put back by its rebuild hook, which a move ran only for an agent that was running.
 - **Fix:** upgrade: the hook is owed to the new container and runs at its next start (or wake). For an agent already affected, rebuild it.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/transfer/moveHost.ts` — `completeOnTarget`; `src/orchestrator/lifecycle/provision.ts` — `runOwedRebuildHook`; `src/store/store.ts` — `setRebuildHookDue`
+- **Code:** `src/orchestrator/transfer/moveHost.ts` — `completeOnTarget`; `src/orchestrator/provisioning/readiness.ts` — `runOwedRebuildHook`; `src/store/store.ts` — `setRebuildHookDue`
 
 ### A runner agent cannot move to OpenClaw 2026.8 or newer, or a current agent cannot move to a runner: "has no embedding engine and the shared service is unavailable: it runs on a runner"
 - **Check:** the error names a runner; or the agent's engine row says "built on its own engine — it runs on a runner"; Settings → Hosts → Check on the runner shows an older OpenClaw than this machine.
@@ -4600,7 +4600,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** since v2.156.0 these run on the server in the background; the request answers as soon as the operation begins.
 - **Fix:** wait and watch it there; one that waits for you needs `hatchabot ops recover <op-id> <action>` or the button under Alerts. Scripts that need the old blocking answer add `?wait=1`.
 - **Fixed in:** `v2.156.0`
-- **Code:** `src/orchestrator/lifecycle/operations.ts` — `runInBackground`
+- **Code:** `src/orchestrator/coordination/operations.ts` — `runInBackground`
 
 ### Adding another Hatchabot server does nothing
 - **Check:** a name, address or token field is empty, and no message appears.
@@ -4894,7 +4894,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the copy from before is how the agent was when the restore began, which may be days earlier. Before v2.160.0, putting it back started it with that copy's members and bots, without putting today's settings over it. A restore's restart also skipped what a Start runs, so Google accounts detached or queued for removal stayed until the next Start.
 - **Fix:** upgrade, then Rebuild the agent to put its current settings back. Put back now writes today's members, bot and settings over the copy before it starts, and a restore's restart runs the same steps as Start. If that cannot be done, the restore stays held and the agent stays stopped.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/backups/backupFiles.ts` — `recoverBackupRestore`, `restartAfterRestore`; `src/api/routes.ts` — `startHooksFor`
+- **Code:** `src/orchestrator/backups/backupFiles.ts` — `recoverBackupRestore`, `restartAfterRestore`; `src/orchestrator/lifecycle/afterStart.ts` — `startHooksFor`
 
 ### After a restore whose settings "couldn't all be put back", an old Slack, Discord or Google account works
 - **Check:** the restore's outcome says its current settings couldn't all be put back (for example, its AI source is gone). The agent still answers on a Slack or Discord bot it no longer has in the app, or `gog auth list --json` names a Google account that is no longer attached.
@@ -5308,7 +5308,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** searches were stored by the provider that answered, without which key made them, so every Brave search counted as the fleet key's.
 - **Fix:** upgrade. Searches an agent makes with its own key are stored apart from when they are counted, and listed as its other searches. The split starts at the upgrade: searches counted before it stay in the Brave column, against the fleet's credit, so the month of the upgrade still shows some of an agent's own-key searches there. The key that counts is the one its container was built with: a key saved or taken off in the Environment tab counts from the agent's next rebuild, when it reaches the agent. Until an agent's first rebuild after the upgrade, its saved key is used, and one equal to the fleet's key counts as the fleet's, as the build does. Searches already counted keep the key they were counted under: in an hour a rebuild changed the key in, only the searches after it go under the new key.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `attributeBrave`, `ownSearchKey`, `storeSearchHours`; `src/orchestrator/settings/searchUsage.ts` — `OWN_BRAVE`, `searchUsageReport`; `src/orchestrator/lifecycle/provision.ts` — `recordApplied`
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `attributeBrave`, `storeSearchHours`; `src/orchestrator/settings/searchUsage.ts` — `OWN_BRAVE`, `ownSearchKey`, `searchUsageReport`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`
 
 ### Brave searches this month misses the 1st of a 31-day month, just after upgrading
 - **Check:** search counting was new (an upgrade to v2.177.0, or an agent counted for the first time) on the 31st; the bar for the 1st is empty though the agent searched that day.
@@ -5336,7 +5336,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the price list was last read from Anthropic's pricing page on 2026-10-03, before Fable 5.2, and gave Sonnet 5.5 the usual tenth for a cache read where Anthropic charges a twentieth.
 - **Fix:** upgrade. Fable 5.2 is priced at $8 in and $40 out per million tokens, cache reads at $0.20; Sonnet 5.5's cache reads at $0.10. Within ten minutes, costs and budget spend for the last 30 days are worked out again at these prices (from the hourly token counts); older days keep what they were counted at.
 - **Fixed in:** `v2.179.1`
-- **Code:** `src/orchestrator/usage/pricing.ts` — `MODEL_PRICES`, `CACHE_READ_SHARE`; `src/orchestrator/sources/modelOptions.ts` — `MODEL_CATALOG`
+- **Code:** `src/orchestrator/usage/pricing.ts` — `MODEL_PRICES`, `CACHE_READ_SHARE`; `src/domain/modelOptions.ts` — `MODEL_CATALOG`
 
 ## Scheduled tasks
 
@@ -5345,7 +5345,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the note comes from your Hatchabot agent's own Telegram bot (or its Discord bot), not from the agent that ran the task: with no bot there, or one you have never messaged (it does not know where you are), there is nowhere to send it. Runs are looked at every 5 minutes while the agent is running, so a run made just before it went to sleep is told when it next runs, saying how long ago. A skipped run is not told. At most 10 notes an hour reach you; the tenth says it is the last for the hour. The run is read from OpenClaw's task store, which needs OpenClaw 2026.9 or later in the agent.
 - **Fix:** give the Hatchabot agent a Telegram bot (its Telegram tab, **Connect**) and send it a message, then tick the box on each task to be told about, or tick it in the form when adding one. The note holds the task's name, the agent's and a link that opens the agent's console; the result stays in Hatchabot.
 - **Fixed in:** `v2.177.0` (new: before it, only an agent's own bot brought a task's result to a phone)
-- **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/api/routes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/store.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
+- **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/orchestrator/ops/ownerNotes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/store.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
 
 ### A scheduled task runs "ok" every day but its result reaches nobody
 - **Check:** the agent runs OpenClaw 2026.9; the task's delivery names no chat or recipient ("Refusing implicit isolated cron delivery" in the gateway log).
@@ -5373,7 +5373,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a template carried each task's name, schedule and message, but not that it was quiet, and the copy made every task announce.
 - **Fix:** upgrade, then export the template again (a template exported before the fix does not say which tasks were quiet, so its tasks still announce). In a copy already made, ask the agent to make the task quiet.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/transfer/template.ts` — `exportTemplate`; `src/orchestrator/lifecycle/provision.ts` — `getPendingSchedules`
+- **Code:** `src/orchestrator/transfer/template.ts` — `exportTemplate`; `src/orchestrator/schedules/templateTasks.ts` — `getPendingSchedules`
 
 ### A copy made from a template has two of OpenClaw's own upkeep tasks (memory dreaming, the weekly skill review)
 - **Check:** the copy's Scheduled tasks list shows one of OpenClaw's tasks twice: once marked as OpenClaw's, once as an ordinary task.
@@ -5387,7 +5387,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a task the gateway refused while the copy was being set up stays parked to be tried again, but before v2.168.0 only a setup tried again, and the copy was already running; a rebuild never did.
 - **Fix:** upgrade. From v2.170.0 the copy's Schedule tab lists the task as "waiting to be added" with the reason it was refused; **Try adding it now** adds it, and a Start, a wake or a rebuild tries again too (each once; one already there by name is not added again). On v2.168.0 and v2.169.0, Rebuild the copy. On an older version, add the task by hand on the copy's Schedule tab.
 - **Fixed in:** `v2.168.0` (a rebuild); `v2.170.0` (shown, Try again, Start and wake)
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `applyPendingSchedules`, `retryPendingSchedules`, `retryPendingSchedulesWhenUp`, `rebuildAgent`; `src/orchestrator/schedules/tasks.ts` — `waitingTasks`; `src/api/routes.ts` — `clearPinsWhenUp`; `src/api/data/scheduleRoutes.ts` — `'/v1/agents/:id/crons/waiting'`; `web/app/panels.js` — `cronWaitingRows`, `retryWaitingCrons`
+- **Code:** `src/orchestrator/schedules/templateTasks.ts` — `applyPendingSchedules`, `retryPendingSchedules`, `retryPendingSchedulesWhenUp`; `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgent`; `src/orchestrator/schedules/tasks.ts` — `waitingTasks`; `src/orchestrator/lifecycle/afterStart.ts` — `clearPinsWhenUp`; `src/api/data/scheduleRoutes.ts` — `'/v1/agents/:id/crons/waiting'`; `web/app/panels.js` — `cronWaitingRows`, `retryWaitingCrons`
 
 ### Share, Clone or New child: "Couldn't read its scheduled tasks, so the copy would have none — nothing was exported"
 - **Check:** the agent's Scheduled tasks list does not load either, or `openclaw cron list --json` inside the agent fails.
@@ -5540,7 +5540,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** results of an agent in no chat app go into its web-chat conversation (the one its console opens on), and Hatchabot points tasks with no recipient there. But it did so only a few minutes after a start and then once a day, so a task made in chat in the evening ran the next morning before it was re-pointed; and nothing told the agent that its web chat receives scheduled results, so it fell back on an isolated task and blamed the missing Telegram.
 - **Fix:** upgrade, then rebuild the agent (or wait for its next rebuild). Its AGENTS.md gets a "Scheduled results" section saying where results go and how to make such a task (sessionTarget "current", announce with no channel), and Hatchabot checks every running agent's tasks every 5 minutes, re-pointing a new one at the web chat within minutes. A task made before the upgrade is re-pointed on the first check. To fix one by hand: `openclaw cron edit <id> --session current --session-key agent:<slug>:main --announce --best-effort-deliver` in the agent's console.
 - **Fixed in:** `v2.163.0`
-- **Code:** `src/orchestrator/schedules/crons.ts` — `pendingRetarget`, `cronStoreReadShell`, `CRON_QUICK_CHECK_MS`; `src/orchestrator/schedules/sweeps.ts` — `quickCronRetarget`; `src/openclaw/workspace.ts` — `scheduledResultsSection`; `src/orchestrator/lifecycle/provision.ts` — `syncDataSourceDocs`
+- **Code:** `src/orchestrator/schedules/crons.ts` — `pendingRetarget`, `cronStoreReadShell`, `CRON_QUICK_CHECK_MS`; `src/orchestrator/schedules/sweeps.ts` — `quickCronRetarget`; `src/openclaw/workspace.ts` — `scheduledResultsSection`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`
 
 ### After removing a chat app, scheduled tasks stop arriving, though their runs show ok
 - **Check:** the agent had Telegram, Discord or Slack and you removed it (or removed one of several). The task's line in the Schedule tab shows "not delivered". In the agent's console, `openclaw cron list --json` shows `delivery.channel` still naming the removed app.
@@ -5561,14 +5561,14 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** these messages went only by Telegram, so an owner elsewhere never heard them, while the page showed the alarm as armed.
 - **Fix:** upgrade: they now also go as a direct message from your Hatchabot agent's Discord or Slack bot (or the busy agent's own), once you are linked on it. Discord needs you to share a server with the bot. With no chat at all, Budgets says beside the alarm that no message will come: give your Hatchabot agent a chat app and link yourself, or read the Alerts line and the tile's tooltip.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/channels/notify.ts` — `tellOwner`, `ownerChatRoutes`; `src/api/routes.ts` — `tellUsageSpike`; `src/orchestrator/usage/monthlyBudgets.ts` — `chatNoteOf`
+- **Code:** `src/channels/notify.ts` — `tellOwner`, `ownerChatRoutes`; `src/orchestrator/ops/ownerNotes.ts` — `tellUsageSpike`; `src/orchestrator/usage/monthlyBudgets.ts` — `chatNoteOf`
 
 ### Every message fails with "request format rejected, HTTP 400" after a budget moved the agent, or after a source switch
 - **Check:** the agent is on a Claude subscription and runs OpenClaw below 2026.9.7 (a pinned runtime image), and its model is now `claude-opus-5-5`. Its timeline shows `budget.downgraded`, or you just switched its AI source with that model pinned.
 - **Cause:** Opus 5.5 refuses a Claude subscription through those versions. Choosing that model by hand is refused for this reason, but the budget's cheaper-model step and a source switch did not ask.
 - **Fix:** upgrade, then pick a model that answers (or a newer runtime image). The budget now takes the next cheapest model the runtime can use, or says there is nothing cheaper it can run. A source switch drops such a pin and uses the source's default; if that default cannot run either, the switch is refused with the reason (skipped, in a bulk switch).
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`, `sourceSwitchRuntime`; `src/orchestrator/sources/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`, `sourceSwitchRuntime`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
 
 ### An app still uses the old Telegram bot after the agent's bot changed; Update says "Already running the newest commit"
 - **Check:** the app's `hatchabot.json` has a field with `"from": "agent.telegramAccount"` (or `owner.telegram`, and you linked it after installing). Its `config.json` in the agent names the old value, and its messages through that account fail.
@@ -5651,7 +5651,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a waiting task was taken as added whenever any task had its name, so it was dropped without being added.
 - **Fix:** upgrade: it is taken as added only when the task of that name has its schedule and prompt. Otherwise it stays waiting with "another task already has this name": rename or remove that task, then Try again. A task dropped this way before the upgrade is not waiting any more: add it by hand in the Schedule tab.
 - **Fixed in:** `v2.171.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `applyPendingSchedules`, `sameSchedule`
+- **Code:** `src/orchestrator/schedules/templateTasks.ts` — `applyPendingSchedules`, `sameSchedule`
 
 ### Turning a task's phone note on or off took although the edit with it was refused
 - **Check:** a task's "tell me on my phone" changed, although the edit sent with it was refused (a blank name, a task that no longer exists) or failed.
@@ -6036,7 +6036,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a paused container (paused by hand or by another tool) is frozen, not stopped: `docker stop` refuses it, and once unpaused it polls its bot again. Before v2.168.0 it counted as stopped, so an archive gave its bot to the pool while it could still answer.
 - **Fix:** `docker unpause <container>`, then archive (or stop) the agent again.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/providers/localDockerProvider.ts` — `status`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/providers/localDockerProvider.ts` — `status`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### A multi-line credential (a PEM key, pretty-printed JSON) shows in `ps` while an agent is built
 - **Check:** during a build, `ps -ef | grep 'docker create'` shows `-e NAME=` followed by the value of an agent environment setting that spans several lines.
@@ -6059,7 +6059,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** Archive previously accepted an unknown runtime status for a stopped record and released its bot.
 - **Fix:** upgrade and confirm the old runtime is down before reusing the bot. Archive now refuses unknown status and keeps the lease for retry.
 - **Fixed in:** `v2.158.2` (#29)
-- **Code:** `src/orchestrator/lifecycle/archive.ts` — `archiveAgent`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/orchestrator/lifecycle/archive.ts` — `archiveAgent`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### A move copies a live volume or leaves the source running
 - **Check:** the source container runs while its record says stopped; export or host move previously skipped stopping it.
@@ -6080,7 +6080,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a failed stop prevented parking the bot but still deleted its credentials and channel record.
 - **Fix:** upgrade. Removal now retains the connection and returns an error until it can confirm the runtime is stopped; retry when the runner answers.
 - **Fixed in:** `v2.158.2` (#32)
-- **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`
+- **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`; `src/orchestrator/channels/botChanges.ts` — `removeApp`
 
 ### An app recovery chooses the new release with the old settings
 - **Check:** Go back failed while restoring scheduled tasks, then Use the new release succeeded with the previous configuration values.
@@ -6159,7 +6159,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the Telegram attach route ran outside the agent's lifecycle lock; the second click passed the "already has a bot" check and its insert threw as a server error.
 - **Fix:** upgrade; nothing to repair. The second attach is refused in words now, as the Discord and Slack attach is.
 - **Fixed in:** `v2.165.0`
-- **Code:** `src/api/chat/channelRoutes.ts` — the `/v1/agents/:id/telegram` route, `whileBusy`
+- **Code:** `src/api/chat/channelRoutes.ts` — the `/v1/agents/:id/telegram` route; `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `whileBusy`
 
 ### A new agent fails with "@bot already belongs to …" after a token was pasted for an earlier one
 - **Check:** the token pasted for the earlier agent (while it waited for a bot) was a spare bot's, listed under Settings → Messaging → Telegram → Bot pool; that bot now shows in use by the earlier agent, and the later agent failed to start on it.
@@ -6236,7 +6236,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the container's hostname is `<agent>.<host>`; two long names made it longer than Linux's 64 bytes.
 - **Fix:** upgrade and Rebuild (the hostname is cut to 63 bytes, the agent's part first). Or rename the agent shorter.
 - **Fixed in:** `v2.165.0`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `containerHostname`
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `containerHostname`
 
 ## Audit fixes in v2.164.2
 
@@ -6386,7 +6386,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the share check refused only the default backup folder. A backup set holds the database and `secret-key.env`, which together unlock every credential in the install.
 - **Fix:** upgrade. Such a share is now refused, and an existing one fails at the agent's next rebuild with "A shared folder is no longer safe to mount". Remove it from the agent's Data, then rebuild.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `sharePathProblem`
+- **Code:** `src/domain/sharePaths.ts` — `sharePathProblem`
 
 ### A cloned agent runs on a different AI source (or machine) from the original
 - **Check:** the clone's Settings show the household's default AI source while the original uses another one, or the clone is on this machine while the original is on a runner.
@@ -6696,7 +6696,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** before adding a template's tasks, a build reads the tasks already there and skips those. When that read failed, it was taken as "none there", and a task whose first add had landed (its answer lost) was added again.
 - **Fix:** delete the extra copy in the Tasks page. Since the fix, a failed read keeps the template's tasks waiting for the next rebuild (`schedule.list_failed` in the log) instead of adding them blind.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`; `src/orchestrator/schedules/crons.ts` — `listCrons`
+- **Code:** `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/schedules/crons.ts` — `listCrons`
 
 ### The weekly token review arrives at the wrong hour
 - **Check:** `HATCHABOT_TIMEZONE` is set to a zone different from the machine's; the Hatchabot agent's "Weekly token review" task shows `0 9 * * 1` with the machine's zone, not the one set.
@@ -6941,7 +6941,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** `docker run -v` creates a volume that is not there. Writing to a stopped agent's volume, uploading, or downloading made an empty one, so the loss looked like an agent that had forgotten everything. Only read-only looks and copies asked first.
 - **Fix:** upgrade, then find out why it went (a `docker volume prune`, a Docker reinstall, the agent recorded on the wrong machine). A rebuild makes a fresh, empty volume and seeds it. Removing a member, and unlinking your Discord from that agent, stays refused until the agent has its files back or is deleted, since another machine may still hold the allowlist. A restore from a backup is also refused while the volume is gone, because it has no way to go back; rebuild first, then restore.
 - **Fixed in:** `v2.172.0`
-- **Code:** `src/providers/localDockerProvider.ts` — `execShellOnVolume`, `writeToVolume`, `streamFromVolume`, `importWorkspace`; `src/orchestrator/members/members.ts` — `revokeMember`, `denyPairing`, `grantChannelAccess`; `src/orchestrator/transfer/adopt.ts` — `applyWorkspace`; `src/api/routes.ts` — `applyFilesCap`; `src/api/chat/channelRoutes.ts` — `'/v1/account/discord'`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelNow`
+- **Code:** `src/providers/localDockerProvider.ts` — `execShellOnVolume`, `writeToVolume`, `streamFromVolume`, `importWorkspace`; `src/orchestrator/members/members.ts` — `revokeMember`, `denyPairing`, `grantChannelAccess`; `src/orchestrator/transfer/adopt.ts` — `applyWorkspace`; `src/orchestrator/lifecycle/filesCap.ts` — `applyFilesCap`; `src/api/chat/channelRoutes.ts` — `'/v1/account/discord'`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelNow`
 
 ### A restore or a move of a large agent was refused at about 1 GB compressed
 - **Check:** the restore said "Its current state could not be copied first", or the move "Couldn't read the agent's state", and the log shows `maxBuffer` for that agent.
@@ -6976,7 +6976,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** a one-shot whose call had ended (a timeout, a restart) went on writing the agent's files. Before the fix, edits, config writes and an adopt's copy wrote alongside it, so the two could interleave; only a restore looked for one first.
 - **Fix:** upgrade. A write now removes such a one-shot first. Only one Docker says writes there is removed: readers (the nightly backup, a copy being taken, a Download) are left alone, and so are this service's own writes under way. A one-shot Docker does not say how it mounts the volume is left alone too: when the look at the mounts fails or runs out of time, the write goes ahead as for a listing that failed (below, "how … mount its files could not be read"); when Docker answers without it, see "couldn't check what else is writing to its files" below. It looks the first time it writes to an agent after the service starts, and again only after a write there timed out, was cut off, or ended in an error with its one-shot still there (a dropped link to a runner exits 255), so most writes cost no extra docker call. When the one-shot cannot be removed, nothing is written and the message names it: wait a few minutes and try again, or remove it with `docker rm -f <name>`. When the list of containers cannot be read, the write goes ahead, the agent's activity says "the copies that might still be writing there could not be listed; written anyway", and writes there go ahead without asking for five minutes (or until a write there is given up), then ask again (said once until a listing works).
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/providers/localDockerProvider.ts` — `#clearVolumeWriters`, `#everydayWrite`, `#runOneShot`, `#runStdin`, `#oneShotExit`, `#track`, `#gaveUpOn`, `#endedBadly`, `setVolumeEventSink`, `execShellOnVolume`, `writeToVolume`, `importWorkspace`, `#seed`; `src/orchestrator/lifecycle/operations.ts` — `runtimeEventLog`
+- **Code:** `src/providers/localDockerProvider.ts` — `#clearVolumeWriters`, `#everydayWrite`, `#runOneShot`, `#runStdin`, `#oneShotExit`, `#track`, `#gaveUpOn`, `#endedBadly`, `setVolumeEventSink`, `execShellOnVolume`, `writeToVolume`, `importWorkspace`, `#seed`; `src/orchestrator/coordination/operations.ts` — `runtimeEventLog`
 
 ### A Files edit, a setting or an adopt fails with "a restore is running on this agent's files; try again when it ends"
 - **Check:** the agent is being restored from a snapshot or a backup, or brought in by a move or an import, right now: its activity shows the restore under way.
@@ -7177,7 +7177,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** adoption trusted a successful stop reply or the stored stopped label without checking the runtime.
 - **Fix:** use a build with this fix. Adoption confirms stopped or absent before importing anything, including for an agent already labelled stopped. An uncertain stop leaves the files untouched; a lost reply after a successful stop is reconciled.
 - **Fixed in:** `v2.185.1` (HB-0703).
-- **Code:** `src/orchestrator/transfer/adopt.ts` — `applyWorkspaceInner`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/orchestrator/transfer/adopt.ts` — `applyWorkspaceInner`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### Typing in a scheduled task disappears when an earlier Save finishes
 - **Check:** change a task's text while Add or Save is waiting; the successful response clears the newer text. Reverting a field during the wait may also be omitted from the next Save.
@@ -7191,7 +7191,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** schedule reads and trigger error cleanup did not distinguish successive requests or successive openings of the same agent.
 - **Fix:** use a build with this fix. Request generations discard obsolete reads and limit checkbox rollback to the still-current write and opening.
 - **Fixed in:** `v2.185.1` (HB-0705).
-- **Code:** `web/app/panels.js` — `prepareCrons`, `loadCrons`, `saveCronTriggers`, `cronRead`, `cronTriggerWrite`
+- **Code:** `web/app/panels.js` — `prepareCrons`, `loadCrons`, `saveCronTriggers`; `web/app/core.js` — `latest`
 
 ### A machine budget remembers an agent's old model after it changes during the pass
 - **Check:** while a machine budget switches one agent, change the model of a later agent. Its budget restoration record then remembers the earlier model; agents archived or deleted during the wait can also be selected for a switch.
@@ -7205,7 +7205,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** import did not enforce the same destination rules as adding a source, and folder mount names were not checked before building the runtime.
 - **Fix:** use a build with this fix. Import skips invalid sources before creating their records or deploy-key secrets. Builds and git scripts also validate persisted names. Removing an older repo source with a reserved name cleans up its deploy key while preserving the runtime directory. Remove an invalid source and add it under a plain, non-reserved name.
 - **Fixed in:** `v2.185.1` (HB-0707).
-- **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgentInner`; `src/orchestrator/apps/dataSourceLimits.ts` — `folderMountNameProblem`, `RESERVED_GIT_MOUNT_NAMES`; `src/orchestrator/apps/gitSource.ts` — `validGitMountName`; `src/orchestrator/lifecycle/provision.ts` — `buildRuntimeSpec`
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgentInner`; `src/orchestrator/apps/dataSourceLimits.ts` — `folderMountNameProblem`, `RESERVED_GIT_MOUNT_NAMES`; `src/orchestrator/apps/gitSource.ts` — `validGitMountName`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`
 
 ### A partial usage read lowers spending and releases a budget pause
 - **Check:** the service log records `usage.sample_partial`, then measured spending or successful-call counts drop; an agent paused at its limit may start again without a budget change.
@@ -7233,7 +7233,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the budget trusted the stop response or asleep label rather than confirming the runtime's state.
 - **Fix:** use a build with this fix. Under the lifecycle lock, a budget records its pause only after stopped or absent is confirmed. Uncertain stops remain due for retry; a confirmed stop counts even if its original reply was lost.
 - **Fixed in:** `v2.185.1` (HB-0711).
-- **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `runBudgetPass`; `src/orchestrator/lifecycle/quiesce.ts` — `stopAndConfirm`
+- **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `runBudgetPass`; `src/orchestrator/coordination/quiesce.ts` — `stopAndConfirm`
 
 ### A password username receives copies sent to the matching Google email
 - **Check:** a local password account has an email-shaped username and sees an agent copy sent to that address, or the recipient picker lists both accounts under that address.
@@ -7327,7 +7327,7 @@ Each entry says how to **confirm** it before acting: run that check first, since
 - **Cause:** the shared key is injected when a runtime is built; existing containers retain their previous environment. A Google AI source's own key takes precedence. Earlier UI copy treated storage as proof of working voice.
 - **Fix:** rebuild the affected agent after changing the shared key, then try a short Telegram voice note. Check provider access and quota if transcription still fails. Browser Talk is configured separately under the agent's Advanced → Voice card; saving the shared key does not test that path.
 - **Fixed in:** `v2.186.0` (HB-0715); existing agents still require Rebuild.
-- **Code:** `web/app/settings.js` — `saveMediaKey`; `web/app/images.js` — `loadRuntimeCaps`; `src/orchestrator/lifecycle/provision.ts` — `MEDIA_KEY_REF`, `buildRuntimeSpec`
+- **Code:** `web/app/settings.js` — `saveMediaKey`; `web/app/images.js` — `loadRuntimeCaps`; `src/orchestrator/settings/fleetKeys.ts` — `MEDIA_KEY_REF`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`
 
 ### Browser Talk is configured, but no microphone input or spoken reply works
 - **Check:** open the agent's Advanced → Voice card as its owner and Recheck. Distinguish Configured from unavailable, unsupported, busy or not running. Use HTTPS or localhost, check microphone permission and input device, then explicitly start the microphone through Try voice. Follow the short real-device checks in docs/voice.md.
@@ -7541,7 +7541,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** busy answers were counted as bad tokens.
 - **Fix:** wait out the 15-minute window, or upgrade.
 - **Fixed in:** `v2.191.0` (HB-0993).
-- **Code:** `src/api/chat/channelRoutes.ts` — the park route's token check
+- **Code:** `src/api/chat/channelRoutes.ts` — the park route; `src/orchestrator/channels/spareBots.ts` — `park`
 
 ### A removed spare bot comes back, or a bot is in neither the agent nor the spare list
 - **Symptom:** a spare Discord bot or Slack app you removed reappears (then "That parked bot has lost its token"), "take a spare" fails on a bot in use, or after two quick bot changes a bot is in neither the agent nor the spare list.
@@ -7549,7 +7549,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** a re-check or a swap that answered late wrote over a newer change.
 - **Fix:** delete the stale spare, or park the lost bot again from its token; or upgrade.
 - **Fixed in:** `v2.191.0` (HB-0987, HB-0988).
-- **Code:** `src/api/chat/channelRoutes.ts` — the pool re-check and swap routes
+- **Code:** `src/api/chat/channelRoutes.ts` — the pool re-check and swap routes; `src/orchestrator/channels/spareBots.ts` — `recheck`; `src/orchestrator/channels/botChanges.ts` — `swapApp`
 
 ### A Discord or Slack bot change said it worked, but the old bot is gone or still answers
 - **Symptom:** a swap to a spare bot reported success while the agent's machine was unreachable; the old bot is gone from the spares, or still answers.
@@ -7557,7 +7557,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the swap committed before it knew the agent had stopped.
 - **Fix:** park the old bot again from its token, or upgrade.
 - **Fixed in:** `v2.191.0` (HB-0997).
-- **Code:** `src/api/chat/channelRoutes.ts` — the swap route
+- **Code:** `src/api/chat/channelRoutes.ts` — the swap route; `src/orchestrator/channels/botChanges.ts` — `swapApp`
 
 ### After a bot change or a rename, the agent stops answering in its servers or rooms
 - **Symptom:** after changing to a spare bot, the agent no longer answers in servers while "every server it is in" is selected; or rooms set to Off come back as "every server" after a rename or Sync name.
@@ -7565,7 +7565,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the swap dropped the rooms it could not list; a rename wrote its old copy of the settings.
 - **Fix:** Re-check, then Rebuild; or set the rooms again. Upgrading prevents both.
 - **Fixed in:** `v2.191.0` (HB-0998, HB-0890).
-- **Code:** `src/api/chat/channelRoutes.ts` — the swap route; `src/orchestrator/channels/chatBots.ts` — the rename
+- **Code:** `src/api/chat/channelRoutes.ts` — the swap route; `src/orchestrator/channels/botChanges.ts` — `swapApp`; `src/orchestrator/channels/chatBots.ts` — the rename
 
 ### "Anyone can knock" is on, but new people get no knock card
 - **Symptom:** the switch shows on, and messages from people not yet in are still dropped.
@@ -7573,7 +7573,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the running bot's policy write failed and was ignored.
 - **Fix:** Rebuild the agent; or upgrade and turn it on again, which now says when the bot did not take it.
 - **Fixed in:** `v2.191.0` (HB-0995).
-- **Code:** `src/api/chat/channelRoutes.ts` — the allow-knocks route; `src/orchestrator/members/members.ts` — `writeDmPolicy`
+- **Code:** `src/api/chat/channelRoutes.ts` — the allow-knocks route; `src/orchestrator/channels/pairingChanges.ts` — `setAllowKnocks`; `src/orchestrator/members/members.ts` — `writeDmPolicy`
 
 ### After Unlink Discord, an agent that was moving still answers that account
 - **Symptom:** an agent that was moving or rebuilding during Unlink Discord still answers your Discord account, and unlinking again finds nothing.
@@ -7581,7 +7581,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the unlink scrubbed the copy being moved away from, not the one the move kept.
 - **Fix:** remove the person from that agent's members, or upgrade.
 - **Fixed in:** `v2.191.0` (HB-1090).
-- **Code:** `src/api/chat/channelRoutes.ts` — the Discord unlink route
+- **Code:** `src/api/chat/channelRoutes.ts` — the Discord unlink route; `src/orchestrator/members/roster.ts` — `forgetDiscord`
 
 ### Deleting or archiving an agent with many members takes minutes
 - **Symptom:** delete, archive or taking Telegram off an agent takes minutes, and other changes to it say it is busy.
@@ -7725,7 +7725,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the import took its own first task of the name for a clash.
 - **Fix:** upgrade, then Try again; before that, rename one of them in the template, or add it by hand.
 - **Fixed in:** `v2.191.0` (HB-0962).
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `applyPendingSchedules`
+- **Code:** `src/orchestrator/schedules/templateTasks.ts` — `applyPendingSchedules`
 
 ### An old deploy key stays on an agent after a repo is removed and added again
 - **Symptom:** no error; after removing a private repo and adding it again under the same name, the old deploy key is still in the agent's `~/.openclaw/.ssh/<name>_deploy` until the new one first syncs.
@@ -7733,7 +7733,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the new row marked the old key's removal done before the new source's sync had run.
 - **Fix:** Sync the new source; upgrading prevents it.
 - **Fixed in:** `v2.191.0` (HB-0963).
-- **Code:** `src/orchestrator/lifecycle/provision.ts` — `scrubRemovedNow`; `src/orchestrator/apps/gitSource.ts` — `buildGitRemovalScript`
+- **Code:** `src/orchestrator/apps/gitDataSources.ts` — `scrubRemovedNow`; `src/orchestrator/apps/gitSource.ts` — `buildGitRemovalScript`
 
 ### Joining a class answers "class source unavailable"
 - **Symptom:** joining a class is refused with "class source unavailable".
@@ -8213,7 +8213,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** Hatchabot restarted, or the copy failed, after the agent was stopped and while its workspace was being replaced. Before this release the agent started on a half-copied workspace as if it were whole.
 - **Fix:** choose Adopt again: the folder is copied in again, whole, and the agent started if it was running. If the folder is gone or can't be copied from, put it back and Adopt again, or choose Start it as it is. Deleting the agent also ends it.
 - **Fixed in:** `v2.191.0` (HB-0980).
-- **Code:** `src/orchestrator/transfer/adopt.ts` — `copyIn`, `holdCutOff`, `resumeAdoptWorkspace`, `recoverAdoptWorkspace`, `cannotCopyFrom`; `src/orchestrator/lifecycle/operations.ts` — `FILES_REPLACED_BY`, `settleOwedStart`, `startsStillOwed`, `settleStartsOwedOn`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`, `startAsStartDoes`
+- **Code:** `src/orchestrator/transfer/adopt.ts` — `copyIn`, `holdCutOff`, `resumeAdoptWorkspace`, `recoverAdoptWorkspace`, `cannotCopyFrom`; `src/orchestrator/coordination/operations.ts` — `FILES_REPLACED_BY`, `settleOwedStart`, `startsStillOwed`, `settleStartsOwedOn`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`, `startAsStartDoes`
 
 ### Practising a skill costs money, but the agent's budget and Usage don't change
 - **Symptom:** after a skill's Practice on a paid source, the agent's budget, its Usage total, the spike warnings and the source's 5-hour and 7-day tokens are as they were; or, after upgrading, Practice answers `This agent is paused by its budget for <Month>, and Practice spends from the same budget. It can practise again once the budget is raised or the pause ends on <Next month> 1.` (from v2.193.0 `This agent has reached its budget for <Month>, …` or `This Hatchabot has reached its budget for <Month>, …`)
@@ -8293,7 +8293,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the spare taken for the attach was kept leased when the attach was refused.
 - **Fix:** before upgrading, add Telegram to that agent again (it takes the same bot), or remove the leased bot from the pool. After upgrading it does not happen.
 - **Fixed in:** `v2.191.0` (HB-1131).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`, `giveBack`; `src/channels/telegramPool.ts` — `returnUnused`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `giveBack`; `src/channels/telegramPool.ts` — `returnUnused`
 
 ### A spare Discord bot taken for an agent shows no servers
 - **Symptom:** after taking a spare Discord bot (or Slack app), its card shows no servers or rooms, though the bot is in them.
@@ -8301,7 +8301,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** an empty listing replaced the servers the spare was known to be in.
 - **Fix:** before upgrading, press Re-check on the card, then Rebuild. After upgrading it does not happen.
 - **Fixed in:** `v2.191.0` (HB-1154).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'`; `src/orchestrator/channels/botChanges.ts` — `connectApp`
 
 ### "Too many token checks" after Discord or Slack could not be reached
 - **Symptom:** `Too many token checks — wait a few minutes and try again.` right after a few `Couldn't reach Discord. Check this machine's internet connection and try again.` (or Slack).
@@ -8317,7 +8317,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the door was opened only on an agent that was running when the setting changed.
 - **Fix:** before upgrading, turn it off and on again while the agent runs, or Rebuild. After upgrading the door opens once the agent is free; if the timeline then says `anyone may knock, but its <app> did not take the change once the agent was free again …`, Rebuild it once its machine answers. Until `v2.193.0` a restart of Hatchabot during that wait lost it, and the door stayed shut until the next build; since then the next start opens it.
 - **Fixed in:** `v2.191.0` (HB-1156); `v2.193.0` for a restart during the wait (HB-1264).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/allow-knocks'`; `src/orchestrator/channels/knocks.ts` — `openDoor`, `openDoorWhenFree`, `resumeKnockDoors`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/allow-knocks'`; `src/orchestrator/channels/pairingChanges.ts` — `setAllowKnocks`; `src/orchestrator/channels/knocks.ts` — `openDoor`, `openDoorWhenFree`, `resumeKnockDoors`
 
 ### Re-check says the Telegram token was refused, but the bot still answers
 - **Symptom:** Re-check on an agent's Telegram card says `Telegram refused the bot token. Add the bot again with a fresh token from @BotFather.` while the bot still replies in Telegram.
@@ -8325,7 +8325,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** Re-check read any answer that was not ok as a refusal.
 - **Fix:** before upgrading, wait and Re-check again; don't replace the token. After upgrading it says `Telegram did not answer properly just now (…), so the bot was not checked. Try again in a minute.`
 - **Fixed in:** `v2.191.0` (HB-1038).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`; `src/orchestrator/channels/botChanges.ts` — `recheck`, `telegramRefusedToken`
 
 ### Alerts stops opening or clearing token loops
 - **Symptom:** Alerts no longer opens or clears loops, and the log has `token.watch_failed` with `UNIQUE constraint failed: token_incidents.id`.
@@ -9061,7 +9061,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** any getMe answer that was not a bot (a 429, a 5xx, an outage page) was read as a refused token.
 - **Fix:** before upgrading, don't delete the bot; re-check later. After upgrading an outage reads "Telegram did not answer properly just now (…), so the bot was not checked. Try again in a minute."
 - **Fixed in:** `v2.191.0` (HB-1260).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/pool/:username/recheck'`, `telegramRefusedToken`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/pool/:username/recheck'`; `src/orchestrator/channels/spareBots.ts` — `recheckTelegram`; `src/orchestrator/channels/botChanges.ts` — `telegramRefusedToken`
 
 ### The bot inventory shows every bot dead at once
 - **Symptom:** Settings' bot inventory shows every bot ❌ with "Telegram rejects this token." at once, and spares get a Remove button.
@@ -9069,7 +9069,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** a 429 (the inventory asks about every bot in a burst) or an outage was read as a dead token.
 - **Fix:** before upgrading, remove nothing and reload later. After upgrading those bots show ❓ unknown.
 - **Fixed in:** `v2.191.0` (HB-1261).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/bot-inventory'`, `telegramRefusedToken`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/bot-inventory'`; `src/orchestrator/channels/botChanges.ts` — `telegramRefusedToken`
 
 ### ssh tunnels for runner agents that are gone hold ports on the main machine
 - **Symptom:** `ssh … -L 127.0.0.1:<port>:127.0.0.1:<port>` processes for agents or runners that are gone (or stopped), holding local ports until Hatchabot restarts. There is no error text.
@@ -9205,7 +9205,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** a request's hold was let go when its answer was written (never, for a closed tab) or after a ten-minute lapse.
 - **Fix:** before upgrading, wait ten minutes, or delete the duplicate. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0630).
-- **Code:** `src/api/routes.ts` — `holdOnce`, `releaseHolds`; `src/orchestrator/lifecycle/capacity.ts` — `claim`, `release`
+- **Code:** `src/api/requestHolds.ts` — `holdOnce`, `release`; `src/api/routes.ts` — `registerRoutes`; `src/orchestrator/lifecycle/capacity.ts` — `claim`, `release`
 
 ### After a restart an agent answers on its old model for minutes
 - **Symptom:** after a restart an agent answers on its old model for minutes, while its page shows the new one.
@@ -9221,7 +9221,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** what follows a Start ran only in memory.
 - **Fix:** before upgrading, stop and start the agent. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0833).
-- **Code:** `src/api/routes.ts` — `resumeOperations`, `owedAfterStart`, `clearPinsWhenUp`
+- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/lifecycle/afterStart.ts` — `owedAfterStart`, `clearPinsWhenUp`
 
 ### Some agents still describe the old operator profile
 - **Symptom:** after saving the operator profile, some agents still describe the old "who you serve".
@@ -9229,7 +9229,7 @@ The 2026-11-23 deep audit of the code before 2.191.0.
 - **Cause:** the push ran in memory, one agent after another, and a sync that failed or met a busy agent was not kept.
 - **Fix:** before upgrading, save the profile again, or rebuild the agent. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0834).
-- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/api/routes.ts` — `syncDocsHeld`, `resumeOperations`
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/orchestrator/files/docsSync.ts` — `syncDocsHeld`; `src/api/routes.ts` — `resumeOperations`
 
 ### An agent the budget paused stays stopped into the new month
 - **Symptom:** an agent stays stopped into the new month, and Recommendations says it "is stopped, and has used its budget" rather than "is paused by its budget".
@@ -9901,7 +9901,7 @@ The fixes made after 2.192.0.
 - **Cause:** a default build runs as a candidate and takes the default's tag only as it ends. A restart during the build, or between its end and the tag, left the candidate and no record of the build.
 - **Fix:** if the candidate is listed, start an agent on it, then Promote it (under a pin, build it again as the default). If it is not listed, build it again. After upgrading, a cut-off build is said at the next start.
 - **Fixed in:** `v2.193.0` (HB-1255).
-- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `createRuntimeImages`, `startBaseBuild`, `cutOffWords`, `movedBeforeCutOff`, `madeDefault`; `src/orchestrator/lifecycle/operations.ts` — `beginOperation`
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `createRuntimeImages`, `startBaseBuild`, `cutOffWords`, `movedBeforeCutOff`, `madeDefault`; `src/orchestrator/coordination/operations.ts` — `beginOperation`
 
 ### A base image build stays "already running" after it has ended
 - **Symptom:** a new base image build in the app (`POST /v1/runtime/build`, or the Hatchabot agent's candidate build) refuses with "A base image build is already running." long after the build's script has exited (no `build-runtime-image.sh` in `ps`), and the log has stopped growing. Only a restart ended it.
@@ -10021,7 +10021,7 @@ The fixes made after 2.192.0.
 - **Cause:** a rebuild or setup counted as replacing the agent's files as it was asked for, before it took the agent, so one that was refused counted all the same, and the snapshot or the check threw away what it had read.
 - **Fix:** before and after upgrading, take the snapshot or verify again. After upgrading, a refused rebuild or setup counts nothing.
 - **Fixed in:** `v2.193.0` (HB-1491).
-- **Code:** `src/orchestrator/lifecycle/operations.ts` — `noteFilesReplacing`, `beginOperation`, `handleFor`; `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`, `rebuildAgent`, `finishInterruptedRebuild`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/backups/agentSnapshots.ts`
+- **Code:** `src/orchestrator/coordination/operations.ts` — `noteFilesReplacing`, `beginOperation`, `handleFor`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgent`, `finishInterruptedRebuild`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/backups/agentSnapshots.ts`
 
 ### After a switch of AI source with "recover after", the agent forgot the conversation and its page offers Recover context
 - **Symptom:** you switched agents to another AI source with "recover after" (and a rebuild), Hatchabot restarted during the rebuild, and afterwards an agent runs on its new source but has lost its conversation: its page offers Recover context, and its timeline has no `transcript.recover_after_switch`.
@@ -10045,7 +10045,7 @@ The fixes made after 2.192.0.
 - **Cause:** a failed setup usually lets its bot go, so removing the agent parks nothing. One that could not remove its container keeps the bot, and a plain delete parks it in the pool, which an adopt then refuses.
 - **Fix:** before and after upgrading: take the bot out of the pool (⚙ Settings → Messaging → Telegram), then adopt again. After upgrading, the CLI says to remove it with `hatchabot delete <agent> --yes --no-recycle`, which keeps the bot out of the pool, and the app says the bot will be parked and must be taken out of the pool first.
 - **Fixed in:** `v2.193.0` (HB-1426).
-- **Code:** `src/cli.ts` — the adopt case; `web/app/create.js` — `runAdopt`; `src/orchestrator/lifecycle/provision.ts` — `rollback`
+- **Code:** `src/cli.ts` — the adopt case; `web/app/create.js` — `runAdopt`; `src/orchestrator/provisioning/setup.ts` — `rollback`
 
 ### An unused invite's note sends you to the agent's Telegram tab, which has no Members
 - **Symptom:** a push that an invite went unused sends you to the agent's Telegram tab, which has no Members: `⏳ Someone opened your invite to "<agent>" but never messaged it.` with `Open that agent → Telegram → Members and press "Let them in again" when they are ready.`, or `…, but no message from them was let in.` or `…, but its time to message it ran out while Hatchabot was restarting.`, whose advice says `open that agent → Telegram → Members, press "Let them in again" and ask them to write again`. The join may have been on Discord or Slack.
@@ -10373,7 +10373,7 @@ The fixes made after 2.192.0.
 - **Cause:** the service read PORT as a number with 8080 only when the line was missing: an empty PORT or 0 asked the system for any free port, and a value with a note in it was no number, which the server refused. doctor takes 8080 for all three (and this release's scripts do too), so it asked another port than the one in use. Agents were also given 0, or the value with its note, as the port in the address they reach Hatchabot at, and `hatchabot accounts create` (with no public address set) gave a claim link of `http://localhost:/?claim=…`, or one with the note in it.
 - **Fix:** before upgrading, write the port alone (`PORT=9137`), with any note on a line of its own above it, or remove the line for 8080, then `./scripts/restart.sh`. After upgrading, the service listens on 8080 for a PORT that is empty, 0 or no number, as doctor and the scripts ask, and agents are given 8080 too (rebuild an agent to give it the new address), as is the claim link.
 - **Fixed in:** `v2.193.0` (HB-1529).
-- **Code:** `src/index.ts` — `PORT`; `src/api/routes.ts` — `createReach`; `src/orchestrator/lifecycle/provision.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
+- **Code:** `src/index.ts` — `PORT`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
 
 ### "No spare bots in the pool" just after another agent let go of its bot
 - **Symptom:** adding Telegram to an agent answers "No spare bots in the pool. Create one with @BotFather and paste its token.", Change bot answers "No spare bot to move to. Add one under ⚙ Settings → Messaging → Telegram → Add a bot, then try again.", or a new agent comes up web-only. A moment later the pool shows a free spare.
@@ -10397,7 +10397,7 @@ The fixes made after 2.192.0.
 - **Cause:** an add that found another bot already connected kept the spare it had leased; and an add refused as busy gave back the spare that the other add, which went on, then connected without a lease.
 - **Fix:** before upgrading, for an agent holding a stray spare, Detach… its own bot on its card, then add Telegram from the pool: the pool hands it the spare it already holds (the stray one is no longer stray, and its own bot is a spare again). For an agent whose bot is also listed free, use Change bot on its card. After upgrading, the unused spare goes back, and an add whose spare went back meanwhile answers "@… went back to the pool while it was being connected; it was not connected. Try again."
 - **Fixed in:** `v2.193.0` (HB-1263).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`, `giveBack`; `src/channels/telegramPool.ts` — `returnUnused`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `giveBack`; `src/channels/telegramPool.ts` — `returnUnused`
 
 ### The bot inventory says "Telegram rejects this token." for a bot that works
 - **Symptom:** Settings → Messaging → Telegram → the live check marks a bot ❌ with "Telegram rejects this token." (or "Telegram rejects this token — this agent cannot send or receive."), though the bot answers on Telegram and is listed at @BotFather.
@@ -10421,7 +10421,7 @@ The fixes made after 2.192.0.
 - **Cause:** the restart came after the pool let the bot go but before the agent's link to it was removed, so the pool offered a live agent's bot as a spare. A lease renamed it and announced the change before the "already belongs to" check refused it, kept the lease, and a Change bot that hit the check could say goodbye on it for its own agent.
 - **Fix:** run that Detach… or Delete again, so the bot is really let go (an Archive cut off by a restart is finished at the next start); do not Delete it from the Bot pool. Sync its name on the agent's card if it was renamed. After upgrading, a bot an agent's link still names is never offered, counted as ready or removable in the pool, and is shown in use by that agent. An add, a Change bot or a new agent's setup that finds a bot already belongs to another agent gives its lease back without a goodbye. If an agent was left holding such a bot (the pool lists it in use by an agent with no Telegram bot on its card), after upgrading add Telegram to that agent once more, or, for a new agent whose setup failed, press Retry: it answers "already belongs to" and lets go of it. (Delete alone does not: it frees only the bot on the agent's card.)
 - **Fixed in:** `v2.193.0` (HB-1545).
-- **Code:** `src/channels/telegramPool.ts` — `#connectedTo`, `#spareState`, `#releasedFrom`, `availableCount`, `removeFromPool`, `returnUnused`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channel/swap'`, `'/v1/agents/:id/telegram'`, `'/v1/pool'`; `src/orchestrator/lifecycle/provision.ts` — `runProvisionSteps`
+- **Code:** `src/channels/telegramPool.ts` — `#connectedTo`, `#spareState`, `#releasedFrom`, `availableCount`, `removeFromPool`, `returnUnused`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channel/swap'`, `'/v1/agents/:id/telegram'`, `'/v1/pool'`; `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `swapTelegram`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`
 
 ### Download history or Recover context shows one picture where the agent sent two
 - **Symptom:** the agent sent two different pictures in a row (two replies, each only an image), and the file Download history gives, or what Recover context hands the agent, has one `[image]` reply there. The web chat shows both.
@@ -10533,7 +10533,7 @@ The fixes made after 2.192.0.
 - **Cause:** the list of requests is kept for 30 seconds (`HATCHABOT_KNOCK_CACHE_MS`), and a failed approve did not forget it, as a successful one and a turn-away do.
 - **Fix:** wait half a minute and refresh; ask them to write again if their request has gone. After upgrading the list is read again after every approve, whatever its answer.
 - **Fixed in:** `v2.193.0` (HB-1309).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/pairing/approve'`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/pairing/approve'`; `src/orchestrator/channels/pairingChanges.ts` — `approve`
 
 ### Strangers get pairing codes after you removed someone who had not written yet
 - **Symptom:** right after you removed a member who had joined by an invite and not written yet (or whose Telegram invite you had copied again), people who message the agent's bot get a pairing code instead of silence, for up to half an hour, and nothing shows under Alerts.
@@ -10765,7 +10765,7 @@ The fixes made after 2.192.0.
 - **Cause:** a restart in the middle of an adopt or a download leaves the agent's start owed, to run at the next boot pass. An owner's Stop settles that owed start; the drain's stop did not, so the pass started what the drain had stopped.
 - **Fix:** before upgrading, stop the agent again (its own Stop settles it). After upgrading, the drain settles it, and the operation says "Its machine has been drained since, so it stays stopped."
 - **Fixed in:** `v2.193.0` (HB-1517).
-- **Code:** `src/orchestrator/machines/hosts.ts` — `createHosts`, `drain`; `src/orchestrator/lifecycle/operations.ts` — `settleStartsOwedOn`
+- **Code:** `src/orchestrator/machines/hosts.ts` — `createHosts`, `drain`; `src/orchestrator/coordination/operations.ts` — `settleStartsOwedOn`
 
 ### The access overview says "1 other person" for a chat door open to everybody
 - **Symptom:** an agent's access overview lists "1 other person on Telegram" (or Slack, Discord), with no member named, and the browser's "who can steer it" list says "1 other person on Telegram, let in inside OpenClaw itself", although its door lets in anyone.
@@ -10950,7 +10950,7 @@ The fixes made after 2.192.0.
 - **Cause:** a failed older request restored its captured value over the newer setting. An overlapping request could also capture an optimistic value that had never successfully applied (HB-1584).
 - **Fix:** refresh and set the intended value once. The fix lets only the latest request roll back, using the settled baseline for overlapping requests. A superseded request returns a conflict with the current setting instead of overwriting it.
 - **Fixed in:** `v2.195.0` (HB-1584).
-- **Code:** `src/api/chat/channelRoutes.ts` — `knockChanges`; `test/knockChanges.test.ts`
+- **Code:** `src/orchestrator/channels/pairingChanges.ts` — `knockChanges`, `setAllowKnocks`; `test/knockChanges.test.ts`
 
 
 ### Changing permissions on an existing agent link is hard to find
@@ -10984,7 +10984,7 @@ The fixes made after 2.192.0.
 - **Cause:** the tool refresh kept its restart obligation only in memory; the next boot reconciled the container as stopped and skipped it (HB-1478).
 - **Fix:** press Start after resolving any runtime availability problem. The fix records the intended restart before stopping and resumes it at the next boot, only for the same host and container. Explicit Stop and host drain cancel the obligation before acting; rollback discards stale obligations.
 - **Fixed in:** `v2.196.0` (HB-1478).
-- **Code:** `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`; `src/orchestrator/lifecycle/operations.ts` — `settleStartsOwedOn`; `src/orchestrator/lifecycle/power.ts` — `stopRunning`; `test/opsToolsRecovery.test.ts`
+- **Code:** `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`; `src/orchestrator/coordination/operations.ts` — `settleStartsOwedOn`; `src/orchestrator/lifecycle/power.ts` — `stopRunning`; `test/opsToolsRecovery.test.ts`
 
 ### Downloading a full copy fails while packing and leaves the source stopped
 - **Symptom:** Download fails without returning a file, and an agent that was running stays stopped.
@@ -11016,7 +11016,7 @@ The fixes made after 2.192.0.
 - **Cause:** busy agents were excluded before the save recorded which agents still needed a docs sync (HB-1408). A backup or file operation does not rewrite the profile as a rebuild does.
 - **Fix:** on an older release, save the profile again after the agent is free. The fix records the profile and pending syncs for every running target together, then waits for busy agents. The sync reads the latest saved profile; failed writes remain pending across a restart. Agents already stopped at the save keep the existing setup/rebuild behavior.
 - **Fixed in:** `v2.197.0` (HB-1408).
-- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/api/routes.ts` — `syncDocsFor`, `docsWhenFree`, `resumeOperations`; `test/operatorProfileRecovery.test.ts`
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/orchestrator/files/docsSync.ts` — `syncDocsFor`, `docsWhenFree`; `src/api/routes.ts` — `resumeOperations`; `test/operatorProfileRecovery.test.ts`
 
 ### A saved model stays pending after the agent's busy operation finishes
 - **Symptom:** a model choice is saved, but the agent still runs its previous model after its other operation finishes. Saving a second choice while the first is pending can also leave the latest choice unapplied.
@@ -11040,7 +11040,7 @@ The fixes made after 2.192.0.
 - **Cause:** Hatchabot moved an existing Brave plugin to the image's version but never installed one on a volume that had none; on OpenClaw 2026.9 nothing else installs it (the setup step runs with no network and without the agent's environment, and the gateway installs nothing). So only agents made before the fleet moved to 2026.9 had it, and a newer one searched through whatever other provider OpenClaw picked (HB-1597).
 - **Fix:** upgrade, then **Rebuild** the agent: its setup installs the Brave plugin from the image's own cache when the agent has a Brave key (the fleet's or its own). Before upgrading, on an idle agent: `openclaw plugins install @openclaw/brave-plugin@<version> --force --accept-capabilities --acknowledge-install-policy-warning --pin` inside its container, with the version from `/opt/hatchabot/plugins/brave/node_modules/@openclaw/brave-plugin/package.json` there; it can take minutes, so do not time it out and run it again. A restart alone does not install a missing plugin. Do not set `tools.web.search.provider` to brave by hand: Hatchabot then leaves that agent's provider alone, fallback included.
 - **Fixed in:** `v2.197.0` (HB-1597).
-- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/lifecycle/provision.ts` — `SEARCH_KEY_REF`; `test/configWriter.test.ts`
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/settings/fleetKeys.ts` — `SEARCH_KEY_REF`; `test/configWriter.test.ts`
 
 ### Rebuild fails with "The Brave search plugin (…) could not be installed from this image's cache"
 - **Symptom:** an agent with a Brave key fails its Rebuild or its first setup with that sentence.
@@ -11081,7 +11081,7 @@ The fixes made after 2.192.0.
 - **Cause:** drain considered only running agents, leaving recovery starts owed on stopped agents (HB-1571).
 - **Fix:** upgrade to the fix and drain again. Drain cancels owed starts on non-busy agents on that machine, including ones already stopped. Retry skipped agents once their work finishes.
 - **Fixed in:** `v2.200.0`.
-- **Code:** `src/orchestrator/machines/hosts.ts` — `drain`; `src/orchestrator/lifecycle/operations.ts` — `settleStartsOwedOn`; `test/machinesService.test.ts`
+- **Code:** `src/orchestrator/machines/hosts.ts` — `drain`; `src/orchestrator/coordination/operations.ts` — `settleStartsOwedOn`; `test/machinesService.test.ts`
 
 ### Testing an agent's own search key spends a fleet Brave query after a refusal
 - **Symptom:** Test web search on an agent with its own key also triggers a fleet search check; a refusal from another provider can do the same.
@@ -11131,7 +11131,7 @@ The fixes made after 2.192.0.
 - **Cause:** optional exit statuses were discarded. Several shell steps suppressed their own failures, and token cleanup could record success even after logout failed (HB-1603).
 - **Fix:** upgrade and rebuild. Repair any named optional failure that persists; warnings contain step names without command values or raw output. Telegram, Slack and Discord bindings must be present before setup succeeds. Failed token cleanup remains eligible for retry.
 - **Fixed in:** `v2.200.0`.
-- **Code:** `src/providers/localDockerProvider.ts` — `SEED_OPTIONAL_MARK`; `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/lifecycle/provision.ts` — `buildRuntimeSpec`; `test/localDockerProvider.test.ts`; `test/configWriter.test.ts`; `test/provision.test.ts`
+- **Code:** `src/providers/localDockerProvider.ts` — `SEED_OPTIONAL_MARK`; `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`; `test/localDockerProvider.test.ts`; `test/configWriter.test.ts`; `test/provision.test.ts`
 
 
 ### Automatic icon suggestions finish after an agent was deleted or handed over

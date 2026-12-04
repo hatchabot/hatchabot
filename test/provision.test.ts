@@ -2,21 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import * as opsServer from '../src/ops/opsServer.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
 import Database from 'better-sqlite3';
-import {
-  buildRuntimeSpec,
-  checkpointMemory,
-  provisionAgent,
-  rebuildAgent,
-  retryPendingSchedules,
-  retryPendingSchedulesWhenUp,
-  runProvisionSteps,
-  SEARCH_KEY_REF,
-  syncDataSourceDocs,
-  reapplyCurrentSettings,
-} from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec, reapplyCurrentSettings } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { provisionAgent, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
+import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
+import { checkpointMemory } from '../src/orchestrator/memory/checkpoint.js';
+import { retryPendingSchedules, retryPendingSchedulesWhenUp } from '../src/orchestrator/schedules/templateTasks.js';
+import { syncDataSourceDocs } from '../src/orchestrator/files/agentsMd.js';
+import { SEARCH_KEY_REF } from '../src/orchestrator/settings/fleetKeys.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { attributeBrave } from '../src/orchestrator/usage/sourceUsage.js';
-import { AgentBusyError, whileBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { AgentBusyError, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { dataSourcesSection, fenceScansForTests, memoryPolicySection, operatorSection, replaceSection, withInstallSection, DATA_SOURCES_HEADING, OPERATOR_HEADING } from '../src/openclaw/workspace.js';
 import { Store } from '../src/store/store.js';

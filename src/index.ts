@@ -31,7 +31,7 @@ import { openProxyListener, proxyPort, serveOffAppPort, watchForwardedOnAppPort 
 import { listenerDownWords, repointServe, serveStatus, type ServeHandler } from './ops/tailnet.js';
 import { identityConfigFromEnv, IdentityVerifier } from './api/signIn/identity.js';
 import { reconcileAgents, reconcileEventLog, startReconcileLoop } from './orchestrator/lifecycle/reconcile.js';
-import { markInterrupted, runtimeEventLog, setOperationJournal } from './orchestrator/lifecycle/operations.js';
+import { markInterrupted, runtimeEventLog, setOperationJournal } from './orchestrator/coordination/operations.js';
 import { runPostureSweep } from './orchestrator/health/posture.js';
 import { LOCAL_OWNER } from './api/principal.js';
 import { firstAccountAdoption } from './api/signIn/firstAccount.js';
@@ -209,7 +209,7 @@ const providerForHost = (host: Host): RuntimeProvider | undefined => {
     return resolveProvider(host, providers, remoteProviders, { image: process.env.HATCHABOT_IMAGE, prefix: process.env.HATCHABOT_PREFIX });
   } catch { return undefined; }
 };
-// Long operations (orchestrator/lifecycle/operations.ts) write their steps to the
+// Long operations (orchestrator/coordination/operations.ts) write their steps to the
 // journal too. Rows a previous process left `running` were cut off by the
 // restart: marked interrupted BEFORE reconcile, so reconcile leaves those
 // agents to resumeOperations below (an interrupted import is undone, never
@@ -422,7 +422,7 @@ nameRepair.unref();
 // check shows had nothing behind it until 2026-09-30.
 const postureSweep = async () => {
   try {
-    const r = await (app as unknown as { diskSweep?: () => Promise<{ measured: number; failed: number }> }).diskSweep?.();
+    const r = await routes.services.health.diskSweep();
     if (r && (r.measured || r.failed)) app.log.info(r, 'security.disk_measured');
   } catch (err) {
     app.log.warn({ err: String(err) }, 'security.disk_sweep_failed');

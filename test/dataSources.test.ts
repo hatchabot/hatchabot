@@ -9,8 +9,9 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
-import { buildRuntimeSpec, scrubRemovedDataSources, syncGitDataSources } from '../src/orchestrator/lifecycle/provision.js';
-import { isBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { scrubRemovedDataSources, syncGitDataSources } from '../src/orchestrator/apps/gitDataSources.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { createDataSources } from '../src/orchestrator/apps/dataSources.js';
 

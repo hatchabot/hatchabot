@@ -13,7 +13,8 @@ import { join } from 'node:path';
  * outlives a request and is not in the table fails here, with what to do.
  *
  * What it finds: an empty `new Map()` or `new Set()` (Weak ones too), or a
- * `keyedLock()` (src/util/queues.ts: a Map of turns of its own), kept
+ * `keyedLock()`, a `coalescer()` or a `revisions()` (src/util/queues.ts:
+ * each a Map of its own, of turns, of runs under way, of newest requests), kept
  *   - at the top of a module,
  *   - as a field of a class,
  *   - at the top of a function that builds something long-lived
@@ -45,7 +46,7 @@ const NOT_STATE: Record<string, string[]> = {
 
 interface Found { file: string; line: number; name: string }
 
-const EMPTY = String.raw`(?:new (?:Map|Set|WeakMap|WeakSet)(?:<.*>)?\(\)|keyedLock\()`;
+const EMPTY = String.raw`(?:new (?:Map|Set|WeakMap|WeakSet)(?:<.*>)?\(\)|keyedLock\(|coalescer(?:<.*>)?\(|revisions\()`;
 const MODULE = new RegExp(String.raw`^(?:export )?(?:const|let) ([A-Za-z_$][\w$]*)(?:: [^=]+)? = ${EMPTY}`);
 const FIELD = new RegExp(String.raw`^  (?:(?:readonly|private|protected|public|static) )*(#?[A-Za-z_$][\w$]*)(?:: [^=]+)? = ${EMPTY}`);
 const IN_FACTORY = new RegExp(String.raw`^  (?:const|let) ([A-Za-z_$][\w$]*)(?:: [^=]+)? = (?:[\w.]+ \?\? )?${EMPTY}`);
@@ -106,6 +107,8 @@ describe('in-memory state is sorted (HB-0809)', () => {
       'const seen = new WeakMap<object, Map<string, number>>();',
       "const WORDS = new Set(['a', 'b']);", // a fixed list
       'const rowTurns = keyedLock();',
+      'const probing = coalescer<Caps>();',
+      'const saves = revisions();',
       'export function registerThings(app: App) {',
       '  const turns = new Map<string, Promise<unknown>>();',
       '  const providers = deps.providers ?? new Map<string, Provider>();',
@@ -121,12 +124,13 @@ describe('in-memory state is sorted (HB-0809)', () => {
       '  readonly #last = new Map<string, number>();',
       '  private readonly open = new Set<Socket>();',
       '  readonly #nameTurns = keyedLock();',
+      '  readonly #stepTurns = revisions();',
       '  sweep() {',
       '    const gone = new Set<string>();',
       '  }',
       '}',
     ].join('\n')).map((f) => f.name);
-    expect(found).toEqual(['cache', 'busy', 'seen', 'rowTurns', 'turns', 'providers', 'applies', '#last', 'open', '#nameTurns']);
+    expect(found).toEqual(['cache', 'busy', 'seen', 'rowTurns', 'probing', 'saves', 'turns', 'providers', 'applies', '#last', 'open', '#nameTurns', '#stepTurns']);
   });
 
   it('every Map and Set that outlives a request has a row in the table', () => {

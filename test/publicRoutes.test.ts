@@ -4,13 +4,14 @@ import Fastify from 'fastify';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import vm from 'node:vm';
 import { join, resolve } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { registerAuth } from '../src/api/signIn/auth.js';
 import { PUBLIC_RULES, publicClassFor, publicClassTable, publicRuleFor, type PublicClass } from '../src/api/publicRoutes.js';
-import { readPage } from '../scripts/page-source.mjs';
+import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 
 /**
  * The sweep: every route the app registers, in every sign-in mode, has a
@@ -176,9 +177,24 @@ describe('public route classification', () => {
 });
 
 describe('web/join.html', () => {
-  it('every value written into the card goes through esc(), the channel label too (CodeQL js/xss-through-dom)', () => {
-    const html = readPage(resolve(import.meta.dirname, '../web/join.html'));
-    expect(html).not.toMatch(/\$\{label\}/);
-    expect(html.match(/\$\{esc\(label\)\}/g)?.length).toBeGreaterThanOrEqual(2);
+  it('every value written into the card is escaped, the channel label too (CodeQL js/xss-through-dom; by html`…` since HB-1623)', async () => {
+    // The page's own join(), run as it ships: an app no label is known for, and an agent's name, both markup.
+    const HOSTILE = '<img src=x onerror=alert(1)>', ESCAPED = '&lt;img src=x onerror=alert(1)&gt;';
+    const el = () => ({ innerHTML: '' as unknown, textContent: '', disabled: false, hidden: false, value: 'Sam', onclick: null });
+    const card = el(), els: Record<string, ReturnType<typeof el>> = {};
+    const answers = [{ ok: false, status: 503, json: async () => ({}) }, { ok: true, status: 200, json: async () => ({ agentName: HOSTILE }) }];
+    const c = vm.createContext({
+      location: { pathname: '/join/made-up-code', origin: 'https://example.test' },
+      document: { getElementById: (id: string) => (id === 'card' ? card : (els[id] ??= el())), querySelector: () => ({ value: HOSTILE }), querySelectorAll: () => [] },
+      fetch: async () => answers.shift(),
+    });
+    const script = readPageScripts(resolve(import.meta.dirname, '../web/join.html')).find((sc: { src: string | null }) => sc.src === 'join.js');
+    vm.runInContext(script!.code, c);
+    await new Promise((r) => setTimeout(r, 10)); // the check of the invite, answered first
+    await vm.runInContext('join()', c);
+    const drawn = String(card.innerHTML);
+    expect(drawn).toContain('You\'re in');
+    expect(drawn).not.toContain('<img');
+    expect(drawn.split(ESCAPED).length - 1).toBe(4); // the label twice, the agent's name twice
   });
 });

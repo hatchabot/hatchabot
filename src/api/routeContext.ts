@@ -65,7 +65,7 @@ import type { ApiDeps } from './routes.js';
  *  - who is asking: `ownerIdOf`, `principalOf` and `internalPrincipal` are
  *    imported from principal.ts;
  *  - the busy flag itself: `isBusy`, `whileBusy`, `markBusy` and
- *    `AgentBusyError` are imported from orchestrator/lifecycle/busy.ts;
+ *    `AgentBusyError` are imported from orchestrator/coordination/busy.ts;
  *  - a feature's own state (its Maps, Sets, queues and timers). That moves
  *    with the feature, into a service in src/orchestrator/ with an explicit
  *    interface (HB-0807, HB-0808). A service other features call is a field
@@ -241,9 +241,11 @@ export interface RouteContext {
    */
   sources: AiSources;
   /**
-   * Telegram, Discord and Slack: an agent's bots (`bots`) and the people
-   * knocking on them (`knocks`) (HB-0808). It owns the bot-name cache, the
-   * knock cache and the pairing sweep's timers.
+   * Telegram, Discord and Slack: an agent's bots (`bots`), the people
+   * knocking on them (`knocks`) (HB-0808), and what changes an agent's bots
+   * in more than one step, with the answer a route sends (`changes`,
+   * HB-1621). It owns the bot-name cache, the knock cache and the pairing
+   * sweep's timers.
    */
   channels: Channels;
   /**

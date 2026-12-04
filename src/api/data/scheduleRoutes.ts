@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { CronSystemOwnedError } from '../../orchestrator/schedules/crons.js';
 import type { ScheduleRefusal } from '../../orchestrator/schedules/schedules.js';
 import { queryLimit, zodMessage, type RouteContext } from '../routeContext.js';
@@ -224,7 +224,4 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
     },
   );
 
-  // For tests: the two passes, run on demand.
-  (app as unknown as { retargetCronSweep?: () => Promise<void> }).retargetCronSweep = ctx.schedules.sweeps.retargetCronSweep;
-  (app as unknown as { quickCronRetarget?: () => Promise<void> }).quickCronRetarget = ctx.schedules.sweeps.quickCronRetarget;
 }

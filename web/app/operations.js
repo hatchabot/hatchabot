@@ -18,7 +18,7 @@ function fillMemoryCapRow(a, keep = false) {
   const inherited = cls?.memoryCap ? `its class's ${capLabel(cls.memoryCap)}` : `the fleet default, ${capLabel(dflt)}`;
   const sel = $('editMemoryCap'), kept = keep && v2KeepsChoice('editMemoryCap', a.memoryCap || '') ? sel.value : null;
   const choices = [...new Set([...MEMORY_CAP_CHOICES.filter(c => capBytes(c) <= max), ...(a.memoryCap ? [a.memoryCap] : []), ...(kept ? [kept] : [])])].sort((x, y) => capBytes(x) - capBytes(y));
-  sel.innerHTML = `<option value="">No cap of its own — ${esc(inherited)}</option>` + choices.map(c => `<option value="${c}">${capLabel(c)}${c === dflt ? ' (the fleet default)' : ''}</option>`).join('');
+  sel.innerHTML = html`<option value="">No cap of its own — ${inherited}</option>${choices.map(c => html`<option value="${c}">${capLabel(c)}${c === dflt ? ' (the fleet default)' : ''}</option>`)}`;
   if (kept !== null) sel.value = kept; // still unsaved: its baseline stays the fill's or the last save's
   else sheetFill(['editMemoryCap'], () => { sel.value = a.memoryCap || ''; });
   $('memoryBumpBtn').hidden = !(a.state === 'RUNNING' || a.state === 'STOPPED') || (capBytes(a.memoryCapEffective) + 1073741824 > max);
@@ -61,8 +61,8 @@ function fillSwapRow(a, keep = false) {
   // As the cap's menu: a kept choice keeps its value, in options worded afresh.
   const sel = $('editSwapAllowance'), kept = keep && v2KeepsChoice('editSwapAllowance', own) ? sel.value : null;
   const choices = [...new Set([...SWAP_CHOICES.filter(c => capBytes(c) <= capB), ...[own, kept].filter(v => v && v !== 'off')])].sort((x, y) => capBytes(x) - capBytes(y));
-  sel.innerHTML = `<option value="">No setting of its own — ${esc(inherited)}</option><option value="off">Off for this agent</option>`
-    + choices.map(c => `<option value="${c}">${capLabel(c)} on top of its cap</option>`).join('');
+  sel.innerHTML = html`<option value="">No setting of its own — ${inherited}</option><option value="off">Off for this agent</option>${
+    choices.map(c => html`<option value="${c}">${capLabel(c)} on top of its cap</option>`)}`;
   if (kept !== null) sel.value = kept;
   else sheetFill(['editSwapAllowance'], () => { sel.value = own; });
   $('swapStatus').textContent = swapText(a);
@@ -185,9 +185,9 @@ function opNotice(a) {
   const op = a.operation;
   if (!op || op.status !== 'held' || !v2Mine(a)) return '';
   const acts = op.recovery?.actions || [];
-  const step = op.stepLabel ? ` Last step done: ${esc(op.stepLabel)}${op.stepN ? ` (${op.stepN} of ${op.steps})` : ''}.` : '';
-  return `<div class="pair oprecover" style="align-items:flex-start">⏸ <span class="grow"><b>${esc(op.kindLabel || 'An operation')} is waiting for your choice.</b>${step} <span class="sub">${esc(ago(op.updatedAt))}</span></span>
-    ${acts.map((x) => `<button class="${x.action === op.recovery?.recommended ? 'primary' : ''}" data-op-action="${esc(x.action)}" ${onAction('click', 'recoverOp', [`${op.id ?? ''}`, `${x.action ?? ''}`, { $: 'el' }])}>${esc(x.label)}</button>`).join('')}</div>`;
+  const step = op.stepLabel ? ` Last step done: ${op.stepLabel}${op.stepN ? ` (${op.stepN} of ${op.steps})` : ''}.` : '';
+  return html`<div class="pair oprecover" style="align-items:flex-start">⏸ <span class="grow"><b>${op.kindLabel || 'An operation'} is waiting for your choice.</b>${step} <span class="sub">${ago(op.updatedAt)}</span></span>
+    ${acts.map((x) => html`<button class="${x.action === op.recovery?.recommended ? 'primary' : ''}" data-op-action="${x.action}" ${onAction('click', 'recoverOp', [`${op.id ?? ''}`, `${x.action ?? ''}`, { $: 'el' }])}>${x.label}</button>`)}</div>`;
 }
 async function recoverOp(opId, action, btn) {
   if (btn) btn.disabled = true;
@@ -332,7 +332,7 @@ function recheckHiddenCount(a) {
 }
 function recheckNote(a) {
   const n = isRechecking(a) ? recheckHiddenCount(a) : 0;
-  return n ? `<div class="pair">🛠 <span class="grow sub">Working on it — ${n} issue${n > 1 ? 's' : ''} will be re-checked when this finishes; anything still wrong reappears here.</span></div>` : '';
+  return n ? html`<div class="pair">🛠 <span class="grow sub">Working on it — ${n} issue${n > 1 ? 's' : ''} will be re-checked when this finishes; anything still wrong reappears here.</span></div>` : '';
 }
 
 // "Clear from Alerts": what is flagged, as a stable fingerprint (kinds, not
@@ -386,7 +386,7 @@ function v2HealthProblems(h) {
   if (f.length) out.push(`${n} setting${n > 1 ? 's' : ''} to fix: ${f.slice(0, 2).map(x => x.message).join('; ')}${n > 2 ? '; …' : ''}`);
   return out;
 }
-async function v2CheckAll() {
+async function v2CheckAllAgents() {
   if (v2CheckRun) { toast('Already checking — the line above your agents shows how far it is.'); return; }
   const mine = liveAgents().filter(v2Mine);
   const run = mine.filter(a => a.state === 'RUNNING');
@@ -417,18 +417,18 @@ function v2PaintCheckAll() {
   const el = $('v2CheckAll'); if (!el) return;
   const run = v2CheckRun, last = v2CheckLast;
   if (run) {
-    el.innerHTML = `<span>❤️ Checking your agents' health: ${run.done} of ${run.total}…</span><button type="button" ${onAction('click', 'v2StopCheck')}>Stop</button>`;
+    el.innerHTML = html`<span>❤️ Checking your agents' health: ${run.done} of ${run.total}…</span><button type="button" ${onAction('click', 'v2StopCheck')}>Stop</button>`;
   } else if (last) {
     const bad = last.ids.map(v2Find).filter(a => a && v2HealthBad(a));
     const n = last.ids.length;
     // Settings never read are not "clean" (HB-1047).
     const unread = last.ids.filter(id => v2Health[id]?.lintUnread).length;
     const unreadWords = `${unread} agent${unread === 1 ? '\'s' : 's\''} settings could not be checked`;
-    el.innerHTML = `<span>❤️ Health check, ${esc(clock(last.at))}: ${n} running agent${n === 1 ? '' : 's'} checked${last.stopped ? ' (stopped early)' : ''} — ${bad.length
-      ? `<span class="warn">${bad.length} worth a look</span>${bad.length <= 4 ? ': ' + bad.map(a => `<button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`])}>${esc(a.name)}</button>`).join(', ') : ''}${unread ? ` · ${unreadWords}` : ''}`
+    el.innerHTML = html`<span>❤️ Health check, ${clock(last.at)}: ${n} running agent${n === 1 ? '' : 's'} checked${last.stopped ? ' (stopped early)' : ''} — ${bad.length
+      ? html`<span class="warn">${bad.length} worth a look</span>${bad.length <= 4 ? html`: ${bad.map((a, i) => html`${i ? ', ' : ''}<button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`])}>${a.name}</button>`)}` : ''}${unread ? ` · ${unreadWords}` : ''}`
       : unread ? `all answered, but ${unreadWords}` : 'all answered, and their settings are clean'}${last.skipped ? ` · ${last.skipped} not running, so not checked` : ''}.</span>
-      ${bad.length ? '<button type="button" ' + onAction('click', 'v2SetView', ['attention']) + '>Show under Alerts</button>' : ''}
-      <button type="button" ${onAction('click', 'v2CheckAll')}>Check again</button>
+      ${bad.length ? html`<button type="button" ${onAction('click', 'v2SetView', ['attention'])}>Show under Alerts</button>` : ''}
+      <button type="button" ${onAction('click', 'v2CheckAllAgents')}>Check again</button>
       <button type="button" ${onAction('click', 'v2ClearChecks')} aria-label="Clear the health check results" title="Clear the results">✕</button>`;
   } else el.innerHTML = '';
   el.hidden = !run && !last;

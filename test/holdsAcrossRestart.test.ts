@@ -2,11 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { busyWaiters, clearBusy, heldFor, isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { busyWaiters, clearBusy, heldFor, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createAgentSettings, type AgentSettings } from '../src/orchestrator/lifecycle/agentSettings.js';
-import type { OwedRefusal } from '../src/orchestrator/lifecycle/modelRuntime.js';
+import type { OwedRefusal } from '../src/domain/sourceRules.js';
 import type { ClassEdit } from '../src/orchestrator/lifecycle/classChanges.js';
-import { buildRuntimeSpec, finishInterruptedRebuild, NAME_TAKEN_WHY, recordApplied, reindexMemoryIfSwitched, runProvisionSteps, SKIP_POOL, waitsForItsOwner, type ProvisionDeps } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { finishInterruptedRebuild } from '../src/orchestrator/provisioning/rebuild.js';
+import { reindexMemoryIfSwitched } from '../src/orchestrator/provisioning/memoryIndex.js';
+import { runProvisionSteps, SKIP_POOL } from '../src/orchestrator/provisioning/setup.js';
+import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
+import { NAME_TAKEN_WHY, waitsForItsOwner } from '../src/orchestrator/schedules/templateTasks.js';
 import { ChannelSetupRequired, type ChannelProvisioner } from '../src/channels/channel.js';
 import { embedKeyHash } from '../src/embedder/embedder.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
@@ -15,13 +20,13 @@ import { MACHINE, runBudgets, type BudgetDeps } from '../src/orchestrator/usage/
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { HOUR_FIELDS, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { Agent } from '../src/domain/types.js';
-import { beginOperation, handleFor, oweStart, startOwedIn } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation, handleFor, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
 import { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
 import { startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import { forgetDmPolicy } from '../src/orchestrator/channels/dmPolicyMemo.js';
+import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1590,7 +1595,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const id = await seedRunningAgent(w);
     const other = await seedRunningAgent(w, { id: 'a2', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
     const kitchenRef = w.store.getAgent(id)!.runtimeRef!, gardenRef = w.store.getAgent(other)!.runtimeRef!;
-    // The sync's read of AGENTS.md (provision.ts syncDataSourceDocs): one per agent it writes.
+    // The sync's read of AGENTS.md (agentsMd.ts syncDataSourceDocs): one per agent it writes.
     const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
     // The push reaches its first agent, whose container does not answer: the process ends there.
     const shell = w.provider.execShell.bind(w.provider);
@@ -2465,7 +2470,7 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
   });
 });
 
-// Last in the file: these load provision.ts afresh (vi.resetModules), as a new process does.
+// Last in the file: these load the provisioning modules afresh (vi.resetModules), as a new process does.
 describe('the memory index to rebuild after a build that changed its engine', () => {
   class MemSecrets {
     map = new Map<string, string>();
@@ -2497,13 +2502,13 @@ describe('the memory index to rebuild after a build that changed its engine', ()
     return { db, store, provider, calls, depsOver };
   }
   /**
-   * provision.ts as a new process loads it: what the module itself held in
-   * memory (the decision a build hands to its re-index step used to be
-   * there) is gone, as after a real restart.
+   * The rebuild and the re-index as a new process loads them: what their
+   * modules held in memory (the decision a build hands to its re-index step
+   * used to be there) is gone, as after a real restart.
    */
-  const nextProcess = async (): Promise<typeof import('../src/orchestrator/lifecycle/provision.js')> => {
+  const nextProcess = async (): Promise<typeof import('../src/orchestrator/provisioning/rebuild.js') & typeof import('../src/orchestrator/provisioning/memoryIndex.js')> => {
     vi.resetModules();
-    return import('../src/orchestrator/lifecycle/provision.js');
+    return { ...(await import('../src/orchestrator/provisioning/rebuild.js')), ...(await import('../src/orchestrator/provisioning/memoryIndex.js')) };
   };
 
   it('is rebuilt by the resumed build when a restart came between its new container and that step', async () => {

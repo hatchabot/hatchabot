@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { hibernateAfterMs, hibernateAgent, hibernateBlocker, hibernateSweep, NoLongerSleepy, resetHibernateState, wakeAgent, wakeSweep, WAKE_GIVE_UP, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
+import { hibernateAgent, hibernateBlocker, hibernateSweep, NoLongerSleepy, resetHibernateState, wakeAgent, wakeSweep, WAKE_GIVE_UP, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
+import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 
 /**
@@ -327,6 +328,47 @@ describe('the 30th audit: sleepers and the rest of the machine', () => {
     await wakeSweep(deps); await wakeSweep(deps);
     expect(calls).toBe(1);
     expect(deps.events.filter(([, e]) => e === 'hibernate.token_refused')).toHaveLength(1);
+  });
+});
+
+describe('one wake at a time per agent (HB-1622)', () => {
+  afterEach(() => resetHibernateState());
+  const gate = () => { let open!: () => void; const held = new Promise<void>((r) => { open = r; }); return { held, open }; };
+
+  it('a wake asked for while one runs shares its start, its result and its failure; one asked after it starts again', async () => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w, { botToken: 'fake-token-W' });
+    const deps = depsFor(w);
+    await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
+    const start = w.provider.start.bind(w.provider);
+    let starts = 0;
+    let g = gate();
+    w.provider.start = async (ref: string) => { starts++; await g.held; return start(ref); };
+    const asleep = w.store.getAgent(id)!;
+    const first = wakeAgent(deps, asleep, 'a message');
+    const second = wakeAgent(deps, asleep, 'the console');
+    await vi.waitFor(() => expect(starts).toBe(1));
+    g.open();
+    const [a, b] = await Promise.all([first, second]);
+    expect(starts).toBe(1);
+    expect(a.state).toBe('RUNNING');
+    expect(b).toBe(a);
+    expect(deps.events.filter(([, e]) => e === 'agent.woken')).toHaveLength(1);
+
+    // A start that fails fails for both, and is not kept: the next wake starts again.
+    await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
+    g = gate();
+    w.provider.start = async () => { starts++; await g.held; throw new Error('its port is taken'); };
+    const asleepAgain = w.store.getAgent(id)!;
+    const third = wakeAgent(deps, asleepAgain, 'a message');
+    const fourth = wakeAgent(deps, asleepAgain, 'the console');
+    await vi.waitFor(() => expect(starts).toBe(2));
+    g.open();
+    await expect(third).rejects.toThrow('its port is taken');
+    await expect(fourth).rejects.toThrow('its port is taken');
+    expect(starts).toBe(2);
+    w.provider.start = start;
+    expect((await wakeAgent(deps, w.store.getAgent(id)!, 'a message')).state).toBe('RUNNING');
   });
 });
 

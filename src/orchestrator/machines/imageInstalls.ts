@@ -2,7 +2,7 @@ import type { Host } from '../../domain/types.js';
 import { parseByteSize, type RuntimeProvider } from '../../providers/provider.js';
 import { publishedRuntimeImage } from '../../providers/releaseManifest.js';
 import type { Store } from '../../store/store.js';
-import { beginOperation, currentBootId } from '../lifecycle/operations.js';
+import { beginOperation, currentBootId } from '../coordination/operations.js';
 import { installRuntimeImage } from './runnerSetup.js';
 import { someNames, strandedFollowers } from './runtimeImages.js';
 

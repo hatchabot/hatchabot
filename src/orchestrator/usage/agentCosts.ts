@@ -2,7 +2,7 @@ import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import { HOUR_FIELDS } from './usage.js';
 import { coverageDays, type StoredProfile } from './modelScorecard.js';
-import { LOCAL_MODEL, modelOption, priceMix, type TokenMix } from '../sources/modelOptions.js';
+import { LOCAL_MODEL, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { practiceMixes, type PracticeMix } from './practiceUsage.js';
 
 /**

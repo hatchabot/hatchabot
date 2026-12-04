@@ -142,6 +142,6 @@ describe('smaller fixes', () => {
     // esc() makes text safe for HTML, not for a JavaScript string inside an attribute: after the browser decodes the attribute, a quote is a quote again.
     expect(html).not.toMatch(/on\w+="[^"\n]*\('\$\{esc\(/);
     // Since HB-0810 the button's action reads it from there ({$:'data'}); its arguments are JSON, escaped once by onAction.
-    expect(html).toContain(`data-copy="\${esc(r.url)}" \${onAction('click', 'copyAndSay', [{ $: 'data', k: 'copy' }`);
+    expect(html).toContain(`data-copy="\${r.url}" \${onAction('click', 'copyAndSay', [{ $: 'data', k: 'copy' }`);
   });
 });

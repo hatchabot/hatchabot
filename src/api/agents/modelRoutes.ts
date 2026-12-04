@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { keptSaid } from '../../orchestrator/lifecycle/memoryLimits.js';
 import { assessModelChange } from '../../orchestrator/usage/modelLedger.js';
 import { ownModelOverClass } from '../../orchestrator/usage/budgets.js';
-import { effectiveModel } from '../../orchestrator/lifecycle/provision.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
 import { VOLUME_GONE } from '../../providers/provider.js';
 import { zodMessage, type RouteContext } from '../routeContext.js';
 

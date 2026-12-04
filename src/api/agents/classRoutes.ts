@@ -5,7 +5,7 @@ import { defaultMemoryCap, effectiveMemoryCap, formatMemoryCap, parseMemoryCap }
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
 import { classChangedThrice, classKey, type ClassCheck, type ClassEdit, type ClassStep } from '../../orchestrator/lifecycle/classChanges.js';
 import { keptSaid, memoryCapProblem, swapAllowanceProblem } from '../../orchestrator/lifecycle/memoryLimits.js';
-import { modelOverrideProblem } from '../../orchestrator/lifecycle/modelRuntime.js';
+import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { sixAtATime } from '../../util/queues.js';
 import { ownerIdOf } from '../principal.js';
 import { IMAGE_TAG_RE, MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';

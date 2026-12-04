@@ -1,7 +1,7 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { autoSnapshot, CORE_FILES, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from './snapshots.js';
 import { TurnRefused, type CoreFileTurns } from './coreFileTurns.js';
 

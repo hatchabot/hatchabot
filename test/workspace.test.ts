@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, buildWorkspaceSeed, dataSourcePath, dataSourcesSection, extractSection, fenceDisagreement, fenceScansForTests, memoryPolicySection, readFences, removeSectionEverywhere, replaceSection, unsureSections, DATA_SOURCES_HEADING, installConventionsSection, INSTALL_HEADING, toolsMdWithoutInstallSection, withInstallSection, removeSection, peerToolsSection, peerOneLine, PEERS_HEADING } from '../src/openclaw/workspace.js';
 import { GOG_SKILL_MD } from '../src/openclaw/skills.js';
 
-// The memory policy is a managed section like the others (provision.ts):
+// The memory policy is a managed section like the others (files/agentsMd.ts):
 // replaceMemoryPolicy, used only here, went with HB-0271.
 const replaceMemoryPolicy = (content: string, section: string) => replaceSection(content, '## Memory policy', section);
 

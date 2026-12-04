@@ -53,7 +53,7 @@ describe('a lockdown check that a rebuild overtakes (HB-0915)', () => {
     const providerFor = () => ({ execShell: () => new Promise((r) => { answer = r; }) }) as any;
     const check = checkOpsDrift({ store, providerFor });
     await new Promise((r) => setImmediate(r));
-    // What the rebuild does (provision.ts buildRuntimeSpec): a new key, the lockdown written again.
+    // What the rebuild does (runtimeSpec.ts buildRuntimeSpec): a new key, the lockdown written again.
     store.setOpsToken('m4', 'o', 'new-key');
     clearOpsDrift('m4');
     answer({ code: 0, stdout: JSON.stringify({ tools: { ...good, allow: [...good.allow, 'exec'] }, mcp: servers }) });

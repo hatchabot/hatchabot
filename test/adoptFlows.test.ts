@@ -19,7 +19,7 @@ import { CORE_FILES_WAIT_MS } from '../src/orchestrator/files/coreFileTurns.js';
 import { parseTemplate } from '../src/orchestrator/transfer/template.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'acl-adopt-'));
@@ -168,7 +168,7 @@ describe('Adopt again after a task was edited in the old workspace (HB-1200)', (
       expect(await adopt()).toEqual({ total: 1, carried: 0, failed: 0 });
       await w.provider.start(w.store.getAgent('a1')!.runtimeRef!);
       w.store.setAgentState('a1', 'RUNNING');
-      await (w.f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget();
+      await w.routes!.services.schedules.sweeps.quickCronRetarget();
       const done = w.store.listEvents(['a1']).find((e) => e.event === 'adopt.deferred_done');
       expect(done?.detail).toMatchObject({ total: 1, carried: 1, failed: 0, changed: 1 });
       expect(eventLabel('adopt.deferred_done', done?.detail)).toBe(
@@ -234,7 +234,7 @@ describe('Adopt into a stopped agent (review 2026-10-22, A39)', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().crons).toMatchObject({ total: 1, carried: 0, deferred: 1 });
     expect(w.store.listAdoptPending()).toMatchObject([{ agentId: 'a1', path: wsTech }]);
-    const quick = (w.f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget;
+    const quick = w.routes!.services.schedules.sweeps.quickCronRetarget;
     await quick();   // still stopped: it waits
     expect(w.provider.execLog.find((a) => a[0] === 'cron' && a[1] === 'add')).toBeUndefined();
     expect(w.store.listAdoptPending()).toHaveLength(1);
@@ -256,7 +256,7 @@ describe('Adopt into a stopped agent (review 2026-10-22, A39)', () => {
     const real = w.store.listAdoptPending.bind(w.store);
     let first = true;
     w.store.listAdoptPending = () => (first ? ((first = false), [{ agentId: 'a1', path: wsTech, at: new Date().toISOString() }]) : real());
-    const quick = (w.f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget;
+    const quick = w.routes!.services.schedules.sweeps.quickCronRetarget;
     await quick();
     expect(w.provider.execLog.find((a) => a[0] === 'cron' && a[1] === 'add')).toBeUndefined();
     expect(w.store.listEvents(['a1']).map((e) => e.event)).not.toContain('adopt.deferred_done');
@@ -276,7 +276,7 @@ describe('Adopt into a stopped agent (review 2026-10-22, A39)', () => {
     w.store.setAgentState('a1', 'RUNNING');
   };
   const passOf = (w: Awaited<ReturnType<typeof makeWorld>>) => async () => {
-    const pass = (w.f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget();
+    const pass = w.routes!.services.schedules.sweeps.quickCronRetarget();
     await vi.advanceTimersByTimeAsync(60_000);
     await pass;
   };
@@ -449,7 +449,7 @@ describe('an adopt\'s writes and reads in the files turn (HB-0629)', () => {
     return { held, reached, release, signal };
   }
   const ticks = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
-  const quick = (w: World) => (w.f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget();
+  const quick = (w: World) => w.routes!.services.schedules.sweeps.quickCronRetarget();
   const ok = { code: 0, stdout: '', stderr: '' };
 
   /**

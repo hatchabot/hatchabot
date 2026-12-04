@@ -10,7 +10,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { expectedHandle, handleText, NAMES_NOBODY, normalizeHandle, Store } from '../src/store/store.js';
 import { claimFirstContact, closeKnockWindow, holdDoorForKnocks, KnockWindowError } from '../src/orchestrator/members/claim.js';
 import { grantChannelAccess, grantRoomAccess, inChannelConfigTurn, PRESS_WAIT_MS, setDmPolicy } from '../src/orchestrator/members/members.js';
-import { forgetDmPolicy } from '../src/orchestrator/channels/dmPolicyMemo.js';
+import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js';
 import type { Agent } from '../src/domain/types.js';
 
 /**

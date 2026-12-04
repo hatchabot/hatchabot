@@ -1,5 +1,5 @@
 import { afterEach } from 'vitest';
-import { forgetAllReservationsForTests } from '../../src/orchestrator/lifecycle/reservations.js';
+import { forgetAllReservationsForTests } from '../../src/orchestrator/coordination/reservations.js';
 
 // Each test starts with no agent held (HB-0873). The reservations (the busy
 // flag) are the process's memory, and every test of a file runs in one

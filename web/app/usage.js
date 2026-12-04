@@ -8,11 +8,11 @@
 // predates heartbeats and hasn't been restarted yet.
 async function openAiDlg(tab) {
   $('aiErr').textContent = '';
-  if (!aiDlg.open) aiRowsDrawn = {}; // closing without Save drops an edit, as it always has
+  if (!$('aiDlg').open) aiRowsDrawn = {}; // closing without Save drops an edit, as it always has
   // Deep-link the tab so "add a server first" can land you where the work is,
   // rather than on a page you then have to hunt through.
   showTab(tab || 'ai');
-  aiDlg.showModal();
+  $('aiDlg').showModal();
   void loadSourceUsage(); // fresh usage figures for the AI sources tab
   aiKindChanged();      // populate the model dropdown + prefill for the current kind
   // Re-read account flags (hostOwner etc.) — they gate admin buttons in this
@@ -51,19 +51,20 @@ async function openAiDlg(tab) {
     try { profiles = await api('/v1/ai-profiles'); } catch { /* keep last-known */ }
     toast(`Cleaned models no longer served — ${cleaned.join(' · ')}`, 9000);
   }
-  if (aiDlg.open) renderAiList();
+  if ($('aiDlg').open) renderAiList();
 }
 
+/** Text: what kind of credential a source holds. */
 const vendorChip = p => p.vendor === 'local' ? 'local · no credential'
   : p.kind === 'subscription' ? (p.credential === 'setup-token' ? 'subscription · setup-token' : "subscription · this machine's Claude login")
-  : `${esc(p.vendor)} key`;
+  : `${p.vendor} key`;
 
 // The AI-source dropdowns name the source by its KIND, not a specific model —
 // the model is chosen separately in the per-agent Model picker, so repeating
 // one here just invited "which model am I actually on?" confusion.
 const vendorLabel = v => v === 'local' ? 'Local' : v === 'google' ? 'Gemini' : 'Claude';
 const sourceOptionLabel = p =>
-  `${p.defaultSource ? '⭐ ' : ''}${esc(p.name)} — ${vendorLabel(p.vendor)}${p.mine === false ? ' (shared)' : ''}`;
+  html`${p.defaultSource ? '⭐ ' : ''}${p.name} — ${vendorLabel(p.vendor)}${p.mine === false ? ' (shared)' : ''}`;
 
 /** An Ollama model's name with its tag: one with none is its `:latest` (as localModelListed has it). */
 const ollamaTagged = (m) => (/:[^/]*$/.test(String(m)) ? String(m) : `${m}:latest`);
@@ -81,11 +82,11 @@ function defaultModelControl(p) {
     // showed `llama3` and `llama3:latest` as two models (HB-1423). The one the source has set is the one kept.
     const same = (m) => p.vendor === 'local' && p.model && m !== p.model && sameOllamaModel(m, p.model);
     const opts = [p.model, ...avail].filter((m, i, a) => m && a.indexOf(m) === i && !same(m)).sort(byModelName);
-    return `<select id="aiModel-${p.id}" ${onAction('change', 'renderExtras', [`${p.id}`])} style="${box}">
-      ${opts.map(m => `<option value="${esc(m)}" ${m === p.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+    return html`<select id="aiModel-${p.id}" ${onAction('change', 'renderExtras', [`${p.id}`])} style="${box}">
+      ${opts.map(m => html`<option value="${m}" ${m === p.model ? html`selected` : ''}>${m}</option>`)}
     </select>`;
   }
-  return `<input type="text" id="aiModel-${p.id}" value="${esc(p.model)}" ${onAction('input', 'renderExtras', [`${p.id}`])} style="${box}">`;
+  return html`<input type="text" id="aiModel-${p.id}" value="${p.model}" ${onAction('input', 'renderExtras', [`${p.id}`])} style="${box}">`;
 }
 
 /** A source's fleet: how many agents, split by the model they run now, with an
@@ -98,7 +99,7 @@ function defaultModelControl(p) {
 function sourceUsage(p) {
   const others = p.inUse?.others || 0;
   const othersNote = others
-    ? `<div class="sub" style="width:100%;color:var(--warn)">Also used by <b>${others} agent${others === 1 ? '' : 's'} on other accounts</b> — it can't be deleted until they move${myAccount.hostOwner ? ' (↪ Migrate all off… below does that)' : ''}.</div>`
+    ? html`<div class="sub" style="width:100%;color:var(--warn)">Also used by <b>${others} agent${others === 1 ? '' : 's'} on other accounts</b> — it can't be deleted until they move${myAccount.hostOwner ? ' (↪ Migrate all off… below does that)' : ''}.</div>`
     : '';
   return othersNote;
 }
@@ -137,8 +138,7 @@ function aiKindChanged() {
   const anthropic = k === 'subscription' || (k === 'api_key' && $('aiVendor').value === 'anthropic');
   const sel = $('aiModelSelect');
   if (anthropic) {
-    sel.innerHTML = CLAUDE_MODELS.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
-      + '<option value="__other">Other (type an id)…</option>';
+    sel.innerHTML = html`${CLAUDE_MODELS.map(m => html`<option value="${m}">${m}</option>`)}<option value="__other">Other (type an id)…</option>`;
     if (![...CLAUDE_MODELS, '__other'].includes(sel.value)) sel.value = 'claude-opus-4-8';
     sel.style.display = '';
     aiModelSelectChanged();  // show/hide the text box to match the selection
@@ -168,48 +168,48 @@ let agentClasses = [];
 function classMemoryOptions(selected) {
   const max = capBytes(myAccount.memoryCapMax || '8g') || Infinity;
   const choices = [...new Set([...MEMORY_CAP_CHOICES.filter(c => capBytes(c) <= max), ...(selected ? [selected] : [])])].sort((x, y) => capBytes(x) - capBytes(y));
-  return `<option value=""${selected ? '' : ' selected'}>— memory: fleet default (${capLabel(myAccount.memoryCapDefault || '3g')}) —</option>` +
-    choices.map(c => `<option value="${c}"${c === selected ? ' selected' : ''}>memory ${capLabel(c)}</option>`).join('');
+  return html`<option value=""${selected ? '' : html` selected`}>— memory: fleet default (${capLabel(myAccount.memoryCapDefault || '3g')}) —</option>${
+    choices.map(c => html`<option value="${c}"${c === selected ? html` selected` : ''}>memory ${capLabel(c)}</option>`)}`;
 }
 function classSwapOptions(selected, cap) {
   const capB = capBytes(cap || myAccount.memoryCapDefault || '3g');
   const choices = [...new Set([...SWAP_CHOICES.filter(c => capBytes(c) <= capB), ...(selected && selected !== 'off' ? [selected] : [])])].sort((x, y) => capBytes(x) - capBytes(y));
-  return `<option value=""${selected ? '' : ' selected'}>— swap: machine's setting —</option><option value="off"${selected === 'off' ? ' selected' : ''}>swap off</option>` +
-    choices.map(c => `<option value="${c}"${c === selected ? ' selected' : ''}>swap ${capLabel(c)}</option>`).join('');
+  return html`<option value=""${selected ? '' : html` selected`}>— swap: machine's setting —</option><option value="off"${selected === 'off' ? html` selected` : ''}>swap off</option>${
+    choices.map(c => html`<option value="${c}"${c === selected ? html` selected` : ''}>swap ${capLabel(c)}</option>`)}`;
 }
 function classModelOptions(selected) {
   // Union of models across the owner's sources; the server validates a chosen
   // model against the agent's actual source when a class is applied.
   const models = [...new Set(profiles.flatMap(p => [p.model, ...(p.models || [])]).filter(Boolean))].sort(byModelName);
   if (selected && !models.includes(selected)) models.unshift(selected);
-  return `<option value="">— model: leave as-is —</option>` +
-    models.map(m => `<option value="${esc(m)}"${m === selected ? ' selected' : ''}>${esc(m)}</option>`).join('');
+  return html`<option value="">— model: leave as-is —</option>${
+    models.map(m => html`<option value="${m}"${m === selected ? html` selected` : ''}>${m}</option>`)}`;
 }
 let classImageTags = [];
 function classImageOptions(selected) {
-  const opts = [`<option value="">— image: fleet default —</option>`].concat(classImageTags.map(t => `<option value="${esc(t)}" ${t === selected ? 'selected' : ''}>${esc(t)}</option>`));
-  if (selected && !classImageTags.includes(selected)) opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
-  return opts.join('');
+  const opts = [html`<option value="">— image: fleet default —</option>`].concat(classImageTags.map(t => html`<option value="${t}" ${t === selected ? html`selected` : ''}>${t}</option>`));
+  if (selected && !classImageTags.includes(selected)) opts.push(html`<option value="${selected}" selected>${selected}</option>`);
+  return html`${opts}`;
 }
 function classSourceOptions(selected) {
-  return `<option value="">— source: leave as-is —</option>` +
-    profiles.map(p => `<option value="${esc(p.id)}"${p.id === selected ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
+  return html`<option value="">— source: leave as-is —</option>${
+    profiles.map(p => html`<option value="${p.id}"${p.id === selected ? html` selected` : ''}>${p.name}</option>`)}`;
 }
 async function loadClasses() {
-  $('classModel').innerHTML = classModelOptions('');
-  $('classSource').innerHTML = classSourceOptions('');
+  $('classModel').innerHTML = html`${classModelOptions('')}`;
+  $('classSource').innerHTML = html`${classSourceOptions('')}`;
   try { classImageTags = myAccount.hostOwner ? (await api('/v1/runtime/images')).tags.filter(t => t.exists).map(t => t.tag) : []; } catch { classImageTags = []; }
-  $('classImage').innerHTML = classImageOptions('');
+  $('classImage').innerHTML = html`${classImageOptions('')}`;
   $('classImage').hidden = !myAccount.hostOwner;
   $('classErr').textContent = '';
   try {
     agentClasses = (await api('/v1/agent-classes')).classes || [];
     renderClassList();
-  } catch (e) { $('classList').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { $('classList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 function renderClassList() {
   if (!agentClasses.length) { $('classList').innerHTML = '<div class="sub">No classes yet.</div>'; return; }
-  $('classList').innerHTML = agentClasses.map(c => {
+  $('classList').innerHTML = html`${agentClasses.map(c => {
     const n = agents.filter(a => a.classId === c.id).length;
     // Members its model has not reached yet: as the agent list sends them
     // (publicAgent), `model` is what the runtime runs and `pendingModel` what
@@ -218,16 +218,16 @@ function renderClassList() {
     // the rest are those whose runtime refused it.
     const pending = agents.filter(a => a.classId === c.id && a.pendingModel && a.pendingModel !== a.model);
     const behind = pending.filter(a => !a.rebuildWaits).length, waiting = pending.length - behind;
-    return `<div class="classrow">
-      <span class="cname"><b>${esc(c.name)}</b> <span class="sub">· ${n} agent${n === 1 ? '' : 's'}${behind ? ` · <span class="warn">${behind} still on an old model</span>` : ''}${waiting ? ` · ${waiting} waiting for a rebuild` : ''}</span></span>
+    return html`<div class="classrow">
+      <span class="cname"><b>${c.name}</b> <span class="sub">· ${n} agent${n === 1 ? '' : 's'}${behind ? html` · <span class="warn">${behind} still on an old model</span>` : ''}${waiting ? ` · ${waiting} waiting for a rebuild` : ''}</span></span>
       <select ${onAction('change', 'updateClass', [`${c.id}`, "model", { $: 'value' }])}>${classModelOptions(c.model || '')}</select>
       <select ${onAction('change', 'updateClass', [`${c.id}`, "aiProfileId", { $: 'value' }])}>${classSourceOptions(c.aiProfileId || '')}</select>
-      ${myAccount.hostOwner ? `<select ${onAction('change', 'updateClass', [`${c.id}`, "image", { $: 'value' }])} title="Runtime image (applied on rebuild)">${classImageOptions(c.image || '')}</select>` : ''}
+      ${myAccount.hostOwner ? html`<select ${onAction('change', 'updateClass', [`${c.id}`, "image", { $: 'value' }])} title="Runtime image (applied on rebuild)">${classImageOptions(c.image || '')}</select>` : ''}
       <select ${onAction('change', 'updateClass', [`${c.id}`, "memoryCap", { $: 'value' }])} title="Memory cap for its agents' containers (applied right away to members without a cap of their own)">${classMemoryOptions(c.memoryCap || '')}</select>
       <select ${onAction('change', 'updateClass', [`${c.id}`, "swapAllowance", { $: 'value' }])} title="Compressed swap on top of the cap for its agents (applied right away to members without a setting of their own; only where the machine compresses swap)">${classSwapOptions(c.swapAllowance || '', c.memoryCap)}</select>
       <button class="danger" ${onAction('click', 'deleteClass', [`${c.id}`, `${c.name ?? ''}`])}>Delete</button>
     </div>`;
-  }).join('');
+  })}`;
 }
 async function addClass() {
   const name = $('className').value.trim();
@@ -278,8 +278,8 @@ async function renderClassPicker(cur) {
   sel.innerHTML = '<option value="">— none —</option>';
   try { agentClasses = (await api('/v1/agent-classes')).classes || []; } catch { /* keep last */ }
   if (!$('editClass') || (typeof v2AgentId !== 'undefined' && v2AgentId && v2AgentId !== cur?.id)) return;
-  sel.innerHTML = '<option value="">— none —</option>' + (agentClasses || []).map(c =>
-    `<option value="${esc(c.id)}"${c.id === cur?.classId ? ' selected' : ''}>${esc(c.name)}${c.model ? ' · ' + esc(c.model) : ''}</option>`).join('');
+  sel.innerHTML = html`<option value="">— none —</option>${(agentClasses || []).map(c =>
+    html`<option value="${c.id}"${c.id === cur?.classId ? html` selected` : ''}>${c.name}${c.model ? ' · ' + c.model : ''}</option>`)}`;
 }
 /** Set (or clear) an agent's class from its Overview. */
 async function assignClass() {
@@ -309,12 +309,12 @@ async function loadSourceUsage() {
   try { sourceUsageData = await api('/v1/ai-profiles/usage'); } catch { return; }
   // Each row's usage line only: this runs off the poll, and redrawing the rows
   // threw away a model being chosen, an open drawer and a revealed credential (HB-0410).
-  for (const p of profiles) { const el = $(`aiUsage-${p.id}`); if (el) el.innerHTML = sourceUsagePanel(p); }
+  for (const p of profiles) { const el = $(`aiUsage-${p.id}`); if (el) el.innerHTML = html`${sourceUsagePanel(p)}`; }
   // The Costs charts under the rows are read again too, at most once a minute, and only those
   // in sight: in an open drawer, on screen. They followed only a full redraw of the list (HB-0474).
-  if (aiDlg.open && $('aiList') && !$('aiList').closest('[hidden]') && Date.now() - aiChartsAt >= 60_000) {
+  if ($('aiDlg').open && $('aiList') && !$('aiList').closest('[hidden]') && Date.now() - aiChartsAt >= 60_000) {
     aiChartsAt = Date.now();
-    const view = aiDlg.getBoundingClientRect();
+    const view = $('aiDlg').getBoundingClientRect();
     for (const el of $('aiList').querySelectorAll('details.srcspend[open] .spendchart:not([data-lazy])')) {
       const r = el.getBoundingClientRect();
       if (r.height && r.bottom > Math.max(0, view.top) && r.top < Math.min(innerHeight, view.bottom)) void loadSpendChart(el, true);
@@ -327,7 +327,7 @@ function sourceUsagePanel(p) {
   // carries spend, tokens and refusals. Left: a source being refused RIGHT NOW, when its agents are failing.
   const u = sourceUsageOf(p.id);
   if (u?.status !== 'limited') return '';
-  return `<div class="su"><div class="su-status limited">⛔ Rate-limited since ${esc(clock(u.limitedSince))} — calls through this source are being refused</div></div>`;
+  return html`<div class="su"><div class="su-status limited">⛔ Rate-limited since ${clock(u.limitedSince)} — calls through this source are being refused</div></div>`;
 }
 
 /**
@@ -359,35 +359,35 @@ function aiRowEdits() {
 function renderAiList() {
   const edits = aiRowEdits();
   // The intro to the request counts went with them (2026-10-07).
-  $('aiList').innerHTML = profiles.map((p, i) => p.mine === false ? `
+  $('aiList').innerHTML = profiles.length ? html`${profiles.map((p, i) => p.mine === false ? html`
     <div class="pair" style="flex-wrap:wrap;gap:6px">
-      <b>${p.defaultSource ? '⭐ ' : ''}${esc(p.name)}</b>
+      <b>${p.defaultSource ? '⭐ ' : ''}${p.name}</b>
       <span class="chip">${vendorChip(p)}</span>
       <span class="sub">shared by the server owner — usable for your agents, managed by them${p.defaultSource ? '; the default for new agents' : ''}</span>
       <div id="aiUsage-${p.id}" style="display:contents">${sourceUsagePanel(p)}</div>${sourceSpendBox(p)}
-    </div>` : `
+    </div>` : html`
     <div class="pair" style="flex-wrap:wrap;gap:8px;align-items:flex-start">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:100%">
         ${aiMoveBtns(p, i)}
-        <b>${p.defaultSource ? '⭐ ' : ''}${esc(p.name)}</b>
+        <b>${p.defaultSource ? '⭐ ' : ''}${p.name}</b>
         <span class="chip">${vendorChip(p)}</span>
-        ${p.vendor === 'anthropic' && (p.credential === 'api-key' || p.credential === 'setup-token') ? `
+        ${p.vendor === 'anthropic' && (p.credential === 'api-key' || p.credential === 'setup-token') ? html`
         <label class="sub" style="display:flex;align-items:center;gap:4px;margin-left:auto"
                title="Hatchabot's small background calls (like picking icons) use this source.">
-          <input type="checkbox" ${p.mgmtLlm ? 'checked' : ''} ${onAction('change', 'setMgmtLlmSource', [`${p.id}`, { $: 'checked' }])}> 🛠 Helper calls
+          <input type="checkbox" ${p.mgmtLlm ? html`checked` : ''} ${onAction('change', 'setMgmtLlmSource', [`${p.id}`, { $: 'checked' }])}> 🛠 Helper calls
         </label>` : ''}
         <label class="sub" style="display:flex;align-items:center;gap:4px;${p.vendor === 'anthropic' && (p.credential === 'api-key' || p.credential === 'setup-token') ? '' : 'margin-left:auto'}"
                title="Let every account on this server use this source for their agents — they spend on it, and their agents hold the key">
-          <input type="checkbox" ${p.shared ? 'checked' : ''} ${onAction('change', 'shareAiProfile', [`${p.id}`, { $: 'checked' }, (p.kind === 'subscription' && p.credential === 'machine-login')])}> Shared
+          <input type="checkbox" ${p.shared ? html`checked` : ''} ${onAction('change', 'shareAiProfile', [`${p.id}`, { $: 'checked' }, (p.kind === 'subscription' && p.credential === 'machine-login')])}> Shared
         </label>
-        ${myAccount.hostOwner === false ? '' : `<label class="sub" style="display:flex;align-items:center;gap:4px"
+        ${myAccount.hostOwner === false ? '' : html`<label class="sub" style="display:flex;align-items:center;gap:4px"
                title="Preselect this source whenever anyone on this server creates or imports an agent (one source can hold this). Other accounts only see it if it's also Shared.">
-          <input type="checkbox" ${p.defaultSource ? 'checked' : ''} ${onAction('change', 'setDefaultSource', [`${p.id}`, { $: 'checked' }, (!!p.shared)])}> ⭐ Default
+          <input type="checkbox" ${p.defaultSource ? html`checked` : ''} ${onAction('change', 'setDefaultSource', [`${p.id}`, { $: 'checked' }, (!!p.shared)])}> ⭐ Default
         </label>`}
       </div>
       ${sourceUsage(p)}
       <div id="aiUsage-${p.id}" style="display:contents">${sourceUsagePanel(p)}</div>${sourceSpendBox(p)}
-      ${p.credential === 'machine-login' || p.vendor === 'local' ? '' : `
+      ${p.credential === 'machine-login' || p.vendor === 'local' ? '' : html`
       <details class="su" style="width:100%">
         <summary><b>🔑 Credential</b> <span class="sub">— reveal only to copy this source to another Hatchabot machine</span></summary>
         <div class="sub" style="margin:6px 0">Anyone holding it can spend this plan. Accounts you share this with can use it for their agents. Their agents hold it, so someone determined can read it from their own agent. Share only with people you'd trust with the key; to take it back, un-share, move their agents, and replace the token.</div>
@@ -400,28 +400,28 @@ function renderAiList() {
         <label class="sub" style="min-width:104px">Default model</label>
         ${defaultModelControl(p)}
       </div>
-      ${(staleModels[p.id] ?? []).includes(p.model) ? `<div class="sub" style="width:100%;color:var(--bad)">
-        ⚠ <b>${esc(p.model)}</b> isn't served by this source's runtime — agents on it will fail when a
+      ${(staleModels[p.id] ?? []).includes(p.model) ? html`<div class="sub" style="width:100%;color:var(--bad)">
+        ⚠ <b>${p.model}</b> isn't served by this source's runtime — agents on it will fail when a
         conversation fills up (compaction can't resolve the model). Pick another default above and Save.</div>` : ''}
       <div style="display:flex;flex-wrap:wrap;gap:10px;width:100%">
         <label class="sub" style="min-width:104px;padding-top:5px">Also switchable</label>
         <div id="aiExtras-${p.id}" style="flex:1;display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:30px"></div>
-        <input type="hidden" id="aiModels-${p.id}" value="${esc((p.models ?? []).filter(m => m !== p.model).join(','))}">
+        <input type="hidden" id="aiModels-${p.id}" value="${(p.models ?? []).filter(m => m !== p.model).join(',')}">
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;width:100%;justify-content:flex-end">
         <button ${onAction('click', 'syncModels', [`${p.id}`, `${p.name ?? ''}`])} title="Reconcile this source's switchable models with what its runtime serves now — adds new models, drops ones no longer served">⟳ Sync models</button>
         ${(() => {
           const movable = agents.filter(a => (a.role ? a.role === 'owner' : true) && a.aiProfileId !== p.id).length;
           return movable
-            ? `<button ${onAction('click', 'moveAgentsToSource', [`${p.id}`, `${p.name ?? ''}`])} title="Switch ${movable} of your agents onto this AI source">Move agents here…</button>`
-            : `<button disabled title="Every one of your agents already uses this source">Move agents here…</button>`;
+            ? html`<button ${onAction('click', 'moveAgentsToSource', [`${p.id}`, `${p.name ?? ''}`])} title="Switch ${movable} of your agents onto this AI source">Move agents here…</button>`
+            : html`<button disabled title="Every one of your agents already uses this source">Move agents here…</button>`;
         })()}
-        ${myAccount.hostOwner && p.mine !== false ? `<button ${onAction('click', 'openMigrate', [`${p.id}`, `${p.name ?? ''}`])} title="Host-owner action: move EVERY agent on this source — other accounts' included — onto a shared source, so this one can be deleted">↪ Migrate all off…</button>` : ''}
+        ${myAccount.hostOwner && p.mine !== false ? html`<button ${onAction('click', 'openMigrate', [`${p.id}`, `${p.name ?? ''}`])} title="Host-owner action: move EVERY agent on this source — other accounts' included — onto a shared source, so this one can be deleted">↪ Migrate all off…</button>` : ''}
         <button class="primary" ${onAction('click', 'saveAiProfile', [`${p.id}`])}>Save</button>
-        <button class="danger" ${onAction('click', 'delAiProfile', [`${p.id}`, `${p.name ?? ''}`])} title="${(p.inUse?.mine || 0) + (p.inUse?.others || 0) ? esc(`In use by ${p.inUse.mine} of your agents${p.inUse.others ? ' and ' + p.inUse.others + ' on other accounts' : ''} — move them first`) : 'Remove this AI source'}">Delete</button>
+        <button class="danger" ${onAction('click', 'delAiProfile', [`${p.id}`, `${p.name ?? ''}`])} title="${(p.inUse?.mine || 0) + (p.inUse?.others || 0) ? `In use by ${p.inUse.mine} of your agents${p.inUse.others ? ' and ' + p.inUse.others + ' on other accounts' : ''} — move them first` : 'Remove this AI source'}">Delete</button>
       </div>
       <div class="sub" id="aiRowErr-${p.id}" style="width:100%;color:var(--bad);text-align:right"></div>
-    </div>`).join('') || '<div class="sub">No AI sources yet.</div>';
+    </div>`)}` : '<div class="sub">No AI sources yet.</div>';
   // Populate the switchable-model bubbles for each owned profile.
   aiRowsDrawn = {};
   profiles.filter(p => p.mine !== false).forEach(p => {
@@ -447,9 +447,9 @@ function renderAiList() {
 function sourceSpendBox(p) {
   if (p.vendor === 'local') return ''; // a local model server costs nothing per token
   let folded = false; try { folded = localStorage.getItem(`hb-src-spend-folded:${p.id}`) === '1'; } catch {}
-  return `<details class="su srcspend" style="width:100%"${folded ? '' : ' open'} ${onAction('toggle', 'sourceSpendToggle', [{ $: 'el' }, `${p.id ?? ''}`])}>
+  return html`<details class="su srcspend" style="width:100%"${folded ? '' : html` open`} ${onAction('toggle', 'sourceSpendToggle', [{ $: 'el' }, `${p.id ?? ''}`])}>
     <summary><b>💲 Costs</b> <span class="sub">— at API prices, for the agents on this source now</span></summary>
-    <div class="spendchart" data-source="${esc(p.id)}"${folded ? ' data-lazy="1"' : ''} style="margin-top:8px"><div class="sub">Loading…</div></div></details>`;
+    <div class="spendchart" data-source="${p.id}"${folded ? html` data-lazy="1"` : ''} style="margin-top:8px"><div class="sub">Loading…</div></div></details>`;
 }
 function sourceSpendToggle(det, id) {
   try { localStorage.setItem(`hb-src-spend-folded:${id}`, det.open ? '0' : '1'); } catch {}
@@ -474,11 +474,11 @@ function renderExtras(id) {
   field.value = chosen.join(',');
 
   const tags = chosen.map(m =>
-    `<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:14px;padding:3px 4px 3px 11px;font-size:12px">
-      ${esc(m)}
-      <button type="button" data-remove="${esc(m)}" aria-label="Remove ${esc(m)}"
+    html`<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:14px;padding:3px 4px 3px 11px;font-size:12px">
+      ${m}
+      <button type="button" data-remove="${m}" aria-label="Remove ${m}"
         style="border:none;background:none;cursor:pointer;color:var(--dim);font-size:16px;line-height:1;padding:0 3px">×</button>
-    </span>`).join('');
+    </span>`);
 
   // By the model, not its spelling: a dated id of a model already here is the same model (HB-0669), and on a local
   // source a name with no tag is its `:latest`, as the default-model list has it (sameOllamaModel, HB-1423): llama3:latest
@@ -490,22 +490,22 @@ function renderExtras(id) {
   const ctrlStyle = 'font-size:12px;padding:4px 7px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);color:var(--text)';
   let adder;
   if (1 + chosen.length >= MAX_SOURCE_MODELS) {
-    adder = `<span class="sub" data-list-full>The list is full: a source holds ${MAX_SOURCE_MODELS} models, its default among them. Remove one to add another.</span>`;
+    adder = html`<span class="sub" data-list-full>The list is full: a source holds ${MAX_SOURCE_MODELS} models, its default among them. Remove one to add another.</span>`;
   } else if (opts.length) {
-    adder = `<select data-add aria-label="Add a switchable model" style="${ctrlStyle}">
+    adder = html`<select data-add aria-label="Add a switchable model" style="${ctrlStyle}">
       <option value="" disabled selected>＋ Add a model…</option>
-      ${opts.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}
+      ${opts.map(m => html`<option value="${m}">${m}</option>`)}
     </select>`;
   } else if (avail.length) {
     adder = availableSource[id] === 'curated'
-      ? `<span class="sub">Showing common models only — no agent runs on this source yet, so its full
+      ? html`<span class="sub">Showing common models only — no agent runs on this source yet, so its full
           catalogue can't be read. Start an agent here (or <b>⟳ Sync</b> once one is running) to discover the rest.</span>`
-      : `<span class="sub">all models added</span>`;
+      : html`<span class="sub">all models added</span>`;
   } else {
     // No list available (server unreachable / no key) — let them type as a fallback.
-    adder = `<input data-add-text placeholder="type a model id, then Enter" style="${ctrlStyle};min-width:180px">`;
+    adder = html`<input data-add-text placeholder="type a model id, then Enter" style="${ctrlStyle};min-width:180px">`;
   }
-  box.innerHTML = tags + adder + (chosen.length || opts.length ? '' : ' <span class="sub">none — add one to let agents /model-switch</span>');
+  box.innerHTML = html`${tags}${adder}${chosen.length || opts.length ? '' : html` <span class="sub">none — add one to let agents /model-switch</span>`}`;
 
   if (!box._wired) {
     const setExtras = (list) => { field.value = [...new Set(list)].filter(m => m !== ($(`aiModel-${id}`)?.value.trim())).join(','); renderExtras(id); };
@@ -551,7 +551,7 @@ async function setMgmtLlmSource(id, on) {
  *  Owner-only server-side, and the server logs every reveal. */
 // A revealed credential lingers in the DOM until something re-renders the list;
 // clear it when the dialog closes so it doesn't sit there for the next opener.
-aiDlg?.addEventListener('close', () => {
+$('aiDlg')?.addEventListener('close', () => {
   document.querySelectorAll('#aiList code[id^="cred-"]').forEach(el => { el.textContent = ''; el.style.display = 'none'; });
 });
 
@@ -584,9 +584,9 @@ async function revealSourceCredential(id, btn) {
  * create form, an agent's AI tab, a class — so a local model that is seldom
  * the right answer can sit at the bottom instead of being offered first.
  */
-const aiMoveBtns = (p, i) => p.mine === false ? '' : `<span class="ord">
-    <button class="ordbtn" title="Move up" ${i === 0 ? 'disabled' : ''} ${onAction('click', 'moveAiProfile', [`${p.id}`, "up"])} aria-label="Move ${esc(p.name)} up">▲</button>
-    <button class="ordbtn" title="Move down" ${i === profiles.length - 1 ? 'disabled' : ''} ${onAction('click', 'moveAiProfile', [`${p.id}`, "down"])} aria-label="Move ${esc(p.name)} down">▼</button></span>`;
+const aiMoveBtns = (p, i) => p.mine === false ? '' : html`<span class="ord">
+    <button class="ordbtn" title="Move up" ${i === 0 ? html`disabled` : ''} ${onAction('click', 'moveAiProfile', [`${p.id}`, "up"])} aria-label="Move ${p.name} up">▲</button>
+    <button class="ordbtn" title="Move down" ${i === profiles.length - 1 ? html`disabled` : ''} ${onAction('click', 'moveAiProfile', [`${p.id}`, "down"])} aria-label="Move ${p.name} down">▼</button></span>`;
 
 async function moveAiProfile(id, dir) {
   try {
@@ -739,19 +739,19 @@ function openApplyModel(profileId, model, extras, onProfile, sourceName) {
   $('applyModelName').textContent = model;
   $('applyModelSource').textContent = sourceName || 'this source';
   $('applyModelErr').textContent = '';
-  $('applyModelList').innerHTML = onProfile.map(a => {
+  $('applyModelList').innerHTML = onProfile.length ? html`${onProfile.map(a => {
     const hasOwn = !!a.modelOverride;      // it picked its own model — protect it
     const now = a.model || a.modelOverride || '';
-    return `<label class="pair" style="padding:5px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
-      <input type="checkbox" class="applyModelCb" data-id="${esc(a.id)}" ${hasOwn ? '' : 'checked'} ${onAction('change', 'refreshApplyCount')} style="width:auto;flex:none">
-      <span class="grow"><b>${esc(a.name)}</b>
+    return html`<label class="pair" style="padding:5px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
+      <input type="checkbox" class="applyModelCb" data-id="${a.id}" ${hasOwn ? '' : html`checked`} ${onAction('change', 'refreshApplyCount')} style="width:auto;flex:none">
+      <span class="grow"><b>${a.name}</b>
         <span class="sub">${hasOwn
-          ? `· its own: ${esc(now)} — keep unless ticked`
-          : (now && now !== model ? `· ${esc(now)} → ${esc(model)}` : `· ${esc(now)}`)}${a.state === 'ARCHIVED' ? ' · <span style="color:var(--warn)">archived — applies on restore</span>' : ''}</span></span>
+          ? `· its own: ${now} — keep unless ticked`
+          : (now && now !== model ? `· ${now} → ${model}` : `· ${now}`)}${a.state === 'ARCHIVED' ? html` · <span style="color:var(--warn)">archived — applies on restore</span>` : ''}</span></span>
     </label>`;
-  }).join('') || '<div class="sub">No agents use this source yet.</div>';
+  })}` : '<div class="sub">No agents use this source yet.</div>';
   refreshApplyCount();
-  applyModelDlg.showModal();
+  $('applyModelDlg').showModal();
 }
 function toggleApplyAll(on) {
   document.querySelectorAll('.applyModelCb').forEach(cb => { cb.checked = on; });
@@ -811,7 +811,7 @@ async function applyModelToSelected() {
     toast((apply.length
       ? `Default is now ${model}${bits.length ? ' — ' + bits.join(', ') : ''}.`
       : `Default is now ${model} for new agents. Existing agents keep their models.`) + others + (kept.length ? ' ' + kept.join(' ') : ''), others || kept.length ? 12000 : 7000);
-    applyModelDlg.close();
+    $('applyModelDlg').close();
     delete aiRowsDrawn[profileId]; // saved: no longer an edit
     await refresh(true); renderAiList();
   } catch (e) { $('applyModelErr').textContent = e.message; }
@@ -841,36 +841,36 @@ function moveAgentsToSource(profileId, profileName, keepChoices = false) {
   const candidates = agents.filter(a => (a.role ? a.role === 'owner' : true) && a.aiProfileId !== profileId);
   if (!candidates.length) {
     toast('Every one of your agents already uses this source.');
-    if (keepChoices && moveSourceDlg.open) moveSourceDlg.close(); // drawn again with nobody left: nothing to show
+    if (keepChoices && $('moveSourceDlg').open) $('moveSourceDlg').close(); // drawn again with nobody left: nothing to show
     return;
   }
   // Drawn again, it is the same open: a move running from it still answers to it.
   if (!keepChoices || moveSourceState?.profileId !== profileId) moveSourceState = { profileId };
   $('moveSourceName').textContent = profileName;
   if (!keepChoices) $('moveSourceErr').textContent = ''; // drawn again behind a move: what this open said still stands
-  $('moveSourceList').innerHTML = candidates.map(a => {
+  $('moveSourceList').innerHTML = html`${candidates.map(a => {
     const src = profiles.find(p => p.id === a.aiProfileId);
     // Archived agents stay selectable — you must be able to move them off a
     // source to retire it — but they don't rebuild now; the switch applies when
     // they're unarchived. Label them so that isn't a surprise.
     const archived = a.state === 'ARCHIVED'
-      ? ' · <span style="color:var(--warn)">archived — applies when unarchived</span>' : '';
-    return `<label class="pair" style="padding:5px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
-      <input type="checkbox" class="moveSourceCb" data-id="${esc(a.id)}" data-src="${esc(a.aiProfileId)}" ${onAction('change', 'refreshMoveCount')} style="width:auto;flex:none">
-      <span class="grow"><b>${esc(a.name)}</b>
-        <span class="sub">· now on ${esc(src ? src.name : 'another source')}${archived}</span></span>
+      ? html` · <span style="color:var(--warn)">archived — applies when unarchived</span>` : '';
+    return html`<label class="pair" style="padding:5px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
+      <input type="checkbox" class="moveSourceCb" data-id="${a.id}" data-src="${a.aiProfileId}" ${onAction('change', 'refreshMoveCount')} style="width:auto;flex:none">
+      <span class="grow"><b>${a.name}</b>
+        <span class="sub">· now on ${src ? src.name : 'another source'}${archived}</span></span>
     </label>`;
-  }).join('');
+  })}`;
   // "Select all using source X" — pick a source and tick every candidate on it.
   const srcIds = [...new Set(candidates.map(a => a.aiProfileId))];
-  $('moveSourceFilter').innerHTML = '<option value="">Select all on source…</option>' +
+  $('moveSourceFilter').innerHTML = html`<option value="">Select all on source…</option>${
     srcIds.map(id => {
       const p = profiles.find(x => x.id === id);
       const n = candidates.filter(a => a.aiProfileId === id).length;
-      return `<option value="${esc(id)}">${esc(p ? p.name : 'another source')} (${n})</option>`;
-    }).join('');
+      return html`<option value="${id}">${p ? p.name : 'another source'} (${n})</option>`;
+    })}`;
   refreshMoveCount();
-  if (!moveSourceDlg.open) moveSourceDlg.showModal();
+  if (!$('moveSourceDlg').open) $('moveSourceDlg').showModal();
 }
 function toggleMoveAll(on) {
   document.querySelectorAll('.moveSourceCb').forEach(cb => { cb.checked = on; });
@@ -895,7 +895,7 @@ function refreshMoveCount() {
 
 /** A move behind a dialog reopened meanwhile has changed who can move: its list follows, and what is ticked stays ticked. */
 function moveSourceRedraw() {
-  if (!moveSourceDlg.open || !moveSourceState) return;
+  if (!$('moveSourceDlg').open || !moveSourceState) return;
   const ticked = [...document.querySelectorAll('.moveSourceCb')].filter(cb => cb.checked).map(cb => cb.dataset.id);
   moveAgentsToSource(moveSourceState.profileId, $('moveSourceName').textContent, true);
   document.querySelectorAll('.moveSourceCb').forEach(cb => { cb.checked = ticked.includes(cb.dataset.id); });
@@ -920,7 +920,7 @@ async function moveAgentsApply(rebuild) {
     const skipped = r.skipped ?? [];
     if (!skipped.length) {
       toast(bits.join(' — '), 12000);
-      if (moveSourceState === state) moveSourceDlg.close();
+      if (moveSourceState === state) $('moveSourceDlg').close();
       await refresh(true); renderAiList();
       moveSourceRedraw();
       return;
@@ -930,11 +930,11 @@ async function moveAgentsApply(rebuild) {
     const said = `${bits.join(' — ')}. Skipped ${skipped.length}:\n${skipped.map(sk => `${sk.name}: ${sk.reason}`).join('\n')}`;
     await refresh(true); renderAiList();
     // Cancel pressed meanwhile stands (or it is open for another source now): told, not reopened.
-    if (!moveSourceDlg.open || moveSourceState !== state) { toast(said); moveSourceRedraw(); return; }
+    if (!$('moveSourceDlg').open || moveSourceState !== state) { toast(said); moveSourceRedraw(); return; }
     moveAgentsToSource(state.profileId, $('moveSourceName').textContent, true);
     $('moveSourceErr').textContent = said;
   } catch (e) {
-    if (moveSourceDlg.open && moveSourceState === state) $('moveSourceErr').textContent = e.message; else toast(e.message); // open for another source now: not that one's error
+    if ($('moveSourceDlg').open && moveSourceState === state) $('moveSourceErr').textContent = e.message; else toast(e.message); // open for another source now: not that one's error
   } finally { refreshMoveCount(); } // as the ticks say: none left after a reopen means off
 }
 
@@ -968,13 +968,13 @@ function openMigrate(id, name) {
   $('migrateFrom').textContent = name;
   const targets = profiles.filter(p => p.id !== id && p.shared);
   $('migrateTo').innerHTML = targets.length
-    ? targets.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')
+    ? html`${targets.map(p => html`<option value="${p.id}">${p.name}</option>`)}`
     : '<option value="">— no shared source to move them to; share one first —</option>';
   $('migrateBtn').disabled = !targets.length;
   $('migrateCheckpoint').checked = true; $('migrateRecover').checked = false;
   $('migrateErr').textContent = '';
   $('migrateAgents').textContent = 'Loading agents…';
-  migrateDlg.showModal();
+  $('migrateDlg').showModal();
   // Show exactly who moves: every agent on this source, across accounts.
   api('/v1/agents?all=1').then(all => {
     const on = all.filter(a => a.aiProfileId === id);
@@ -982,7 +982,7 @@ function openMigrate(id, name) {
     $('migrateBtn').disabled = !on.length || !$('migrateTo').options.length;
     $('migrateBtn').title = on.length ? '' : 'No agents are on this source.';
     $('migrateAgents').innerHTML = on.length
-      ? `<b>${on.length} agent${on.length === 1 ? '' : 's'}</b> will move:<br>` + on.map(a => `• ${esc(a.name)} <span style="color:var(--dim)">(${esc(a.state.toLowerCase())}${a.ownerId && a.ownerId !== myAccount.ownerId ? ', other account' : ''})</span>`).join('<br>')
+      ? html`<b>${on.length} agent${on.length === 1 ? '' : 's'}</b> will move:<br>${on.map((a, i) => html`${i ? html`<br>` : ''}• ${a.name} <span style="color:var(--dim)">(${a.state.toLowerCase()}${a.ownerId && a.ownerId !== myAccount.ownerId ? ', other account' : ''})</span>`)}`
       : 'No agents are on this source — nothing to migrate.';
   }).catch(() => { $('migrateAgents').textContent = ''; });
 }
@@ -996,7 +996,7 @@ async function runMigrate() {
   try {
     const r = await api(`/v1/ai-profiles/${migrateState.id}/migrate-agents`, { method: 'POST', body: {
       toProfileId: to, rebuild: true, checkpoint: $('migrateCheckpoint').checked, recoverAfter: $('migrateRecover').checked } });
-    migrateDlg.close();
+    $('migrateDlg').close();
     toast(`Moved ${r.switched} of ${r.agents} agent${r.agents === 1 ? '' : 's'} (${r.otherAccounts} other account${r.otherAccounts === 1 ? '' : 's'}) — rebuilding ${r.rebuilding}${r.atNextStart ? `; ${r.atNextStart} not running take it at their next start` : ''}${r.notRecovered > (r.notRecoveredOthers || 0) ? `; ${notRecoveredNote(r.notRecovered - (r.notRecoveredOthers || 0))}` : ''}${r.notRecoveredOthers ? `; ${notRecoveredOthersNote(r.notRecoveredOthers)}` : ''}. Delete "${migrateState.name}" once they're done.${(r.skipped || []).length ? ' Skipped: ' + r.skipped.map(s => s.name).join(', ') : ''}${keptLimitsList(r).map(k => ' ' + k).join('')}`, 12000);
     await refresh(true); renderAiList();
   } catch (e) { $('migrateErr').textContent = e.message; }
@@ -1036,7 +1036,7 @@ async function openFleetActions(preset) {
   // Classes power the "Set class" action + the class filter chips. Always
   // refetched (a class deleted in Settings must not linger), and the dialog
   // opens before the fetch so the button never looks dead.
-  fleetActionsDlg.showModal();
+  $('fleetActionsDlg').showModal();
   try { agentClasses = (await api('/v1/agent-classes')).classes || []; } catch { /* non-fatal */ }
   // Filter chips: quick ways to tick a subset. Each sets the tick-list.
   const list = faAgents();
@@ -1081,25 +1081,25 @@ async function openFleetActions(preset) {
     chips.unshift(['preset', label]);
   }
   faPreset = preset?.ids ? new Set(preset.ids) : null;
-  $('faFilters').innerHTML = chips.map(([key, label]) =>
-    `<button class="hbtn" data-key="${esc(key)}" ${onAction('click', 'faSelect', [`${key ?? ''}`])}>${esc(label)}</button>`).join('');
+  $('faFilters').innerHTML = html`${chips.map(([key, label]) =>
+    html`<button class="hbtn" data-key="${key}" ${onAction('click', 'faSelect', [`${key ?? ''}`])}>${label}</button>`)}`;
   // The agent list (owner-set, live ordering).
-  $('faList').innerHTML = list.map(a => {
+  $('faList').innerHTML = list.length ? html`${list.map(a => {
     const p = profiles.find(x => x.id === a.aiProfileId);
-    return `<label class="pair" style="padding:4px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
-      <input type="checkbox" class="faCb" data-id="${esc(a.id)}" data-src="${esc(a.aiProfileId)}" data-state="${esc(a.state)}" data-asleep="${a.hibernatedAt && a.state === 'STOPPED' ? 1 : 0}" ${onAction('change', 'faManual')} style="width:auto;flex:none">
-      <span class="grow"><b>${esc(a.name)}</b>
-        <span class="sub">· ${esc(p ? p.name : 'source')} · ${esc((a.model || '').replace(/^.*\//, '') || '—')} · ${esc(a.state.toLowerCase())}</span></span>
+    return html`<label class="pair" style="padding:4px 0;cursor:pointer;align-items:center;gap:8px;margin:0">
+      <input type="checkbox" class="faCb" data-id="${a.id}" data-src="${a.aiProfileId}" data-state="${a.state}" data-asleep="${a.hibernatedAt && a.state === 'STOPPED' ? 1 : 0}" ${onAction('change', 'faManual')} style="width:auto;flex:none">
+      <span class="grow"><b>${a.name}</b>
+        <span class="sub">· ${p ? p.name : 'source'} · ${(a.model || '').replace(/^.*\//, '') || '—'} · ${a.state.toLowerCase()}</span></span>
     </label>`;
-  }).join('') || '<div class="sub">No agents.</div>';
+  })}` : '<div class="sub">No agents.</div>';
   $('faAction').value = 'model';
   faRenderAction();
-  faCount();
+  faShowCount();
   if (preset?.ids?.length) faSelect('preset');
   // The machine's "rebuild at once", right where a rebuild is about to be asked for (owner only; others see nothing).
   void api('/v1/rebuild-concurrency').then(r => {
     const sel = $('faAtOnce'); if (!sel) return;
-    sel.innerHTML = Array.from({ length: r.max }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
+    sel.innerHTML = html`${Array.from({ length: r.max }, (_, i) => html`<option value="${i + 1}">${i + 1}</option>`)}`;
     sel.value = String(r.atOnce);
     $('faAtOnceRow').style.display = myAccount?.hostOwner ? 'flex' : 'none';
   }).catch(() => {});
@@ -1123,16 +1123,16 @@ function faSelect(key) {
     : () => false;
   // A filter REPLACES the selection (so chips are predictable); Select-all is additive via its own control.
   document.querySelectorAll('.faCb').forEach(cb => { cb.checked = test(cb); });
-  faCount();
+  faShowCount();
   // Show the first agent the filter picked, so the effect is visible without
   // scrolling (Chris, 2026-09-24).
   const first = document.querySelector('.faCb:checked');
   if (first) first.closest('label, div')?.scrollIntoView({ block: 'nearest' });
 }
-function faManual() { document.querySelectorAll('#faFilters .hbtn').forEach(b => b.classList.remove('fa-on')); faCount(); }
-function faToggleAll(on) { document.querySelectorAll('.faCb').forEach(cb => { cb.checked = on; }); faCount(); }
+function faManual() { document.querySelectorAll('#faFilters .hbtn').forEach(b => b.classList.remove('fa-on')); faShowCount(); }
+function faToggleAll(on) { document.querySelectorAll('.faCb').forEach(cb => { cb.checked = on; }); faShowCount(); }
 function faSelected() { return [...document.querySelectorAll('.faCb:checked')]; }
-function faCount() {
+function faShowCount() {
   const cbs = [...document.querySelectorAll('.faCb')];
   const sel = faSelected();
   $('faCount').textContent = `${sel.length} of ${cbs.length} selected`;
@@ -1150,22 +1150,22 @@ function faRenderAction() {
   $('faClass').style.display = action === 'class' ? '' : 'none';
   $('faSource').style.display = action === 'source' ? '' : 'none';
   $('faImage').style.display = action === 'image' ? '' : 'none';
-  if (action === 'image' && !$('faImage').childElementCount) void imageOptionsHtml('').then(h => { $('faImage').innerHTML = h; });
+  if (action === 'image' && !$('faImage').childElementCount) void imageOptionsHtml('').then(options => { $('faImage').innerHTML = html`${options}`; });
   $('faSourceOpts').style.display = action === 'source' ? '' : 'none';
   $('faPeersOpts').style.display = action.startsWith('peers-') ? '' : 'none';
   const sel = faSelected().map(cb => agents.find(a => a.id === cb.dataset.id)).filter(Boolean);
   let note = '';
   if (action === 'source') {
     const prevSrc = $('faSource').value;
-    $('faSource').innerHTML = profiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    $('faSource').innerHTML = html`${profiles.map(p => html`<option value="${p.id}">${p.name}</option>`)}`;
     keep($('faSource'), prevSrc);
     $('faApplyBtn').disabled = !sel.length;
     $('faActionNote').textContent = 'Moves the selected agents onto the chosen source and rebuilds the running ones (memory kept, brief downtime). Stopped and sleeping agents stay as they are, and take the new source when they next start. Agents already on it are skipped. A class that pins a different source is detached.';
     return;
   }
   if (action === 'class') {
-    $('faClass').innerHTML = '<option value="">— none (clear class) —</option>' +
-      (agentClasses || []).map(c => `<option value="${esc(c.id)}">${esc(c.name)}${c.model ? ' · ' + esc(c.model) : ''}${c.aiProfileId ? ' · ' + esc((profiles.find(p => p.id === c.aiProfileId) || {}).name || 'source') : ''}</option>`).join('');
+    $('faClass').innerHTML = html`<option value="">— none (clear class) —</option>${
+      (agentClasses || []).map(c => html`<option value="${c.id}">${c.name}${c.model ? ' · ' + c.model : ''}${c.aiProfileId ? ' · ' + ((profiles.find(p => p.id === c.aiProfileId) || {}).name || 'source') : ''}</option>`)}`;
     keep($('faClass'), prevClass);
     $('faApplyBtn').disabled = !sel.length;
     note = !agentClasses.length ? 'No classes defined yet — add them in ⚙ Settings → Classes.'
@@ -1182,7 +1182,7 @@ function faRenderAction() {
     let common = nonLocal.length ? (nonLocal[0].profileModels || []) : [];
     for (const a of nonLocal.slice(1)) common = common.filter(m => (a.profileModels || []).includes(m));
     $('faModel').innerHTML = common.length
-      ? common.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
+      ? html`${common.map(m => html`<option value="${m}">${m}</option>`)}`
       : '<option value="">— no model they all share —</option>';
     $('faModel').disabled = !common.length;
     keep($('faModel'), prevModel);
@@ -1235,7 +1235,7 @@ async function faApply() {
       if (r.classDetachPending) bits.push(`${r.classDetachPending} may leave a class once the class change under way is done`);
       if ((r.skipped || []).length) bits.push(`${r.skipped.length} skipped`);
       const kept = keptLimitsList(r);
-      $('faResults').innerHTML = `✓ ${esc(bits.join(' · '))}.${kept.length ? `<br>${kept.map(esc).join('<br>')}` : ''}`;
+      $('faResults').innerHTML = html`✓ ${bits.join(' · ')}.${kept.map((k) => html`<br>${k}`)}`;
       $('faErr').textContent = (r.skipped || []).slice(0, 3).map(s => `${s.name}: ${s.reason}`).join(' · ');
       if ($('faSourceRecover').checked && r.rebuilding) toast('Each agent will recover its pre-switch conversation once it is back up, and confirm in its chat.', 9000);
     } catch (e) { $('faErr').textContent = e.message; }
@@ -1263,7 +1263,7 @@ async function faApply() {
       } else if (todo.length) bits.push(`${todo.length} need a rebuild — their icons say so`);
       if (!r.changed) bits.push('nothing to change — already set');
       // Sleeping agents named: one wakes for a message as it was, and takes this at its next Start or Rebuild.
-      $('faResults').innerHTML = `✓ ${esc(bits.join(' · '))}.${r.note ? ' ' + esc(r.note) : ''}`;
+      $('faResults').innerHTML = html`✓ ${bits.join(' · ')}.${r.note ? ' ' + r.note : ''}`;
     } catch (e) { $('faErr').textContent = e.message; $('faResults').innerHTML = ''; }
     finally { $('faApplyBtn').disabled = false; await refresh(false); }
     return;
@@ -1273,7 +1273,7 @@ async function faApply() {
   if (action === 'image' && !confirm(`${image ? `Pin ${ids.length} agent${ids.length > 1 ? 's' : ''} to ${imageTagOf(image)}` : `Put ${ids.length} agent${ids.length > 1 ? 's' : ''} back on the fleet default`} and rebuild the running ones now? Each briefly goes offline (memory kept).`)) return;
   if (action === 'checkpoint' && !confirm(`Save the conversation to memory for ${ids.length} agent${ids.length > 1 ? 's' : ''}? Runs a ~20s turn per running agent, one at a time (uses tokens).`)) return;
   $('faApplyBtn').disabled = true;
-  $('faResults').innerHTML = `Working on ${ids.length}…`;
+  $('faResults').innerHTML = html`Working on ${ids.length}…`;
   let ok = 0, skipped = 0, busy = 0, failed = 0, notSaved = 0, nothingNew = 0, nextStart = 0, notRebuilt = 0, atRebuild = 0, memoryLater = 0, marked = 0; const reasons = [];
   // Saved is not applied: each answer read as the agent's own AI tab and Class menu read it,
   // so one whose runtime refused the change is not counted done (HB-0595). Each is named, all
@@ -1342,7 +1342,7 @@ async function faApply() {
   }
   $('faErr').textContent = reasonsSaid(reasons, failed + notRebuilt);
   $('faApplyBtn').disabled = false;
-  $('faResults').innerHTML = faResultLine({ ok, memoryLater, skipped, busy, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed });
+  $('faResults').innerHTML = html`${faResultLine({ ok, memoryLater, skipped, busy, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed })}`;
   await refresh(false);
   if ($('classList').childElementCount) renderClassList(); // Settings may still be open: keep its counts honest
 }
@@ -1353,18 +1353,18 @@ async function faApply() {
  */
 function faResultLine(n) {
   const each = (k, one, many) => k === 1 ? one : many;
-  const warn = (s) => `<span style="color:var(--warn)">${s}</span>`;
+  const warn = (s) => html`<span style="color:var(--warn)">${s}</span>`;
   const memory = n.memoryLater ? ` (${n.memoryLater === n.ok ? each(n.ok, 'its', 'their') : `${n.memoryLater} of them:`} memory limits at ${each(n.memoryLater, 'its', 'each one’s')} next rebuild)` : '';
   const done = `✓ ${n.ok} done${memory}`;
   const skipped = n.skipped && `${n.skipped} skipped (not applicable)`;
   const busy = n.busy && `${n.busy} skipped (busy or already changing)`;
   const atRebuild = n.atRebuild && `${n.atRebuild} saved, applied at ${each(n.atRebuild, 'its', 'each one’s')} next rebuild`;
-  const notApplied = n.notApplied.length && warn(`${n.notApplied.length} saved, but not applied: ${esc(n.notApplied.map(x => reasonFor(x.name, x.why)).join('; '))}`);
+  const notApplied = n.notApplied.length && warn(`${n.notApplied.length} saved, but not applied: ${n.notApplied.map(x => reasonFor(x.name, x.why)).join('; ')}`);
   const nothingNew = n.nothingNew && `${n.nothingNew} found nothing new to save`;
   const nextStart = n.nextStart && `${n.nextStart} not running, so ${each(n.nextStart, 'it moves', 'they move')} when ${each(n.nextStart, 'it next starts', 'each next starts')}`;
   const marked = n.marked && `${n.marked} not running: rebuilt when ${each(n.marked, 'it next starts', 'each next starts')}`;
   const notRebuilt = n.notRebuilt && warn(`${n.notRebuilt} pinned, but not rebuilt yet`);
   const notSaved = n.notSaved && warn(`${n.notSaved} not saved (AI source didn't respond)`);
-  const failed = n.failed && `<span style="color:var(--bad)">${n.failed} failed</span>`;
-  return [done, skipped, busy, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed].filter(Boolean).join(' · ') + '.';
+  const failed = n.failed && html`<span style="color:var(--bad)">${n.failed} failed</span>`;
+  return html`${[done, skipped, busy, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed].filter(Boolean).map((part, i) => html`${i ? ' · ' : ''}${part}`)}.`;
 }

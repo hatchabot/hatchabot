@@ -5,7 +5,7 @@ import type { Agent, Host } from '../../domain/types.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { fetchOpenclawDistTags, type OpenclawDistTags } from '../../openclaw/npmVersion.js';
 import { quoteOutput } from '../../ops/notify.js';
-import { beginOperation, currentBootId, handleFor, type OpHandle } from '../lifecycle/operations.js';
+import { beginOperation, currentBootId, handleFor, type OpHandle } from '../coordination/operations.js';
 import type { ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, descendants, openBuildLog, readLogTail } from './derivedImage.js';

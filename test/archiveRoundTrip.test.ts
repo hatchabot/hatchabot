@@ -6,7 +6,7 @@ import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
-import { runProvisionSteps } from '../src/orchestrator/lifecycle/provision.js';
+import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**

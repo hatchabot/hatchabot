@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 

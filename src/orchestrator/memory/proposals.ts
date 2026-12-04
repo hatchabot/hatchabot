@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer, type Refusal } from '../consult/answers.js';
 import type { AgentTurns } from '../consult/consults.js';
 import { workspacePath } from '../files/coreFiles.js';

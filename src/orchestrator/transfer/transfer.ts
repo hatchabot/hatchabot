@@ -1,4 +1,4 @@
-import { stopAndConfirm } from '../lifecycle/quiesce.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 import { moveCrossesDown } from '../../openclaw/configWriter.js';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
 import { randomUUID } from 'node:crypto';
@@ -9,22 +9,15 @@ import { semaphore } from '../../util/queues.js';
 import { z } from 'zod';
 import { CuratedSkillSelectionSchema } from '../../openclaw/skills.js';
 import type { Agent, AIProfile, GroupAccess, Host, MemberRole, TemplateParam } from '../../domain/types.js';
-import {
-  buildRuntimeSpec,
-  forgetEmbedDecision,
-  recordApplied,
-  reindexMemoryIfSwitched,
-  runRebuildHook,
-  slugify,
-  waitForHealthy,
-  waitForSkillsSettled,
-  type ProvisionDeps,
-  sharePathProblem,
-  hostPathTargetProblem,
-} from '../lifecycle/provision.js';
-import { markBusy } from '../lifecycle/busy.js';
+import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
+import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
+import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { slugify } from '../../domain/slug.js';
+import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
+import { markBusy } from '../coordination/busy.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
-import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash } from '../lifecycle/operations.js';
+import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash } from '../coordination/operations.js';
 import { ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
 import { buildRecipeOn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
 import { fitWords, isDerived, parseBuildInputs, VERSION_TAG } from '../machines/buildInputs.js';

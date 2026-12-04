@@ -11,7 +11,7 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 import { runBudgets, type BudgetDeps } from '../src/orchestrator/usage/budgets.js';
 import { HOUR_FIELDS, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
-import { buildRuntimeSpec } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 

@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
+import { pageMarkup } from './helpers/pageMarkup.js';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { readPage } from '../scripts/page-source.mjs';
 
@@ -16,8 +17,9 @@ function source(name: string): string {
   if (!m) throw new Error(`no function ${name} in web/index.html`);
   return m[0];
 }
-/** The page's own onAction (its event-action attributes), with esc as the sandboxes stub it. */
-const onAction = vm.runInNewContext(`(${source('onAction')})`, { esc: (v: unknown) => String(v ?? '') });
+/** The page's own markup helpers (html`…`, raw) and onAction (its event-action attributes), with esc as the sandboxes stub it. */
+const markup = pageMarkup((v: unknown) => String(v ?? ''));
+const onAction = vm.runInNewContext(`(${source('onAction')})`, markup);
 
 const LIGHT = { id: 'c1', name: 'Light', model: 'claude-haiku-4-5' };
 const HEAVY = { id: 'c2', name: 'Heavy', model: 'claude-opus-5-5' };
@@ -73,10 +75,12 @@ describe("the class row's count of members still on an old model", () => {
       w.store.setAgentApplied(behind, 'key', 'claude-sonnet-5');
       w.store.setAgentApplied(caught, 'key', 'claude-haiku-4-5');
       const agents = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() })).json();
-      const list = { innerHTML: '' };
+      // As a browser's does, innerHTML takes a value's text: html`…` is a String object (web/app/core.js).
+      let drawn = '';
+      const list = { get innerHTML() { return drawn; }, set innerHTML(v: unknown) { drawn = String(v); } };
       const c = vm.createContext({
         agentClasses: [{ id: 'c1', name: 'Light', model: 'claude-haiku-4-5' }], agents, myAccount: {},
-        $: () => list, esc: (x: string) => x, jsq: (x: string) => x, onAction,
+        $: () => list, ...markup, esc: (x: string) => x, jsq: (x: string) => x, onAction,
         classModelOptions: () => '', classSourceOptions: () => '', classImageOptions: () => '', classMemoryOptions: () => '', classSwapOptions: () => '',
       });
       vm.runInContext(source('renderClassList'), c);

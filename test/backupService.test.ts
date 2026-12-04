@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { createBackups, type Backups } from '../src/orchestrator/backups/backups.js';
-import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { SnapshotError } from '../src/orchestrator/files/snapshots.js';
 import type { Agent } from '../src/domain/types.js';
 

@@ -9,7 +9,7 @@ import { Writable } from 'node:stream';
 import { agentArchiveName, BACKUP_LOCK, backupRunning, dropMoveCopy, pruneBackup, newMoveCopy, recoverBackupRestore, restoreAgentFromBackup, RestoreError, restoreSafetyDir, resumeBackupRestore, sweepMoveCopies } from '../src/orchestrator/backups/backupFiles.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { MODEL_REVIEW_NAME, reviewMessageHash, syncModelReviewCron } from '../src/orchestrator/usage/modelReview.js';
-import { SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { isDiskFull, OneShotNotGoneError, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';

@@ -18,9 +18,10 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, whileBusy } from './busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
-import { semaphore } from '../../util/queues.js';
+import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
+import { coalescer, semaphore } from '../../util/queues.js';
 
 export interface HibernateDeps {
   store: Store;
@@ -50,16 +51,6 @@ export interface HibernateDeps {
   applyCurrentLimits?: (agentId: string) => Promise<unknown>;
   log: (agentId: string) => (event: string, detail?: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
-}
-
-/** HATCHABOT_HIBERNATE_AFTER as milliseconds: 90m, 6h, 2d; 0 or unset = off. */
-export function hibernateAfterMs(raw = process.env.HATCHABOT_HIBERNATE_AFTER): number {
-  const m = /^\s*(\d+(?:\.\d+)?)\s*(m|min|h|hr|d)?\s*$/i.exec(raw ?? '');
-  if (!m) return 0;
-  const n = Number(m[1]);
-  const unit = (m[2] ?? 'h').toLowerCase();
-  const mult = unit.startsWith('m') ? 60_000 : unit.startsWith('d') ? 86_400_000 : 3_600_000;
-  return Math.max(0, Math.round(n * mult));
 }
 
 /**
@@ -229,8 +220,13 @@ export async function hibernateSweep(deps: HibernateDeps, now = Date.now(), afte
   return out;
 }
 
-/** One wake at a time per agent: a second ask, the console's first requests and the sweep all await the same start. */
-const waking = new Map<string, Promise<Agent>>();
+/**
+ * One wake at a time per agent: a second ask, the console's first requests
+ * and the sweep all await the same start. Its entry goes as that start
+ * settles, and only if it is still that start's (resetHibernateState and a
+ * new wake between: the old one's end used to delete the new one's).
+ */
+const waking = coalescer<Agent>();
 /** Starts that failed in a row; after WAKE_GIVE_UP the agent is left an ordinary stopped one and the poll leaves it alone. */
 const wakeFailures = new Map<string, number>();
 export const WAKE_GIVE_UP = 3;
@@ -252,7 +248,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
     deps.rebuildOnWake(deps.store.getAgent(a.id)!, why);
     return deps.store.getAgent(a.id) ?? a;
   }
-  const p = (async () => {
+  return waking.run(a.id, async () => {
     // Under the agent's lifecycle lock, judged again once it is held, as a
     // Start is: an Archive or a move that took the lock during the docker
     // start used to finish underneath it, and the wake then brought up an
@@ -305,9 +301,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
     if (!woken) return deps.store.getAgent(a.id) ?? a;
     deps.afterWake?.(woken);
     return woken;
-  })();
-  waking.set(a.id, p);
-  try { return await p; } finally { waking.delete(a.id); }
+  });
 }
 
 /**

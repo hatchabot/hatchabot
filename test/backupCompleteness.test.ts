@@ -8,7 +8,7 @@ import Database from 'better-sqlite3';
 import { agentsMissingFromSet, keepDays, listBackups, readSetStatus } from '../src/orchestrator/backups/backupFiles.js';
 import { usableFor } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { backupFacts, doctorReport, type DoctorFacts } from '../src/doctor.js';
-import { FILES_REPLACED_BY } from '../src/orchestrator/lifecycle/operations.js';
+import { FILES_REPLACED_BY } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { pinDay, systemPathWithout } from './helpers/scriptEnv.js';
 

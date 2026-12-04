@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createAgentSettings, type AgentSettings } from '../src/orchestrator/lifecycle/agentSettings.js';
 import { classChangedThrice, classKey, type ClassEdit } from '../src/orchestrator/lifecycle/classChanges.js';
 import { keptSaid, memoryCapProblem, swapAllowanceProblem } from '../src/orchestrator/lifecycle/memoryLimits.js';
-import { machineLoginOnly, modelOverrideProblem } from '../src/orchestrator/lifecycle/modelRuntime.js';
+import { machineLoginOnly, modelOverrideProblem } from '../src/domain/sourceRules.js';
 import { createSourceHolds } from '../src/orchestrator/lifecycle/sourceHolds.js';
 import { keyedLock, sixAtATime } from '../src/util/queues.js';
 

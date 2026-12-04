@@ -32,7 +32,8 @@
  */
 import { spawnSync } from 'node:child_process';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
-import { PRACTICE_OPENCLAW, PRACTICE_REASONS, skillTrialScript, type PracticeSpent } from '../src/orchestrator/skills/skillTrials.js';
+import { PRACTICE_OPENCLAW, PRACTICE_REASONS, skillTrialScript } from '../src/orchestrator/skills/skillTrials.js';
+import type { PracticeSpent } from '../src/domain/practiceSpent.js';
 import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 
 const [container, slug, release, ...flags] = process.argv.slice(2);

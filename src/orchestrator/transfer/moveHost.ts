@@ -1,20 +1,14 @@
-import { stopAndConfirm } from '../lifecycle/quiesce.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Agent } from '../../domain/types.js';
 import { isDiskFull, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { whileBusy } from '../lifecycle/busy.js';
-import { beginOperation, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../lifecycle/operations.js';
-import {
-  buildRuntimeSpec,
-  forgetEmbedDecision,
-  recordApplied,
-  reindexMemoryIfSwitched,
-  runRebuildHook,
-  scrubRemovedDataSources,
-  waitForHealthy,
-  waitForSkillsSettled,
-  type ProvisionDeps,
-} from '../lifecycle/provision.js';
+import { whileBusy } from '../coordination/busy.js';
+import { beginOperation, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
+import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
+import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
+import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { scrubRemovedDataSources } from '../apps/gitDataSources.js';
 import { TransferError } from './transfer.js';
 import { dropMoveCopy, newMoveCopy } from '../backups/backupFiles.js';
 

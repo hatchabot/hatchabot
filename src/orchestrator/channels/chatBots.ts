@@ -8,7 +8,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { DiscordBotRow } from './discordPool.js';
 import { announceToMembers } from '../members/members.js';
-import { stopAndConfirm } from '../lifecycle/quiesce.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Store } from '../../store/store.js';
 
 /**
@@ -214,8 +214,8 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
    * old container, on a bot another agent could lease. Owed first
    * (rebuildOnStart), its next start is a rebuild whatever happens to this
    * process; the rebuild that makes its new container clears it
-   * (provision.ts recordApplied). Called by stopForBotHandover, below, and by
-   * Telegram's detach, which stops the agent itself (channelRoutes.ts).
+   * (runtimeSpec.ts recordApplied). Called by stopForBotHandover, below, and by
+   * Telegram's detach, which stops the agent itself (botChanges.ts removeTelegram).
    */
   const owedAfterHandover = (agentId: string): void => { deps.oweRebuild(agentId); };
   /**
@@ -223,7 +223,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
    * the route before its rebuild: only its owed rebuild was on record, so
    * nothing said why it no longer ran (HB-1481). Noted here (agent_holds,
    * `bot-handover`: `open`); the handover's own rebuild, or any later start
-   * or rebuild, clears it (rebuildQueue.ts rebuildOrOwe, provision.ts
+   * or rebuild, clears it (rebuildQueue.ts rebuildOrOwe, runtimeSpec.ts
    * recordApplied). One still there at the next start of this process, on an
    * agent still stopped with its rebuild owed, was cut off: marked `cut-off`,
    * said on its timeline, and shown in Alerts (agentList.ts) until it is

@@ -1,5 +1,5 @@
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { materializeConnections, offAgainIfDetached, withConnectionLock } from './googleConnections.js';
 import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
 

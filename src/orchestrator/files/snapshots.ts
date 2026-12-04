@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { VOLUME_GONE, type ExecResult, type RuntimeProvider } from '../../providers/provider.js';
 import type { TemplateParam } from '../../domain/types.js';
 import type { SnapshotParams, Store, StoredSnapshot } from '../../store/store.js';
-import { beginOperation, handleFor, rethrowIfCrash } from '../lifecycle/operations.js';
+import { beginOperation, handleFor, rethrowIfCrash } from '../coordination/operations.js';
 
 /**
  * Version history for what makes an agent *itself*: SOUL.md (who it is),

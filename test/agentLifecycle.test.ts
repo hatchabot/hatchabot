@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import type { Agent } from '../src/domain/types.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { clearBusy, isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { createAgentLifecycle, type AgentLifecycle, type AgentLifecycleDeps } from '../src/orchestrator/lifecycle/agentLifecycle.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { semaphore } from '../src/util/queues.js';
 
 /**

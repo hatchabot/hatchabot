@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
-import { AgentBusyError, markBusy } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError, markBusy } from '../../orchestrator/coordination/busy.js';
 import { pairingKind } from '../../orchestrator/channels/knocks.js';
 import { AdmitError, RevokeError } from '../../orchestrator/members/members.js';
 import { ALREADY_MEMBER, checkInvite, InviteInvalidError } from '../../orchestrator/members/invite.js';
@@ -113,7 +113,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext): v
       const token = await deps.verifier.verify(idToken); // throws on a bad token
       return { accountId: admittedPrincipal(token).ownerId };
     }
-    const decorated = (app as unknown as { principalFromCookieHeader?: (h: string | undefined, https: boolean) => { ownerId: string } | undefined }).principalFromCookieHeader;
+    const decorated = app.principalFromCookieHeader;
     let fromCookie = decorated?.(req.headers.cookie, requestIsHttps(req))?.ownerId;
     // This open route reads the session itself: at the public address it
     // counts only with what the gate asks of every signed-in request (the

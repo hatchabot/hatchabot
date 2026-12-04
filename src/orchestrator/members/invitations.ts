@@ -1,7 +1,7 @@
 import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { NAMES_NOBODY, normalizeHandle, Store } from '../../store/store.js';
-import { ID_SHAPE } from '../channels/channelIds.js';
+import { ID_SHAPE } from '../../domain/channelIds.js';
 import { claimFirstContact, holdDoorForKnocks, KnockWindowError, watchTimeLeft, windowRanOut, type WatchTime } from './claim.js';
 import { AdmitError, grantChannelAccess, PRESS_WAIT_MS, removeUnboundChannelAccess } from './members.js';
 import { checkInvite, createInvite, InviteInvalidError, redeemInvite, type InviteCheck } from './invite.js';
@@ -126,7 +126,7 @@ const WAITS_TO_RUN: ReadonlySet<Agent['state']> = new Set(['STOPPED', 'REBUILDIN
  * Down until its owner does something: stopped (not asleep, which a join
  * wakes), or set up as far as its bot step and parked there. A rebuild, or a
  * setup that runs on its own, ends within minutes, running or failed; it
- * never goes back to stopped (provision.ts).
+ * never goes back to stopped (provisioning/).
  */
 const waitsForItsOwner = (a: Agent): boolean =>
   (a.state === 'STOPPED' && !a.hibernatedAt) || (a.state === 'PROVISIONING' && !!a.pendingAction);

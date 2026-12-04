@@ -232,16 +232,16 @@ function renderV2Joins() {
       // Someone a named invite on this agent still waits for may be writing from another account
       // than the one it named: asked, and Yes links them to that person's own seat (HB-1519).
       const inv = !a.ops && p.invitee?.userId ? p.invitee : null;
-      rows.push(`<div class="v2join">
-        <span class="grow">🔑 <b class="pii">${esc(who)}</b> wants to talk to <b>${esc(a.name)}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${inv ? ` — is this <b class="pii">${esc(inv.name || 'the person you invited')}</b>, whom you invited?` : ''}</span>
+      rows.push(html`<div class="v2join">
+        <span class="grow">🔑 <b class="pii">${who}</b> wants to talk to <b>${a.name}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${inv ? html` — is this <b class="pii">${inv.name || 'the person you invited'}</b>, whom you invited?` : ''}</span>
         <button ${onAction('click', 'denyPair', [`${a.id ?? ''}`, `${p.code ?? ''}`, `${who ?? ''}`, `${kind}`])} title="Turn this request away — they can ask again by messaging the bot">Not now</button>
-        ${self ? `<button ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])} title="This is you: admit and link this account to your login">That's me</button>` : ''}
-        ${inv ? `<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's ${esc((inv.name || 'them').slice(0, 24))}</button>` : ''}
-        ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : `<button ${inv ? '' : 'class="primary" '}${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${inv ? ' title="Let them in as a new member; the invite keeps waiting for its person"' : ''}>${inv ? 'Someone else' : 'Let them in'}</button>`}
+        ${self ? html`<button ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])} title="This is you: admit and link this account to your login">That's me</button>` : ''}
+        ${inv ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's ${(inv.name || 'them').slice(0, 24)}</button>` : ''}
+        ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : html`<button ${inv ? '' : html`class="primary" `}${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${inv ? html` title="Let them in as a new member; the invite keeps waiting for its person"` : ''}>${inv ? 'Someone else' : 'Let them in'}</button>`}
       </div>`);
     }
   }
-  box.innerHTML = rows.join('');
+  box.innerHTML = html`${rows}`;
   // The panel belongs to proposals; joins can open it too.
   if (rows.length) $('v2Proposals').hidden = false;
   return rows.length;
@@ -293,36 +293,35 @@ let pollTimer, pairTick = 0, pollPaused = false;
 // lands last would put back what the newer one no longer has, a deleted agent
 // among it (review, 2026-10-09). Only the newest answer is used; an older call
 // waits for the newer one, so whoever awaited it still sees fresh agents.
-let refreshSeq = 0, refreshLatest = Promise.resolve();
+let refreshLatest = Promise.resolve();
 // The sources and machines, and the pairing knocks, are read on some passes
 // only, and the agent-list check above did not cover them: an older pass's
 // answer landing after a newer one's put back what it no longer had (#228).
-// Each has its own generation; the newest read of it is the one kept, and an
+// Each is read in turns of its own (latest); the newest read of it is the one kept, and an
 // older pass's read is still kept when no newer pass read it at all.
-let metaSeq = 0, pairSeq = 0;
 /**
  * A knock let in or turned away here leaves the page at once: the read after it can fail, and a failed read keeps the
  * knocks the last one found, so the handled one stayed with its buttons (HB-1142). A read begun before it does not
  * put it back. `code` of `kind` on agent `id`; with no agent, every knock (the last person's, on a change of person).
  */
 function pairingsDrop(id, code, kind) {
-  pairSeq++;
+  latest('pairings');
   if (id === undefined) { pairings = {}; return; }
   const left = (pairings[id] ?? []).filter(p => !(p.code === code && (p.kind || 'telegram') === kind));
   if (left.length) pairings[id] = left; else delete pairings[id];
 }
 function refresh(withMeta) {
-  const seq = ++refreshSeq;
-  return (refreshLatest = refreshNow(withMeta, seq));
+  const turn = latest('refresh');
+  return (refreshLatest = refreshNow(withMeta, turn));
 }
-async function refreshNow(withMeta, seq) {
+async function refreshNow(withMeta, turn) {
   void refreshInboxBadge(); // keep the inbox count live without opening it
   try {
     const metaPass = withMeta || !profiles.length || !hosts.length;
     if (metaPass) {
-      const metaMine = ++metaSeq;
+      const metaMine = latest('meta');
       const meta = await Promise.all([api('/v1/ai-profiles'), api('/v1/hosts')]);
-      if (metaMine === metaSeq) [profiles, hosts] = meta;
+      if (metaMine.ok()) [profiles, hosts] = meta;
     }
     // The pool count is refreshed on EVERY poll, not just a withMeta one: it
     // changes from plenty of places that don't go through this tab — deleting
@@ -337,10 +336,10 @@ async function refreshNow(withMeta, seq) {
     // me" button and Settings → You), and the list waits for it: it was drawn first, as the last person's. The others
     // read who it is (a cheap read), and someone else's page is theirs first (loadMyAccount), then the list.
     const [list, who] = await Promise.all([api('/v1/agents'), metaPass ? loadMyAccount().then(() => null) : api('/v1/account').catch(() => null)]);
-    if (seq !== refreshSeq) { await refreshLatest; return; } // a newer refresh has it, and polls on
-    if (who?.ownerId && (who.ownerId !== pagePerson || pagePersonAway) && !loginDlg.open) {
+    if (!turn.ok()) { await refreshLatest; return; } // a newer refresh has it, and polls on
+    if (who?.ownerId && (who.ownerId !== pagePerson || pagePersonAway) && !$('loginDlg').open) {
       await loadMyAccount();
-      if (seq !== refreshSeq) { await refreshLatest; return; }
+      if (!turn.ok()) { await refreshLatest; return; }
       // Their own read failed: the list is someone else's and the page is still the last person's. What is drawn stays,
       // and the next poll asks again.
       if (pagePerson !== who.ownerId || pagePersonAway) throw new Error('Could not read who is signed in; the list waits for the next poll.');
@@ -372,10 +371,10 @@ async function refreshNow(withMeta, seq) {
     let knocks = null;
     if (pairTick++ % 3 === 0) {
       // Only agents in a chat app can be knocked on: with none running, there is nothing to read.
-      const pairMine = ++pairSeq;
+      const pairMine = latest('pairings');
       knocks = (agents.some(a => a.state === 'RUNNING' && v2ChannelKinds(a).length) ? api('/v1/pending').catch(() => null) : Promise.resolve([]))
         .then((all) => {
-          if (pairMine !== pairSeq || !Array.isArray(all)) return false; // a failed read keeps the knocks the last one found
+          if (!pairMine.ok() || !Array.isArray(all)) return false; // a failed read keeps the knocks the last one found
           const was = JSON.stringify(pairings);
           pairings = {};
           for (const p of all) {
@@ -412,5 +411,5 @@ async function refreshNow(withMeta, seq) {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && pollPaused) { pollPaused = false; void refresh(false); }
   // Another tab may have signed in as someone else meanwhile: read who it is now, not at the next meta refresh (HB-0491).
-  if (!document.hidden && !loginDlg.open) void loadMyAccount().catch(() => {});
+  if (!document.hidden && !$('loginDlg').open) void loadMyAccount().catch(() => {});
 });

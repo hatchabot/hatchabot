@@ -11,10 +11,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { isBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
+import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { createCopies } from '../src/orchestrator/transfer/copies.js';
-import type { ProvisionDeps } from '../src/orchestrator/lifecycle/provision.js';
+import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
 
 /** When set, the gzip the export makes fails at its nth piece. */
 const failing = vi.hoisted(() => ({ atPiece: 0, error: undefined as Error | undefined }));

@@ -51,7 +51,6 @@ export function registerAccountsRoutes(app: FastifyInstance, ctx: RouteContext):
 
   // ---- "Forgot password?" by Telegram (telegramRecovery.ts) ----------------
   // The answer is the same whatever happened, in about the same time.
-  (app as unknown as { _resetRecoveryLimits?: () => void })._resetRecoveryLimits = () => recovery.resetLimits();
   app.post<{ Body: { username?: string } }>('/v1/local-accounts/recover', async (req, reply) => {
     const mode = deps.authMode ?? 'password';
     if (mode === 'password') return reply.code(404).send({ error: 'Not found' });

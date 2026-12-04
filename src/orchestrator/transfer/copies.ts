@@ -4,13 +4,13 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { markBusy, whileBusy } from '../lifecycle/busy.js';
+import { markBusy, whileBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
-import { modelOverrideProblem } from '../lifecycle/modelRuntime.js';
+import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { generateDeployKey } from '../apps/gitSource.js';
 import { moveIdFrom, receiveMove } from './migrate.js';
-import { beginOperation, rethrowIfCrash, type OpHandle } from '../lifecycle/operations.js';
-import type { ProvisionDeps } from '../lifecycle/provision.js';
+import { beginOperation, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
 import { exportAgent, importAgent, ownersModel, peekFormat, TemplateTaskRefused, TransferError } from './transfer.js';
 
@@ -41,7 +41,7 @@ export const imageChoice = (q: string | undefined, host: { ownerId: string }, ow
  * Nothing here knows about HTTP: a route checks who is asking and what they
  * sent, asks this, and words the answer. Refusals are thrown (TransferError
  * and its kinds, SourceGoneError, ImportCleanupPending), as transfer.ts and
- * template.ts throw them; a busy agent's is AgentBusyError (lifecycle/busy.ts).
+ * template.ts throw them; a busy agent's is AgentBusyError (coordination/busy.ts).
  */
 export interface Copies {
   /** The whole agent as a file, under its busy flag for the whole read (exportAgent). */

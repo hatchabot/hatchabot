@@ -5,8 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
-import { markBusy, clearBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { beginOperation, newBootForTests, oweStart } from '../src/orchestrator/lifecycle/operations.js';
+import { markBusy, clearBusy } from '../src/orchestrator/coordination/busy.js';
+import { beginOperation, newBootForTests, oweStart } from '../src/orchestrator/coordination/operations.js';
 import { createMachines, type Machines } from '../src/orchestrator/machines/machines.js';
 import { createImageInstalls } from '../src/orchestrator/machines/imageInstalls.js';
 import { registerMachineRoutes } from '../src/api/machine/machineRoutes.js';

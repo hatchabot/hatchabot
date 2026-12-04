@@ -1,9 +1,10 @@
 import type { Agent } from '../../domain/types.js';
 import type { BudgetRow, SpendAlertRow, Store } from '../../store/store.js';
 import { HOUR_FIELDS } from './usage.js';
-import { settleStartsOwedOn } from '../lifecycle/operations.js';
+import { settleStartsOwedOn } from '../coordination/operations.js';
 import type { StoredProfile } from './modelScorecard.js';
-import { LOCAL_MODEL, priceMix, type TokenMix } from '../sources/modelOptions.js';
+import { LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { MAX_BUDGET, parseNewAgentBudget, parseStep, type AtLimit } from '../../domain/budgetRules.js';
 
 /**
  * Budgets (docs/features.md, "Budgets"): a monthly limit in US dollars at API
@@ -23,9 +24,6 @@ import { LOCAL_MODEL, priceMix, type TokenMix } from '../sources/modelOptions.js
  */
 
 export const MACHINE = 'machine';
-/** Below this a budget makes no sense (and a typo of $0.5 would pause at once). */
-export const MIN_BUDGET = 1;
-export const MAX_BUDGET = 100_000;
 export const WARN_AT = 0.8;
 /** An agent that made a model call this recently is mid-turn: its pause waits for the next pass. */
 export const QUIET_MS = 3 * 60_000;
@@ -219,8 +217,6 @@ export function suggestBudget(monthlyUSD: number): number {
   const steps = [5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000];
   return Math.min(MAX_BUDGET, steps.find((s) => s >= want) ?? Math.ceil(want / 1000) * 1000);
 }
-
-export type AtLimit = 'warn' | 'pause' | 'cheaper';
 
 export interface BudgetView {
   scope: string;
@@ -974,12 +970,7 @@ export function stepMessage(a: SpendAlertRow, spent: number, month: string, agen
   return `💵 Hatchabot: ${whose} has spent ${money(spent)} in ${monthName(month)} — you hear every ${whole(a.stepUsd)}.${pace && pace > spent * 1.05 ? ` On pace for ${money(pace)}.` : ''}`
     + `\nAsk me what it went on, or to make ${a.scope === MACHINE ? 'the agents' : 'it'} cheaper.`;
 }
-/** HATCHABOT_NEW_AGENT_ALERT_EVERY: "25" (dollars); off/empty = none. */
-export function parseStep(raw: string | undefined): number | undefined {
-  const m = /^\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/.exec(raw ?? '');
-  const n = m ? Number(m[1]) : NaN;
-  return n >= MIN_BUDGET && n <= MAX_BUDGET ? n : undefined;
-}
+/** HATCHABOT_NEW_AGENT_ALERT_EVERY (parseStep, src/domain/budgetRules.ts). */
 export const newAgentStep = (env: NodeJS.ProcessEnv = process.env) => parseStep(env.HATCHABOT_NEW_AGENT_ALERT_EVERY);
 
 /**
@@ -1141,12 +1132,5 @@ export async function pausedReplySweep(deps: ReplyDeps, now = Date.now()): Promi
 
 // ---- the default for new agents --------------------------------------------------
 
-/** HATCHABOT_NEW_AGENT_BUDGET: "50", "50 pause", "50 cheaper"; off/empty = none. */
-export function parseNewAgentBudget(raw: string | undefined): { usd: number; atLimit: AtLimit } | undefined {
-  const m = /^\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*(warn|pause|cheaper)?\s*$/i.exec(raw ?? '');
-  if (!m) return undefined;
-  const usd = Number(m[1]);
-  if (!(usd >= MIN_BUDGET && usd <= MAX_BUDGET)) return undefined;
-  return { usd, atLimit: (m[2]?.toLowerCase() as AtLimit | undefined) ?? 'warn' };
-}
+/** HATCHABOT_NEW_AGENT_BUDGET (parseNewAgentBudget, src/domain/budgetRules.ts). */
 export const newAgentBudget = (env: NodeJS.ProcessEnv = process.env) => parseNewAgentBudget(env.HATCHABOT_NEW_AGENT_BUDGET);

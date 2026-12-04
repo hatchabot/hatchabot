@@ -137,9 +137,9 @@ describe('what a build on a runner is handed', () => {
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'local', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     const provider = new MockProvider();
     const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
-    const adapter = (f as unknown as { embedderForProvision: { credentialsFor(id: string, host?: string): Promise<{ baseUrl: string; token: string }> } }).embedderForProvision;
-    const embedderFor = (f as unknown as { embedderFor: (h: string | undefined) => EmbedderService }).embedderFor;
+    const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    const adapter = routes.services.memorySearch.forProvision;
+    const embedderFor = routes.services.memorySearch.serviceFor;
     // Both services as already on (start itself is covered above).
     const on = (svc: EmbedderService, door: string) => {
       Object.defineProperty(svc, 'enabled', { value: true });
@@ -273,8 +273,8 @@ describe('removing a runner (2026-10-09)', () => {
     const provider = new MockProvider();
     const secrets = new MemSecrets();
     const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', home], ['mock-runner', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
-    const embedderFor = (f as unknown as { embedderFor: (h: string | undefined) => EmbedderService }).embedderFor;
+    const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', home], ['mock-runner', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    const embedderFor = routes.services.memorySearch.serviceFor;
     const svc = embedderFor('runner1');
     mkdirSync(svc.dir, { recursive: true });
     writeFileSync(svc.keysFile, '{}');

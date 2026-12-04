@@ -7,8 +7,9 @@ import { createOpsNotifier, type OpsNotifier } from '../../ops/notify.js';
 import { loopbackDoorman } from '../../ops/opsServer.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
-import { createAgentRecord, slugify } from '../lifecycle/provision.js';
+import { isBusy } from '../coordination/busy.js';
+import { createAgentRecord } from '../provisioning/setup.js';
+import { slugify } from '../../domain/slug.js';
 import { keyedLock } from '../../util/queues.js';
 
 /** The manager's jail reaches only internet AI services, so it cannot run on a local model. */

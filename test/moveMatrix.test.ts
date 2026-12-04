@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import type { EmbedderService } from '../src/embedder/embedder.js';
 
 /**
  * Moves between machines whose OpenClaw versions and images differ: the
@@ -26,7 +25,7 @@ async function world() {
   w.providers.set('mock2', runner);
   w.store.insertHost({ id: 'h2', ownerId: w.owner, kind: 'cloud', provider: 'mock2', name: 'Laptop runner', settings: {}, createdAt: 'now' });
   const machine = (p: MockProvider, v: string) => { p.imageOpenclawVersion = v; p.imageEmbedEngine = v === OLD ? 'baked' : 'none'; };
-  const embedderFor = (w.f as unknown as { embedderFor: (h: string | undefined) => EmbedderService }).embedderFor;
+  const embedderFor = w.routes!.services.memorySearch.serviceFor;
   // Each machine's memory search service as up (its start is covered in embedRunner.test.ts).
   const serviceUp = (hostId: string, door: string) => {
     const svc = embedderFor(hostId);

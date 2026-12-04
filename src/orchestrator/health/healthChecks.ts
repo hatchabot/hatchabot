@@ -3,9 +3,9 @@ import { agentMemoryLimits, COMPRESSED_SWAP_FIX, limitsDrift, wantedLimits, type
 import type { Agent } from '../../domain/types.js';
 import type { LiveMemoryLimits, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { eventLabel } from './eventLabels.js';
-import { BACKGROUND_KINDS, KIND_LABEL, operationSummary, publicOperation, spanWords, STATUS_EVENT } from '../lifecycle/operations.js';
+import { BACKGROUND_KINDS, KIND_LABEL, operationSummary, publicOperation, spanWords, STATUS_EVENT } from '../coordination/operations.js';
 import { baselineOf, computePosture, diffRisks, measureAgentDisks, riskKeys } from './posture.js';
 import { agentHealth, aiSourceHealth, doctorLint } from './health.js';
 

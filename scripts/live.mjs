@@ -38,6 +38,16 @@ const ROUTES = 'src/api/routes.ts';
 const CLI = 'src/cli.ts';
 const STORE = 'src/store/store.ts';
 const LIB = 'scripts/live-lib.mjs';
+/**
+ * What was src/orchestrator/lifecycle/provision.ts until HB-1620 split it: the
+ * build (provisioning/) and the parts features took. A test whose area named
+ * provision.ts names all of it, so a change to any part still makes it due.
+ */
+const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agentsMd.ts', 'src/orchestrator/apps/gitDataSources.ts',
+  'src/orchestrator/schedules/templateTasks.ts', 'src/orchestrator/members/commandOwners.ts', 'src/orchestrator/memory/checkpoint.ts',
+  'src/orchestrator/coordination/renderRefusals.ts', 'src/domain/modelRefs.ts', 'src/domain/sharePaths.ts', 'src/domain/slug.ts',
+  'src/domain/memoryCap.ts', 'src/orchestrator/settings/fleetKeys.ts',
+  { path: 'src/orchestrator/lifecycle/modelRuntime.ts', near: /switchableModelsFor/ }];
 export const LIVE_TESTS = [
   {
     // --check-hook: this checkout's pre-push must run the check too; anything
@@ -51,7 +61,7 @@ export const LIVE_TESTS = [
     name: 'runner-scenarios', cmd: ['node', 'scripts/runner-scenarios.mjs'], against: 'install', minutes: '20–40', aiTurns: false,
     needs: 'a runner (Settings → Hosts); pass -- --runner "<name>", and --old-image <a pre-2026.8 image on it> once it is current',
     proves: 'moves and rebuilds between this machine and a runner across OpenClaw versions; each machine\'s memory search; Install image',
-    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', 'src/orchestrator/lifecycle/provision.ts', 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
+    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
       { path: ROUTES, near: /'\/v1\/agents\/:id\/(rebuild|events)'/ }, { path: 'src/api/machine/embedderRoutes.ts', near: /'\/v1\/(embedder|embed-)/ }, { path: 'src/api/machine/machineRoutes.ts', near: /'\/v1\/hosts/ }, { path: 'src/api/machine/healthRoutes.ts', near: /'\/v1\/agents\/:id\/events'/ },
       // Move-host's route and its rules moved to the moves, import and export service (HB-0808 step 12).
       'src/orchestrator/transfer/moves.ts', { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/:id\/move-host'/ },
@@ -63,7 +73,7 @@ export const LIVE_TESTS = [
     needs: 'room for 3 agents under the account\'s agent limit; Hatchabot 2.150.0+ (web-only clones)',
     proves: 'clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning',
     // Clone, export, download, import and restore are the moves, import and export service's (HB-0808 step 12).
-    area: ['src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/lifecycle/provision.ts', 'src/orchestrator/transfer/copies.ts', 'scripts/transfer-scenarios.mjs', LIB,
+    area: ['src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/template.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
       { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/(:id\/)?(clone|export|backup|import|restore)'/ }, { path: CLI, near: /case '(clone|share|export|import|download|backup|restore)'/ }],
   },
   {
@@ -85,20 +95,20 @@ export const LIVE_TESTS = [
     needs: 'room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
     proves: 'an agent\'s own browser: off by default, switched on it opens and reads a real page, holds none of the agent\'s files, refuses scripts and private addresses, can be signed in to a site through the sign-in panel (the agent then carries on signed in), keeps that sign-in through a restart with Keep its logins on and loses it after Forget logins, follows an agent restart, and is removed when switched off, its kept logins with it',
     area: ['src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
-      { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/provision.ts', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
+      { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/provisioning/', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
   },
   {
     name: 'google-plain-request', cmd: ['node_modules/.bin/tsx', 'scripts/google-scenarios.mjs'], against: 'install', minutes: '3–5', aiTurns: 'one',
     needs: 'room for 1 agent; no Google account (a stand-in gog over a made-up mailbox)',
     proves: 'under Code Mode, an agent told of an attached account runs gog for a plain request that names no command, and answers from the result',
-    area: ['docker', 'src/openclaw/workspace.ts', 'src/openclaw/skills.ts', 'scripts/google-scenarios.mjs', LIB, { path: 'src/orchestrator/lifecycle/provision.ts', near: /google/i }],
+    area: ['docker', 'src/openclaw/workspace.ts', 'src/openclaw/skills.ts', 'scripts/google-scenarios.mjs', LIB, { path: 'src/orchestrator/provisioning/', near: /google/i }, { path: 'src/orchestrator/files/agentsMd.ts', near: /google/i }],
   },
   {
     name: 'skills', cmd: ['node_modules/.bin/tsx', 'scripts/skills-scenarios.mjs'], against: 'install', minutes: '10–18', aiTurns: 'two',
     needs: 'room for 1 web-only agent and a configured AI source; no Google account or external browser service',
     proves: 'selection reaches the runtime, customized instructions survive disable/re-enable and explicit replacement/rollback, a plain Code Mode task invokes its skill fixture, and isolated practice observes skill and sample reads, its tokens in the agent\'s usage exactly once',
-    area: ['src/openclaw/skills.ts', 'src/openclaw/workspace.ts', 'src/openclaw/configWriter.ts', 'src/orchestrator/skills/skillsStatus.ts', 'src/orchestrator/skills/skillFiles.ts', 'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/skills/skills.ts', 'src/api/data/skillRoutes.ts', 'src/orchestrator/lifecycle/provision.ts', 'scripts/skills-scenarios.mjs', LIB,
-      'src/domain/redact.ts', 'src/orchestrator/usage/practiceUsage.ts', { path: 'src/api/usage/usageRoutes.ts', near: /practice/i },
+    area: ['src/openclaw/skills.ts', 'src/openclaw/workspace.ts', 'src/openclaw/configWriter.ts', 'src/orchestrator/skills/skillsStatus.ts', 'src/orchestrator/skills/skillFiles.ts', 'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/skills/skills.ts', 'src/api/data/skillRoutes.ts', ...PROVISION, 'scripts/skills-scenarios.mjs', LIB,
+      'src/domain/redact.ts', 'src/orchestrator/usage/practiceUsage.ts', 'src/domain/practiceSpent.ts', { path: 'src/api/usage/usageRoutes.ts', near: /practice/i },
       { path: ROUTES, near: /\/skills|readSkillsStatus/ }, { path: STORE, near: /curatedSkills|curated_skills/i }],
   },
   {
@@ -108,7 +118,7 @@ export const LIVE_TESTS = [
     name: 'core-features', cmd: ['node_modules/.bin/tsx', 'scripts/core-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'one', everyRelease: true,
     needs: 'room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
     proves: 'a new agent, through its running gateway: its web search is answered by the provider it was built for (Brave with the fleet\'s key), it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file',
-    area: ['docker', 'src/openclaw', 'src/orchestrator/lifecycle/provision.ts', 'src/providers/localDockerProvider.ts', 'src/orchestrator/settings/webSearch.ts',
+    area: ['docker', 'src/openclaw', ...PROVISION, 'src/providers/localDockerProvider.ts', 'src/orchestrator/settings/webSearch.ts',
       'scripts/core-scenarios.mjs', 'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', LIB],
   },
   {
@@ -120,15 +130,18 @@ export const LIVE_TESTS = [
     proves: 'an agent given a Telegram bot rebuilds with it, its gateway reports the channel connected, its chats are routed to this agent and to no bot that is gone, and its gateway sends a message to the owner; with --inbound, a message from the owner reaches the agent (a pairing request approved) and is answered',
     area: ['src/channels/channel.ts', 'src/channels/composite.ts', 'src/channels/telegramManual.ts', 'src/channels/telegramPool.ts', 'src/openclaw/configWriter.ts',
       'scripts/telegram-scenarios.mjs', 'scripts/telegram-live-helpers.mjs', LIB,
-      { path: 'src/api/chat/channelRoutes.ts', near: /'\/v1\/agents\/:id\/(telegram|pairing)/ }, { path: 'src/orchestrator/lifecycle/provision.ts', near: /telegram/i }],
+      { path: 'src/api/chat/channelRoutes.ts', near: /'\/v1\/agents\/:id\/(telegram|pairing)/ }, /* the whole file: its Telegram steps are `const … = async` inside one factory, which no anchor line names */ 'src/orchestrator/channels/botChanges.ts',
+      { path: 'src/orchestrator/channels/pairingChanges.ts', near: /function approve\b/ }, { path: 'src/orchestrator/provisioning/', near: /telegram/i }, { path: 'src/orchestrator/members/commandOwners.ts', near: /telegram/i }],
   },
   {
     name: 'candidate-gate', cmd: ['bash', 'scripts/candidate-gate.sh'], defaultArgs: ['hatchabot-runtime:latest'], against: 'install', minutes: '5–10', aiTurns: 'two',
     needs: 'the image to check (default: this machine\'s default image)',
     proves: 'an agent on that image builds, answers, and keeps its memory search and tools; every plugin Hatchabot relies on is still on it, and a web search through its running gateway is answered by the provider it was built for; and whether one practice turn on its OpenClaw keeps its transcript where Practice reads it and is counted once, so Practice may move to that release (HB-1418; only a warning when not)',
     // The practice turn: the practice script, the usage reader it counts the agent's own calls with, and its check (HB-1418).
-    area: ['docker', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs', 'scripts/candidate-gate.sh', 'src/openclaw', 'src/orchestrator/lifecycle/provision.ts',
+    area: ['docker', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs', 'scripts/candidate-gate.sh', 'src/openclaw', ...PROVISION,
       'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/usage/usage.ts', 'scripts/practice-check.ts',
+      // What the run spent, as the check reads it (it was in skillTrials.ts, HB-1620).
+      'src/domain/practiceSpent.ts',
       // Its last two steps: the relied-on plugins and the search through the running gateway (HB-1601).
       'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', 'scripts/relied-plugins.ts'],
   },
@@ -139,8 +152,8 @@ export const LIVE_TESTS = [
     // The CLI's `tasks` drives the cron routes (scheduleRoutes.ts) and the service's tasks (HB-0808).
     // Its create, list and delete are the agent lifecycle service's records and list (HB-0808 step 11).
     // Its `ask` is the memory service's turn (memoryTurns.ts) behind POST /v1/agents/:id/ask (memoryRoutes.ts, HB-0808 step 13).
-    area: ['src/openclaw', 'src/orchestrator/lifecycle/provision.ts', 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
-      'src/orchestrator/lifecycle/agentRecords.ts', 'src/orchestrator/lifecycle/agentList.ts', { path: 'src/api/agents/lifecycleRoutes.ts', near: /'\/v1\/agents(\/:id)?'/ },
+    area: ['src/openclaw', ...PROVISION, 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
+      'src/orchestrator/lifecycle/agentRecords.ts', 'src/domain/sourceRules.ts', 'src/orchestrator/lifecycle/agentList.ts', { path: 'src/api/agents/lifecycleRoutes.ts', near: /'\/v1\/agents(\/:id)?'/ },
       'src/orchestrator/memory/memoryTurns.ts', { path: 'src/api/chat/memoryRoutes.ts', near: /'\/v1\/agents\/:id\/ask'/ }],
   },
   {

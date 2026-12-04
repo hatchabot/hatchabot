@@ -1,4 +1,4 @@
-// web/app/actions.js: the page's event actions (onAction, runActions, actionFor), and esc().
+// web/app/actions.js: the page's event actions (onAction, runActions, actionFor), and what may not run them (data-untrusted, TOGGLE_ACTIONS).
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
@@ -18,14 +18,28 @@
  * data- values; {$: 'event'} the event. Markup built in the script gets
  * these attributes from onAction(). With no inline handlers, the page's
  * script policy needs no 'unsafe-inline' for them (HB-0812).
+ *
+ * Blocks of what agents, members and guests wrote (the web chat, a file's
+ * text, an app's output, a task's message…) are drawn as the whole content of
+ * an element marked data-untrusted: a container the page fills on its own, or
+ * an empty slot filled as text once its markup is placed (untrustedTexts,
+ * web/app/core.js). html`…` escapes them, but should markup ever get into
+ * one (HB-1623), no element in there runs an action: runActions passes it by.
+ * The mark holds only round an element's whole content: one round a value
+ * put in the same markup would be closed by a value that closed its element,
+ * so a name or a line inside the page's own markup has no mark, and escaping
+ * is its barrier. Escaping is also what stops what a mark cannot: inside one,
+ * a <label for>, a <button form>, a popovertarget or commandfor, or an id the
+ * page uses already, would still reach a control of the page outside it.
+ * A toggle needs no gesture (a <details open> drawn fires one), so it runs
+ * only the actions in TOGGLE_ACTIONS, which note a fold or fill a drawer.
  */
 function onAction(type, name, args = [], mods = '') {
-  let out = `data-on-${type}="${esc(name)}"`;
-  if (args.length) out += ` data-on-${type}-args="${esc(JSON.stringify(args))}"`;
-  if (mods) out += ` data-on-${type}-mods="${esc(mods)}"`;
-  return out;
+  return html`data-on-${type}="${name}"${args.length ? html` data-on-${type}-args="${JSON.stringify(args)}"` : ''}${mods ? html` data-on-${type}-mods="${mods}"` : ''}`;
 }
 const ACTION_EVENTS = ['click', 'dblclick', 'change', 'input', 'submit', 'keydown', 'toggle'];
+/** The only actions a toggle runs (scripts/check-web.mjs holds every data-on-toggle to it). */
+const TOGGLE_ACTIONS = new Set(['noteRtCapsOpen', 'noteSetupOpen', 'noteSpendPickOpen', 'settingsAdvToggled', 'sourceSpendToggle', 'pricesToggled', 'budgetsToggled']);
 function actionArg(a, el, ev) {
   if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.hasOwn(a, '$')) return a;
   switch (a.$) {
@@ -51,6 +65,10 @@ function runActions(ev) {
   for (let el = ev.target instanceof Element ? ev.target : null; el; el = ev.bubbles ? el.parentElement : null) {
     const names = el.getAttribute(attr);
     if (!names) continue;
+    // Inside what someone else wrote: not the page's markup, whatever it says (HB-1623).
+    if (el.closest('[data-untrusted]')) continue;
+    const list = names.split(' ');
+    if (ev.type === 'toggle' && !list.every((name) => TOGGLE_ACTIONS.has(name))) continue;
     const mods = (el.getAttribute(`${attr}-mods`) || '').split(' ').filter(Boolean);
     const key = mods.find((m) => m.startsWith('key='))?.slice(4);
     if (key !== undefined && ev.key !== key) continue;
@@ -58,7 +76,6 @@ function runActions(ev) {
     if (mods.includes('stop')) ev.stopPropagation();
     let args = [];
     try { args = JSON.parse(el.getAttribute(`${attr}-args`) || '[]'); } catch { args = []; }
-    const list = names.split(' ');
     const each = list.length > 1 ? args : [args];
     try {
       let result;
@@ -152,7 +169,7 @@ function chanRoomModeChanged(kind, value) {
 let ACTIONS;
 function actionFor(name) {
   ACTIONS ??= {
-    acceptShare, acctBootstrap, acctClaim, acctRecover, acctSignIn, act, addAccount, addAiProfile,
+    acceptShare, acctBootstrap, acctClaimSubmit, acctRecoverSubmit, acctSignIn, act, addAccount, addAiProfile,
     addChannelPoolBot, addClass, addCronJob, addDataSource, addEnvVar, addGitSource, addHost,
     addKnownPerson, addPeer, addPoolBot, addSetupField, addTodo, adoptInspect, adoptWebChanged,
     agentTelegramChanged, aiKindChanged, aiModelSelectChanged, appConnPicked, appGo,
@@ -163,7 +180,7 @@ function actionFor(name) {
     chanFindRooms, changeMyPassword, chanPasteTokens, chanRecheck, chanRemove, chanRichMessagesFrom,
     chanRoomFound, chanRoomModeChanged, chanRoomPicked, chanSaveRooms, chanSwap, checkDataSource,
     checkpointAgent, choicePick, clearAttention, clearAttentionSection, clickById, cloneAgent,
-    closeBackupCodes, closeConsole, closeDialog, closeRecoveryCode, confirmArchive,
+    closeBackupCodes, closeConsole, closeDialog, closeRecoveryCode, confirmArchive, confirmPick,
     copyAccountInvite, copyAndSay, copyFromEl, copyInvite, copyInviteTg, copyRunnerSetup,
     copyWebChatInvite, createAgent, createApiKeyProfileFromSetup, createFromScratch, createFromTodo,
     createSubscriptionProfile, cronModeChanged, del, delAiProfile, deleteClass, deleteCron,
@@ -212,9 +229,9 @@ function actionFor(name) {
     toggleCron, toggleDerivedLines, toggleImageDetails, toggleMoveAll, toggleReveal, tryOnAgent,
     tryPick, tryPickAll, turnOnFamilyAccounts, turnOnServe, unlinkDiscord, unlinkTelegram,
     updateClass, updateSelCount, v2AddTelegram, v2AppRemove, v2AppRetry, v2AppRollback, v2AppUpdate,
-    v2AppUpdateWith, v2BulkSection, v2CheckAll, v2ClearChecks, v2SwitchAgent, v2Close, v2CloseAccount,
+    v2AppUpdateWith, v2BulkSection, v2CheckAllAgents, v2ClearChecks, v2SwitchAgent, v2Close, v2CloseAccount,
     v2CopySection, v2DismissClassicMap, v2FilesSortBy, v2Fold, v2FoldActivity, v2ForgetLogins,
-    v2IconIdeas, v2IconPreview, v2IconSave, v2InlineHealth, v2LoadApp, v2LoadFiles, v2LoadVoice,
+    v2IconAskIdeas, v2IconDrawPreview, v2IconSave, v2InlineHealth, v2LoadApp, v2LoadFiles, v2LoadVoice,
     v2MoveInGroup, v2Open, v2OpenFile, v2OpenRec, v2RecoveryChoose, v2RecoveryGo, v2RecoveryToggle,
     v2SetBrowserFrom, v2SetCostPeriod, v2SetFilesCap, v2SetGroup, v2SetKeepLoginsFrom, v2SetSleep,
     v2SetSort, v2SetTheme, v2SetupOps, v2SetupVoice, v2SetView, v2SkillChange, v2SkillOpen,
@@ -223,8 +240,4 @@ function actionFor(name) {
     v2VerifyAccess, v2VoiceKeySettings, v2VoiceOpen, webChatSend, wizardAddBot,
   };
   return Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
-}
-
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }

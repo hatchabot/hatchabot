@@ -25,13 +25,13 @@ function botNameNote(a) {
     const clock = at > Date.now()
       ? ` (around ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
       : '';
-    return `<div class="pair">🏷 <span class="grow">Telegram still shows this bot under its old name.
-      It becomes <b>${esc(a.botNamePending.name)}</b> ${when}${clock} — Telegram limits how often a bot
+    return html`<div class="pair">🏷 <span class="grow">Telegram still shows this bot under its old name.
+      It becomes <b>${a.botNamePending.name}</b> ${when}${clock} — Telegram limits how often a bot
       may be renamed. Nothing else about the agent is affected.</span></div>`;
   }
   // Recent success only: after this it's just the bot's name, not news.
   if (a.botNamedAt && Date.now() - Date.parse(a.botNamedAt) < 30 * 60000) {
-    return `<div class="pair">✅ <span class="grow">Telegram bot renamed to <b>${esc(a.name)}</b> ${ago(a.botNamedAt)}.</span></div>`;
+    return html`<div class="pair">✅ <span class="grow">Telegram bot renamed to <b>${a.name}</b> ${ago(a.botNamedAt)}.</span></div>`;
   }
   return '';
 }
@@ -56,63 +56,65 @@ function goSetupValues(id, name) {
  * prompts, sync errors, a bot token to paste, people asking to be let in, the
  * members list — shown above its settings in the agent's sheet. opts:
  * skipFailure / skipTokenForm (the sheet shows those itself), setupValues (the
- * "fill its Setup values" notice).
+ * "fill its Setup values" notice), texts (untrustedTexts the caller fills once
+ * the notices are placed: a failure's reason and a sync error go in as text, HB-1623;
+ * without it they are put in the markup, escaped).
  */
 function agentNotices(a, opts = {}) {
   const pending = a.pendingAction?.type === 'bot_token';
   const pairs = pairings[a.id] ?? [];
-  return `
+  return html`
       ${opNotice(a)}
       ${recheckNote(a)}
-      ${opts.setupValues && templateUnfilled(a) ? `<div class="pair">⚙ <span class="grow">Template not configured — fill its Setup values to complete the description.</span>
+      ${opts.setupValues && templateUnfilled(a) ? html`<div class="pair">⚙ <span class="grow">Template not configured — fill its Setup values to complete the description.</span>
         <button type="button" ${onAction('click', 'goSetupValues', [`${a.id ?? ''}`, `${a.name ?? ''}`])}>Fill its Setup values</button></div>` : ''}
-      ${a.contextReset ? `<div class="pair" style="align-items:flex-start">🧠 <span class="grow"><b>Its chat started fresh ${esc(ago(a.contextReset.resetAt))}</b> — ${a.contextReset.lostMessages} earlier message${a.contextReset.lostMessages === 1 ? '' : 's'} are no longer in its context. Its saved memory is untouched; <b>Recover context</b> has it read the old conversation and keep what matters.</span>
+      ${a.contextReset ? html`<div class="pair" style="align-items:flex-start">🧠 <span class="grow"><b>Its chat started fresh ${ago(a.contextReset.resetAt)}</b> — ${a.contextReset.lostMessages} earlier message${a.contextReset.lostMessages === 1 ? '' : 's'} are no longer in its context. Its saved memory is untouched; <b>Recover context</b> has it read the old conversation and keep what matters.</span>
         <button class="primary" ${onAction('click', 'recoverContext', [`${a.id}`, `${a.name ?? ''}`])}>📥 Recover context</button>
         <button ${onAction('click', 'dismissContextReset', [`${a.id}`])} title="Stop offering this">Dismiss</button></div>` : ''}
-      ${a.updateAvailable && !isRechecking(a) ? `<div class="pair">⬆ <span class="grow">${updateBlurb(a)}</span>
+      ${a.updateAvailable && !isRechecking(a) ? html`<div class="pair">⬆ <span class="grow">${updateBlurb(a)}</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Update</button></div>` : ''}
-      ${rebuildOtherReasons(a).length && !isRechecking(a) ? `<div class="pair">${a.rebuild.level === 'required' ? '⚠' : '🛠'} <span class="grow">Needs a rebuild: ${esc(rebuildOtherReasons(a).join('; '))}. ${a.rebuild.level === 'required' && rebuildPolicyNow !== 'manual' ? 'This machine does it on its own once the agent is idle — or now:' : 'Memory is kept.'}</span>
+      ${rebuildOtherReasons(a).length && !isRechecking(a) ? html`<div class="pair">${a.rebuild.level === 'required' ? '⚠' : '🛠'} <span class="grow">Needs a rebuild: ${rebuildOtherReasons(a).join('; ')}. ${a.rebuild.level === 'required' && rebuildPolicyNow !== 'manual' ? 'This machine does it on its own once the agent is idle — or now:' : 'Memory is kept.'}</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
-      ${a.migratedTo ? `<div class="pair">📦 <span class="grow">Moved to <b>${esc(a.migratedTo)}</b>. This copy is a leftover — starting it would make two agents fight over the same Telegram bot.</span>
+      ${a.migratedTo ? html`<div class="pair">📦 <span class="grow">Moved to <b>${a.migratedTo}</b>. This copy is a leftover — starting it would make two agents fight over the same Telegram bot.</span>
         <button ${onAction('click', 'runsHere', [`${a.id}`, `${a.name ?? ''}`])}>Runs here again</button></div>` : ''}
-      ${a.peersPending && !isRechecking(a) ? `<div class="pair">🔗 <span class="grow">Peer changes apply on the next rebuild — that's what installs its consult tool.</span>
+      ${a.peersPending && !isRechecking(a) ? html`<div class="pair">🔗 <span class="grow">Peer changes apply on the next rebuild — that's what installs its consult tool.</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
-      ${a.pendingModel && a.pendingModel !== a.model && !isRechecking(a) ? `<div class="pair">🔄 <span class="grow">Will switch to <b>${esc(a.pendingModel)}</b> on the next rebuild — still running ${esc(a.model ?? '')}.</span>
+      ${a.pendingModel && a.pendingModel !== a.model && !isRechecking(a) ? html`<div class="pair">🔄 <span class="grow">Will switch to <b>${a.pendingModel}</b> on the next rebuild — still running ${a.model ?? ''}.</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
-      ${a.rebuildOnStart && a.state === 'STOPPED' ? `<div class="pair" id="rebuildOnStartNote-${esc(a.id)}">🕓 <span class="grow">A change is waiting: it comes up with it the next time it ${a.hibernatedAt ? 'wakes' : 'is started'} (a rebuild, memory kept).</span></div>` : ''}
-      ${(a.state === 'FAILED' || a.state === 'STOPPED') && a.stateReason && !opts.skipFailure ? `<div class="reason">${esc(a.stateReason)}</div>` : ''}
+      ${a.rebuildOnStart && a.state === 'STOPPED' ? html`<div class="pair" id="rebuildOnStartNote-${a.id}">🕓 <span class="grow">A change is waiting: it comes up with it the next time it ${a.hibernatedAt ? 'wakes' : 'is started'} (a rebuild, memory kept).</span></div>` : ''}
+      ${(a.state === 'FAILED' || a.state === 'STOPPED') && a.stateReason && !opts.skipFailure ? (opts.texts ? html`<div class="reason" ${opts.texts.slot(a.stateReason)}></div>` : html`<div class="reason">${a.stateReason}</div>`) : ''}
       ${botNameNote(a)}
       ${attentionFingerprint(a) && v2Mine(a) ? (attentionCleared(a)
-        ? `<div class="pair sub">🔕 <span class="grow">Cleared from Alerts — it comes back if something new happens.</span><button ${onAction('click', 'clearAttention', [`${a.id}`, false])}>Show again</button></div>`
-        : `<div class="pair sub"><span class="grow"></span><button ${onAction('click', 'clearAttention', [`${a.id}`])} title="Take it out of Alerts until something new happens">🔕 Clear from Alerts</button></div>`) : ''}
-      ${a.state === 'ARCHIVED' ? `<div class="pair">📥 <span class="grow">Archived — everything is kept.${a.webOnly ? '' : ` ${a.exportedAt ? '' : 'Its Telegram bot went back in the pool for another agent. '}Restore gives it a <b>new</b> bot; members will need the new link.`}</span></div>` : ''}
-      ${(isRechecking(a) ? [] : (a.dataSources ?? []).filter(d => d.syncError)).map(d => `
+        ? html`<div class="pair sub">🔕 <span class="grow">Cleared from Alerts — it comes back if something new happens.</span><button ${onAction('click', 'clearAttention', [`${a.id}`, false])}>Show again</button></div>`
+        : html`<div class="pair sub"><span class="grow"></span><button ${onAction('click', 'clearAttention', [`${a.id}`])} title="Take it out of Alerts until something new happens">🔕 Clear from Alerts</button></div>`) : ''}
+      ${a.state === 'ARCHIVED' ? html`<div class="pair">📥 <span class="grow">Archived — everything is kept.${a.webOnly ? '' : html` ${a.exportedAt ? '' : 'Its Telegram bot went back in the pool for another agent. '}Restore gives it a <b>new</b> bot; members will need the new link.`}</span></div>` : ''}
+      ${(isRechecking(a) ? [] : (a.dataSources ?? []).filter(d => d.syncError)).map(d => html`
         <div class="pair">
-          <span class="grow">⚠ <b>${esc(d.mountName)}</b> didn't sync — <span class="sub">${esc(d.syncError)}</span></span>
-          ${d.pubKey ? `<button ${onAction('click', 'openEdit showDeployKey', [[`${a.id}`, `${a.name ?? ''}`, "data"], [`${d.id ?? ''}`]])} title="Show the deploy key to add to this repo">🔑 Deploy key</button>` : ''}
-        </div>`).join('')}
+          <span class="grow">⚠ <b>${d.mountName}</b> didn't sync — ${opts.texts ? html`<span class="sub" ${opts.texts.slot(d.syncError)}></span>` : html`<span class="sub">${d.syncError}</span>`}</span>
+          ${d.pubKey ? html`<button ${onAction('click', 'openEdit showDeployKey', [[`${a.id}`, `${a.name ?? ''}`, "data"], [`${d.id ?? ''}`]])} title="Show the deploy key to add to this repo">🔑 Deploy key</button>` : ''}
+        </div>`)}
       ${pending && !opts.skipTokenForm ? tokenForm(a) : ''}
       ${pairs.map(p => {
         const kind = p.kind || 'telegram', tg = kind === 'telegram';
         // Slack and Discord have no account-level link, so "That's me" is always offered there.
         const selfBtn = !tg || !myAccount.telegramUserId;
-        return `
+        return html`
         <div class="pair">
-          <span class="grow">🔑 <b class="pii">${esc(p.meta?.firstName || p.meta?.username || p.id)}</b> wants to talk to this agent${tg ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}</span>
+          <span class="grow">🔑 <b class="pii">${p.meta?.firstName || p.meta?.username || p.id}</b> wants to talk to this agent${tg ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}</span>
           <button ${onAction('click', 'denyPair', [`${a.id}`, `${p.code ?? ''}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`, `${kind}`])}
                   title="Turn this request away. They can ask again by messaging the bot.">Not now</button>
-          ${selfBtn ? `<button class="primary" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])}
+          ${selfBtn ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])}
                   title="${tg ? 'This is your own Telegram: bind it to your login so every agent you make admits you automatically — no more pairing with yourself.' : `This is you on ${V2_CHAN_LABEL[kind] || kind}: link it to you on this agent.`}">That's me — link</button>` : ''}
-          ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : `<button class="${selfBtn ? '' : 'primary'}" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}
+          ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : html`<button class="${selfBtn ? '' : 'primary'}" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}
         </div>`;
-      }).join('')}
-      ${(members[a.id] ?? []).length > 1 ? `
+      })}
+      ${(members[a.id] ?? []).length > 1 ? html`
         <div class="members">👥 ${(members[a.id] ?? []).map(m => {
-          const label = m.role === 'owner' && (DEMO || !m.displayName) ? 'You' : `<span class="pii">${esc(m.displayName || m.userId.slice(0, 8))}</span>`;
+          const label = m.role === 'owner' && (DEMO || !m.displayName) ? 'You' : html`<span class="pii">${m.displayName || m.userId.slice(0, 8)}</span>`;
           const x = m.role === 'owner' ? '' :
-            `<button type="button" class="kick" title="Remove this member" aria-label="Remove this member" ${onAction('click', 'kick', [`${a.id}`, `${m.userId ?? ''}`, `${(m.displayName || (m.role === 'owner' ? 'You' : m.userId.slice(0, 8))) ?? ''}`])}>×</button>`;
-          return `<span class="member ${m.channelUserId ? 'linked' : ''}" title="${m.channelUserId ? 'Linked to Telegram' : 'Not linked to Telegram yet'}">${label}${m.role === 'owner' ? ' ★' : ''}${x}</span>`;
-        }).join('')}
+            html`<button type="button" class="kick" title="Remove this member" aria-label="Remove this member" ${onAction('click', 'kick', [`${a.id}`, `${m.userId ?? ''}`, `${(m.displayName || (m.role === 'owner' ? 'You' : m.userId.slice(0, 8))) ?? ''}`])}>×</button>`;
+          return html`<span class="member ${m.channelUserId ? 'linked' : ''}" title="${m.channelUserId ? 'Linked to Telegram' : 'Not linked to Telegram yet'}">${label}${m.role === 'owner' ? ' ★' : ''}${x}</span>`;
+        })}
         </div>` : ''}`;
 }
 
@@ -123,9 +125,9 @@ async function skipTelegram(id, name) {
   catch (e) { toast(e.message, 12000); }
 }
 function tokenForm(a) {
-  return `
+  return html`
   <div class="token-form">
-    <pre>${esc(a.pendingAction.instructions)}</pre>
+    <pre>${a.pendingAction.instructions}</pre>
     <div class="row">
       <input type="text" class="grow" id="tok-${a.id}" placeholder="123456789:AA...">
       <button class="primary" ${onAction('click', 'submitToken', [`${a.id}`])}>Connect</button>
@@ -166,10 +168,9 @@ let editAgentId = null, logsAgentId = null;
  * one's editor and be saved into it (night review, 2026-09-27).
  */
 let editLoaded = null;
-// Each read numbered: SOUL.md, then MEMORY.md, then SOUL.md again matched the
+// Each read a turn (latest): SOUL.md, then MEMORY.md, then SOUL.md again matched the
 // first read's agent and file once more, and its late answer replaced what was
 // typed since — and Save wrote that older text (audit #048).
-let editLoadGen = 0;
 /**
  * Another file picked in the editor: an edit of the one shown that is not
  * saved yet is asked about first, and kept, with its file still chosen,
@@ -189,10 +190,10 @@ function pickEditFile() {
 async function loadEditFile() {
   // For the agent the forms are filled for, the latest read, and of the file still chosen: no other fills the editor.
   const file = $('editFile').value;
-  let gen;
-  const r = sheetRead(() => gen === editLoadGen && $('editFile').value === file);
+  let turn;
+  const r = sheetRead(() => turn.ok() && $('editFile').value === file);
   if (!r.id) return;
-  gen = ++editLoadGen;
+  turn = latest('editFile');
   editLoaded = null;
   sheetFill(['editContent'], () => { // each value put in here is the page's, not typed
     $('editErr').textContent = '';
@@ -244,7 +245,7 @@ async function saveEditFile() {
 async function openLogs(id, name) {
   logsAgentId = id;
   $('logsAgent').textContent = name;
-  logsDlg.showModal();
+  $('logsDlg').showModal();
   await loadLogs();
 }
 
@@ -252,35 +253,32 @@ let setupLogAgentId = null;
 async function openSetupLog(id, name) {
   setupLogAgentId = id;
   $('setupLogAgent').textContent = name;
-  setupLogDlg.showModal();
+  $('setupLogDlg').showModal();
   await loadSetupLog();
 }
-// Each read numbered: a slow answer for the agent opened before paints
+// Each read a turn (latest): a slow answer for the agent opened before paints
 // nothing over the one opened since (review, 2026-10-22).
-let setupLogGen = 0, logsGen = 0;
 async function loadSetupLog() {
   if (!setupLogAgentId) return;
-  const gen = ++setupLogGen;
+  const gen = latest('setupLog');
   try {
     const r = await api(`/v1/agents/${setupLogAgentId}/events?limit=80`);
-    if (gen !== setupLogGen) return;
+    if (!gen.ok()) return;
     const when = (iso) => { const d = new Date(iso); return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`; };
-    $('setupLogBody').innerHTML = r.events.length
-      ? r.events.map(e => `<div style="display:flex;gap:10px;padding:3px 0;border-bottom:1px solid var(--line)"><span class="sub" style="flex:none;font-variant-numeric:tabular-nums">${esc(when(e.at))}</span><span>${esc(e.label)}${e.note ? ` <span class="sub">— ${esc(String(e.note).slice(0, 200))}</span>` : ''}</span></div>`).join('')
-      : '<div class="sub">Nothing recorded yet.</div>';
-  } catch (e) { if (gen === setupLogGen) $('setupLogBody').textContent = e.message; }
+    $('setupLogBody').innerHTML = r.events.length ? html`${r.events.map(e => html`<div style="display:flex;gap:10px;padding:3px 0;border-bottom:1px solid var(--line)"><span class="sub" style="flex:none;font-variant-numeric:tabular-nums">${when(e.at)}</span><span>${e.label}${e.note ? html` <span class="sub">— ${String(e.note).slice(0, 200)}</span>` : ''}</span></div>`)}` : '<div class="sub">Nothing recorded yet.</div>';
+  } catch (e) { if (gen.ok()) $('setupLogBody').textContent = e.message; }
 }
 
 async function loadLogs() {
   if (!logsAgentId) return;
-  const gen = ++logsGen;
+  const gen = latest('logs');
   $('logsText').textContent = 'Loading…';
   try {
     const l = await api(`/v1/agents/${logsAgentId}/logs?lines=120`);
-    if (gen !== logsGen) return;
+    if (!gen.ok()) return;
     $('logsText').textContent = l.text || '(no recent output)';
     $('logsText').scrollTop = $('logsText').scrollHeight;
-  } catch (e) { if (gen === logsGen) $('logsText').textContent = e.message; }
+  } catch (e) { if (gen.ok()) $('logsText').textContent = e.message; }
 }
 
 // The sections of editDlg, which the agent sheet borrows.
@@ -322,19 +320,16 @@ function drawPeers(id, candidates) {
   const me = v2Find(id)?.name || 'this agent';
   const state = (c) => (c.asleep ? ' (asleep, wakes when asked)' : c.stopped ? ' (stopped: answers once started)'
     : c.failed ? ' (failed: answers once it runs again)' : '');
-  $('peerPick').innerHTML = `<option value="">${candidates.length ? 'Pick one of your agents…' : 'No other agents yet'}</option>`
-    + candidates
-      .map(c => `<option value="${esc(c.id)}">${esc(c.name + state(c) + (c.granted ? ' — in the list' : ''))}</option>`).join('');
+  $('peerPick').innerHTML = html`<option value="">${candidates.length ? 'Pick one of your agents…' : 'No other agents yet'}</option>${candidates
+      .map(c => html`<option value="${c.id}">${c.name + state(c) + (c.granted ? ' — in the list' : '')}</option>`)}`;
   $('peerActs').checked = false; $('peerAsksBack').checked = false;
   // Nothing asks the Hatchabot agent: its own sheet has no tick for being asked back.
   $('peerAsksBackRow').hidden = !!v2Find(id)?.ops;
   peerTickWords(id, null);
   const mine = candidates.filter(c => c.granted);
-  $('agentPeerList').innerHTML = mine.length
-    ? mine.map(c => `<div class="pair"><span class="grow"><b>${esc(c.name)}</b><br><span class="sub">${
-        esc(`${c.allowActions ? `Acts on what ${me} asks` : 'Answers questions only'} · ${c.asksBack ? `both ways: it can ask ${me} too${c.asksBackActs ? `, and have ${me} act on what it asks` : ''}` : 'one way'}${c.asleep ? ' · asleep, wakes when asked' : c.stopped ? ' · stopped: answers once started' : c.failed ? ' · failed: answers once it runs again' : ''}`)
-      }</span></span><button class="peer-edit" aria-label="${esc(`Edit the link with ${c.name}`)}" ${onAction('click', 'editPeer', [`${c.id}`])}>Edit</button><button class="danger peer-x" aria-label="${esc(`Remove the link with ${c.name}`)}" title="Remove the link" ${onAction('click', 'removePeer', [`${c.id}`, `${c.name}`])}>×</button></div>`).join('')
-    : `<span>${candidates.length ? 'None yet: pick one above and press Apply.' : 'No other agents to ask yet.'}</span>`;
+  $('agentPeerList').innerHTML = mine.length ? html`${mine.map(c => html`<div class="pair"><span class="grow"><b>${c.name}</b><br><span class="sub">${
+        `${c.allowActions ? `Acts on what ${me} asks` : 'Answers questions only'} · ${c.asksBack ? `both ways: it can ask ${me} too${c.asksBackActs ? `, and have ${me} act on what it asks` : ''}` : 'one way'}${c.asleep ? ' · asleep, wakes when asked' : c.stopped ? ' · stopped: answers once started' : c.failed ? ' · failed: answers once it runs again' : ''}`
+      }</span></span><button class="peer-edit" aria-label="${`Edit the link with ${c.name}`}" ${onAction('click', 'editPeer', [`${c.id}`])}>Edit</button><button class="danger peer-x" aria-label="${`Remove the link with ${c.name}`}" title="Remove the link" ${onAction('click', 'removePeer', [`${c.id}`, `${c.name}`])}>×</button></div>`)}` : html`<span>${candidates.length ? 'None yet: pick one above and press Apply.' : 'No other agents to ask yet.'}</span>`;
   $('peerApplyBtn').textContent = 'Apply';
   peerButtons(id); // on, unless a change to its list is out (HB-1484)
 }
@@ -358,7 +353,7 @@ async function loadPeers() {
     const { candidates } = await api(`/v1/agents/${r.id}/peers`);
     r.fill(['paneEditPeers'], () => { peersLoadedFor = r.id; peersCurrent = r.mine; drawPeers(r.id, candidates ?? []); });
   } catch (e) {
-    r.fill(['paneEditPeers'], () => { el.innerHTML = esc(e.message); $('peerPick').innerHTML = '<option value="">Could not read your agents</option>'; });
+    r.fill(['paneEditPeers'], () => { el.innerHTML = html`${e.message}`; $('peerPick').innerHTML = '<option value="">Could not read your agents</option>'; });
   }
 }
 /** A pick in the add row: its ticks as its link is (both off for an agent not in the list), in words with both names. */
@@ -497,9 +492,7 @@ async function renderConnections() {
   });
   api('/v1/connections').then(({ connections }) => picker.fill(['connAttachPick'], () => {
     const open = connections.filter(c => !c.attachedTo.some(a => a.id === picker.id));
-    $('connAttachPick').innerHTML = open.length
-      ? open.map(c => `<option value="${c.id}">${DEMO ? 'account' : esc(c.email)}</option>`).join('')
-      : '<option value="">— no account left to attach —</option>';
+    $('connAttachPick').innerHTML = open.length ? html`${open.map(c => html`<option value="${c.id}">${DEMO ? 'account' : c.email}</option>`)}` : '<option value="">— no account left to attach —</option>';
     sheetButton('connAttachBtn', picker.id); // on with an account to attach, unless its own Attach is out (HB-1484)
   })).catch(() => picker.fill(['connAttachPick'], () => {
     $('connAttachPick').innerHTML = '<option value="">— could not read your accounts; reopen to try again —</option>';
@@ -507,15 +500,13 @@ async function renderConnections() {
   try {
     const { accounts } = await api(`/v1/agents/${r.id}/connections`);
     r.draw(() => {
-      el.innerHTML = accounts.length
-        ? accounts.map((a, i) => `<div class="pair"><span class="grow"><b class="pii">${esc(a.email)}</b>
-            <span class="sub">${esc(a.auth)}${a.client && a.client !== 'default' ? ` · client: ${esc(a.client)}` : ''}</span>
+      el.innerHTML = accounts.length ? html`${accounts.map((a, i) => html`<div class="pair"><span class="grow"><b class="pii">${a.email}</b>
+            <span class="sub">${a.auth}${a.client && a.client !== 'default' ? ` · client: ${a.client}` : ''}</span>
             <span id="connGmailOut${i}" class="sub" role="status" style="display:block"></span></span>
-            ${!a.services || a.services.includes('gmail') ? `<button title="Checks the sign-in and asks Gmail for the inbox's counts, from inside the agent. Reads no mail and sends nothing." ${onAction('click', 'testAgentGmail', [{ $: 'el' }, `${a.email ?? ''}`, (i)])}>Test Gmail</button>` : ''}
-            <button class="danger" title="Takes this agent's access away at once; the Google account itself is untouched" ${onAction('click', 'disconnectAccount', [`${a.email ?? ''}`])}>Disconnect</button></div>`).join('')
-        : 'None yet — attach one above, or ask the agent to connect its own.';
+            ${!a.services || a.services.includes('gmail') ? html`<button title="Checks the sign-in and asks Gmail for the inbox's counts, from inside the agent. Reads no mail and sends nothing." ${onAction('click', 'testAgentGmail', [{ $: 'el' }, `${a.email ?? ''}`, (i)])}>Test Gmail</button>` : ''}
+            <button class="danger" title="Takes this agent's access away at once; the Google account itself is untouched" ${onAction('click', 'disconnectAccount', [`${a.email ?? ''}`])}>Disconnect</button></div>`)}` : 'None yet — attach one above, or ask the agent to connect its own.';
     });
-  } catch (e) { r.draw(() => { el.innerHTML = esc(e.message); }); }
+  } catch (e) { r.draw(() => { el.innerHTML = html`${e.message}`; }); }
 }
 
 /** Real calls at Google from inside this agent, for one account. */
@@ -563,21 +554,21 @@ let platformConnections = [];
 function renderConnServices() {
   const box = $('connServices');
   if (box.childElementCount) return; // static — render once
-  box.innerHTML = CONN_SERVICES.map(([key, label, on]) => `
+  box.innerHTML = html`${CONN_SERVICES.map(([key, label, on]) => html`
     <label style="display:flex;gap:5px;align-items:center;font-weight:400;margin:0;width:auto;cursor:pointer">
-      <input type="checkbox" data-svc="${key}"${on ? ' checked' : ''} style="width:auto;flex:none"> ${label}</label>`).join('');
+      <input type="checkbox" data-svc="${key}"${on ? ' checked' : ''} style="width:auto;flex:none"> ${label}</label>`)}`;
 }
 
 async function loadConnections() {
   renderConnServices();
   try {
     const cs = await api('/v1/google-oauth/client');
-    $('connClientBox').innerHTML = cs.configured ? `
+    $('connClientBox').innerHTML = cs.configured ? html`
       <div class="pair" style="flex-wrap:wrap;gap:6px">
-        <span class="grow">🔑 OAuth client <code style="font-size:12px">${esc(cs.clientId.slice(0, 24))}…</code>
+        <span class="grow">🔑 OAuth client <code style="font-size:12px">${cs.clientId.slice(0, 24)}…</code>
           <span class="sub">the one-time Google Cloud setup is done for this server</span></span>
         <button ${onAction('click', 'removeOAuthClient')} class="danger">Remove</button>
-      </div>` : `
+      </div>` : html`
       <details style="border:1px solid var(--warn);border-radius:10px;padding:10px 12px" open>
         <summary style="cursor:pointer"><b>One-time setup (server owner):</b> create this server's Google OAuth client</summary>
         <div class="sub" style="margin-top:8px">
@@ -604,7 +595,7 @@ async function loadConnections() {
               application</b> → under <b>Authorized redirect URIs</b>, add exactly:</li>
           </ol>
           <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
-            <code id="connRedirectUri" style="flex:1;padding:6px 8px;background:var(--panel-2);border-radius:6px;font-size:12px;word-break:break-all">${esc(cs.redirectUri)}</code>
+            <code id="connRedirectUri" style="flex:1;padding:6px 8px;background:var(--panel-2);border-radius:6px;font-size:12px;word-break:break-all">${cs.redirectUri}</code>
             <button ${onAction('click', 'copyFromEl', ["connRedirectUri", "Copied", "Could not copy — select the address and copy it by hand", 3000, 8000])}>Copy</button>
           </div>
           <div class="sub" style="margin:2px 0 8px">5. Paste the client ID and secret it gives you:</div>
@@ -618,37 +609,36 @@ async function loadConnections() {
             "unverified" warning at connect time, once).</div>
         </div>
       </details>`;
-  } catch (e) { $('connClientBox').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { $('connClientBox').innerHTML = html`<div class="sub">${e.message}</div>`; }
   try {
     const { connections, ending } = await api('/v1/connections');
     platformConnections = connections;
-    $('connVault').innerHTML = connections.length ? connections.map(c => {
+    $('connVault').innerHTML = connections.length ? html`${connections.map(c => {
       const agents = c.attachedTo ?? [];
       const rows = agents.length ? agents.map(a => {
         const old = !c.needsReconnect && a.secretPending;
         const badge = a.stale || old ? '⚠' : (a.materializedAt ? '✓' : '·');
-        const when = a.attachedAt ? `attached ${esc(a.attachedAt.slice(0, 10))}` : 'attached before this was tracked';
+        const when = a.attachedAt ? `attached ${a.attachedAt.slice(0, 10)}` : 'attached before this was tracked';
         const pull = a.materializedAt ? `, token pulled ${ago(a.materializedAt)}` : ', token pull not tracked yet';
-        const warn = a.stale ? ' · <b>stale — reconnect this account, then re-attach this agent to pull the new token</b>'
-          : old ? ' · <b>still has the old client secret — it gets the new one at its next start or rebuild; keep the old secret at Google until then</b>' : '';
-        return `
+        const warn = a.stale ? html` · <b>stale — reconnect this account, then re-attach this agent to pull the new token</b>`
+          : old ? html` · <b>still has the old client secret — it gets the new one at its next start or rebuild; keep the old secret at Google until then</b>` : '';
+        return html`
         <div class="sub" style="display:flex;gap:6px;align-items:baseline${a.stale || old ? ';color:var(--warn)' : ''}">
           <span>${badge}</span>
-          <span class="grow"><b style="font-weight:600">${esc(a.name)}</b> — ${when}${pull}${warn}</span>
+          <span class="grow"><b style="font-weight:600">${a.name}</b> — ${when}${pull}${warn}</span>
         </div>`;
-      }).join('')
-        : '<div class="sub">not attached to any agent yet</div>';
-      return `
+      })
+        : html`<div class="sub">not attached to any agent yet</div>`;
+      return html`
       <div class="pair" style="flex-wrap:wrap;gap:6px;align-items:flex-start">
-        <span class="grow"><b class="pii">${esc(c.email)}</b>${c.staleCount ? ` <span style="color:var(--warn);font-size:12px">· ${c.staleCount} stale</span>` : ''}${c.secretPendingCount ? ` <span style="color:var(--warn);font-size:12px">· ${c.secretPendingCount} waiting for the new secret</span>` : ''}${c.needsReconnect ? ` <span class="conn-reconnect" style="color:var(--warn);font-size:12px">· ⚠ made with an earlier OAuth client — press Connect and pick this account again</span>` : ''}
-          <span class="sub">${esc((c.services ?? []).join(', ') || 'default services')} · last consent ${esc((c.createdAt || '').slice(0, 10))}${c.createdAt ? ` (${ago(c.createdAt)})` : ''}</span>
+        <span class="grow"><b class="pii">${c.email}</b>${c.staleCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.staleCount} stale</span>` : ''}${c.secretPendingCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.secretPendingCount} waiting for the new secret</span>` : ''}${c.needsReconnect ? html` <span class="conn-reconnect" style="color:var(--warn);font-size:12px">· ⚠ made with an earlier OAuth client — press Connect and pick this account again</span>` : ''}
+          <span class="sub">${((c.services ?? []).join(', ') || 'default services')} · last consent ${(c.createdAt || '').slice(0, 10)}${c.createdAt ? ` (${ago(c.createdAt)})` : ''}</span>
           <div style="margin-top:4px;display:flex;flex-direction:column;gap:2px">${rows}</div></span>
         <button class="danger" ${onAction('click', 'removeConnection', [`${c.id ?? ''}`, `${c.email ?? ''}`])}>Remove</button>
       </div>`;
-    }).join('')
-      : 'None yet — press Connect above. Each person connects their own accounts from their own login.';
+    })}` : 'None yet — press Connect above. Each person connects their own accounts from their own login.';
     renderConnEnding(ending);
-  } catch (e) { $('connVault').innerHTML = esc(e.message); }
+  } catch (e) { $('connVault').innerHTML = html`${e.message}`; }
 }
 
 /**
@@ -661,23 +651,23 @@ function renderConnEnding(ending) {
   const rows = ending || [];
   el.hidden = !rows.length;
   if (!rows.length) { el.innerHTML = ''; return; }
-  const day = (iso) => esc(String(iso || '').slice(0, 10));
+  const day = (iso) => String(iso || '').slice(0, 10);
   // A token a reconnect with another Google Cloud project's client replaced (HB-1396): the account stays connected.
   const what = (x) => x.replaced ? 'the access it gave the OAuth client used before it was connected again' : 'its access';
   // Not only removed accounts: a reconnected one's replaced token is listed too (HB-1396).
-  el.innerHTML = `<h4 style="margin:16px 0 4px">Access still being ended</h4>` + rows.map(x => x.givenUpAt ? `
+  el.innerHTML = html`<h4 style="margin:16px 0 4px">Access still being ended</h4>${rows.map(x => x.givenUpAt ? html`
     <div class="pair conn-given-up" style="flex-wrap:wrap;gap:6px;align-items:flex-start;color:var(--warn)">
-      <span class="grow">⚠ <b class="pii">${esc(x.email)}</b> — Hatchabot asked Google ${esc(String(x.tries))} times from ${day(x.since)} to end ${what(x)}, and Google never confirmed it. It stopped asking on ${day(x.givenUpAt)} and deleted its copy of the token.
-        <span class="sub">Remove the access by hand: in that Google Account, Security → Your connections to third-party apps &amp; services${x.replaced ? ' (the app of that earlier client, not the one connected now)' : ''}.${x.lastAnswer ? ` Its last answer: ${esc(x.lastAnswer)}.` : ''}</span></span>
-      <button data-id="${esc(x.id)}" ${onAction('click', 'dismissConnEnding', [{ $: 'el' }])}>Done — I removed it</button>
-    </div>` : `
+      <span class="grow">⚠ <b class="pii">${x.email}</b> — Hatchabot asked Google ${String(x.tries)} times from ${day(x.since)} to end ${what(x)}, and Google never confirmed it. It stopped asking on ${day(x.givenUpAt)} and deleted its copy of the token.
+        <span class="sub">Remove the access by hand: in that Google Account, Security → Your connections to third-party apps &amp; services${x.replaced ? ' (the app of that earlier client, not the one connected now)' : ''}.${x.lastAnswer ? ` Its last answer: ${x.lastAnswer}.` : ''}</span></span>
+      <button data-id="${x.id}" ${onAction('click', 'dismissConnEnding', [{ $: 'el' }])}>Done — I removed it</button>
+    </div>` : html`
     <div class="sub conn-ending" style="display:flex;gap:6px;align-items:baseline">
       <span>·</span>
-      <span class="grow"><b class="pii" style="font-weight:600">${esc(x.email)}</b> — ${x.replaced ? `connected again with another OAuth client ${day(x.since)}` : `removed ${day(x.since)}`}${x.since ? ` (${ago(x.since)})` : ''}; ${x.copyLeft
+      <span class="grow"><b class="pii" style="font-weight:600">${x.email}</b> — ${x.replaced ? `connected again with another OAuth client ${day(x.since)}` : `removed ${day(x.since)}`}${x.since ? ` (${ago(x.since)})` : ''}; ${x.copyLeft
         // Google's part is done; only the secret store kept Hatchabot's copy (HB-1336 review).
-        ? `Google's part is done, but Hatchabot's copy of its token could not be deleted yet${x.lastAnswer ? ` (${esc(x.lastAnswer)}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes.`
-        : `ending ${what(x)} at Google is not confirmed yet${x.lastAnswer ? ` (${esc(x.lastAnswer)}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes, for at least a week.`}</span>
-    </div>`).join('');
+        ? `Google's part is done, but Hatchabot's copy of its token could not be deleted yet${x.lastAnswer ? ` (${x.lastAnswer}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes.`
+        : `ending ${what(x)} at Google is not confirmed yet${x.lastAnswer ? ` (${x.lastAnswer}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes, for at least a week.`}</span>
+    </div>`)}`;
 }
 
 async function dismissConnEnding(btn) {
@@ -788,8 +778,8 @@ function prepareEdit(id, name, tab = 'def') {
     $('gitKeyOut').style.display = 'none';
     showEditTab(tab);
     const cur = agents.find(x => x.id === id);
-    $('editProfile').innerHTML = profiles.map(p =>
-      `<option value="${p.id}"${p.id === cur?.aiProfileId ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`).join('');
+    $('editProfile').innerHTML = html`${profiles.map(p =>
+      html`<option value="${p.id}"${p.id === cur?.aiProfileId ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}`;
     renderModelPickerForAgent(cur);
     void populateImagePicker(cur?.image ?? '');
     if ($('editEmbedMode')) { $('editEmbedMode').value = cur?.embedMode || 'baked'; $('embedModeStatus').textContent = cur ? embedModeText(cur) : ''; }
@@ -820,18 +810,16 @@ async function loadSnapshots() {
   try {
     const snaps = await api(`/v1/agents/${r.id}/snapshots`);
     r.draw(() => {
-      el.innerHTML = snaps.length
-        ? snaps.map(s => `
+      el.innerHTML = snaps.length ? html`${snaps.map(s => html`
           <div class="pair">
-            <span class="grow">🕘 <b>${esc(s.label)}</b>
+            <span class="grow">🕘 <b>${s.label}</b>
               <span style="color:var(--dim)">${ago(s.createdAt)} · ${s.files.length} files${s.reason === 'manual' ? ' · kept' : ''}</span>
             </span>
             <button ${onAction('click', 'revertSnapshot', [`${s.id}`, `${s.label ?? ''}`])}>Revert</button>
             <button class="danger" title="Delete this restore point" ${onAction('click', 'deleteSnapshot', [`${s.id}`, `${s.label ?? ''}`])}>×</button>
-          </div>`).join('')
-        : '<div class="sub">No snapshots yet — one is taken automatically before your next edit.</div>';
+          </div>`)}` : '<div class="sub">No snapshots yet — one is taken automatically before your next edit.</div>';
     });
-  } catch (e) { r.draw(() => { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }); }
+  } catch (e) { r.draw(() => { el.innerHTML = html`<div class="sub">${e.message}</div>`; }); }
 }
 
 async function takeSnapshot() {
@@ -916,11 +904,9 @@ function renderModelPicker(menu, def, override) {
     // the UI reports what the agent is actually still pinned to.
     const stale = override && !menu.includes(override);
     $('editModel').innerHTML =
-      `<option value=""${!override ? ' selected' : ''}>Source default (${esc(def)})</option>` +
-      menu.map(m =>
-        `<option value="${esc(m)}"${m === override ? ' selected' : ''}>${esc(m)}${m === def ? ' — default' : ''}</option>`
-      ).join('') +
-      (stale ? `<option value="${esc(override)}" selected>${esc(override)} — no longer offered</option>` : '');
+      html`<option value=""${!override ? ' selected' : ''}>Source default (${def})</option>${menu.map(m =>
+        html`<option value="${m}"${m === override ? ' selected' : ''}>${m}${m === def ? ' — default' : ''}</option>`
+      )}${stale ? html`<option value="${override}" selected>${override} — no longer offered</option>` : ''}`;
   });
 }
 
@@ -1029,36 +1015,36 @@ async function switchProfile() {
 function renderDataList(sources) {
   editData = sources ?? [];
   const badge = d => d.access === 'rw'
-    ? '<span style="color:var(--accent);font-weight:600">writable</span>'
-    : '<span style="color:var(--dim)">read-only</span>';
+    ? html`<span style="color:var(--accent);font-weight:600">writable</span>`
+    : html`<span style="color:var(--dim)">read-only</span>`;
   const isPublicRepo = d => d.kind === 'git' && /^https:\/\//.test(d.repoUrl || '');
   const icon = d => isPublicRepo(d) ? '🌐' : d.kind === 'git' ? '🔧' : (d.access === 'rw' ? '✏️' : '📁');
   // Where the agent finds it: a repo is cloned under its home (~/.openclaw/<repo>), a folder is mounted under /data.
   const where = d => isPublicRepo(d)
-    ? `→ ~/.openclaw/${esc(d.mountName)} · public, read-only`
+    ? `→ ~/.openclaw/${d.mountName} · public, read-only`
     : d.kind === 'git'
-    ? `→ ~/.openclaw/${esc(d.mountName)} · ${badge(d)}`
-    : `→ ${d.mountAtHostPath ? esc(d.hostPath) + ' (same path)' : '/data/' + esc(d.mountName)} · ${badge(d)}`;
+    ? html`→ ~/.openclaw/${d.mountName} · ${badge(d)}`
+    : html`→ ${d.mountAtHostPath ? d.hostPath + ' (same path)' : '/data/' + d.mountName} · ${badge(d)}`;
   // Legacy shared folders have no data-source row to update — they're managed
   // through sharedPaths, so they get no toggle. The button says what it DOES
   // ("Make writable"), not a state: "→ writable" read as already writable (Chris, 2026-10-23).
   const toggle = d => (d.legacy || isPublicRepo(d)) ? '' :
-    `<button ${onAction('click', 'setDataAccess', [`${d.id ?? ''}`, `${d.access === 'rw' ? 'ro' : 'rw'}`])}
+    html`<button ${onAction('click', 'setDataAccess', [`${d.id ?? ''}`, `${d.access === 'rw' ? 'ro' : 'rw'}`])}
              title="${d.access === 'rw' ? 'Take write access away' : 'Allow this agent to write here'} — applies on the next rebuild">
        ${d.access === 'rw' ? 'Make read-only' : 'Make writable'}</button>`;
-  const line = (d) => `<div class="pair" data-ds="${esc(d.id || '')}"><span class="grow">${icon(d)} <code>${esc(d.hostPath || d.repoUrl || d.mountName)}</code>
+  const line = (d) => html`<div class="pair" data-ds="${d.id || ''}"><span class="grow">${icon(d)} <code>${d.hostPath || d.repoUrl || d.mountName}</code>
         <span class="sub">${where(d)}</span><span class="sub ds-check" style="display:block"></span></span>
         ${toggle(d)}
-        ${d.legacy ? '' : `<button ${onAction('click', 'checkDataSource', [`${d.id ?? ''}`, { $: 'el' }])} title="${d.kind === 'git' ? 'Ask the git host from this machine: does the repo answer with this key?' : 'Is the folder there, and can the service read' + (d.access === 'rw' ? ' and write' : '') + ' it?'}">Test</button>`}
-        ${d.kind === 'git' && d.pubKey ? `<button ${onAction('click', 'showDeployKey', [`${d.id ?? ''}`])} title="Show the deploy key to add to the repo on GitHub">🔑 Deploy key</button>` : ''}
+        ${d.legacy ? '' : html`<button ${onAction('click', 'checkDataSource', [`${d.id ?? ''}`, { $: 'el' }])} title="${d.kind === 'git' ? 'Ask the git host from this machine: does the repo answer with this key?' : 'Is the folder there, and can the service read' + (d.access === 'rw' ? ' and write' : '') + ' it?'}">Test</button>`}
+        ${d.kind === 'git' && d.pubKey ? html`<button ${onAction('click', 'showDeployKey', [`${d.id ?? ''}`])} title="Show the deploy key to add to the repo on GitHub">🔑 Deploy key</button>` : ''}
         <button class="danger" ${onAction('click', 'removeDataSource', [`${d.id ?? ''}`])}>×</button></div>`;
   // Folders and repos are different things with different rules; listing them
   // together made one section that answered neither question (2026-09-20).
   const folders = editData.filter(d => d.kind !== 'git');
   const repos = editData.filter(d => d.kind === 'git');
-  $('dataList').innerHTML = folders.length ? folders.map(line).join('')
+  $('dataList').innerHTML = folders.length ? html`${folders.map(line)}`
     : '<div class="sub">No folders — it sees only its own workspace.</div>';
-  if ($('repoList')) $('repoList').innerHTML = repos.length ? repos.map(line).join('') : '<div class="sub">None yet.</div>';
+  if ($('repoList')) $('repoList').innerHTML = repos.length ? html`${repos.map(line)}` : '<div class="sub">None yet.</div>';
 }
 
 function onRepoPublic() {
@@ -1099,7 +1085,7 @@ async function addGitSource() {
  * after another agent was opened says whose it is (HB-0584, HB-0587, HB-0590).
  */
 function agentPrefix(id) {
-  const shown = v2AgentDlg.open ? v2AgentId : editDlg.open ? editAgentId : null;
+  const shown = $('v2AgentDlg').open ? v2AgentId : editDlg.open ? editAgentId : null;
   return shown === id ? '' : `${agents.find(x => x.id === id)?.name || 'The agent'}: `;
 }
 /**
@@ -1108,7 +1094,7 @@ function agentPrefix(id) {
  * still go into them, is kept in three places and asked in one, forAgent:
  *   editAgentId   the agent they are filled for (prepareEdit fills them, and sets it);
  *   a request generation, per thing read into them: a later read of it refuses the answer to an
- *                 earlier one (sheetRead: sheetReads by name, or a read's own count, editLoadGen);
+ *                 earlier one (sheetRead: sheetReads by name, or a read's own turn, latest('editFile'));
  *   a form revision, per control: its fills, counted (v2SheetFills), so a save notes what it sent
  *                 as saved only where nothing filled the control after the press (v2SheetSaving).
  * Every save in the forms starts with sheetSave() (forAgent, for an agent it is given) and every
@@ -1142,7 +1128,7 @@ const sheetReads = new Map();
  */
 function forAgent(forId, latest = null) {
   const mine = () => editAgentId === forId && (!latest || latest());
-  const shown = () => mine() && (v2AgentDlg.open ? v2AgentId === forId && $('v2Pane').contains($('editErr')) : editDlg.open);
+  const shown = () => mine() && ($('v2AgentDlg').open ? v2AgentId === forId && $('v2Pane').contains($('editErr')) : editDlg.open);
   const say = (text, ms) => toast(agentPrefix(forId) + text, ms);
   return {
     id: forId, mine, shown, say,
@@ -1262,8 +1248,8 @@ function sheetPress(button, id) {
 /**
  * A read into the edit forms: its handle (forAgent) for the agent they are filled for now, whose
  * answer goes in only while it is the latest of its kind. `latest` names what is read (numbered
- * here, in sheetReads), or is a test of its own that no later read of it was asked (editLoadGen,
- * imagePickGen), or is the sharing list read into (an element: its sharingRead, for this agent).
+ * here, in sheetReads), or is a test of its own that no later read of it was asked (a turn's ok:
+ * latest('editFile'), latest('imagePicker')), or is the sharing list read into (an element: its sharingRead, for this agent).
  */
 function sheetRead(latest) {
   if (typeof latest === 'string') {
@@ -1296,13 +1282,12 @@ function showDeployKeyForSource(src) {
   // for GitHub; a plain instruction for other hosts.
   const m = /^git@([^:]+):(.+?)(?:\.git)?$/.exec(src.repoUrl || '');
   const link = m && m[1] === 'github.com'
-    ? `<a href="https://github.com/${esc(m[2])}/settings/keys/new" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600">Open ${esc(m[2])} → Add deploy key ↗</a>`
+    ? html`<a href="https://github.com/${m[2]}/settings/keys/new" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600">Open ${m[2]} → Add deploy key ↗</a>`
     : `Add it at your git host: the repo → Settings → Deploy keys → Add`;
   const name = (src.repoUrl || src.mountName || '').replace(/^git@[^:]+:/, '').replace(/\.git$/, '');
-  el.innerHTML =
-    `<div style="margin-bottom:8px"><b>🔑 Deploy key for ${esc(name)}</b> <button type="button" class="hbtn" style="float:right" ${onAction('click', 'hideById', ["gitKeyOut"])} aria-label="Hide the deploy key">✕</button></div>` +
-    `<div style="margin-bottom:8px">${link}${write ? ' <span class="sub">— then check “Allow write access”, paste the key below, press Test, and Rebuild.</span>' : ' <span class="sub">— paste the key below, press Test, then Rebuild.</span>'}</div>` +
-    `<div style="user-select:all;word-break:break-all">${esc(src.pubKey)}</div>`;
+  const head = html`<div style="margin-bottom:8px"><b>🔑 Deploy key for ${name}</b> <button type="button" class="hbtn" style="float:right" ${onAction('click', 'hideById', ["gitKeyOut"])} aria-label="Hide the deploy key">✕</button></div>`;
+  const next = html`<div style="margin-bottom:8px">${link}${write ? html` <span class="sub">— then check “Allow write access”, paste the key below, press Test, and Rebuild.</span>` : html` <span class="sub">— paste the key below, press Test, then Rebuild.</span>`}</div>`;
+  el.innerHTML = html`${head}${next}<div style="user-select:all;word-break:break-all">${src.pubKey}</div>`;
   el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -1402,11 +1387,9 @@ async function removeDataSource(id) {
 function renderEnvList(vars) {
   $('agentSearchTestOut').textContent = ''; // what it said was about the agent shown before
   const list = vars ?? [];
-  $('envList').innerHTML = list.length
-    ? list.map(v => `<div class="pair"><span class="grow">🔑 <code>${esc(v.name)}</code>
+  $('envList').innerHTML = list.length ? html`${list.map(v => html`<div class="pair"><span class="grow">🔑 <code>${v.name}</code>
         <span class="sub">value hidden</span></span>
-        <button class="danger" ${onAction('click', 'removeEnvVar', [`${v.id ?? ''}`, `${v.name ?? ''}`])}>×</button></div>`).join('')
-    : '<div class="sub">None set.</div>';
+        <button class="danger" ${onAction('click', 'removeEnvVar', [`${v.id ?? ''}`, `${v.name ?? ''}`])}>×</button></div>`)}` : '<div class="sub">None set.</div>';
 }
 
 async function addEnvVar() {

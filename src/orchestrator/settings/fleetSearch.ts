@@ -2,9 +2,8 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { SEARCH_KEY_REF } from '../lifecycle/provision.js';
-import { ownSearchKey } from '../usage/sourceUsage.js';
-import { OWN_BRAVE, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
+import { SEARCH_KEY_REF } from './fleetKeys.js';
+import { OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
 import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
 
 /**

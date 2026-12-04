@@ -102,5 +102,5 @@ export const withTelegram = (w: World, userId: string, tgId: string): void => {
   w.h.store.insertMembership({ id: `tg-${userId}`, agentId: 'tg-agent', userId, role: userId === w.owner.id ? 'owner' : 'member', status: 'active' } as never);
   w.h.store.bindMembershipChannelUser('tg-agent', userId, tgId);
 };
-export const resetRecoveryLimits = (app: PublicApp): void => (app.app as unknown as { _resetRecoveryLimits: () => void })._resetRecoveryLimits();
+export const resetRecoveryLimits = (app: PublicApp): void => app.routes!.services.accounts.recovery.resetLimits();
 

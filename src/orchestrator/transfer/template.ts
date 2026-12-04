@@ -31,9 +31,8 @@ export function stripManagedSections(agentsMd: string): string {
 }
 import { cronShapeOk, listCrons } from '../schedules/crons.js';
 import { zoneIntlTakes } from '../schedules/timezone.js';
-import { createAgentRecord } from '../lifecycle/provision.js';
-import { MACHINE_LOGIN_NO_RUNNER } from '../lifecycle/agentRecords.js';
-import { machineLoginOnly } from '../lifecycle/modelRuntime.js';
+import { createAgentRecord } from '../provisioning/setup.js';
+import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly } from '../../domain/sourceRules.js';
 import { inflateWhole, TemplateTaskRefused, TransferError } from './transfer.js';
 import { envValueProblem } from '../../domain/envPolicy.js';
 import { normalizeGitUrl } from '../apps/gitSource.js';

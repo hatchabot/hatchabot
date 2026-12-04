@@ -141,7 +141,7 @@ describe('over the API', () => {
     const provider = new MockProvider();
     const provision = vi.spyOn(provider, 'provision');
     const f = Fastify();
-    await registerRoutes(f, {
+    const routes = await registerRoutes(f, {
       store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
       providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } },
     } as never);
@@ -149,7 +149,7 @@ describe('over the API', () => {
       id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra,
     } as never);
-    return { store, provider, provision, f, agent };
+    return { store, provider, provision, f, agent, routes };
   }
 
   it('the list says which agents need a rebuild, and why', async () => {
@@ -168,7 +168,7 @@ describe('over the API', () => {
     b.agent('hatchabot', 'RUNNING', { ops: true });
     for (const id of ['old', 'parked', 'hatchabot']) b.provider.infoOverride.set(`docker://${id}`, { onAgentNetwork: false });
     b.provider.execShell = async () => ({ code: 0, stdout: '', stderr: '' }); // its conversations: none, so idle
-    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
 
     process.env.HATCHABOT_REBUILD_POLICY = 'manual';
     expect(await sweep()).toEqual([]);
@@ -188,7 +188,7 @@ describe('over the API', () => {
     b.provider.infoOverride.set('docker://recent', { onAgentNetwork: true, containerCreatedAt: made(3) });
     b.provider.infoOverride.set('docker://unknown', { onAgentNetwork: true });
     b.provider.execShell = async () => ({ code: 0, stdout: '', stderr: '' }); // its conversations: none, so idle
-    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
     try {
       // Nothing it needs by any signal: before the limit it waited for ever.
       expect(await sweep(noon)).toEqual([]);
@@ -252,7 +252,7 @@ describe('over the API', () => {
     let readable = false;
     b.provider.execShell = async () => (readable ? { code: 0, stdout: '', stderr: '' } : { code: 1, stdout: '', stderr: 'Error response from daemon: container is restarting' });
     process.env.HATCHABOT_REBUILD_POLICY = 'required-only';
-    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
     expect(await sweep()).toEqual([]);
     readable = true; // read: no conversations at all — idle
     expect(await sweep()).toEqual(['unread']);
@@ -282,7 +282,7 @@ describe('over the API', () => {
     // Its conversations can't be read: nothing is picked, so no rebuild adds calls of its own.
     b.provider.execShell = (async () => reads.around(async () => ({ code: 1, stdout: '', stderr: 'container is restarting' }))) as never;
     process.env.HATCHABOT_REBUILD_POLICY = 'required-only';
-    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
     expect(await sweep()).toEqual([]);
     expect(infos.calls).toBe(40);
     expect(reads.calls).toBeGreaterThanOrEqual(40);
@@ -303,7 +303,7 @@ describe('over the API', () => {
     b.provider.info = async (ref: string) => { infos++; await held; return info(ref); };
     b.provider.execShell = (async () => ({ code: 1, stdout: '', stderr: 'container is restarting' })) as never;
     process.env.HATCHABOT_REBUILD_POLICY = 'required-only';
-    const sweep = (b.f as any).rebuildSweep as (now?: Date) => Promise<string[]>;
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
     const first = sweep();
     try {
       await vi.waitFor(() => expect(infos).toBe(6));

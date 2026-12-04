@@ -89,7 +89,7 @@ Kept 90 days, and at least the last 50 per agent.
 
 ### The code
 
-A small module, `src/orchestrator/lifecycle/operations.ts`:
+A small module, `src/orchestrator/coordination/operations.ts`:
 
 ```ts
 const op = ops.begin('move-host', agent.id, { to: target.id, wasRunning });

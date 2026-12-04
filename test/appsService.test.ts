@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createAppsAndSources, type AppsAndSources } from '../src/orchestrator/apps/appsAndSources.js';
 import { AppError, type Git } from '../src/orchestrator/apps/apps.js';
-import { isBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
 import { PUBLIC_REPO_READ_ONLY } from '../src/orchestrator/apps/gitSource.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { Agent } from '../src/domain/types.js';
 

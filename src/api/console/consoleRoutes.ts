@@ -3,11 +3,11 @@ import type { Duplex } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Agent } from '../../domain/types.js';
 import { consoleIdentity, type ConsoleRole } from '../../openclaw/consoleIdentity.js';
-import { isBusy } from '../../orchestrator/lifecycle/busy.js';
-import type { ConsoleAccess, GuestAdmission } from '../../orchestrator/console/consoleAccess.js';
+import { isBusy } from '../../orchestrator/coordination/busy.js';
+import type { GuestAdmission } from '../../orchestrator/console/consoleAccess.js';
 import type { ConsoleGate } from '../../orchestrator/console/consoleGate.js';
 import type { ConsoleSocket } from '../../orchestrator/console/consoleSockets.js';
-import { operationRefusal } from '../../orchestrator/lifecycle/operations.js';
+import { operationRefusal } from '../../orchestrator/coordination/operations.js';
 import { parsePendingPairing, pendingPairingShell } from '../../orchestrator/console/pairing.js';
 import {
   forwardedClientAddress, GUEST_CONNECT_TIMEOUT_MS, GUEST_IDLE_TO_CLOSE_MS, GuestActivity, GUEST_ROOM_EVERY_MS, GUEST_VIEW_SCRIPT, GUEST_VIEW_SCRIPT_PATH, guestControlUiConfig, guestHttpPath, MAX_GUEST_CONSOLES,
@@ -111,7 +111,6 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
   // Where each gateway answers, who may reach it and what ends a console are
   // the console's gate (orchestrator/console/consoleGate.ts); the sessions
   // watched across a wait are consoleSessionWatch's, above.
-  (app as unknown as { consoleAccess?: ConsoleAccess }).consoleAccess = consoleAccess;
   /**
    * The headers one console request carries to the gateway. On an identity
    * gateway: the person's name (and a guest's scope cap), never anything the

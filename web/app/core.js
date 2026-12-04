@@ -1,4 +1,4 @@
-// web/app/core.js: shared state and helpers: the running version, $, an image's tag, the visual viewport, the lists of agents, sources and hosts, the classic map choice, api() and the server clock, toast(), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, and a question with several answers (askChoice).
+// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of agents, sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, and a question with several answers (askChoice).
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
@@ -15,6 +15,78 @@
 }
 
 const $ = (id) => document.getElementById(id);
+
+/**
+ * Markup the page draws, escaped by construction (HB-1623). html`…` escapes every value put in,
+ * as esc() does (between tags and in a quoted attribute alike), except a value that is itself
+ * html`…`, or raw(…), which goes in as it is; an array's items are taken the same way and joined
+ * with ''; null, undefined and false draw nothing. What it returns is an Html: a String object,
+ * so it goes wherever a string of markup did (innerHTML, insertAdjacentHTML, + and `${}`, join,
+ * string methods); unlike a string it is always truthy and never === another (compare String(x)).
+ * A value escaped by hand before (esc) is put in as it is, not escaped again: inside html`…`,
+ * write ${x}, not ${esc(x)}. scripts/check-web.mjs counts the writes of markup that are not
+ * html`…` (web-sinks.mjs), each file under a ceiling that only goes down.
+ */
+class Html extends String {}
+/** Text made safe to put into markup: between tags, or in an attribute in quotes. */
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/** `s` taken as markup, unescaped. Only for markup known to be safe: say why beside each use. */
+function raw(s) {
+  return s instanceof Html ? s : new Html(String(s ?? ''));
+}
+/** One value put into html`…`, as markup. */
+function htmlPart(v) {
+  if (v instanceof Html) return v.valueOf();
+  if (Array.isArray(v)) return v.map(htmlPart).join('');
+  if (v === null || v === undefined || v === false) return '';
+  return esc(v);
+}
+function html(strings, ...values) {
+  let out = strings[0];
+  for (let i = 0; i < values.length; i++) out += htmlPart(values[i]) + strings[i + 1];
+  return new Html(out);
+}
+/**
+ * Text someone else wrote (an agent, a member, a guest) as the whole content of an element marked
+ * data-untrusted, where runActions runs nothing (web/app/actions.js, HB-1623). A mark round a value
+ * put in the same markup holds only while escaping does: a value that closed its element would put
+ * what follows outside the mark. So the markup holds the element empty and the text goes in once
+ * the markup is placed, as textContent, which the parser never reads:
+ *
+ *   const texts = untrustedTexts('notes');
+ *   el.innerHTML = html`<pre ${texts.slot(body)}></pre>`;
+ *   texts.fill(el);
+ *
+ * Slots are numbered in the order drawn, under the name given, so the same texts drawn again make
+ * the same markup, and a fill touches only its own slots.
+ */
+function untrustedTexts(name) {
+  const texts = [];
+  return {
+    /** The attributes of the element that will hold `text`. */
+    slot: (text) => html`data-untrusted data-text-slot="${name}:${texts.push(String(text ?? '')) - 1}"`,
+    /** Each slot of these under `root`, filled. */
+    fill(root) {
+      for (const el of root.querySelectorAll(`[data-text-slot^="${name}:"]`)) {
+        const text = texts[Number(el.dataset.textSlot.slice(name.length + 1))];
+        if (text !== undefined) setTextAsParsed(el, text);
+      }
+    },
+  };
+}
+/**
+ * `el`'s text set to `text` as the parser left it when the text was put in its markup: line ends
+ * as \n, and in a <pre> one newline at the start dropped (the parser drops it; textContent would
+ * keep it, a blank line more). Set only when it changed, so a scroll or a selection in it stays.
+ */
+function setTextAsParsed(el, text) {
+  let t = String(text ?? '').replace(/\r\n?/g, '\n');
+  if (el.localName === 'pre' && t.startsWith('\n')) t = t.slice(1);
+  if (el.textContent !== t) el.textContent = t;
+}
+
 /**
  * An image's tag, the text after its repository: after the last `:` that
  * comes after the last `/`, so an image of a repository on a registry with a
@@ -142,9 +214,9 @@ const api = async (path, opts = {}) => {
   }
   // Everyone is asked for a second factor here and this person has none yet:
   // take them to where one is added (once; the calls behind it just fail).
-  if (res.status === 403 && data.secondFactor === 'enrol' && !window.__sfEnrolShown && typeof aiDlg !== 'undefined') {
+  if (res.status === 403 && data.secondFactor === 'enrol' && !window.__sfEnrolShown && $('aiDlg')) {
     window.__sfEnrolShown = true;
-    setTimeout(() => { toast(data.error, 8000); if (!aiDlg.open) void openAiDlg('access'); }, 0);
+    setTimeout(() => { toast(data.error, 8000); if (!$('aiDlg').open) void openAiDlg('access'); }, 0);
   }
   // …and they did not arrive by a link, so they cannot add one here: say
   // plainly what to do instead (the settings page would only refuse them).
@@ -189,6 +261,58 @@ function toast(msg, ms, cls) {
   // Long messages (errors, mostly) get reading time; a tap dismisses early.
   toastTimer = setTimeout(() => t.classList.remove('show'), ms ?? Math.max(2600, msg.length * 60));
   t.onclick = () => { clearTimeout(toastTimer); t.classList.remove('show'); };
+}
+
+/**
+ * Only the newest answer draws (HB-1624). A read whose answer can come after a later read of the same
+ * thing (a dialog opened again, a list asked for twice) takes a turn before its request and asks,
+ * after each await, whether it is still the newest:
+ *
+ *   const t = latest('health');
+ *   const r = await api(…);
+ *   if (!t.ok()) return;          // or t.draw(() => …): runs only while it is
+ *
+ * A later latest(key) of the same key makes every earlier turn of it not ok, so a bare `latest(key);`
+ * ends the turns out where nothing new is asked (a dialog closed or opened again). The agent sheet's
+ * forms have their own, which knows whose they are too (sheetRead, forAgent: web/app/connections.js).
+ * scripts/check-web.mjs counts the stale-answer counters written by hand (++…Gen, ++…Seq, `x = ++n`).
+ */
+const latestTurns = new Map();
+function latest(key) {
+  const turn = (latestTurns.get(key) ?? 0) + 1;
+  latestTurns.set(key, turn);
+  const ok = () => latestTurns.get(key) === turn;
+  return { ok, draw: (fn) => (ok() ? fn() : undefined) };
+}
+/** A wait of `ms`, to await. */
+function sleep(ms) {
+  return new Promise((res) => setTimeout(res, ms));
+}
+/**
+ * fn run now, and again `every` ms after each run has ended, until a run returns true, `until()` is
+ * true before a run after the first, `max` runs have been made, or the function it returns is called
+ * (a run under way finishes, and no other follows). A run that throws ends it too. What it returns
+ * is that stop function, and `.ended` on it: a promise of the end, which gives what the last run
+ * returned, or rejects with what it threw.
+ */
+function poll(fn, { every, until = () => false, max = Infinity }) {
+  let timer = null, runs = 0, over = false, done, fail;
+  const ended = new Promise((res, rej) => { done = res; fail = rej; });
+  ended.catch(() => {}); // a rejection no caller awaits is not left unhandled
+  const end = (value) => { over = true; clearTimeout(timer); done(value); };
+  const run = async () => {
+    try {
+      if (over) return;
+      if (runs > 0 && until()) return end(undefined);
+      runs++;
+      const value = await fn();
+      if (over) return;
+      if (value === true || runs >= max) return end(value);
+      timer = setTimeout(run, every);
+    } catch (e) { over = true; fail(e); }
+  };
+  void run();
+  return Object.assign(() => end(undefined), { ended });
 }
 
 // Robust clipboard copy. navigator.clipboard exists ONLY in a secure context
@@ -268,14 +392,50 @@ let choiceResolve = null;
 function askChoice(title, text, choices) {
   choicePick(null); // a question still open is answered "no"
   $('choiceTitle').textContent = title; $('choiceText').textContent = text;
-  $('choiceBtns').innerHTML = `<button ${onAction('click', 'choicePick', [null])}>Cancel</button>` +
-    choices.map(([k, label], i) => `<button${i === choices.length - 1 ? ' class="primary"' : ''} ${onAction('click', 'choicePick', [`${k ?? ''}`])}>${esc(label)}</button>`).join('');
-  return new Promise((res) => { choiceResolve = res; choiceDlg.showModal(); });
+  $('choiceBtns').innerHTML = html`<button ${onAction('click', 'choicePick', [null])}>Cancel</button>${choices.map(([k, label], i) => html`<button${i === choices.length - 1 ? html` class="primary"` : ''} ${onAction('click', 'choicePick', [`${k ?? ''}`])}>${label}</button>`)}`;
+  return new Promise((res) => { choiceResolve = res; $('choiceDlg').showModal(); });
 }
 function choicePick(k) {
   const r = choiceResolve; choiceResolve = null;
-  if (choiceDlg.open) choiceDlg.close();
+  if ($('choiceDlg').open) $('choiceDlg').close();
   r?.(k);
 }
 // Esc or a click outside: Cancel. A late close event of an earlier question must not answer the next one.
-choiceDlg.addEventListener('close', () => { if (!choiceDlg.open) choicePick(null); });
+$('choiceDlg').addEventListener('close', () => { if (!$('choiceDlg').open) choicePick(null); });
+
+/**
+ * The page's own confirm() (HB-1626): `text`, its line breaks kept, in the page's #confirmDlg, with `no` and
+ * `yes` (Cancel and OK, a browser's words, unless given). Resolves true on Yes; false on No, Esc, or the dialog
+ * closed any other way. Yes has the focus, as OK has in a browser's confirm(), so Enter says yes and Esc no; the
+ * element that had the focus has it back once it is answered. A question asked while one is open waits its turn.
+ */
+let confirmTurn = Promise.resolve(), confirmAnswer = null;
+function askConfirm(text, { yes = 'OK', no = 'Cancel' } = {}) {
+  const asked = confirmTurn.then(() => new Promise((resolve) => {
+    const dlg = $('confirmDlg'), back = document.activeElement;
+    $('confirmText').textContent = text;
+    $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
+    confirmAnswer = (said) => {
+      confirmAnswer = null;
+      if (dlg.open) dlg.close();
+      if (back?.isConnected && back !== document.body) back.focus();
+      resolve(said);
+    };
+    dlg.showModal();
+    $('confirmYes').focus();
+  }));
+  confirmTurn = asked.catch(() => {}); // a question that could not be shown leaves the next one its turn
+  return asked;
+}
+/** The open question answered: true for Yes, false for No. */
+function confirmPick(yes) { confirmAnswer?.(yes === true); }
+// Esc says no, and so does a close any other way; a late close event of an earlier question, with the next one open, says nothing.
+$('confirmDlg').addEventListener('cancel', () => confirmPick(false));
+$('confirmDlg').addEventListener('close', () => { if (!$('confirmDlg').open) confirmPick(false); });
+
+/** `fn` run with `button` disabled, and the button enabled again however it ends (HB-1626): what fn returns, or its throw. */
+async function withBusy(button, fn) {
+  if (button) button.disabled = true;
+  try { return await fn(); }
+  finally { if (button) button.disabled = false; }
+}

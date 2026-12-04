@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { dockerConnArgs } from '../../providers/runnerEndpoint.js';
 import { APT_PACKAGE_NAME, recipeDockerfile } from './imageRecipe.js';
 import { BUILD_INPUTS_LABEL, inputsDiffer, parseBuildInputs } from './buildInputs.js';
+import { coalescer } from '../../util/queues.js';
 
 const execFileP = promisify(execFile);
 
@@ -56,12 +57,7 @@ export async function ensureRunnerKey(p: RunnerPaths = {}): Promise<string> {
     // One first setup at a time: two runners added at once both found no key
     // and ran ssh-keygen on the same path, and the second sat at its
     // "Overwrite (y/n)?" prompt (HB-0577). The later one waits for the first's.
-    let made = keyMaking.get(key);
-    if (!made) {
-      made = makeRunnerKey(dir, key).finally(() => keyMaking.delete(key));
-      keyMaking.set(key, made);
-    }
-    lost = (await made) === 'lost';
+    lost = (await keyMaking.run(key, () => makeRunnerKey(dir, key))) === 'lost';
   }
   // key.pub as it is, once this process made the key or found it there. Read
   // out of the private key only when it is missing (a process stopped
@@ -72,7 +68,8 @@ export async function ensureRunnerKey(p: RunnerPaths = {}): Promise<string> {
   if (onDisk !== undefined && !lost) return onDisk.trim();
   return (await publicHalf(key, onDisk, p.log ?? noteOnStderr)).trim();
 }
-const keyMaking = new Map<string, Promise<'made' | 'lost'>>();
+/** The first setup's key making under way, by key path, which a setup asking meanwhile waits for. */
+const keyMaking = coalescer<'made' | 'lost'>();
 const noteOnStderr = (event: string, detail: Record<string, unknown>) => console.warn(`[runner-key] ${event} ${JSON.stringify(detail)}`);
 async function readPublic(key: string): Promise<string | undefined> {
   return readFile(`${key}.pub`, 'utf8').catch((err: NodeJS.ErrnoException) => {

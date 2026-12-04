@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { AgentState } from '../src/domain/types.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';

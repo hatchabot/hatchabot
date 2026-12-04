@@ -4,13 +4,32 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 
 const code = location.pathname.split('/').pop();
-const card = document.getElementById('card');
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const inviteCard = document.getElementById('card');
+
+// html`…` as web/app/core.js has it (HB-1623), copied word for word: this page does not load core.js,
+// whose start belongs to the app's page. test/webHtml.test.ts holds each copy to core.js's.
+class Html extends String {}
+/** Text made safe to put into markup: between tags, or in an attribute in quotes. */
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/** One value put into html`…`, as markup. */
+function htmlPart(v) {
+  if (v instanceof Html) return v.valueOf();
+  if (Array.isArray(v)) return v.map(htmlPart).join('');
+  if (v === null || v === undefined || v === false) return '';
+  return esc(v);
+}
+function html(strings, ...values) {
+  let out = strings[0];
+  for (let i = 0; i < values.length; i++) out += htmlPart(values[i]) + strings[i + 1];
+  return new Html(out);
+}
 
 const LABEL = { telegram: 'Telegram', slack: 'Slack', discord: 'Discord' };
 let ways = [];
-const whereText = (w) => w.kind === 'slack' && w.team ? ` <span style="color:var(--dim)">in ${esc(w.team)}</span>`
-  : w.kind === 'discord' && w.servers?.length ? ` <span style="color:var(--dim)">in ${esc(w.servers.join(', '))}</span>` : '';
+const whereText = (w) => w.kind === 'slack' && w.team ? html` <span style="color:var(--dim)">in ${w.team}</span>`
+  : w.kind === 'discord' && w.servers?.length ? html` <span style="color:var(--dim)">in ${w.servers.join(', ')}</span>` : '';
 
 async function init() {
   // An answer about the invite only from the server's own, good or not: no answer, or an error
@@ -24,16 +43,16 @@ async function init() {
     else unchecked = (r.status === 429 && typeof body?.reason === 'string' && body.reason) || (typeof body?.error === 'string' && body.error) || `The server answered ${r.status}.`;
   } catch (e) { unchecked = e?.message || 'No answer.'; }
   if (unchecked) {
-    card.innerHTML = `<div class="agent">Hmm.</div><div class="notice">This invite could not be checked just now: ${esc(unchecked.replace(/[.!]?$/, '.'))} The link may still be good, so try again in a moment.</div>
+    inviteCard.innerHTML = html`<div class="agent">Hmm.</div><div class="notice">This invite could not be checked just now: ${unchecked.replace(/[.!]?$/, '.')} The link may still be good, so try again in a moment.</div>
       <button id="retryBtn">Try again</button>`;
-    document.getElementById('retryBtn').onclick = () => { card.innerHTML = '<div style="color:var(--dim)">Checking your invite…</div>'; init(); };
+    document.getElementById('retryBtn').onclick = () => { inviteCard.innerHTML = '<div style="color:var(--dim)">Checking your invite…</div>'; init(); };
     return;
   }
   if (!info.valid) {
     // names-nobody: made by an older release for a bare t.me link, with no name in it (HB-1439 review).
     const why = { expired: 'This invite has expired.', used: 'This invite was already used.', 'names-nobody': 'This invite names nobody.' }[info?.reason]
       ?? "This invite link isn't valid.";
-    card.innerHTML = `<div class="agent">Hmm.</div><div class="notice">${why} Ask the person who sent it for a new one.</div>`;
+    inviteCard.innerHTML = html`<div class="agent">Hmm.</div><div class="notice">${why} Ask the person who sent it for a new one.</div>`;
     return;
   }
   if (info.webChat) return initWebChat(info);
@@ -41,26 +60,26 @@ async function init() {
   // Signed in here already (HB-1149): they choose whether the seat is that account's. Never their own agent's.
   const you = info.own || info.alreadyMember ? '' : info.signedInAs || '';
   const passwords = info.authMode === 'accounts' || !!info.localAccounts;
-  card.innerHTML = `
+  inviteCard.innerHTML = html`
     <div style="color:var(--dim);font-size:14px">You've been invited to</div>
-    <div class="agent">${esc(info.agentName)}</div>
+    <div class="agent">${info.agentName}</div>
     <div class="notice">
       <b>Heads up:</b> this is a shared agent. Things you tell it may be
       remembered and shared with the other people who use it.
     </div>
     <label>Your name (so others know who's here)</label>
     <input id="name" maxlength="64" placeholder="e.g. Sam">
-    ${ways.length > 1 ? `<label>Which app will you use?</label>
-      <div class="ways" role="radiogroup">${ways.map((w, i) => `
-        <label class="way"><input type="radio" name="way" value="${esc(w.kind)}"${i === 0 ? ' checked' : ''}>
-          <span><b>${LABEL[w.kind] || esc(w.kind)}</b>${whereText(w)}</span></label>`).join('')}</div>` : ''}
+    ${ways.length > 1 ? html`<label>Which app will you use?</label>
+      <div class="ways" role="radiogroup">${ways.map((w, i) => html`
+        <label class="way"><input type="radio" name="way" value="${w.kind}"${i === 0 ? html` checked` : ''}>
+          <span><b>${LABEL[w.kind] || w.kind}</b>${whereText(w)}</span></label>`)}</div>` : ''}
     <div class="notice" id="factorNote" role="alert" hidden></div>
     <div id="gsi" style="display:flex;justify-content:center;margin:12px 0"></div>
-    ${you ? `<button id="joinAsBtn">Join as ${esc(you)}</button>` : ''}
-    <button id="joinBtn"${you ? ' class="btn alt"' : ''}>Join with ${LABEL[ways[0]?.kind] || 'Telegram'} only</button>
-    ${you ? `<div class="hint">Join as ${esc(you)} and the agent is also on your home screen here. Not you? Join with the app only.</div>`
-      : info.alreadyMember ? `<div class="hint">You are already on ${esc(info.agentName)} as ${esc(info.signedInAs || 'your account here')}: nothing to join. Not you? Join with the app only.</div>`
-      : passwords && !info.own && !info.factor ? '<div class="hint">Have an account on this Hatchabot? Sign in to it first, then open this link again to join as yourself.</div>' : ''}
+    ${you ? html`<button id="joinAsBtn">Join as ${you}</button>` : ''}
+    <button id="joinBtn"${you ? html` class="btn alt"` : ''}>Join with ${LABEL[ways[0]?.kind] || 'Telegram'} only</button>
+    ${you ? html`<div class="hint">Join as ${you} and the agent is also on your home screen here. Not you? Join with the app only.</div>`
+      : info.alreadyMember ? html`<div class="hint">You are already on ${info.agentName} as ${info.signedInAs || 'your account here'}: nothing to join. Not you? Join with the app only.</div>`
+      : passwords && !info.own && !info.factor ? html`<div class="hint">Have an account on this Hatchabot? Sign in to it first, then open this link again to join as yourself.</div>` : ''}
     <div class="err" id="err"></div>`;
   document.querySelectorAll('input[name=way]').forEach((r) => r.addEventListener('change', () => {
     document.getElementById('joinBtn').textContent = `Join with ${LABEL[r.value] || r.value} only`;
@@ -125,42 +144,42 @@ async function join(idToken, asAccount = false) {
     if (res.status === 401 && data.secondFactor) { showFactorNote(data); btn.disabled = false; if (asBtn) asBtn.disabled = false; return; }
     if (!res.ok) throw new Error(data.error ?? 'Something went wrong');
     // Stopped, asleep or being rebuilt: the join is kept, and the window for their first message opens once it runs (HB-0992).
-    const waits = data.notRunning ? `<div class="notice">It's not running right now; your first message will be let in as soon as it is.</div>` : '';
+    const waits = data.notRunning ? html`<div class="notice">It's not running right now; your first message will be let in as soon as it is.</div>` : '';
     if (chosen !== 'telegram') {
       const label = LABEL[chosen] || chosen;
       const w = ways.find((x) => x.kind === chosen) || {};
       // No link from the app: no button below to open it with (HB-1279).
       const linked = /^https:\/\//i.test(data.deepLink || '');
-      card.innerHTML = `
+      inviteCard.innerHTML = html`
       <div class="agent">You're in 🎉</div>
       <ol class="steps">
-        ${chosen === 'slack' ? `<li>You need to be in the <b>${esc(w.team || 'same')}</b> Slack workspace.</li>`
-          : `<li>You need to share a server with it${w.servers?.length ? `: join <b>${esc(w.servers.join(', '))}</b> first if you haven't` : ''}.</li>`}
-        <li>${linked ? 'Open' : 'Find'} <b>${esc(data.agentName)}</b> in ${esc(label)}${linked ? ' below' : ''} and send it a direct message — that links you to the agent.</li>
+        ${chosen === 'slack' ? html`<li>You need to be in the <b>${w.team || 'same'}</b> Slack workspace.</li>`
+          : html`<li>You need to share a server with it${w.servers?.length ? html`: join <b>${w.servers.join(', ')}</b> first if you haven't` : ''}.</li>`}
+        <li>${linked ? 'Open' : 'Find'} <b>${data.agentName}</b> in ${label}${linked ? ' below' : ''} and send it a direct message — that links you to the agent.</li>
         <li>Give it a few seconds, then just chat.</li>
       </ol>
       ${waits}
-      ${linked /* https only: never a javascript: link (review, 2026-10-09) */ ? `<a class="btn" href="${esc(data.deepLink)}" target="_blank" rel="noopener">Open in ${esc(label)}</a>`
+      ${linked /* https only: never a javascript: link (review, 2026-10-09) */ ? html`<a class="btn" href="${data.deepLink}" target="_blank" rel="noopener">Open in ${label}</a>`
         // No link from the app: said as that, with where to look. "Isn't running" was said here, whatever the agent's state (HB-1218).
-        : `<div class="notice">${esc(label)} gave no link to it, so there is no button here. Look for <b>${esc(data.agentName)}</b> ${chosen === 'slack'
-          ? `under Apps in the ${w.team ? `<b>${esc(w.team)}</b> ` : ''}Slack workspace`
-          : `in the member list of ${w.servers?.length ? `<b>${esc(w.servers.join(', '))}</b>` : 'a server you share with it'}`}
+        : html`<div class="notice">${label} gave no link to it, so there is no button here. Look for <b>${data.agentName}</b> ${chosen === 'slack'
+          ? html`under Apps in the ${w.team ? html`<b>${w.team}</b> ` : ''}Slack workspace`
+          : html`in the member list of ${w.servers?.length ? html`<b>${w.servers.join(', ')}</b>` : 'a server you share with it'}`}
           and send it a direct message. Not there under that name? Ask the person who invited you what its bot is called.</div>`}`;
       return;
     }
     // No bot name: the agent has no Telegram bot yet, so there is nothing to message. "Isn't running" was said, whatever its state (HB-1279).
-    card.innerHTML = `
+    inviteCard.innerHTML = html`
       <div class="agent">You're in 🎉</div>
       <ol class="steps">
-        <li>${data.botUsername ? `Open <b>${esc(data.agentName)}</b> in Telegram below.` : `Once it has a Telegram bot, open <b>${esc(data.agentName)}</b> in Telegram.`}</li>
+        <li>${data.botUsername ? html`Open <b>${data.agentName}</b> in Telegram below.` : html`Once it has a Telegram bot, open <b>${data.agentName}</b> in Telegram.`}</li>
         <li>Send it any message — that links your Telegram to the agent.</li>
         <li>Give it a few seconds, then just chat.</li>
       </ol>
       ${waits}
-      ${data.botUsername ? `
-        <a class="btn" href="https://t.me/${esc(data.botUsername)}">Open in Telegram app</a>
+      ${data.botUsername ? html`
+        <a class="btn" href="https://t.me/${data.botUsername}">Open in Telegram app</a>
         <a class="btn alt" href="https://web.telegram.org/k/#?tgaddr=${encodeURIComponent('tg://resolve?domain=' + data.botUsername)}" target="_blank">Open Telegram Web instead</a>
-      ` : `<div class="notice"><b>${esc(data.agentName)}</b> has no Telegram bot yet, so there is no button here. Ask the person who invited you to give it one, then message it.</div>`}`;
+      ` : html`<div class="notice"><b>${data.agentName}</b> has no Telegram bot yet, so there is no button here. Ask the person who invited you to give it one, then message it.</div>`}`;
   } catch (e) {
     document.getElementById('err').textContent = e.message;
     btn.disabled = false;
@@ -180,16 +199,16 @@ function initWebChat(info) {
   const passwords = info.authMode === 'accounts' || !!info.localAccounts;
   webYou = info.signedInAs || '';
   if (info.own) {
-    card.innerHTML = `
-      <div class="agent">${esc(info.agentName)}</div>
+    inviteCard.innerHTML = html`
+      <div class="agent">${info.agentName}</div>
       <div class="notice">This is your own agent, so you can already chat with it. Send this link to the person it is for.</div>
       <a class="btn" href="/">Open Hatchabot</a>`;
     return;
   }
   const googleHint = !google ? '' : webYou || passwords ? 'Or sign in with Google:' : 'Sign in with Google to join:';
-  card.innerHTML = `
+  inviteCard.innerHTML = html`
     <div style="color:var(--dim);font-size:14px">You've been invited to chat on the web with</div>
-    <div class="agent">${esc(info.agentName)}</div>
+    <div class="agent">${info.agentName}</div>
     <div class="notice">
       You chat with it here, in conversations of your own, as a member: you can chat and
       ask it to use its tools, but not schedule tasks or change its settings.<br><br>
@@ -199,15 +218,15 @@ function initWebChat(info) {
     <label>Your name (so it knows who's writing)</label>
     <input id="name" maxlength="64" placeholder="e.g. Sam">
     <div class="notice" id="factorNote" role="alert" hidden></div>
-    ${passwords ? `<div id="acct" hidden>
+    ${passwords ? html`<div id="acct" hidden>
         <div class="notice" style="margin-bottom:0">Sign in with the account you have on this Hatchabot.
           No account yet? Ask the person who invited you to make you one, then open this link again.</div>
         <label>Username</label><input id="user" autocomplete="username">
         <label>Password</label><input id="pass" type="password" autocomplete="current-password">
       </div>` : ''}
-    ${passwords || webYou ? '<button id="joinBtn"></button>' : ''}
-    ${passwords && webYou ? '<div class="hint" id="otherWrap"><a href="#" id="otherAcct">Not you? Sign in with your own account</a></div>' : ''}
-    ${google ? `<div class="hint" style="margin-top:16px">${googleHint}</div><div id="gsi" style="display:flex;justify-content:center;margin:8px 0 4px"></div>` : ''}
+    ${passwords || webYou ? html`<button id="joinBtn"></button>` : ''}
+    ${passwords && webYou ? html`<div class="hint" id="otherWrap"><a href="#" id="otherAcct">Not you? Sign in with your own account</a></div>` : ''}
+    ${google ? html`<div class="hint" style="margin-top:16px">${googleHint}</div><div id="gsi" style="display:flex;justify-content:center;margin:8px 0 4px"></div>` : ''}
     <div class="err" id="err"></div>`;
   // Signed in already (or signed in, short of the second factor): join with that session; else the form.
   setWebMode(webYou || info.factor || !passwords ? 'session' : 'form');
@@ -234,7 +253,7 @@ function showFactorNote(f) {
   const note = document.getElementById('factorNote');
   // The app can ask for a factor, or add one after a link; otherwise it would only refuse them too.
   const appHelps = f.secondFactor === 'required' || f.secondFactor === 'enrol';
-  note.innerHTML = esc(f.error) + (appHelps ? '<a class="btn alt" href="/" target="_blank" rel="noopener">Open Hatchabot</a>' : '');
+  note.innerHTML = html`${f.error}${appHelps ? html`<a class="btn alt" href="/" target="_blank" rel="noopener">Open Hatchabot</a>` : ''}`;
   note.hidden = false;
 }
 
@@ -298,14 +317,14 @@ async function postJoin(idToken) {
 }
 
 function webChatDone(data, note = '') {
-  card.innerHTML = `
+  inviteCard.innerHTML = html`
     <div class="agent">You're in 🎉</div>
     <ol class="steps">
       <li>Open Hatchabot below.</li>
-      <li>Tap <b>${esc(data.agentName)}</b>, then <b>💬 Chat</b>.</li>
+      <li>Tap <b>${data.agentName}</b>, then <b>💬 Chat</b>.</li>
       <li>Just talk — your conversation is yours; its memory is shared.</li>
     </ol>
-    ${note ? `<div class="notice">${esc(note)}</div>` : ''}
+    ${note ? html`<div class="notice">${note}</div>` : ''}
     <a class="btn" href="/">Open Hatchabot</a>`;
 }
 

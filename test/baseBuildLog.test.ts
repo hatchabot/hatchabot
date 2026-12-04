@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createRuntimeImages, type RuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
-import { beginOperation, newBootForTests } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 
 /**
  * The base build's log (HB-0878). It could not be opened (a directory at its

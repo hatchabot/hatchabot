@@ -1,5 +1,4 @@
 import type { FastifyInstance } from 'fastify';
-import type { HealthChecks } from '../../orchestrator/health/healthChecks.js';
 import { ownerIdOf } from '../principal.js';
 import { queryLimit, type RouteContext } from '../routeContext.js';
 
@@ -16,19 +15,12 @@ import { queryLimit, type RouteContext } from '../routeContext.js';
  * Each route checks who is asking, reads its request and words the answer;
  * the rules are the health service's (`ctx.health`,
  * src/orchestrator/health/healthChecks.ts), which also owns the limits check
- * and its timers. No hook. `app.limitsCheck`, `app.lastLimitsCheck` and
- * `app.diskSweep` (src/index.ts's daily storage measurement, and tests) are
- * set here.
+ * and its timers (src/index.ts's daily storage measurement asks its
+ * `diskSweep` through the handle registerRoutes returns). No hook.
  */
 export function registerHealthRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, providerFor, ownedAgent, ownsLocalHost } = ctx;
   const health = ctx.health;
-  const hooks = app as unknown as {
-    limitsCheck?: HealthChecks['limitsCheck']; lastLimitsCheck?: HealthChecks['lastLimitsCheck']; diskSweep?: HealthChecks['diskSweep'];
-  };
-  hooks.limitsCheck = health.limitsCheck;
-  hooks.lastLimitsCheck = health.lastLimitsCheck;
-  hooks.diskSweep = health.diskSweep;
 
   app.get('/healthz', async () => ({ ok: true }));
 

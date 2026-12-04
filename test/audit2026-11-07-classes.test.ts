@@ -12,10 +12,10 @@ import { makeWorld, seedRunningAgent, as, type World } from './support/world.js'
 import { Broker } from '../src/mgmt/broker.js';
 import { HttpApiClient } from '../src/mgmt/apiClient.js';
 import { PendingStore } from '../src/mgmt/pendingStore.js';
-import { markBusy, clearBusy, isBusy, busyWaiters } from '../src/orchestrator/lifecycle/busy.js';
-import { syncDataSourceDocs, syncMemoryBudget } from '../src/orchestrator/lifecycle/provision.js';
+import { markBusy, clearBusy, isBusy, busyWaiters } from '../src/orchestrator/coordination/busy.js';
+import { syncDataSourceDocs, syncMemoryBudget } from '../src/orchestrator/files/agentsMd.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { ProviderError } from '../src/providers/provider.js';

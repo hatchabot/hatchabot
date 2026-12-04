@@ -7,11 +7,11 @@ import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
-import { newBootForTests } from '../src/orchestrator/lifecycle/operations.js';
+import { newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
-import { runProvisionSteps } from '../src/orchestrator/lifecycle/provision.js';
+import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**

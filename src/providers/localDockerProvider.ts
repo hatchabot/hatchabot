@@ -933,7 +933,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       ...(await this.#memoryArgs(spec.memory ?? orDefault(process.env.HATCHABOT_AGENT_MEMORY, '3g'), spec.memorySwap)),
       '--pids-limit', process.env.HATCHABOT_AGENT_PIDS ?? '512',
       // `hostname` inside the container answers "<agent>.<host>" — the moving
-      // agent's compass (see provision.ts, which derives it per host).
+      // agent's compass (see provisioning/runtimeSpec.ts, which derives it per host).
       ...(spec.hostname ? ['--hostname', spec.hostname] : []),
       '-v',
       // The volume is the agent's HOME, not just ~/.openclaw. /usr is the image
@@ -948,7 +948,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     // Host-path bind mounts (shared folders, ~/.claude) name the CONTROL
     // PLANE's filesystem; a remote daemon can't see them, so they're skipped
     // there. Cloud agents use API keys (no ~/.claude) and git/volume data, not
-    // local folders — provision.ts already refuses Max on a non-local host.
+    // local folders — provisioning/runtimeSpec.ts already refuses Max on a non-local host.
     if (!this.remote) {
       for (const m of spec.hostMounts ?? []) {
         args.push('-v', `${m.source}:${m.target}${m.readonly ? ':ro' : ''}`);

@@ -8,7 +8,7 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
 import { OAuthStateJar, gogAccounts, googleAuthUrl, materializeConnection, parseOAuthClient, syncConnections } from '../src/orchestrator/google/googleConnections.js';
 import { stripManagedSections } from '../src/orchestrator/transfer/template.js';
-import { syncDataSourceDocs } from '../src/orchestrator/lifecycle/provision.js';
+import { syncDataSourceDocs } from '../src/orchestrator/files/agentsMd.js';
 import { urlIs } from './helpers/urlHost.js';
 
 /** The browser-binding cookie the start route set (night review, 2026-09-28). */

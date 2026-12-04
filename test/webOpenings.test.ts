@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
+import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 import { mergeConfig, type AppManifest } from '../src/orchestrator/apps/apps.js';
 
@@ -19,13 +20,17 @@ function source(name: string): string {
   if (!m) throw new Error(`no function ${name} in web/index.html`);
   return m[0];
 }
-/** The page's own onAction (its event-action attributes), with esc as the sandboxes stub it. */
-const onAction = vm.runInNewContext(`(${source('onAction')})`, { esc: (v: unknown) => String(v ?? '') });
+/** The page's own markup helpers (html`…`, raw) and onAction (its event-action attributes), with esc as the sandboxes stub it. */
+const markup = pageMarkup((v: unknown) => String(v ?? ''));
+const onAction = vm.runInNewContext(`(${source('onAction')})`, markup);
 
 type El = Record<string, any>;
 function element(): El {
+  let inner = '';
   return {
-    value: '', textContent: '', innerHTML: '', hidden: false, disabled: false, checked: false, title: '', style: {}, dataset: {},
+    // As a browser's does, innerHTML takes a value's text: html`…` is a String object (web/app/core.js).
+    get innerHTML() { return inner; }, set innerHTML(v: unknown) { inner = String(v); },
+    value: '', textContent: '', hidden: false, disabled: false, checked: false, title: '', style: {}, dataset: {},
     isConnected: true, open: false, focus() {}, querySelectorAll: () => [], addEventListener() {}, scrollIntoView() {},
     showModal() { this.open = true; }, close() { this.open = false; },
   };
@@ -40,17 +45,19 @@ function gate<T = unknown>() {
 /** The named page functions in a context of their own, with `extra` as its globals. */
 function page(names: string[], extra: Record<string, unknown> = {}) {
   const nodes = new Map<string, El>();
-  const $ = (id: string) => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
+  // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
+  const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
   const calls: Call[] = [];
   const toasts: string[] = [];
   const c: any = vm.createContext({
     $, console, Intl, Date, Math, JSON, String, Number, Promise, Set, Map, encodeURIComponent, setTimeout: () => 0, clearTimeout() {},
-    esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction,
+    ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction,
     api: async (url: string, init: { method?: string; body?: unknown } = {}) => { calls.push({ url, ...init }); return {}; },
     toast: (m: string) => toasts.push(m), confirm: () => true, refresh: async () => {},
     hosts: [{ id: 'h1', kind: 'local' }], profiles: [{ id: 'p1', name: 'Household plan' }],
     agents: [{ id: 'a1', name: 'Homework Helper' }, { id: 'a2', name: 'Soccer Schedule' }],
     document: { querySelectorAll: () => [] },
+    latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
   for (const n of names) vm.runInContext(source(n), c);
@@ -60,9 +67,11 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
 describe('an agent left DELETING (HB-0265)', () => {
   it('still has Delete at the foot of its Overview, and says it finishes the delete', () => {
     const fn = source('v2Pane');
-    const ctx = { jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false,
+    const ctx = { ...markup, jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false,
       profiles: [], hosts: [], agents: [], agentNotices: () => '', v2OpGoing: () => false, v2ChannelKinds: () => [], V2_NEW_GROUP: 'new', v2Sort: { key: 'manual' } };
-    const pane = vm.runInNewContext('(' + fn + ')', ctx);
+    // Its markup as text: v2Pane draws with html`…`, a String object (web/app/core.js).
+    const drawn = vm.runInNewContext('(' + fn + ')', ctx);
+    const pane = (...args: unknown[]) => String(drawn(...args));
     const deleting = pane({ id: 'a1', name: 'Homework Helper', state: 'DELETING' }, 'overview');
     expect(deleting).toContain('data-on-click="v2Close del" data-on-click-args="[[],["a1","Homework Helper"]]"');
     expect(deleting).toContain('Delete… finishes it');
@@ -91,7 +100,7 @@ describe('Try on agents (HB-0350)', () => {
 const APP_FNS = ['openAppDlg', 'appRead', 'appGo', 'appValues', 'appConnPicked', 'appConnMismatch', 'appSharedOk', 'appAttachProblem'];
 function appPage(extra: Record<string, unknown> = {}) {
   const p = page(APP_FNS, {
-    appDlgMode: 'create', appDlgAgent: null, appInspected: null, appConns: [], appDlgGen: 0, appReadGen: 0,
+    appDlgMode: 'create', appDlgAgent: null, appInspected: null, appConns: [], appDlgGen: 0,
     appDlg: element(), v2Find: (id: string) => ({ id, name: id === 'a1' ? 'Homework Helper' : 'Soccer Schedule' }),
     sourceOptionLabel: (x: { name: string }) => x.name, v2AgentId: null, v2LoadApp: async () => {}, ...extra,
   });
@@ -242,7 +251,7 @@ describe('the icon dialog (HB-0367)', () => {
     const { c, $, calls } = page(['openV2Icon', 'v2IconSave'], {
       v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
       v2Find: (id: string) => ({ id, name: id === 'a1' ? 'Homework Helper' : 'Soccer Schedule' }), v2ColorFor: () => '#5a7fd6',
-      v2RenderSwatches() {}, v2IconPreview() {},
+      v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
     c.openV2Icon('a1');
     $('v2IconInput').value = '🐣';
@@ -264,7 +273,7 @@ describe('the icon dialog (HB-0367)', () => {
     const { c, $, calls } = page(['openV2Icon', 'v2IconSave'], {
       v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
       v2Find: (id: string) => ({ id, name: id === 'a1' ? 'Homework Helper' : 'Soccer Schedule' }), v2ColorFor: () => '#5a7fd6',
-      v2RenderSwatches() {}, v2IconPreview() {},
+      v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
     const btn = $('v2IconSaveBtn');
     const [one, two] = [gate<unknown>(), gate<unknown>()];
@@ -289,7 +298,7 @@ describe('the icon dialog (HB-0367)', () => {
     const dlg = element();
     const { c, $ } = page(['openV2Icon', 'v2IconSave'], {
       v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
-      v2Find: (id: string) => ({ id, name: 'Homework Helper' }), v2ColorFor: () => '#5a7fd6', v2RenderSwatches() {}, v2IconPreview() {},
+      v2Find: (id: string) => ({ id, name: 'Homework Helper' }), v2ColorFor: () => '#5a7fd6', v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
     c.openV2Icon('a1');
     $('v2IconInput').value = '🐣';

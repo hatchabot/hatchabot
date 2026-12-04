@@ -38,8 +38,8 @@ function v2ParkPanes() {
     if (el) { el.hidden = true; $(home).append(el); }
   }
   for (const el of $('v2Pane').querySelectorAll('section[id^="pane"], #editErr')) editDlg.append(el);
-  const cron = $('v2Pane').querySelector('#cronBody'); if (cron) cronDlg.append(cron);
-  const hb = $('v2Pane').querySelector('#healthDlgBody'); if (hb) healthDlg.append(hb);
+  const cron = $('v2Pane').querySelector('#cronBody'); if (cron) $('cronDlg').append(cron);
+  const hb = $('v2Pane').querySelector('#healthDlgBody'); if (hb) $('healthDlg').append(hb);
 }
 function v2EmbedPanes(a, tab) {
   // Another agent, whichever tab opens: the notes were the last one's (the one place they are
@@ -66,7 +66,7 @@ function v2EmbedPanes(a, tab) {
   }
   for (const [paneId, heading] of list) {
     const slot = $('v2Pane').querySelector(`[data-v2slot="${paneId}"]`); if (!slot) continue;
-    if (heading) slot.insertAdjacentHTML('beforeend', `<h4 class="v2sec">${esc(heading)}</h4>`);
+    if (heading) slot.insertAdjacentHTML('beforeend', html`<h4 class="v2sec">${heading}</h4>`);
     const pane = $(paneId); pane.hidden = false; slot.append(pane);
     // The one borrowed section with sub-sections of its own: card each one,
     // the way ⚙ Settings does. Idempotent, so reopening the sheet is free.
@@ -115,7 +115,7 @@ function openV2Agent(id, tab) {
   v2AgentId = id;
   if (tab) v2Tab = tab;
   v2RenderSheet();
-  if (!v2AgentDlg.open) v2AgentDlg.showModal();
+  if (!$('v2AgentDlg').open) $('v2AgentDlg').showModal();
 }
 /** Switch settings without losing the tab or silently discarding edits. */
 function v2SwitchAgent(id) {
@@ -129,7 +129,7 @@ function v2SwitchAgent(id) {
   openV2Agent(id, v2Tab);
   $('v2AgentSwitch')?.focus();
 }
-function v2Close() { v2SkillsClose(); v2ParkPanes(); if (v2AgentDlg.open) v2AgentDlg.close(); }
+function v2Close() { v2SkillsClose(); v2ParkPanes(); if ($('v2AgentDlg').open) $('v2AgentDlg').close(); }
 /** The bar's markup as last drawn (v2RenderSheetBar). */
 let v2BarDrawn = '';
 function v2RenderSheetBar() {
@@ -141,23 +141,23 @@ function v2RenderSheetBar() {
   if (skillsCard && !v2SkillsOwner(skillsCard.dataset.agent)) skillsCard.textContent = '';
   const choices = agents.filter(x => x.id === a.id || (x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.migratedTo))
     .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base', numeric: true }) || x.id.localeCompare(y.id));
-  v2AgentDlg.setAttribute('aria-label', `${a.name} — settings`);
+  $('v2AgentDlg').setAttribute('aria-label', `${a.name} — settings`);
   const st = v2Status(a);
   const chat = v2CanChat(a) && window.isSecureContext;
   const cls = `v2sbar v2st-${st.cls}`;
   // The icon is a real button (Enter and Space both work; it was a span, 2026-10-09).
   // ‹ Back first: a phone's way home (CSS shows it there and hides the ✕).
-  const html = `<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>${v2Mine(a) ? `<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
-    <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => `<option value="${esc(x.id)}"${x.id === a.id ? ' selected' : ''}>${esc(x.name)}${!v2Mine(x) ? ' — shared with you' : ''}</option>`).join('')}</select></div>${!v2Mine(a) ? '<span>shared with you</span>' : ''}</div>
-    <span class="v2pill ${v2PillCls(st)}"${st.why.length ? ` title="${esc(st.why.join(' · '))}"` : ''}>${st.glyph || '●'} ${esc(st.label)}</span>
+  const bar = html`<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>${v2Mine(a) ? html`<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
+    <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => html`<option value="${x.id}"${x.id === a.id ? ' selected' : ''}>${x.name}${!v2Mine(x) ? ' — shared with you' : ''}</option>`)}</select></div>${!v2Mine(a) ? html`<span>shared with you</span>` : ''}</div>
+    <span class="v2pill ${v2PillCls(st)}"${st.why.length ? html` title="${st.why.join(' · ')}"` : ''}>${st.glyph || '●'} ${st.label}</span>
     ${/* Lifecycle buttons are the owner's: the server answers a member 404 (review, 2026-10-09). */ ''}
-    ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt ? `<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
-    ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt ? `<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
-    ${a.state === 'RUNNING' && v2Mine(a) && !a.ops && !v2ChannelKinds(a).some(k => k !== 'telegram') ? `<button ${onAction('click', 'act', [`${a.id ?? ''}`, "hibernate"])} aria-label="Sleep" title="Stop it with its volume kept; it wakes on a Telegram message, its console or an ask">💤<span class="v2bw"> Sleep</span></button>` : ''}
-    ${v2Mine(a) && a.state === 'FAILED' ? `<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
-    ${v2Mine(a) && a.state === 'ARCHIVED' ? `<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Close restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
-    ${chat ? `<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
-    ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? `<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}
+    ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
+    ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
+    ${a.state === 'RUNNING' && v2Mine(a) && !a.ops && !v2ChannelKinds(a).some(k => k !== 'telegram') ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "hibernate"])} aria-label="Sleep" title="Stop it with its volume kept; it wakes on a Telegram message, its console or an ask">💤<span class="v2bw"> Sleep</span></button>` : ''}
+    ${v2Mine(a) && a.state === 'FAILED' ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
+    ${v2Mine(a) && a.state === 'ARCHIVED' ? html`<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Close restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
+    ${chat ? html`<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
+    ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? html`<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}
     <button class="v2sclose" ${onAction('click', 'v2Close')} aria-label="Close">✕</button>`;
   // A poll draws the bar again every few seconds, and a picker drawn again shuts its open list
   // under the finger. While the picker has the keyboard the bar is left alone unless something in
@@ -165,9 +165,10 @@ function v2RenderSheetBar() {
   // picker. Skipping every poll while it was focused left the sheet as it was at the switch, the
   // picker keeping the keyboard after one: a rebuild watched from there never ended.
   const picking = document.activeElement === $('v2AgentSwitch');
-  if (picking && v2BarDrawn === html && $('v2AgentBar').className === cls) return;
+  if (picking && v2BarDrawn === String(bar) && $('v2AgentBar').className === cls) return;
   $('v2AgentBar').className = cls;
-  $('v2AgentBar').innerHTML = v2BarDrawn = html;
+  v2BarDrawn = String(bar);
+  $('v2AgentBar').innerHTML = html`${bar}`;
   if (picking) $('v2AgentSwitch').focus();
 }
 function v2RenderSheet() {
@@ -177,16 +178,18 @@ function v2RenderSheet() {
   if (tabs.length && !tabs.some(([k]) => k === v2Tab)) v2Tab = 'overview';
   $('v2Tabs').hidden = !tabs.length;
   // A redraw (a tab chosen, a poll) keeps the keyboard where it was: on the same tab or button, by id.
-  const was = document.activeElement, focusId = v2AgentDlg.contains(was) && was.id ? was.id : '';
+  const was = document.activeElement, focusId = $('v2AgentDlg').contains(was) && was.id ? was.id : '';
   // Real tabs (2026-10-09): arrow keys between them (v2TabKeys on #v2Tabs), each controlling the pane.
-  $('v2Tabs').innerHTML = tabs.map(([k, l]) => `<button role="tab" id="v2tab-${k}" aria-selected="${k === v2Tab}" aria-controls="v2Pane" tabindex="${k === v2Tab ? 0 : -1}" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`, `${k}`])}>${l}</button>`).join('');
+  $('v2Tabs').innerHTML = html`${tabs.map(([k, l]) => html`<button role="tab" id="v2tab-${k}" aria-selected="${String(k === v2Tab)}" aria-controls="v2Pane" tabindex="${k === v2Tab ? 0 : -1}" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`, `${k}`])}>${l}</button>`)}`;
   v2ParkPanes();
   v2SheetSig = v2SheetSigOf(a);
   v2SheetDrawnState = a.state;
   const pane = $('v2Pane');
   if (tabs.length) { pane.setAttribute('role', 'tabpanel'); pane.setAttribute('aria-labelledby', `v2tab-${v2Tab}`); }
   else { pane.removeAttribute('role'); pane.removeAttribute('aria-labelledby'); }
-  pane.innerHTML = v2Mine(a) ? v2Pane(a, v2Tab) : v2MemberPane(a);
+  const texts = untrustedTexts('pane');
+  pane.innerHTML = html`${v2Mine(a) ? v2Pane(a, v2Tab, texts) : v2MemberPane(a)}`;
+  texts.fill(pane);
   if (focusId && $(focusId) && document.activeElement !== $(focusId)) $(focusId).focus();
   if (v2Mine(a)) v2EmbedPanes(a, v2Tab);
   const g = $('v2GroupSel'); if (g) g.value = a.group || '';
@@ -290,7 +293,7 @@ function v2SheetUnsaved() {
 }
 const v2SheetSigOf = (a) => JSON.stringify([a.id, a.state, a.hibernatedAt ?? null, a.runtimeRef ?? null, a.botUsername ?? null, a.otherChannels ?? [], pairings[a.id] ?? []]);
 function v2RefreshSheet() {
-  if (!v2AgentDlg.open) return;
+  if (!$('v2AgentDlg').open) return;
   const pane = $('v2Pane');
   const a = v2Find(v2AgentId);
   const same = V2_SELF_LOADING[v2Tab] && a && v2Mine(a) && v2SheetSigOf(a) === v2SheetSig;
@@ -311,7 +314,7 @@ function v2RefreshSheet() {
 // The close event arrives a task later: reopened by then (close one agent,
 // open the next), it must not clear the agent now showing — that left the
 // sheet deaf to updates and its Usage tab on "Loading…" (2026-09-29).
-v2AgentDlg.addEventListener('close', () => { if (v2AgentDlg.open) return; v2ParkPanes(); endCronEdit(); v2AgentId = null; v2EditFor = null; v2NotesFor = null; v2SheetNotes.clear(); });
+$('v2AgentDlg').addEventListener('close', () => { if ($('v2AgentDlg').open) return; v2ParkPanes(); endCronEdit(); v2AgentId = null; v2EditFor = null; v2NotesFor = null; v2SheetNotes.clear(); });
 // Only a person's change fires these; a form being filled does not. Counted by v2SheetEdits: one
 // whose change only shows or hides others (Group chats, the room picker) counts, its Save being a
 // separate press, so having an onchange says nothing.
@@ -334,7 +337,7 @@ async function v2LoadApp(id, fresh = false) {
       // disabled "Updating…" until the sheet was reopened (audit 2026-10-23, B20).
       const el = $('v2AppRow');
       if (fresh && el && v2AgentId === id) {
-        el.innerHTML = `<div class="v2row"><div class="v2k">App</div><div class="v2v"><span class="sub">Couldn't read its app: ${esc(e.message)}</span><button ${onAction('click', 'v2LoadApp', [`${id ?? ''}`, true])}>Read again</button></div></div>`;
+        el.innerHTML = html`<div class="v2row"><div class="v2k">App</div><div class="v2v"><span class="sub">Couldn't read its app: ${e.message}</span><button ${onAction('click', 'v2LoadApp', [`${id ?? ''}`, true])}>Read again</button></div></div>`;
       }
       return;
     }
@@ -343,32 +346,38 @@ async function v2LoadApp(id, fresh = false) {
   const el = $('v2AppRow'); if (!el || v2AgentId !== id) return;
   const a = v2Find(id); if (!a) return;
   const run = a.state === 'RUNNING', can = !!r.canChange;
-  const B = (label, call, extra = '') => `<button ${call} ${extra}>${label}</button>`;
-  const row = (v) => `<div class="v2row"><div class="v2k">App</div><div class="v2v">${v}<div id="v2AppOut" hidden style="flex-basis:100%"></div></div></div>`;
+  // `extra`: the button's other attributes, written here as html`…`.
+  const B = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
+  const row = (v) => html`<div class="v2row"><div class="v2k">App</div><div class="v2v">${v}<div id="v2AppOut" hidden style="flex-basis:100%"></div></div></div>`;
+  // What its app wrote (an install's error) goes in as text once the row is placed (HB-1623).
+  const texts = untrustedTexts('app');
   if (r.app) {
     const p = r.app;
     const test = p.testOk === true ? 'its tests passed' : p.testOk === false ? 'its tests failed' : '';
-    el.innerHTML = row(`<span><b>${esc(p.name)}</b> · <code>${esc(String(p.sha).slice(0, 12))}</code>
-        <span class="sub">from ${esc(p.source)}${p.ref && p.ref !== 'HEAD' ? ` (${esc(p.ref)})` : ''}${test ? ` · ${test}` : ''} · installed ${esc(ago(p.installedAt))}</span></span>
-      ${can && run ? B('⬆ Update', onAction('click', 'v2AppUpdate', [`${id}`, { $: 'el' }]), 'class="primary" id="v2AppUpdateBtn" title="Install the newest commit from where it came; its tests run first, and the running version stays if they fail"') : ''}
-      ${can && run && p.previousSha ? B('↩ Roll back', onAction('click', 'v2AppRollback', [`${id}`, { $: 'el' }]), `title="Back to ${esc(String(p.previousSha).slice(0, 12))}"`) : ''}
-      ${can && run ? B('Stop app', onAction('click', 'v2AppRemove', [`${id}`, `${p.name ?? ''}`, { $: 'el' }]), 'title="Remove its scheduled commands; its code and data stay in the agent"') : ''}
-      <span class="sub">Runs on a schedule inside this agent: ${p.tasks.map(esc).join(', ') || 'no tasks'}.</span>`);
+    el.innerHTML = html`${row(html`<span><b>${p.name}</b> · <code>${String(p.sha).slice(0, 12)}</code>
+        <span class="sub">from ${p.source}${p.ref && p.ref !== 'HEAD' ? ` (${p.ref})` : ''}${test ? ` · ${test}` : ''} · installed ${ago(p.installedAt)}</span></span>
+      ${can && run ? B('⬆ Update', onAction('click', 'v2AppUpdate', [`${id}`, { $: 'el' }]), html`class="primary" id="v2AppUpdateBtn" title="Install the newest commit from where it came; its tests run first, and the running version stays if they fail"`) : ''}
+      ${can && run && p.previousSha ? B('↩ Roll back', onAction('click', 'v2AppRollback', [`${id}`, { $: 'el' }]), html`title="Back to ${String(p.previousSha).slice(0, 12)}"`) : ''}
+      ${can && run ? B('Stop app', onAction('click', 'v2AppRemove', [`${id}`, `${p.name ?? ''}`, { $: 'el' }]), html`title="Remove its scheduled commands; its code and data stay in the agent"`) : ''}
+      <span class="sub">Runs on a schedule inside this agent: ${p.tasks.join(', ') || 'no tasks'}.</span>`)}`;
   } else if (r.pending) {
-    el.innerHTML = row(r.pending.error
-      ? `<span>⚠ Its app could not be installed.</span>${can ? B('Try again', onAction('click', 'v2AppRetry', [`${id}`, { $: 'el' }])) : ''}<pre class="sub" style="white-space:pre-wrap;flex-basis:100%;max-height:220px;overflow:auto;margin:6px 0 0">${esc(r.pending.error)}</pre>`
-      : `<span>Installing its app from ${esc(r.pending.source)} once it is running…</span>`);
+    el.innerHTML = html`${row(r.pending.error
+      ? html`<span>⚠ Its app could not be installed.</span>${can ? B('Try again', onAction('click', 'v2AppRetry', [`${id}`, { $: 'el' }])) : ''}<pre class="sub" style="white-space:pre-wrap;flex-basis:100%;max-height:220px;overflow:auto;margin:6px 0 0" ${texts.slot(r.pending.error)}></pre>`
+      : html`<span>Installing its app from ${r.pending.source} once it is running…</span>`)}`;
+    texts.fill(el);
   } else if (can && run && !a.ops) {
-    el.innerHTML = row(`<span class="sub">None. A program from a repo can run in it on a schedule, using the AI only where it has to.</span>${B('Run an app from a repo…', onAction('click', 'openAppDlg', ["install", `${id}`]))}`);
+    el.innerHTML = html`${row(html`<span class="sub">None. A program from a repo can run in it on a schedule, using the AI only where it has to.</span>${B('Run an app from a repo…', onAction('click', 'openAppDlg', ["install", `${id}`]))}`)}`;
   } else el.innerHTML = '';
 }
-function v2AppShow(text) { const o = $('v2AppOut'); if (o) { o.hidden = false; o.innerHTML = `<pre class="sub" style="white-space:pre-wrap;max-height:260px;overflow:auto;margin:6px 0 0">${esc(text)}</pre>`; } }
+// What the app printed: as text, the whole content of a marked element (HB-1623). The box holds the page's own form
+// for values too (v2AppAskValues), so the mark is on what it printed, not the box.
+function v2AppShow(text) { const o = $('v2AppOut'); if (o) { o.hidden = false; o.innerHTML = html`<pre class="sub" data-untrusted style="white-space:pre-wrap;max-height:260px;overflow:auto;margin:6px 0 0"></pre>`; setTextAsParsed(o.firstElementChild, text); } }
 async function v2AppUpdate(id, btn, values) {
   // The sheet it was pressed in. Another agent's may be open by the time it answers: what
   // it says then goes in a toast with the agent's name, and its form for values stays out
   // of that sheet, where they were entered for this agent's update (HB-0587).
   // Here: its sheet, with the App row on screen (its Overview), where a value it needs is asked for.
-  const here = () => v2AgentDlg.open && v2AgentId === id && !!$('v2AppOut');
+  const here = () => $('v2AgentDlg').open && v2AgentId === id && !!$('v2AppOut');
   const name = agents.find(x => x.id === id)?.name || 'The agent';
   btn.disabled = true; btn.textContent = 'Updating… (tests first)';
   toast('Updating its app: fetching the newest commit and running its tests…', 60000, 'progress');
@@ -406,16 +415,16 @@ async function v2AppUpdate(id, btn, values) {
 function v2AppAskValues(id, needs) {
   const o = $('v2AppOut'); if (!o) return;
   const box = (f) => {
-    const fid = esc('v2AppV_' + f.key); // a manifest's key is the app author's text
-    const label = `<label for="${fid}">${esc(f.key)}${f.label ? ` <span class="sub">— ${esc(f.label)}</span>` : ''}</label>`;
-    if (f.type === 'bool') return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${fid}" style="width:auto"> ${esc(f.key)}${f.label ? ` <span class="sub">— ${esc(f.label)}</span>` : ''}</label>`;
-    if (f.secret) return label + `<input type="password" id="${fid}" autocomplete="new-password" spellcheck="false" value="">`;
-    return label + `<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${fid}" value="">`;
+    const fid = 'v2AppV_' + f.key; // a manifest's key is the app author's text
+    const label = html`<label for="${fid}">${f.key}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
+    if (f.type === 'bool') return html`<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${fid}" style="width:auto"> ${f.key}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
+    if (f.secret) return html`${label}<input type="password" id="${fid}" autocomplete="new-password" spellcheck="false" value="">`;
+    return html`${label}<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${fid}" value="">`;
   };
   v2AppNeeds = needs;
   o.hidden = false;
-  o.innerHTML = `<div class="sub" style="margin:6px 0">Its new release needs ${needs.length === 1 ? 'a value' : 'values'} the app does not have yet. Fill ${needs.length === 1 ? 'it' : 'them'} in, then update:</div>
-    ${needs.map(box).join('')}
+  o.innerHTML = html`<div class="sub" style="margin:6px 0">Its new release needs ${needs.length === 1 ? 'a value' : 'values'} the app does not have yet. Fill ${needs.length === 1 ? 'it' : 'them'} in, then update:</div>
+    ${needs.map(box)}
     <div id="v2AppValErr" class="err"></div>
     <div style="margin-top:8px"><button class="primary" id="v2AppUpdateWithBtn" ${onAction('click', 'v2AppUpdateWith', [`${id ?? ''}`, { $: 'el' }])}>⬆ Update with these</button></div>`;
 }
@@ -457,23 +466,23 @@ async function v2AppRetry(id, btn) {
 let appDlgMode = 'create', appDlgAgent = null, appInspected = null, appConns = [];
 // Each opening of the dialog, and each read of a repo in it: an answer for an
 // earlier one lands nowhere (HB-0351), and an Install press finishes for the
-// agent and repo it was pressed for (HB-0283).
-let appDlgGen = 0, appReadGen = 0;
+// agent and repo it was pressed for (HB-0283). A read of a repo is a turn (latest).
+let appDlgGen = 0;
 function openAppDlg(mode, agentId) {
   appDlgMode = mode; appDlgAgent = agentId || null; appInspected = null;
-  appDlgGen++; appReadGen++;
+  appDlgGen++; latest('appRead');
   const a = agentId ? v2Find(agentId) : null;
   $('appDlgTitle').textContent = mode === 'create' ? 'New agent from a repo' : `Run an app in ${a?.name || 'this agent'}`;
   $('appSource').value = ''; $('appInfo').innerHTML = ''; $('appForm').innerHTML = ''; $('appErr').textContent = '';
   $('appOut').hidden = true; $('appGoBtn').disabled = true; $('appReadBtn').disabled = false;
   $('appGoBtn').textContent = mode === 'create' ? 'Create' : 'Install';
-  appDlg.showModal();
+  $('appDlg').showModal();
   $('appSource').focus();
 }
 async function appRead() {
   const source = $('appSource').value.trim();
   if (!source) { $('appErr').textContent = 'Give a folder on this machine (~/myapp) or a git address.'; return; }
-  const gen = ++appReadGen;
+  const gen = latest('appRead');
   $('appErr').textContent = ''; $('appReadBtn').disabled = true; $('appInfo').innerHTML = '<div class="sub">Reading it…</div>';
   // The repo read before is forgotten first: a read that fails left Install
   // pointing at it, with its form still shown (#96).
@@ -483,37 +492,40 @@ async function appRead() {
     const needGoogle = (r.connections || []).find(c => c.kind === 'google');
     let conns = [];
     if (needGoogle) { try { conns = ((await api('/v1/connections')).connections || []).filter(c => c.kind === 'google'); } catch { conns = []; } }
-    if (gen !== appReadGen) return; // the dialog was opened again, or another repo read, while this one was read
+    if (!gen.ok()) return; // the dialog was opened again, or another repo read, while this one was read
     appInspected = { ...r, source };
     appConns = conns;
     const m = r.manifest;
-    $('appInfo').innerHTML = `<div style="margin-top:10px"><b>${esc(m.name)}</b> <code>${esc(String(r.sha).slice(0, 12))}</code>
-      ${m.description ? `<div class="sub">${esc(m.description)}</div>` : ''}
-      <div class="sub">Runs on a schedule: ${(m.tasks || []).map(t => `${esc(t.name)} (every ${esc(t.every || t.cron)})`).join(', ') || 'nothing'}${m.test ? ' · its tests run in the agent before it goes live' : ''}${m.model ? ` · chat model ${esc(m.model)}` : ''}</div>
-      ${(r.connections || []).filter(c => c.kind !== 'google').map(c => `<div class="sub" style="color:var(--warn)">Needs a ${esc(c.kind)} connection for ${esc(c.purpose)}: attach it in the agent's settings (Knowledge → Connections).</div>`).join('')}</div>`;
+    // The app author's description and task names go in as text once the markup is placed (HB-1623).
+    const texts = untrustedTexts('appInfo');
+    $('appInfo').innerHTML = html`<div style="margin-top:10px"><b>${m.name}</b> <code>${String(r.sha).slice(0, 12)}</code>
+      ${m.description ? html`<div class="sub" ${texts.slot(m.description)}></div>` : ''}
+      <div class="sub">Runs on a schedule: <span ${texts.slot((m.tasks || []).map(t => `${t.name} (every ${t.every || t.cron})`).join(', ') || 'nothing')}></span>${m.test ? ' · its tests run in the agent before it goes live' : ''}${m.model ? ` · chat model ${m.model}` : ''}</div>
+      ${(r.connections || []).filter(c => c.kind !== 'google').map(c => html`<div class="sub" style="color:var(--warn)">Needs a ${c.kind} connection for ${c.purpose}: attach it in the agent's settings (Knowledge → Connections).</div>`)}</div>`;
+    texts.fill($('appInfo'));
     const field = (f) => {
-      const id = esc('appF_' + f.key); // a manifest's key is the app author's text (review, 2026-10-09)
-      const label = `<label for="${id}">${esc(f.key)}${f.required ? ' <span style="color:var(--warn)">*</span>' : ''}${f.label ? ` <span class="sub">— ${esc(f.label)}</span>` : ''}</label>`;
+      const id = 'appF_' + f.key; // a manifest's key is the app author's text (review, 2026-10-09)
+      const label = html`<label for="${id}">${f.key}${f.required ? html` <span style="color:var(--warn)">*</span>` : ''}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
       // On as the server reads the default (mergeConfig): "false", "off", "no" and "0" are off, not truthy strings (HB-0352).
       const on = f.default === true || (typeof f.default === 'string' && /^(1|true|yes|on)$/i.test(f.default.trim()));
-      if (f.type === 'bool') return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${id}" style="width:auto" ${on ? 'checked' : ''}> ${esc(f.key)}${f.label ? ` <span class="sub">— ${esc(f.label)}</span>` : ''}</label>`;
+      if (f.type === 'bool') return html`<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${id}" style="width:auto" ${on ? 'checked' : ''}> ${f.key}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
       // A secret (an app password, a key) is typed into a hidden box, never
       // filled in and never offered by the browser's autofill; left blank, the
       // app keeps the one it has (or its default). It was a plain text box.
-      if (f.secret) return label + `<input type="password" id="${id}" autocomplete="new-password" spellcheck="false" value=""${f.default !== undefined ? ' placeholder="leave blank to keep the default"' : ''}>`;
+      if (f.secret) return html`${label}<input type="password" id="${id}" autocomplete="new-password" spellcheck="false" value=""${f.default !== undefined ? html` placeholder="leave blank to keep the default"` : ''}>`;
       const v = Array.isArray(f.default) ? f.default.join(', ') : f.default ?? '';
-      return label + `<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${id}" value="${esc(String(v))}">`;
+      return html`${label}<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${id}" value="${String(v)}">`;
     };
     const local = hosts.find(h => h.kind === 'local') || hosts[0];
-    const connPicker = needGoogle ? `<label for="appConn">Google account <span class="sub">— ${esc(needGoogle.purpose)}</span></label>
+    const connPicker = needGoogle ? html`<label for="appConn">Google account <span class="sub">— ${needGoogle.purpose}</span></label>
       <select id="appConn" ${onAction('change', 'appConnPicked')}><option value="">None yet (attach one later in its settings)</option>
-        ${appConns.map(c => `<option value="${esc(c.id)}">${esc(c.email)}</option>`).join('')}</select>
-      ${appConns.length ? '' : '<div class="sub">No Google account is connected yet: add one in ⚙ Settings → Connections, then come back.</div>'}
+        ${appConns.map(c => html`<option value="${c.id}">${c.email}</option>`)}</select>
+      ${appConns.length ? '' : html`<div class="sub">No Google account is connected yet: add one in ⚙ Settings → Connections, then come back.</div>`}
       <div id="appConnWarn" class="sub" hidden></div>` : '';
-    $('appForm').innerHTML = connPicker + (appDlgMode === 'create' ? `<label for="appName">Name</label><input type="text" id="appName" maxlength="64" value="${esc(m.name)}">
-      ${profiles.length > 1 ? `<label for="appProfile">AI source</label><select id="appProfile">${profiles.map(p => `<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`).join('')}</select>` : ''}
+    $('appForm').innerHTML = html`${connPicker}${appDlgMode === 'create' ? html`<label for="appName">Name</label><input type="text" id="appName" maxlength="64" value="${m.name}">
+      ${profiles.length > 1 ? html`<label for="appProfile">AI source</label><select id="appProfile">${profiles.map(p => html`<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}</select>` : ''}
       <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="appTelegram" style="width:auto"> Use Telegram — reach it from your phone too, not only here in Hatchabot</label>
-      ${local ? '' : '<div class="err">No host is configured.</div>'}` : '') + (r.ask || []).map(field).join('');
+      ${local ? '' : html`<div class="err">No host is configured.</div>`}` : ''}${(r.ask || []).map(field)}`;
     $('appGoBtn').disabled = false;
     // A field that names the account (e.g. the mailbox) picks it, and the other way round.
     const linked = needGoogle?.field && $('appF_' + needGoogle.field);
@@ -523,8 +535,8 @@ async function appRead() {
       linked.addEventListener('change', () => { const h = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase()); if (h) { $('appConn').value = h.id; appConnPicked(); } });
     }
     if (needGoogle) appConnPicked();
-  } catch (e) { if (gen === appReadGen) { $('appInfo').innerHTML = ''; $('appErr').textContent = e.message; } }
-  finally { if (gen === appReadGen) $('appReadBtn').disabled = false; }
+  } catch (e) { if (gen.ok()) { $('appInfo').innerHTML = ''; $('appErr').textContent = e.message; } }
+  finally { if (gen.ok()) $('appReadBtn').disabled = false; }
 }
 /** The account picked: fill the field that names it, and say who else runs this app on it. */
 function appConnPicked() {
@@ -541,8 +553,8 @@ function appConnPicked() {
   el.hidden = !others.length;
   el.style.color = same.length ? 'var(--warn)' : '';
   el.innerHTML = same.length
-    ? `⚠ ${same.map(x => esc(x.name)).join(' and ')} already run${same.length > 1 ? '' : 's'} ${esc(appInspected.manifest.name)} on this account. Two copies both answer every email: stop the app there first (its page → App → Stop app), or pick another account.`
-    : others.length ? `Also used by ${others.map(x => esc(x.name)).join(', ')}.` : '';
+    ? html`⚠ ${same.map(x => x.name).join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on this account. Two copies both answer every email: stop the app there first (its page → App → Stop app), or pick another account.`
+    : others.length ? html`Also used by ${others.map(x => x.name).join(', ')}.` : '';
 }
 /** The field that names the account and the account picked disagree (the field was typed after the pick)? Say so. */
 function appConnMismatch() {
@@ -587,7 +599,7 @@ async function appGo() {
   // or the app installs; the rest went to them (HB-0283). Closed, or opened
   // again, it is not this press's dialog: a failure is said in the toast.
   const insp = appInspected, mode = appDlgMode, agentId = appDlgAgent, gen = appDlgGen;
-  const here = () => gen === appDlgGen && appDlg.open;
+  const here = () => gen === appDlgGen && $('appDlg').open;
   const values = appValues();
   // A blank secret keeps the default, or in an agent that has the app the one
   // it has (the box is never filled in): the server says if there is none.
@@ -617,14 +629,14 @@ async function appGo() {
       if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${a.id}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), false, connEmail); if (problem) throw new Error(problem); }
       await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
       created = null; // made whole: nothing below undoes it
-      if (here()) appDlg.close();
+      if (here()) $('appDlg').close();
       toast(`Creating "${name}" — ${m.name} installs as soon as it is running (its tests run first).`, 12000);
       await refresh(false);
     } else {
       toast(`Installing ${m.name}: copying it in, running its tests, scheduling it…`, 120000, 'progress');
       if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${agentId}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), true, connEmail); if (problem) throw new Error(problem); }
       await api(`/v1/agents/${agentId}/app`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
-      if (here()) appDlg.close();
+      if (here()) $('appDlg').close();
       toast(`${m.name} is installed and running.`);
       if (v2AgentId === agentId) void v2LoadApp(agentId, true);
     }
@@ -644,13 +656,13 @@ async function appGo() {
 let v2UsageCache = null;
 async function v2LoadUsage(id) {
   const fresh = v2UsageCache && v2UsageCache.id === id && Date.now() - v2UsageCache.at < 60_000;
-  if (fresh) { $('v2UsageBody').innerHTML = v2UsageCache.html; void loadSpendCharts($('v2UsageBody')); return; }
+  if (fresh) { $('v2UsageBody').innerHTML = html`${v2UsageCache.markup}`; void loadSpendCharts($('v2UsageBody')); return; }
   try {
     const u = await api(`/v1/agents/${id}/usage`);
-    const html = usageHTML(u, id);
-    v2UsageCache = { id, at: Date.now(), html };
-    if ($('v2UsageBody') && v2AgentId === id) { $('v2UsageBody').innerHTML = html; void loadSpendCharts($('v2UsageBody')); }
-  } catch (e) { if ($('v2UsageBody') && v2AgentId === id) $('v2UsageBody').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+    const markup = usageHTML(u, id);
+    v2UsageCache = { id, at: Date.now(), markup };
+    if ($('v2UsageBody') && v2AgentId === id) { $('v2UsageBody').innerHTML = html`${markup}`; void loadSpendCharts($('v2UsageBody')); }
+  } catch (e) { if ($('v2UsageBody') && v2AgentId === id) $('v2UsageBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 /** The Files tab: browse the agent's home (read-only), download a file or a folder. */
@@ -714,16 +726,16 @@ async function v2OpenFile(id, folder, name, size) {
   const gen = (v2FilesGen.get(id) || 0) + 1; v2FilesGen.set(id, gen);
   const stale = () => box.dataset.agent !== id || v2FilesGen.get(id) !== gen;
   const url = `/v1/agents/${id}/fs/file?path=${encodeURIComponent(p)}`;
-  const back = `<button ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${folder ?? ''}`])} title="Back to the folder">← Back</button>`;
-  const bar = `<div class="v2row"><div class="v2k">File</div><div class="v2v">${back}
-      <span style="font-family:ui-monospace,monospace;overflow-wrap:anywhere">~/${esc(folder ? folder + '/' : '')}<b>${esc(name)}</b></span>
+  const back = html`<button ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${folder ?? ''}`])} title="Back to the folder">← Back</button>`;
+  const bar = html`<div class="v2row"><div class="v2k">File</div><div class="v2v">${back}
+      <span style="font-family:ui-monospace,monospace;overflow-wrap:anywhere">~/${folder ? folder + '/' : ''}<b>${name}</b></span>
       <span class="sub">${fmtBytes(size || 0)}</span>
       <a class="btn" href="${url}&inline=1" target="_blank" rel="noopener" ${onAction('click', 'sfOpen', [{ $: 'event' }, { $: 'el' }, `${url}&check=1`], 'return')} title="Open in a new tab">Open in a tab</a>
       <a class="btn" href="${url}" download ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, `${name ?? ''}`], 'return')} title="Download">⬇</a></div></div>`;
-  box.innerHTML = `${bar}<div class="sub" style="padding:8px 0">Loading…</div>`;
+  box.innerHTML = html`${bar}<div class="sub" style="padding:8px 0">Loading…</div>`;
   const isText = !/\.[a-z0-9]+$/i.test(name) || V2_TEXT_FILE.test(name);
   const src = `${url}&inline=1`;
-  const said = (text) => { if (!stale()) box.innerHTML = `${bar}<div id="v2FileBody" class="sub" style="padding:8px 0;color:var(--bad)">${esc(text)}</div>`; };
+  const said = (text) => { if (!stale()) box.innerHTML = html`${bar}<div id="v2FileBody" class="sub" style="padding:8px 0;color:var(--bad)">${text}</div>`; };
   // At the public address the file may want a fresh second factor, which a frame, a picture or
   // a player can neither ask for nor say it wants (a frame has no error for a 401). There the file
   // route is asked whether it may be read (check=1: answered without reading it), through api(),
@@ -735,13 +747,13 @@ async function v2OpenFile(id, folder, name, size) {
     if (stale()) return;
   }
   // The browser's own viewer, player or reader, in the tab (the file is served sandboxed: no scripts, no cookies).
-  const media = V2_IMAGE_FILE.test(name) ? `<img src="${src}" alt="${esc(name)}" style="max-width:100%;height:auto;border-radius:8px">`
-    : V2_AUDIO_FILE.test(name) ? `<audio controls src="${src}" style="width:100%;max-width:520px"></audio>`
-    : V2_VIDEO_FILE.test(name) ? `<video controls playsinline src="${src}" style="max-width:100%;max-height:70vh;border-radius:8px;background:#000"></video>`
-    : V2_PDF_FILE.test(name) ? `<iframe src="${src}" title="${esc(name)}" style="width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`
+  const media = V2_IMAGE_FILE.test(name) ? html`<img src="${src}" alt="${name}" style="max-width:100%;height:auto;border-radius:8px">`
+    : V2_AUDIO_FILE.test(name) ? html`<audio controls src="${src}" style="width:100%;max-width:520px"></audio>`
+    : V2_VIDEO_FILE.test(name) ? html`<video controls playsinline src="${src}" style="max-width:100%;max-height:70vh;border-radius:8px;background:#000"></video>`
+    : V2_PDF_FILE.test(name) ? html`<iframe src="${src}" title="${name}" style="width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`
     : '';
   if (media) {
-    box.innerHTML = `${bar}<div id="v2FileBody" style="padding:8px 0">${media}</div>`;
+    box.innerHTML = html`${bar}<div id="v2FileBody" style="padding:8px 0">${media}</div>`;
     // A picture or a player: at the public address, a factor that lapsed is its load failing
     // (HB-0589). Then the check, which asks for it, and the file once more. Not asked first:
     // most loads need no factor.
@@ -756,7 +768,7 @@ async function v2OpenFile(id, folder, name, size) {
     return;
   }
   if (!isText || (size || 0) > V2_VIEW_MAX) {
-    box.innerHTML = `${bar}<div id="v2FileBody" class="sub" style="padding:8px 0">${isText ? 'Too big to show here (over 2 MB).' : 'This kind of file is not shown here.'} Open it in a tab or download it.</div>`;
+    box.innerHTML = html`${bar}<div id="v2FileBody" class="sub" style="padding:8px 0">${isText ? 'Too big to show here (over 2 MB).' : 'This kind of file is not shown here.'} Open it in a tab or download it.</div>`;
     return;
   }
   try {
@@ -765,11 +777,13 @@ async function v2OpenFile(id, folder, name, size) {
     if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || res.statusText); }
     const { text, cut } = await v2ReadUpTo(res, V2_VIEW_MAX);
     if (stale()) return;
-    const more = cut ? `<div class="sub" style="padding:4px 0">Only the first 2 MB is shown: the file is bigger now than when its folder was read. Open it in a tab or download it for the rest.</div>` : '';
-    box.innerHTML = `${bar}${more}<pre id="v2FileBody" style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;line-height:1.45;margin:8px 0;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);max-height:70vh;overflow:auto">${esc(text)}</pre>`;
+    const more = cut ? html`<div class="sub" style="padding:4px 0">Only the first 2 MB is shown: the file is bigger now than when its folder was read. Open it in a tab or download it for the rest.</div>` : '';
+    box.innerHTML = html`${bar}${more}<pre id="v2FileBody" data-untrusted style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;line-height:1.45;margin:8px 0;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);max-height:70vh;overflow:auto"></pre>`;
+    // The file's text goes in as text, after the markup is placed: nothing in it reaches the parser (HB-1623).
+    setTextAsParsed(box.querySelector('#v2FileBody'), text);
   } catch (e) {
     if (stale()) return;
-    box.innerHTML = `${bar}<div id="v2FileBody" class="sub" style="padding:8px 0;color:var(--bad)">${esc(e.message)}</div>`;
+    box.innerHTML = html`${bar}<div id="v2FileBody" class="sub" style="padding:8px 0;color:var(--bad)">${e.message}</div>`;
   }
 }
 // Each read numbered per agent: a slow read of the folder left behind landed
@@ -783,32 +797,32 @@ async function v2LoadFiles(id, path) {
   const ws = a ? `.openclaw/agents/${a.slug}/agent` : '';
   let r;
   try { r = await api(`/v1/agents/${id}/fs?path=${encodeURIComponent(path)}`); }
-  catch (e) { if (v2FilesGen.get(id) === gen && box.dataset.agent === id) box.innerHTML = `<div class="sub" style="color:var(--bad)">${esc(e.message)}</div>`; return; }
+  catch (e) { if (v2FilesGen.get(id) === gen && box.dataset.agent === id) box.innerHTML = html`<div class="sub" style="color:var(--bad)">${e.message}</div>`; return; }
   if (box.dataset.agent !== id || v2FilesGen.get(id) !== gen) return;
   const segs = (r.path || '').split('/').filter(Boolean);
-  const crumb = [`<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, ""], 'prevent')}>home</a>`]
-    .concat(segs.map((s, i) => `<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${segs.slice(0, i + 1).join('/') ?? ''}`], 'prevent')}>${esc(s)}</a>`)).join(' / ');
+  const crumb = [html`<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, ""], 'prevent')}>home</a>`]
+    .concat(segs.map((s, i) => html` / <a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${segs.slice(0, i + 1).join('/') ?? ''}`], 'prevent')}>${s}</a>`));
   const dl = (kind, p) => `/v1/agents/${id}/fs/${kind}?path=${encodeURIComponent(p)}`;
   const rows = v2FilesOrder(r.entries).map(e => {
     const p = (r.path ? r.path + '/' : '') + e.name;
     // What the browser can show opens here in the tab, with ← Back (v2OpenFile; its bar
     // offers a new tab and ⬇); the rest only downloads. Mirrors inlineType() on the server.
-    const open = e.type === 'dir' ? `<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${p ?? ''}`], 'prevent')}>📁 ${esc(e.name)}/</a>`
-      : e.type === 'file' && v2ShownHere(e.name) ? `📄 <a href="${dl('file', p)}&inline=1" ${onAction('click', 'v2OpenFile', [`${id ?? ''}`, `${r.path || ''}`, `${e.name ?? ''}`, (Number(e.size) || 0)], 'prevent')} title="Open here">${esc(e.name)}</a>`
-      : `${e.type === 'link' ? '🔗' : '📄'} ${esc(e.name)}`;
-    const get = e.type === 'dir' ? `<a class="btn" href="${dl('archive', p)}" ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, "folder.tar.gz"], 'return')} title="This folder as a .tar.gz">⬇ .tar.gz</a>`
-      : e.type === 'file' ? `<a class="btn" href="${dl('file', p)}" download ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, `${e.name ?? ''}`], 'return')} title="Download">⬇</a>` : '';
-    return `<tr><td>${open}</td><td class="num">${e.type === 'dir' ? '' : fmtBytes(e.size)}</td><td class="sub">${e.mtime ? ago(e.mtime) : ''}</td><td>${get}</td></tr>`;
-  }).join('');
+    const open = e.type === 'dir' ? html`<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${p ?? ''}`], 'prevent')}>📁 ${e.name}/</a>`
+      : e.type === 'file' && v2ShownHere(e.name) ? html`📄 <a href="${dl('file', p)}&inline=1" ${onAction('click', 'v2OpenFile', [`${id ?? ''}`, `${r.path || ''}`, `${e.name ?? ''}`, (Number(e.size) || 0)], 'prevent')} title="Open here">${e.name}</a>`
+      : html`${e.type === 'link' ? '🔗' : '📄'} ${e.name}`;
+    const get = e.type === 'dir' ? html`<a class="btn" href="${dl('archive', p)}" ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, "folder.tar.gz"], 'return')} title="This folder as a .tar.gz">⬇ .tar.gz</a>`
+      : e.type === 'file' ? html`<a class="btn" href="${dl('file', p)}" download ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, `${e.name ?? ''}`], 'return')} title="Download">⬇</a>` : '';
+    return html`<tr><td>${open}</td><td class="num">${e.type === 'dir' ? '' : fmtBytes(e.size)}</td><td class="sub">${e.mtime ? ago(e.mtime) : ''}</td><td>${get}</td></tr>`;
+  });
   // .openclaw itself, not every name starting so (.openclaw-notes is the agent's own): the server's rule (#117).
   const here = r.path || '';
   const canUpload = !(here === '.openclaw' || here.startsWith('.openclaw/')) || here === ws || here.startsWith(ws + '/');
-  box.innerHTML = `<div class="v2row"><div class="v2k">Folder</div><div class="v2v"><span style="font-family:ui-monospace,monospace">~/ ${crumb}</span>
-      ${ws && (r.path || '') !== ws ? `<button ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${ws ?? ''}`])}>Workspace</button>` : ''}
+  box.innerHTML = html`<div class="v2row"><div class="v2k">Folder</div><div class="v2v"><span style="font-family:ui-monospace,monospace">~/ ${crumb}</span>
+      ${ws && (r.path || '') !== ws ? html`<button ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${ws ?? ''}`])}>Workspace</button>` : ''}
       <a class="btn" href="${dl('archive', r.path || '')}" ${onAction('click', 'sfLink', [{ $: 'event' }, { $: 'el' }, "folder.tar.gz"], 'return')} title="This folder as a .tar.gz">⬇ Whole folder</a>
-      ${canUpload ? `<button ${onAction('click', 'clickById', ["v2UploadInput"])} title="Put a file from this computer into this folder">⬆ Upload…</button><input type="file" id="v2UploadInput" multiple hidden data-saves ${onAction('change', 'v2UploadFiles', [`${id ?? ''}`, `${r.path || ''}`, { $: 'files' }])}>` : ''}
+      ${canUpload ? html`<button ${onAction('click', 'clickById', ["v2UploadInput"])} title="Put a file from this computer into this folder">⬆ Upload…</button><input type="file" id="v2UploadInput" multiple hidden data-saves ${onAction('change', 'v2UploadFiles', [`${id ?? ''}`, `${r.path || ''}`, { $: 'files' }])}>` : ''}
       <span class="sub">Click a name to open it here, ⬇ to download. ${canUpload ? 'Drop files on the list to upload them here.' : "OpenClaw's own state — uploads go in the workspace or outside .openclaw."} Its workspace holds what it wrote; memory is under .openclaw.</span></div></div>
-    <div id="v2FilesDrop">${r.entries.length ? `<table class="tbl"><thead><tr>${[['name', 'Name', ''], ['size', 'Size', ' class="num"'], ['mtime', 'Changed', '']].map(([k, l, cls]) => `<th${cls}><a href="#" class="v2fsort${v2FilesSort.key === k ? ' on' : ''}" ${onAction('click', 'v2FilesSortBy', [`${id ?? ''}`, `${k}`], 'prevent')} title="Sort by ${l.toLowerCase()}">${l}${v2FilesSort.key === k ? (v2FilesSort.dir > 0 ? ' ▲' : ' ▼') : ''}</a></th>`).join('')}<th></th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="sub" style="padding:8px 0">Empty folder.</div>'}</div>
+    <div id="v2FilesDrop">${r.entries.length ? html`<table class="tbl"><thead><tr>${[['name', 'Name', ''], ['size', 'Size', 'num'], ['mtime', 'Changed', '']].map(([k, l, cls]) => html`<th${cls ? html` class="${cls}"` : ''}><a href="#" class="v2fsort${v2FilesSort.key === k ? ' on' : ''}" ${onAction('click', 'v2FilesSortBy', [`${id ?? ''}`, `${k}`], 'prevent')} title="Sort by ${l.toLowerCase()}">${l}${v2FilesSort.key === k ? (v2FilesSort.dir > 0 ? ' ▲' : ' ▼') : ''}</a></th>`)}<th></th></tr></thead><tbody>${rows}</tbody></table>` : html`<div class="sub" style="padding:8px 0">Empty folder.</div>`}</div>
     <div id="v2UploadNote" class="sub" hidden></div>`;
   if (canUpload) {
     const drop = $('v2FilesDrop');
@@ -846,7 +860,7 @@ async function v2UploadFiles(id, path, files) {
   await v2LoadFiles(id, path);
   const after = $('v2UploadNote'); if (!after || $('v2Files')?.dataset.agent !== id || v2FilesPath.get(id) !== path) return;
   after.hidden = false;
-  after.innerHTML = [`${done} of ${list.length} uploaded.`, ...failed.map(esc)].join('<br>');
+  after.innerHTML = html`${[`${done} of ${list.length} uploaded.`, ...failed].map((line, i) => i ? html`<br>${line}` : line)}`;
   if (failed.length) after.style.color = 'var(--bad)';
 }
 
@@ -858,19 +872,19 @@ function v2MemberPane(a) {
   const apps = v2ChannelKinds(a).map(k => V2_CHAN_LABEL[k]);
   const named = apps.length > 1 ? `${apps.slice(0, -1).join(', ')} or ${apps.at(-1)}` : apps[0];
   // Web chat, when the owner gave it (2026-09-29): the page itself is a way in.
-  const web = a.webChat && a.state !== 'ARCHIVED' ? `<div class="v2row"><div class="v2k">On the web</div><div class="v2v">
+  const web = a.webChat && a.state !== 'ARCHIVED' ? html`<div class="v2row"><div class="v2k">On the web</div><div class="v2v">
       <button class="${apps.length ? '' : 'primary'}" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])}>💬 Chat</button>
       <span class="sub">Talk to it right here${asleep ? ' — a message wakes it' : ''}. No chat app needed.</span></div></div>` : '';
-  if (a.webChat && !apps.length) return web + v2MemberAbout(a);
-  return `${web}<div class="v2row"><div class="v2k">Chat</div><div class="v2v">
-      ${links.map((l, i) => `<a class="btn${i ? '' : ' primary'}" href="${esc(l.url)}" target="_blank" rel="noopener">Open in ${V2_CHAN_LABEL[l.kind]}</a>`).join('')}
-      ${links.some(l => l.kind === 'telegram') ? `<a class="btn" href="${tgWebLink(botOf(a))}" target="_blank" rel="noopener">Telegram Web</a>` : ''}
-      ${asleep ? '<span>Asleep — a message wakes it.</span>' : links.length ? '' : '<span>Not running right now.</span>'}
-      ${named ? `<span class="sub">It answers in ${named}, which works wherever you are.</span>` : ''}</div></div>
+  if (a.webChat && !apps.length) return html`${web}${v2MemberAbout(a)}`;
+  return html`${web}<div class="v2row"><div class="v2k">Chat</div><div class="v2v">
+      ${links.map((l, i) => html`<a class="btn${i ? '' : ' primary'}" href="${l.url}" target="_blank" rel="noopener">Open in ${V2_CHAN_LABEL[l.kind]}</a>`)}
+      ${links.some(l => l.kind === 'telegram') ? html`<a class="btn" href="${tgWebLink(botOf(a))}" target="_blank" rel="noopener">Telegram Web</a>` : ''}
+      ${asleep ? html`<span>Asleep — a message wakes it.</span>` : links.length ? '' : html`<span>Not running right now.</span>`}
+      ${named ? html`<span class="sub">It answers in ${named}, which works wherever you are.</span>` : ''}</div></div>
     ${v2MemberAbout(a)}`;
 }
 function v2MemberAbout(a) {
-  return `${a.persona ? `<div class="v2row"><div class="v2k">What it does</div><div class="v2v">${esc(a.persona)}</div></div>` : ''}
+  return html`${a.persona ? html`<div class="v2row"><div class="v2k">What it does</div><div class="v2v">${a.persona}</div></div>` : ''}
     <div class="v2row"><div class="v2k">Memory</div><div class="v2v">${a.ops ? 'Yours alone — only you talk to it.' : 'Shared — it remembers what everyone who uses it tells it, and anyone who talks to it can get at what it remembers.'}</div></div>`;
 }
 
@@ -888,7 +902,7 @@ const webChatWait = (id) => [...$('wchatLog').querySelectorAll('.wchat-msg.wait'
 // `at`, on what was read from the log (data-log): when the log says it was said, by the
 // server's clock ('' when it gives none).
 // `mid`: a message's id, on its bubble, read or sent here; `replyTo`, on an answer drawn here, the id of the message it answers.
-const webChatBubble = (role, text, cls = '', at = null, mid = '', replyTo = '') => `<div class="wchat-msg${role === 'user' ? ' me' : ''}${cls}"${at === null ? '' : ` data-log${at ? ` data-at="${esc(at)}"` : ''}`}${mid ? ` data-mid="${esc(mid)}"` : ''}${replyTo ? ` data-reply-to="${esc(replyTo)}"` : ''}>${esc(text)}</div>`;
+const webChatBubble = (role, text, cls = '', at = null, mid = '', replyTo = '') => html`<div class="wchat-msg${role === 'user' ? ' me' : ''}${cls}"${at === null ? '' : html` data-log${at ? html` data-at="${at}"` : ''}`}${mid ? html` data-mid="${mid}"` : ''}${replyTo ? html` data-reply-to="${replyTo}"` : ''}>${text}</div>`;
 /**
  * What was sent in this open before its read came, that the read holds already (HB-1041): the
  * message, by its id, and its answer when the log answers it in the same words. Kept after the
@@ -1014,7 +1028,7 @@ function webChatPutAway() {
   webChatBoxFor = null; webChatAgentId = null;
   $('wchatLog').innerHTML = ''; $('wchatErr').textContent = '';
   $('wchatNote').textContent = ''; $('wchatNote').hidden = true;
-  if (webChatDlg.open) webChatDlg.close();
+  if ($('webChatDlg').open) $('webChatDlg').close();
 }
 /** Another account is here. New holders, not emptied ones: a send still waiting writes to its own person's, which nobody reads now. */
 function webChatForget() {
@@ -1128,7 +1142,7 @@ async function openWebChatPanel(id, note = '') {
   $('wchatAgent').textContent = a.name;
   $('wchatErr').textContent = '';
   $('wchatLog').innerHTML = '<div class="sub" id="wchatEmpty">Loading your conversation…</div>';
-  if (!webChatDlg.open) webChatDlg.showModal();
+  if (!$('webChatDlg').open) $('webChatDlg').showModal();
   $('wchatText').focus();
   try {
     const pending = (webChatUnsure.get(id) || []).filter(s => s.messageId && (s.unsure || s.waiting)).slice(0, 100).map(s => s.messageId);
@@ -1140,10 +1154,10 @@ async function openWebChatPanel(id, note = '') {
     // not those the read holds already (HB-1041).
     const read = r.messages || [], at = new Map(read.map((m, i) => [m.messageId, i]).filter(([mid]) => mid));
     const sentHere = [...$('wchatLog').children].filter(el => !el.hasAttribute('data-log') && el.id !== 'wchatEmpty' && !webChatReadHas(el, read, at));
-    $('wchatLog').innerHTML = read.map(m => webChatBubble(m.role, m.text, '', m.at ?? '', m.messageId)).join('')
-      || (r.note || !sentHere.length ? `<div class="sub" id="wchatEmpty">${esc(r.note || 'Nothing here yet — say hello.')}</div>` : '');
+    $('wchatLog').innerHTML = read.length ? html`${read.map(m => webChatBubble(m.role, m.text, '', m.at ?? '', m.messageId))}`
+      : r.note || !sentHere.length ? html`<div class="sub" id="wchatEmpty">${r.note || 'Nothing here yet — say hello.'}</div>` : '';
     $('wchatLog').append(...sentHere);
-    if (webChatSending.has(id) && !webChatWait(id)) $('wchatLog').insertAdjacentHTML('beforeend', `<div class="wchat-msg wait" data-wait="${esc(id)}">…thinking</div>`);
+    if (webChatSending.has(id) && !webChatWait(id)) $('wchatLog').insertAdjacentHTML('beforeend', html`<div class="wchat-msg wait" data-wait="${id}">…thinking</div>`);
     webChatOfferUnsure(id, r);
     webChatScroll();
     if (!r.note) webChatSeen(id); // read, and on the screen
@@ -1196,16 +1210,16 @@ async function webChatSend() {
       ...(unread ? { sentAt: new Date().toISOString() } : {}) };
   record.messageId = webChatMessageId();
   unsure.set(id, [...(unsure.get(id) ?? []), record]);
-  log.insertAdjacentHTML('beforeend', webChatBubble('user', text, '', null, record.messageId));
+  log.insertAdjacentHTML('beforeend', html`${webChatBubble('user', text, '', null, record.messageId)}`);
   const bubble = log.lastElementChild;
-  log.insertAdjacentHTML('beforeend', `<div class="wchat-msg wait" data-wait="${esc(id)}">…thinking</div>`);
+  log.insertAdjacentHTML('beforeend', html`<div class="wchat-msg wait" data-wait="${id}">…thinking</div>`);
   webChatScroll();
   let answered = false;
   try {
     const r = await api(`/v1/agents/${id}/chat`, { method: 'POST', body: { text, messageId: record.messageId } });
     answered = true; bubble.dataset.answered = '';
     // Its answer drawn once: a read that came meanwhile may hold it already (HB-1041).
-    if (onScreen()) { webChatWait(id)?.remove(); if (!webChatLogAnswered(record.messageId, r.reply)) $('wchatLog').insertAdjacentHTML('beforeend', webChatBubble('assistant', r.reply, '', null, '', record.messageId)); }
+    if (onScreen()) { webChatWait(id)?.remove(); if (!webChatLogAnswered(record.messageId, r.reply)) $('wchatLog').insertAdjacentHTML('beforeend', html`${webChatBubble('assistant', r.reply, '', null, '', record.messageId)}`); }
     else if (stillHere()) toast(`${name} answered — open its chat to read it.`, 8000); // not dropped without a word
   } catch (e) {
     // Refused (4xx): not in the conversation, so it comes back into its box and leaves
@@ -1237,8 +1251,8 @@ $('wchatText').addEventListener('keydown', (ev) => {
 });
 // The close event comes later (with an animation frame): reopened by then, the chat now showing stays live.
 // Closed after a read that worked: what it showed until then was read (HB-1139).
-webChatDlg.addEventListener('close', () => {
-  if (webChatDlg.open) return;
+$('webChatDlg').addEventListener('close', () => {
+  if ($('webChatDlg').open) return;
   if (webChatAgentId && !webChatUnread && webChatReadOpen === webChatOpens) webChatSeen(webChatAgentId);
   webChatAgentId = null;
 });
@@ -1258,12 +1272,15 @@ function v2NotRunning(a, what) {
 /** The pill colour for a status — the bar and anything else that shows one. */
 const v2PillCls = (st) => st.cls === 'ok' ? 'ok' : st.cls === 'blocked' ? 'bad' : st.cls === 'waiting' ? 'info' : 'warn';
 
-function v2Pane(a, tab) {
+/** `texts`: untrustedTexts for what others wrote in it, filled once it is placed (HB-1623). */
+function v2Pane(a, tab, texts) {
   const run = a.state === 'RUNNING', built = !!a.runtimeRef;
-  const B = (label, call, extra = '') => `<button ${call} ${extra}>${label}</button>`;
-  // forId: the row's one control, named by its key through a real <label> (2026-10-09: the selects had none).
-  const row = (k, v, forId) => `<div class="v2row">${forId ? `<label class="v2k" for="${forId}">${k}</label>` : `<div class="v2k">${k}</div>`}<div class="v2v">${v}</div></div>`;
-  const slot = (pane) => `<div data-v2slot="${pane}"></div>`;
+  // A button: its label text, its action (onAction) and other attributes, each html`…`.
+  const B = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
+  // forId: the row's one control, named by its key through a real <label> (2026-10-09: the selects had none). k is
+  // text, v text or html`…`.
+  const row = (k, v, forId) => html`<div class="v2row">${forId ? html`<label class="v2k" for="${forId}">${k}</label>` : html`<div class="v2k">${k}</div>`}<div class="v2v">${v}</div></div>`;
+  const slot = (pane) => html`<div data-v2slot="${pane}"></div>`;
   const goto = (t) => onAction('click', 'openV2Agent', [a.id, t]);
   const place = v2PlaceInGroup(a);
   const st = v2Status(a);
@@ -1277,115 +1294,119 @@ function v2Pane(a, tab) {
   const host = hosts.find(h => h.id === a.hostId);
   const groups = [...new Set(agents.filter(x => v2Mine(x) && x.group).map(x => x.group))].sort();
   switch (tab) {
-    case 'overview': return `
-      <div class="v2notices">${agentNotices(a, { skipFailure: true, skipTokenForm: true, setupValues: a.state !== 'ARCHIVED' }).trim()}</div>
-      ${a.pendingAction?.type === 'bot_token' ? row('Telegram bot', `<div class="grow"><span class="sub">The bot pool is empty, so this agent is waiting for a bot of its own — or it can go on without one.</span>${tokenForm(a)}</div>`) : ''}
-      ${a.state === 'FAILED' && a.stateReason ? `<p class="sub" style="margin:0 0 8px">${esc(a.stateReason)}</p>` : ''}
-      ${a.archiving ? row('Working on', `<span>${esc(a.archiving.step)}${a.archiving.at ? ` <span class="sub">· ${esc(ago(a.archiving.at))}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
-      ${!a.archiving && v2OpGoing(a) ? row('Working on', `<span id="v2OpWorking" data-op="${esc(a.operation.id || '')}">${esc(v2OpLine(a.operation))}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
+    case 'overview': {
+      // Its notices, or nothing at all when there are none: an empty .v2notices is hidden (:empty).
+      const notices = agentNotices(a, { skipFailure: true, skipTokenForm: true, setupValues: a.state !== 'ARCHIVED', texts });
+      return html`
+      <div class="v2notices">${String(notices).trim() ? notices : ''}</div>
+      ${a.pendingAction?.type === 'bot_token' ? row('Telegram bot', html`<div class="grow"><span class="sub">The bot pool is empty, so this agent is waiting for a bot of its own — or it can go on without one.</span>${tokenForm(a)}</div>`) : ''}
+      ${a.state === 'FAILED' && a.stateReason ? html`<p class="sub" style="margin:0 0 8px" ${texts.slot(a.stateReason)}></p>` : ''}
+      ${a.archiving ? row('Working on', html`<span>${a.archiving.step}${a.archiving.at ? html` <span class="sub">· ${ago(a.archiving.at)}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
+      ${!a.archiving && v2OpGoing(a) ? row('Working on', html`<span id="v2OpWorking" data-op="${a.operation.id || ''}">${v2OpLine(a.operation)}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
         <span class="sub">It goes on without this page — close it if you like; a message here says how it ended.</span>`) : ''}
-      ${(a.state === 'REBUILDING' || a.state === 'PROVISIONING') && !v2OpGoing(a) ? row('Working on', `<span>${esc(a.progress?.step || (a.state === 'REBUILDING' ? 'rebuilding' : 'setting up'))}${a.progress?.at ? ` <span class="sub">· ${esc(ago(a.progress.at))}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
+      ${(a.state === 'REBUILDING' || a.state === 'PROVISIONING') && !v2OpGoing(a) ? row('Working on', html`<span>${a.progress?.step || (a.state === 'REBUILDING' ? 'rebuilding' : 'setting up')}${a.progress?.at ? html` <span class="sub">· ${ago(a.progress.at)}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
         <span class="sub">Moving onto a new OpenClaw line runs its migrations and rebuilds the memory index — minutes on an agent with a long history.</span>`) : ''}
-      ${whyList.length ? `<ul class="v2why" style="margin:0 0 10px">${whyList.map(w => `<li>${esc(w)}${recOf.has(w) ? ` <button type="button" class="linkish" ${onAction('click', 'v2OpenRec', [`${a.id}`, `${recOf.get(w) ?? ''}`])}>Recommended →</button>` : ''}</li>`).join('')}</ul>` : ''}
-      ${row('Name &amp; icon', `<span>${esc(a.name)}</span>${B('Change icon', onAction('click', 'openV2Icon', [`${a.id}`]))}${a.state !== 'ARCHIVED' ? B('Rename…', goto('personality')) : ''}
-        ${a.persona ? `<span class="sub">${esc(a.persona)}</span>` : ''}`)}
-      ${a.state !== 'ARCHIVED' ? row('AI', `<span>${esc(src?.name || 'unknown')}${a.model ? ' · ' + esc(a.model) : ''}</span>${B('Change…', goto('ai'))}`) : ''}
-      ${a.state !== 'ARCHIVED' && built ? '<div id="v2AppRow"></div>' : ''}
-      ${a.state !== 'ARCHIVED' ? row('Group', `<select id="v2GroupSel" data-saves ${onAction('change', 'v2SetGroup', [`${a.id}`, { $: 'value' }])} style="width:auto">
-          <option value="">${groups.length ? 'Default' : 'No group'}</option>${groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('')}
+      ${whyList.length ? html`<ul class="v2why" style="margin:0 0 10px">${whyList.map(w => html`<li>${w}${recOf.has(w) ? html` <button type="button" class="linkish" ${onAction('click', 'v2OpenRec', [`${a.id}`, `${recOf.get(w) ?? ''}`])}>Recommended →</button>` : ''}</li>`)}</ul>` : ''}
+      ${row('Name & icon', html`<span>${a.name}</span>${B('Change icon', onAction('click', 'openV2Icon', [`${a.id}`]))}${a.state !== 'ARCHIVED' ? B('Rename…', goto('personality')) : ''}
+        ${a.persona ? html`<span class="sub">${a.persona}</span>` : ''}`)}
+      ${a.state !== 'ARCHIVED' ? row('AI', html`<span>${src?.name || 'unknown'}${a.model ? ' · ' + a.model : ''}</span>${B('Change…', goto('ai'))}`) : ''}
+      ${a.state !== 'ARCHIVED' && built ? html`<div id="v2AppRow"></div>` : ''}
+      ${a.state !== 'ARCHIVED' ? row('Group', html`<select id="v2GroupSel" data-saves ${onAction('change', 'v2SetGroup', [`${a.id}`, { $: 'value' }])} style="width:auto">
+          <option value="">${groups.length ? 'Default' : 'No group'}</option>${groups.map(g => html`<option value="${g}">${g}</option>`)}
           <option value="${V2_NEW_GROUP}">＋ New group…</option></select><span class="sub">Or drag its icon on the home screen.</span>`, 'v2GroupSel') : ''}
-      ${place ? row('Order', `<span id="v2Place">${place.i + 1} of ${place.order.length} in ${esc(a.group || (groups.length ? 'Default' : 'its group'))}</span>
-          ${B('Move earlier', onAction('click', 'v2MoveInGroup', [`${a.id}`, -1, { $: 'event' }]), `id="v2MoveEarlier"${place.i === 0 ? ' disabled' : ''} title="One place earlier in its group (Shift: to the start)"`)}
-          ${B('Move later', onAction('click', 'v2MoveInGroup', [`${a.id}`, 1, { $: 'event' }]), `id="v2MoveLater"${place.i === place.order.length - 1 ? ' disabled' : ''} title="One place later in its group (Shift: to the end)"`)}
+      ${place ? row('Order', html`<span id="v2Place">${place.i + 1} of ${place.order.length} in ${a.group || (groups.length ? 'Default' : 'its group')}</span>
+          ${B('Move earlier', onAction('click', 'v2MoveInGroup', [`${a.id}`, -1, { $: 'event' }]), html`id="v2MoveEarlier"${place.i === 0 ? ' disabled' : ''} title="One place earlier in its group (Shift: to the start)"`)}
+          ${B('Move later', onAction('click', 'v2MoveInGroup', [`${a.id}`, 1, { $: 'event' }]), html`id="v2MoveLater"${place.i === place.order.length - 1 ? ' disabled' : ''} title="One place later in its group (Shift: to the end)"`)}
           <span class="sub">Its place when the home screen is sorted by <b>My order</b>${v2Sort.key === 'manual' ? '' : ' (moving it switches the home screen to My order)'}. Dragging its icon does the same.</span>`) : ''}
-      ${a.state !== 'ARCHIVED' ? row('Class', `<select id="editClass" style="width:auto" data-saves ${onAction('change', 'assignClass')}></select>
+      ${a.state !== 'ARCHIVED' ? row('Class', html`<select id="editClass" style="width:auto" data-saves ${onAction('change', 'assignClass')}></select>
           <span class="sub">A tier — model, AI source, image — shared with other agents. Make them in ⚙ Settings → Classes.</span>`, 'editClass') : ''}
       ${a.state !== 'ARCHIVED' ? row(v2ChannelKinds(a).length > 1 ? 'Messaging' : 'Telegram', v2ChannelKinds(a).length
-        ? `<span>${v2ChannelKinds(a).map(k => k === 'telegram' ? `Telegram · @${esc(a.botUsername)}` : V2_CHAN_LABEL[k]).join(' · ')}</span>${run ? agentChannelLinks(a).map(l => `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${V2_CHAN_LABEL[l.kind]}</a>`).join('') : ''}${B('Manage…', goto('messaging'))}`
-        : `<span>None — you talk to it here.</span>${B('Add an app…', goto('messaging'))}`) : ''}
-      ${run ? row('Checks', `${B('❤️ Check health', onAction('click', 'v2InlineHealth', [`${a.id}`, `${a.name}`]))}${B('💲 Usage', onAction('click', 'openUsage', [`${a.id}`, `${a.name}`]))}${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
-        ${B('Stop', onAction('click', 'act', [`${a.id}`, "stop"]), 'title="Pause it. It keeps its Telegram bot — Archive hands that back."')}
-        <div id="v2HealthSlot" hidden style="flex-basis:100%"></div>`) : built ? row('Checks', `${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
-      ${(run || a.state === 'STOPPED') && built ? row('Rebuild', `${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`]), 'class="primary" title="A fresh container on the current image. Its memory, files and members are kept."')}
+        ? html`<span>${v2ChannelKinds(a).map(k => k === 'telegram' ? `Telegram · @${a.botUsername}` : V2_CHAN_LABEL[k]).join(' · ')}</span>${run ? agentChannelLinks(a).map(l => html`<a class="btn" href="${l.url}" target="_blank" rel="noopener">Open ${V2_CHAN_LABEL[l.kind]}</a>`) : ''}${B('Manage…', goto('messaging'))}`
+        : html`<span>None — you talk to it here.</span>${B('Add an app…', goto('messaging'))}`) : ''}
+      ${run ? row('Checks', html`${B('❤️ Check health', onAction('click', 'v2InlineHealth', [`${a.id}`, `${a.name}`]))}${B('💲 Usage', onAction('click', 'openUsage', [`${a.id}`, `${a.name}`]))}${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
+        ${B('Stop', onAction('click', 'act', [`${a.id}`, "stop"]), html`title="Pause it. It keeps its Telegram bot — Archive hands that back."`)}
+        <div id="v2HealthSlot" hidden style="flex-basis:100%"></div>`) : built ? row('Checks', html`${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
+      ${(run || a.state === 'STOPPED') && built ? row('Rebuild', html`${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`class="primary" title="A fresh container on the current image. Its memory, files and members are kept."`)}
         <span class="sub">Takes about a minute. Do this after changing its image, its data folders, or the agents it can ask — and whenever Hatchabot says an update is waiting.</span>`) : ''}
       <div class="v2danger"><h4>Archive or delete</h4><div class="v2v">
-        ${a.archiving ? '<span class="sub">Archiving…</span>' : ''}
-        ${['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving ? B('📥 Archive', onAction('click', 'v2Close archiveAgent', [[], [`${a.id}`, `${a.name}`, `${a.state}`]]), `title="Keep it and its memory${a.botUsername ? '; hand its Telegram bot back' : ''}"`) : ''}
-        ${B('Delete…', onAction('click', 'v2Close del', [[], [`${a.id}`, `${a.name}`]]), 'class="danger"')}
+        ${a.archiving ? html`<span class="sub">Archiving…</span>` : ''}
+        ${['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving ? B('📥 Archive', onAction('click', 'v2Close archiveAgent', [[], [`${a.id}`, `${a.name}`, `${a.state}`]]), html`title="Keep it and its memory${a.botUsername ? '; hand its Telegram bot back' : ''}"`) : ''}
+        ${B('Delete…', onAction('click', 'v2Close del', [[], [`${a.id}`, `${a.name}`]]), html`class="danger"`)}
         <span class="sub" style="flex-basis:100%">${a.state === 'DELETING'
           // A delete the process was stopped in stays DELETING: Delete again finishes it (HB-0265); the server turns one away while a delete still runs.
           ? 'It is being deleted. If it stays here (Hatchabot restarted during the delete), Delete… finishes it.'
           : 'Archive keeps it and its memory, and frees its bot; Restore brings it back. Delete removes it for good.'}</span>
       </div></div>`;
-    case 'personality': return `
+    }
+    case 'personality': return html`
       ${slot('paneDef')}
-      ${run ? `<h4 class="v2sec">Memory</h4>${row('Conversation', `${B('📝 Chat → Memory', onAction('click', 'checkpointAgent', [`${a.id}`, `${a.name}`]))}${B('📥 Recover context', onAction('click', 'recoverContext', [`${a.id}`, `${a.name}`]))}
+      ${run ? html`<h4 class="v2sec">Memory</h4>${row('Conversation', html`${B('📝 Chat → Memory', onAction('click', 'checkpointAgent', [`${a.id}`, `${a.name}`]))}${B('📥 Recover context', onAction('click', 'recoverContext', [`${a.id}`, `${a.name}`]))}
         <span class="sub">Save what matters from the current chat, or bring back earlier conversations after a reset.</span>`)}` : ''}
       ${slot('paneEditSnap')}`;
     case 'ai': return slot('paneEditAi');
-    case 'messaging': return a.state === 'ARCHIVED' ? row('Telegram', '<span>Archived agents have no bot. Restore it to get one.</span>') : `
-      <div id="v2Chans" data-agent="${esc(a.id)}" data-kinds="telegram"><div class="sub">Loading…</div></div>
+    case 'messaging': return a.state === 'ARCHIVED' ? row('Telegram', html`<span>Archived agents have no bot. Restore it to get one.</span>`) : html`
+      <div id="v2Chans" data-agent="${a.id}" data-kinds="telegram"><div class="sub">Loading…</div></div>
       ${a.botUsername ? slot('paneEditTg') : ''}`;
-    case 'channels': return a.state === 'ARCHIVED' ? row('Discord', '<span>Archived agents have no bot. Restore it to get its Discord bot back.</span>') : `
-      <div id="v2Chans" data-agent="${esc(a.id)}" data-kinds="discord"><div class="sub">Loading…</div></div>`;
-    case 'slack': return a.state === 'ARCHIVED' ? row('Slack', '<span>Archived agents have no app. Restore it to get its Slack app back.</span>') : `
-      <div id="v2Chans" data-agent="${esc(a.id)}" data-kinds="slack"><div class="sub">Loading…</div></div>`;
-    case 'knowledge': return `
+    case 'channels': return a.state === 'ARCHIVED' ? row('Discord', html`<span>Archived agents have no bot. Restore it to get its Discord bot back.</span>`) : html`
+      <div id="v2Chans" data-agent="${a.id}" data-kinds="discord"><div class="sub">Loading…</div></div>`;
+    case 'slack': return a.state === 'ARCHIVED' ? row('Slack', html`<span>Archived agents have no app. Restore it to get its Slack app back.</span>`) : html`
+      <div id="v2Chans" data-agent="${a.id}" data-kinds="slack"><div class="sub">Loading…</div></div>`;
+    case 'knowledge': return html`
       ${slot('paneEditData')}
       ${slot('paneEditConn')}
-      ${built ? `<h4 class="v2sec">History</h4>${row('Every conversation', `${B('💬 Download', onAction('click', 'downloadHistory', [`${a.id}`, `${a.name}`]))}<span class="sub">A file of everything it has ever been told, oldest first.</span>`)}` : ''}`;
+      ${built ? html`<h4 class="v2sec">History</h4>${row('Every conversation', html`${B('💬 Download', onAction('click', 'downloadHistory', [`${a.id}`, `${a.name}`]))}<span class="sub">A file of everything it has ever been told, oldest first.</span>`)}` : ''}`;
     case 'sharing': {
       // Where people sign in, invited people can chat on the web: the member list shows without a chat app (2026-09-29).
       const webOk = appConfig.authMode !== 'password' && !a.ops;
-      return `
-      ${a.ops ? row('People', '<span>Only you. Your Hatchabot agent is yours alone — it cannot be shared or given members.</span>') : ''}
-      ${!a.ops && (v2ChannelKinds(a).length || webOk) ? `<div data-v2slot="tgMembersBlock"></div>` : ''}
-      ${v2ChannelKinds(a).length || a.ops ? '' : row('People', `<span>${webOk ? 'It is in no chat app yet — people you invite can chat with it on the web, here.' : 'Only you — it is not in a chat app yet.'}</span>${B('Add Telegram…', goto('messaging'))}${B('Add Discord…', goto('channels'))}
+      return html`
+      ${a.ops ? row('People', html`<span>Only you. Your Hatchabot agent is yours alone — it cannot be shared or given members.</span>`) : ''}
+      ${!a.ops && (v2ChannelKinds(a).length || webOk) ? html`<div data-v2slot="tgMembersBlock"></div>` : ''}
+      ${v2ChannelKinds(a).length || a.ops ? '' : row('People', html`<span>${webOk ? 'It is in no chat app yet — people you invite can chat with it on the web, here.' : 'Only you — it is not in a chat app yet.'}</span>${B('Add Telegram…', goto('messaging'))}${B('Add Discord…', goto('channels'))}
             <span class="sub">Other people reach an agent through a chat app: Telegram or Discord${webOk ? ' — or the web chat, for people you trust' : ''}.</span>`)}
-      ${run ? row('Copy or share', `${B('📤 Share a copy', onAction('click', 'shareTemplate', [`${a.id}`, `${a.name}`]), 'title="A copy of its instructions and scheduled tasks, without its bot, members or conversations. Read it before you send it: an agent may have written names or addresses into its instructions."')}
+      ${run ? row('Copy or share', html`${B('📤 Share a copy', onAction('click', 'shareTemplate', [`${a.id}`, `${a.name}`]), html`title="A copy of its instructions and scheduled tasks, without its bot, members or conversations. Read it before you send it: an agent may have written names or addresses into its instructions."`)}
         ${appConfig.authMode === 'identity' ? B('📨 Send to someone here', onAction('click', 'openSendAgent', [`${a.id}`, `${a.name}`])) : ''}
         ${B('⧉ Clone', onAction('click', 'cloneAgent', [`${a.id}`, `${a.name}`]))}
         ${a.parameters?.length && !a.parentAgentId ? B('👪 New child', onAction('click', 'deriveChild', [`${a.id}`, `${a.name}`])) : ''}
-        ${agents.some(k => k.parentAgentId === a.id) ? B('📥 Proposals', onAction('click', 'openProposals', [`${a.id}`, `${a.name}`])) + B('⬇ Push to children', onAction('click', 'pushDefinition', [`${a.id}`, `${a.name}`])) : ''}
+        ${agents.some(k => k.parentAgentId === a.id) ? html`${B('📥 Proposals', onAction('click', 'openProposals', [`${a.id}`, `${a.name}`]))}${B('⬇ Push to children', onAction('click', 'pushDefinition', [`${a.id}`, `${a.name}`]))}` : ''}
         ${a.parentAgentId ? B('💡 Propose to master', onAction('click', 'distillToMaster', [`${a.id}`, `${a.name}`])) : ''}`) : ''}
       ${slot('paneEditPeers')}
-      ${built ? row('Access', `<div id="v2Access" data-agent="${esc(a.id)}" style="flex-basis:100%"><div class="sub">Loading…</div></div>`) : ''}`;
+      ${built ? row('Access', html`<div id="v2Access" data-agent="${a.id}" style="flex-basis:100%"><div class="sub">Loading…</div></div>`) : ''}`;
     }
-    case 'usage': return (v2Mine(a) && a.state !== 'ARCHIVED' ? `<div id="v2RecBody" data-agent="${esc(a.id)}" hidden></div>` : '')
-      + (v2Mine(a) && a.state !== 'ARCHIVED' ? row('Spending', `<div id="v2BudgetRow" data-agent="${esc(a.id)}" style="flex-basis:100%"><div class="sub">Loading…</div></div>`) : '')
-      + (run ? `<div id="v2UsageBody" style="padding:4px 2px">Loading…</div>`
-      : row('Usage', `<span>${v2NotRunning(a, 'its figures')} They are read from its container; Usage still counts what it used while running.</span>`));
-    case 'schedule': return run ? slot('cronBody') : row('Scheduled tasks', `<span>${v2NotRunning(a, 'its tasks')}</span>`);
-    case 'files': return built ? `<div id="v2Files" data-agent="${esc(a.id)}"><div class="sub">Loading…</div></div>`
-      : row('Files', '<span>Nothing is built yet.</span>');
-    case 'advanced': return `
-      ${row('Machine', `<span>${esc(host ? (host.kind === 'local' ? (host.hostname || host.name) : host.name) : '—')}</span>
+    case 'usage': return html`${v2Mine(a) && a.state !== 'ARCHIVED' ? html`<div id="v2RecBody" data-agent="${a.id}" hidden></div>` : ''}${
+      v2Mine(a) && a.state !== 'ARCHIVED' ? row('Spending', html`<div id="v2BudgetRow" data-agent="${a.id}" style="flex-basis:100%"><div class="sub">Loading…</div></div>`) : ''}${
+      run ? html`<div id="v2UsageBody" style="padding:4px 2px">Loading…</div>`
+        : row('Usage', html`<span>${v2NotRunning(a, 'its figures')} They are read from its container; Usage still counts what it used while running.</span>`)}`;
+    case 'schedule': return run ? slot('cronBody') : row('Scheduled tasks', html`<span>${v2NotRunning(a, 'its tasks')}</span>`);
+    case 'files': return built ? html`<div id="v2Files" data-agent="${a.id}"><div class="sub">Loading…</div></div>`
+      : row('Files', html`<span>Nothing is built yet.</span>`);
+    case 'advanced': return html`
+      ${row('Machine', html`<span>${host ? (host.kind === 'local' ? (host.hostname || host.name) : host.name) : '—'}</span>
         ${(run || a.state === 'STOPPED') && built && hosts.length > 1 ? B('Move…', onAction('click', 'moveHostAgent', [`${a.id}`, `${a.name}`])) : ''}`)}
-      ${built ? row('Runtime', `${run || a.state === 'STOPPED' ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`]), 'title="New container, memory kept"') : ''}
+      ${built ? row('Runtime', html`${run || a.state === 'STOPPED' ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`title="New container, memory kept"`) : ''}
         ${run && a.hasGateway ? B('OpenClaw console', onAction('click', 'v2Close openGateway', [[], [`${a.id}`, `${a.slug ?? ''}`]])) : ''}
         <div data-v2slot="imagePinRow" style="flex-basis:100%"></div>
         <div data-v2slot="embedModeRow" style="flex-basis:100%"></div>
         <div data-v2slot="memoryCapRow" style="flex-basis:100%"></div>`) : ''}
-      ${a.state !== 'ARCHIVED' ? row('Voice', `<div id="v2Voice" data-agent="${esc(a.id)}" style="flex-basis:100%"><span class="sub">Checking browser Talk…</span></div>`) : ''}
-      ${!a.ops ? row('Skills', `<div id="v2Skills" data-agent="${esc(a.id)}" style="flex-basis:100%"><span class="sub">Reading the curated skill selection…</span></div>`) : ''}
-      ${built && a.state !== 'ARCHIVED' ? row('Sleep & files', `${a.ops || v2ChannelKinds(a).some(k => k !== 'telegram') ? `<span class="sub">${a.ops ? 'The manager never sleeps.' : 'On Discord or Slack it never sleeps (nothing queues their messages).'}</span>` : `<label style="margin:0">Sleep when idle <select id="v2Sleep" data-saves ${onAction('change', 'v2SetSleep', [`${a.id}`, { $: 'value' }])}>
+      ${a.state !== 'ARCHIVED' ? row('Voice', html`<div id="v2Voice" data-agent="${a.id}" style="flex-basis:100%"><span class="sub">Checking browser Talk…</span></div>`) : ''}
+      ${!a.ops ? row('Skills', html`<div id="v2Skills" data-agent="${a.id}" style="flex-basis:100%"><span class="sub">Reading the curated skill selection…</span></div>`) : ''}
+      ${built && a.state !== 'ARCHIVED' ? row('Sleep & files', html`${a.ops || v2ChannelKinds(a).some(k => k !== 'telegram') ? html`<span class="sub">${a.ops ? 'The manager never sleeps.' : 'On Discord or Slack it never sleeps (nothing queues their messages).'}</span>` : html`<label style="margin:0">Sleep when idle <select id="v2Sleep" data-saves ${onAction('change', 'v2SetSleep', [`${a.id}`, { $: 'value' }])}>
           <option value=""${a.hibernate === 'never' ? '' : ' selected'}>as the machine does</option><option value="never"${a.hibernate === 'never' ? ' selected' : ''}>never — stay awake</option></select></label>`}
         <label style="margin:0">Files it may send or receive <select id="v2FilesCap" data-saves ${onAction('change', 'v2SetFilesCap', [`${a.id}`, { $: 'value' }])}>
-          ${[...new Set(['', 5, 10, 25, 50, 100, ...(a.filesMaxMb ? [a.filesMaxMb] : [])])].map(v => `<option value="${v}"${(a.filesMaxMb ?? '') === v ? ' selected' : ''}>${v ? `up to ${v} MB` : 'as the machine does'}</option>`).join('')}</select></label>
+          ${[...new Set(['', 5, 10, 25, 50, 100, ...(a.filesMaxMb ? [a.filesMaxMb] : [])])].map(v => html`<option value="${v}"${(a.filesMaxMb ?? '') === v ? ' selected' : ''}>${v ? `up to ${v} MB` : 'as the machine does'}</option>`)}</select></label>
         <div class="sub" style="flex-basis:100%">Each app still caps it at its own limit: Telegram 50 MB, a Discord server without boosts 10 MB. On Discord it limits only what it sends.</div>`) : ''}
-      ${built && a.state !== 'ARCHIVED' && !a.ops ? row('Browser', `<label style="margin:0">Its own browser <select id="v2Browser" data-saves ${onAction('change', 'v2SetBrowserFrom', [`${a.id}`, { $: 'el' }])}>
+      ${built && a.state !== 'ARCHIVED' && !a.ops ? row('Browser', html`<label style="margin:0">Its own browser <select id="v2Browser" data-saves ${onAction('change', 'v2SetBrowserFrom', [`${a.id}`, { $: 'el' }])}>
           <option value="off"${a.browser ? '' : ' selected'}>Off</option><option value="on"${a.browser ? ' selected' : ''}>On</option></select></label>
         <span class="sub" id="v2BrowserState"></span>
-        ${a.browser && run ? B('Sign in to a site…', onAction('click', 'bpOpen', [`${a.id}`]), 'id="v2BrowserSignIn" title="See its browser and sign it in to a site yourself"') : ''}
-        ${a.browser ? `<label style="margin:0">Keep its logins <select id="v2BrowserKeep" data-saves ${onAction('change', 'v2SetKeepLoginsFrom', [`${a.id}`, { $: 'el' }])}>
+        ${a.browser && run ? B('Sign in to a site…', onAction('click', 'bpOpen', [`${a.id}`]), html`id="v2BrowserSignIn" title="See its browser and sign it in to a site yourself"`) : ''}
+        ${a.browser ? html`<label style="margin:0">Keep its logins <select id="v2BrowserKeep" data-saves ${onAction('change', 'v2SetKeepLoginsFrom', [`${a.id}`, { $: 'el' }])}>
           <option value="off"${a.keepsLogins ? '' : ' selected'}>Off</option><option value="on"${a.keepsLogins ? ' selected' : ''}>On</option></select></label>` : ''}
-        ${a.keepsLogins ? B('Forget logins', onAction('click', 'v2ForgetLogins', [`${a.id}`]), 'id="v2BrowserForget" title="Its browser starts again, signed in nowhere"') : ''}
+        ${a.keepsLogins ? B('Forget logins', onAction('click', 'v2ForgetLogins', [`${a.id}`]), html`id="v2BrowserForget" title="Its browser starts again, signed in nowhere"`) : ''}
         <div class="sub" id="v2BrowserSites" style="flex-basis:100%" hidden></div>
         <div class="sub" style="flex-basis:100%">A Chromium of its own that it can open pages in, click and fill forms — for sites it must use, not for looking things up (web search is far cheaper: one browsing question can take 300K tokens). It runs beside the agent, with none of its files, up to 1 GB. <b>Sign in to a site</b> shows you its browser, to sign it in yourself (or past a cookie banner or a CAPTCHA); a sign-in lasts until the agent restarts. <b>Keep its logins</b> keeps them on this machine until you forget them, never in a backup or a download.</div>`) : ''}
-      ${(run || a.state === 'STOPPED') && built ? row('Backup', B('Download copy', onAction('click', 'downloadAgent', [`${a.id}`, `${a.name}`]), 'title="A complete private copy: keep it, do not share it"')) : ''}
-      ${built ? row('Recovery', `<div id="v2RecoveryRow" data-agent="${esc(a.id)}" style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline"><span class="sub">Loading…</span></div>`) : ''}
+      ${(run || a.state === 'STOPPED') && built ? row('Backup', B('Download copy', onAction('click', 'downloadAgent', [`${a.id}`, `${a.name}`]), html`title="A complete private copy: keep it, do not share it"`)) : ''}
+      ${built ? row('Recovery', html`<div id="v2RecoveryRow" data-agent="${a.id}" style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline"><span class="sub">Loading…</span></div>`) : ''}
       ${a.state !== 'ARCHIVED' ? slot('paneEditEnv') : ''}
-      ${(run || a.state === 'STOPPED') && built ? `<h4 class="v2sec" id="v2BetweenServers">Between servers</h4>${row('Another Hatchabot', `${B('Move to another Hatchabot', onAction('click', 'rehostAgent', [`${a.id}`, `${a.name}`]))}
+      ${(run || a.state === 'STOPPED') && built ? html`<h4 class="v2sec" id="v2BetweenServers">Between servers</h4>${row('Another Hatchabot', html`${B('Move to another Hatchabot', onAction('click', 'rehostAgent', [`${a.id}`, `${a.name}`]))}
         <span class="sub">Only for a second Hatchabot server with its own dashboard (⚙ Settings → Advanced). To run it on another computer under this one, add that computer as a runner and use <b>Move…</b> on its Machine row.</span>`)}` : ''}
 `;
   }

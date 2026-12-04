@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createModelRuntime } from '../src/orchestrator/lifecycle/modelRuntime.js';
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { MACHINE } from '../src/orchestrator/usage/budgets.js';

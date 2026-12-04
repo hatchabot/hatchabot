@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 

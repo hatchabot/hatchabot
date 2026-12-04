@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 
 /**
  * Rebuilding the fleet is a queue: several at a time, and the ones waiting say

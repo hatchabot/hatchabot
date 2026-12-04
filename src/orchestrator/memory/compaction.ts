@@ -1,13 +1,14 @@
+import type { CapOutcome } from '../../domain/capOutcome.js';
 import { randomBytes } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
 import type { Store, TokenActionRow } from '../../store/store.js';
 import type { TokenHealthRaw } from '../usage/usage.js';
-import { modelOption } from '../sources/modelOptions.js';
+import { modelOption } from '../../domain/modelOptions.js';
 import { parseLoopLines } from '../../domain/loopLines.js';
 import { OPENCLAW_HANDLER_TIMEOUT_MS } from '../channels/channelTimeout.js';
 import { modelRefOf, runningModelOf, THRESHOLDS, type RunningSource } from '../usage/tokenHealth.js';
-import { compactingNow } from './compactionState.js';
+import { compactingNow } from '../coordination/compactionState.js';
 import { keyedLock } from '../../util/queues.js';
 
 /**
@@ -361,7 +362,6 @@ export function cappedModelOf(store: Store, agent: Agent): { profile: RunningSou
   // cap menu, its Recommended item and the cap route agree (HB-1170).
   return runningModelOf(store, agent);
 }
-type CapOutcome = 'applied' | 'removed' | 'unchanged' | 'skipped' | 'changed-by-hand' | 'failed';
 /**
  * One at a time per agent, each reading the stored cap when its turn comes:
  * a removal answered while the first apply was still writing, and that apply

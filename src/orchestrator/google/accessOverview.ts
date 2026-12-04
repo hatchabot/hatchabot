@@ -6,7 +6,7 @@ import type { Agent, ChannelKind } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { PAIRING_DB } from '../members/claim.js';
 import { gogAccounts, recordGoogleSeen, withConnectionLock } from './googleConnections.js';
-import { filesReplacingCount } from '../lifecycle/operations.js';
+import { filesReplacingCount } from '../coordination/operations.js';
 
 /**
  * What each agent can reach (docs/access-overview-design.md): what Hatchabot

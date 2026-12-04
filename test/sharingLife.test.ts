@@ -20,7 +20,8 @@ import { makeWorld, seedRunningAgent, as, OWNER } from './support/world.js';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { createAgentRecord, memoryFingerprint, runProvisionSteps } from '../src/orchestrator/lifecycle/provision.js';
+import { createAgentRecord, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
+import { memoryFingerprint } from '../src/orchestrator/memory/checkpoint.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 
 afterEach(() => vi.restoreAllMocks());

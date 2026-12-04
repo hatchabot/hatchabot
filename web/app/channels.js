@@ -4,7 +4,6 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 
 // ---- Slack and Discord (docs/channels-slack-discord-design.md) ------------------------
-const chanDlg = $('chanDlg');
 let chanFor = null, chanKind = null, chanWatch = null, chanFields = null;
 
 async function v2LoadChans(id) {
@@ -12,7 +11,7 @@ async function v2LoadChans(id) {
   const kinds = (box.dataset.kinds || 'discord,slack').split(',');
   let r;
   try { r = await api(`/v1/agents/${id}/channels`); }
-  catch (e) { box.innerHTML = `<div class="sub">${esc(e.message)}</div>`; return; }
+  catch (e) { box.innerHTML = html`<div class="sub">${e.message}</div>`; return; }
   // Never trust the shape: an older server, a proxy error page or a partial
   // answer must not throw inside the sheet and blank the tab.
   if (!r || !Array.isArray(r.channels)) r = { channels: [], imageSupports: [] };
@@ -28,7 +27,7 @@ async function v2LoadChans(id) {
   // who is knocking, where it answers besides DMs, and who may reach it.
   const card = (kind) => {
     const c = r.channels.find(x => x.kind === kind);
-    const mark = `<span class="v2chan-mark v2mk-${kind}" style="background:${BG[kind]}">${V2_MARK_SVG[kind]}</span>`;
+    const mark = html`<span class="v2chan-mark v2mk-${kind}" style="background:${BG[kind]}">${raw(V2_MARK_SVG[kind]) /* V2_MARK_SVG: the page's own pictures */}</span>`;
     const label = V2_CHAN_LABEL[kind];
     const spares = Number(spare[kind]) || 0;
     if (!c) {
@@ -39,13 +38,13 @@ async function v2LoadChans(id) {
         slack: 'Talk to it in your Slack workspace. You make a small Slack app for it; this takes about five minutes.',
         discord: `Talk to it on Discord. ${spares ? `${spares} spare bot${spares === 1 ? '' : 's'} parked, so it's instant.` : 'You make a bot in the Discord developer portal (about five minutes), or park one under Settings → Messaging.'}`,
       }[kind];
-      return `<div class="v2chan"><div class="v2chan-h">${mark}<b>${label}</b>
-        ${can && canChange ? `<button ${setup}>Set up…</button>` : ''}</div>
+      return html`<div class="v2chan"><div class="v2chan-h">${mark}<b>${label}</b>
+        ${can && canChange ? html`<button ${setup}>Set up…</button>` : ''}</div>
         <div class="sub">${can ? blurb : `Its base image can't do ${label} yet. ${myAccount?.hostOwner === false
           // The Image picker and Promote are the machine owner's (review, N2).
           ? 'Ask the machine\'s owner to rebuild it onto an image that can (or to promote one).'
           : 'Rebuild it onto one that can: pick that Image in its Advanced tab, under Runtime, and press Pin & rebuild; or, unless HATCHABOT_IMAGE pins the fleet default, promote one (Settings → Advanced → Runtime images) and Rebuild.'}`}</div>
-        ${kind === 'telegram' ? `<div id="v2TgToken" hidden style="flex-basis:100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${kind === 'telegram' ? html`<div id="v2TgToken" hidden style="flex-basis:100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" id="v2TgTokenIn" placeholder="123456789:AA…" autocomplete="off" style="flex:1;min-width:200px">
           <button class="primary" ${onAction('click', 'v2AddTelegram', [`${id ?? ''}`, true])}>Connect</button>
           <span class="sub" style="flex-basis:100%">In Telegram, message @BotFather, send /newbot, and paste the token it gives you.</span></div>` : ''}</div>`;
@@ -63,14 +62,14 @@ async function v2LoadChans(id) {
     const known = servers.some(g => g.id === rooms.roomId);
     // The rooms it may answer in: the bot's own servers as a picker (Discord),
     // the rooms the gateway has seen (Telegram, via Find rooms), or an ID.
-    const roomPicker = (kind === 'discord' || kind === 'slack') && servers.length ? `
+    const roomPicker = (kind === 'discord' || kind === 'slack') && servers.length ? html`
         <select id="chanRoomPick-${kind}" style="width:auto"${rooms.mode === 'room' ? '' : ' hidden'} ${onAction('change', 'chanRoomPicked', [`${kind}`, { $: 'value' }])}>
-          ${servers.map(g => `<option value="${esc(g.id)}"${rooms.roomId === g.id ? ' selected' : ''}>${esc(g.name || g.id)}</option>`).join('')}
+          ${servers.map(g => html`<option value="${g.id}"${rooms.roomId === g.id ? ' selected' : ''}>${g.name || g.id}</option>`)}
           <option value=""${rooms.mode === 'room' && !known ? ' selected' : ''}>Another ${kind === 'slack' ? 'channel' : 'server'} (type its ID)</option>
         </select>`
-      : kind === 'telegram' ? `
+      : kind === 'telegram' ? html`
         <select id="chanRoomPick-${kind}" style="width:auto"${rooms.mode === 'room' ? '' : ' hidden'} ${onAction('change', 'chanRoomFound', [`${kind}`, { $: 'value' }])}>
-          ${rooms.roomId ? `<option value="${esc(rooms.roomId)}" selected>room ${esc(rooms.roomId)}</option>` : '<option value="">— find rooms first —</option>'}
+          ${rooms.roomId ? html`<option value="${rooms.roomId}" selected>room ${rooms.roomId}</option>` : html`<option value="">— find rooms first —</option>`}
         </select>
         <button id="chanRoomFind-${kind}"${rooms.mode === 'room' ? '' : ' hidden'} ${onAction('click', 'chanFindRooms', [`${id ?? ''}`, { $: 'el' }])}>Find rooms</button>` : '';
     const roomInputHidden = rooms.mode !== 'room' || ((kind === 'discord' || kind === 'slack') && roomPicker && known) || kind === 'telegram';
@@ -81,43 +80,43 @@ async function v2LoadChans(id) {
         : [['members', 'Any group — people you admitted, when @mentioned (default)'], ['off', 'Off: direct messages only'], ['room', 'One group — people you admitted, when @mentioned']];
     const linked = c.youAreLinked ? '✓ Linked to you.'
       : kind === 'telegram' ? 'Not linked to you yet: open it and say hi — your first message links you.'
-      : `Not linked to you yet: send it a direct message on ${label}, then approve the request that appears here with <b>That's me</b>.`;
+      : html`Not linked to you yet: send it a direct message on ${label}, then approve the request that appears here with <b>That's me</b>.`;
     const pending = c.pendingName;
-    return `<div class="v2chan"><div class="v2chan-h">${mark}<b>${label}</b><span>${esc(c.displayName || '')}</span>
-        ${canChange ? `<button ${onAction('click', 'chanRecheck', [`${id ?? ''}`, `${kind}`, { $: 'el' }])} title="Ask ${label} again: whether the bot answers, what it is called${kind === 'discord' ? ', servers it is in' : kind === 'telegram' ? ', its group settings at BotFather' : ''}, and whether anything still needs fixing">↻ Re-check</button>` : ''}
-        ${canChange && kind !== 'slack' && c.botName && agentName && c.botName !== agentName ? `<button ${onAction('click', 'syncBotName', [`${id ?? ''}`, `${agentName ?? ''}`, `${kind}`])} style="border-color:var(--warn)" title="${label} shows the bot as '${esc(c.botName)}'; rename it to match the agent">🏷 Sync name</button>` : ''}</div>
-      <div class="sub">${linked}${c.checkedAt ? ` <span title="Last checked with ${label}">Checked ${esc(ago(c.checkedAt))}.</span>` : ''}${pending?.retryAt ? ` <span style="color:var(--warn)" title="${label} allows a bot only a few name changes an hour">Rename to “${esc(pending.name || agentName)}” queued.</span>` : ''}</div>
-      ${c.warnings?.length ? `<ul class="v2chan-warn">${c.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
-      ${kind === 'discord' ? `<div class="sub">${servers.length ? `In ${servers.length === 1 ? 'one server' : `${servers.length} servers`}: ${servers.map(g => `<b>${esc(g.name || g.id)}</b>`).join(', ')}.` : 'Not in any server yet.'} People can only message it once they share a server with it.</div>` : ''}
+    return html`<div class="v2chan"><div class="v2chan-h">${mark}<b>${label}</b><span>${c.displayName || ''}</span>
+        ${canChange ? html`<button ${onAction('click', 'chanRecheck', [`${id ?? ''}`, `${kind}`, { $: 'el' }])} title="Ask ${label} again: whether the bot answers, what it is called${kind === 'discord' ? ', servers it is in' : kind === 'telegram' ? ', its group settings at BotFather' : ''}, and whether anything still needs fixing">↻ Re-check</button>` : ''}
+        ${canChange && kind !== 'slack' && c.botName && agentName && c.botName !== agentName ? html`<button ${onAction('click', 'syncBotName', [`${id ?? ''}`, `${agentName ?? ''}`, `${kind}`])} style="border-color:var(--warn)" title="${label} shows the bot as '${c.botName}'; rename it to match the agent">🏷 Sync name</button>` : ''}</div>
+      <div class="sub">${linked}${c.checkedAt ? html` <span title="Last checked with ${label}">Checked ${ago(c.checkedAt)}.</span>` : ''}${pending?.retryAt ? html` <span style="color:var(--warn)" title="${label} allows a bot only a few name changes an hour">Rename to “${pending.name || agentName}” queued.</span>` : ''}</div>
+      ${c.warnings?.length ? html`<ul class="v2chan-warn">${c.warnings.map(w => html`<li>${w}</li>`)}</ul>` : ''}
+      ${kind === 'discord' ? html`<div class="sub">${servers.length ? html`In ${servers.length === 1 ? 'one server' : `${servers.length} servers`}: ${servers.map((g, i) => html`${i ? ', ' : ''}<b>${g.name || g.id}</b>`)}.` : 'Not in any server yet.'} People can only message it once they share a server with it.</div>` : ''}
       <div class="sub">Files it sends here: up to ${c.filesMb ?? { telegram: 50, discord: 10, slack: 100 }[kind] ?? 5} MB${kind === 'discord' && (c.filesMb ?? 10) > 10 ? ' (a server without boosts takes 10)' : ''} — set ${myAccount?.hostOwner ? 'under Settings → Hosts, or on its Advanced tab' : "on its Advanced tab; the machine's owner sets the default"}.</div>
-      ${kind === 'slack' ? `<div class="sub">${c.team ? `In the <b>${esc(c.team)}</b> workspace. ` : ''}${servers.length ? `In ${servers.length === 1 ? 'one channel' : `${servers.length} channels`}: ${servers.map(g => `<b>#${esc(g.name || g.id)}</b>`).join(', ')}.` : 'Not in any channel yet: invite it with /invite in a channel.'}</div>` : ''}
-      ${kind === 'telegram' ? `<div class="sub">Its @handle is fixed for life; its display name follows the agent's name.${c.pooled ? ' A pool bot: deleting or archiving the agent parks it for the next one.' : ' Your own bot: it stays yours.'}</div>` : ''}
+      ${kind === 'slack' ? html`<div class="sub">${c.team ? html`In the <b>${c.team}</b> workspace. ` : ''}${servers.length ? html`In ${servers.length === 1 ? 'one channel' : `${servers.length} channels`}: ${servers.map((g, i) => html`${i ? ', ' : ''}<b>#${g.name || g.id}</b>`)}.` : 'Not in any channel yet: invite it with /invite in a channel.'}</div>` : ''}
+      ${kind === 'telegram' ? html`<div class="sub">Its @handle is fixed for life; its display name follows the agent's name.${c.pooled ? ' A pool bot: deleting or archiving the agent parks it for the next one.' : ' Your own bot: it stays yours.'}</div>` : ''}
       <div class="v2chan-h">
-        ${httpsUrl(c.deepLink) ? `<a class="btn" href="${esc(c.deepLink)}" target="_blank" rel="noopener">Open in ${label}</a>` : ''}
-        ${kind === 'telegram' && httpsUrl(c.deepLink) ? `<a class="btn" href="${esc(tgWebLink(a.botUsername || c.deepLink.replace(/^https:\/\/t\.me\//, '')))}" target="_blank" rel="noopener" title="Open it in Telegram in your browser — on a computer without the Telegram app">Telegram Web</a>` : ''}
-        ${httpsUrl(c.addToServerUrl) ? `<a class="btn" href="${esc(c.addToServerUrl)}" target="_blank" rel="noopener">Add to a server</a>` : ''}
-        ${canChange && spares > 0 ? `<button ${onAction('click', 'chanSwap', [`${id ?? ''}`, `${kind}`])} title="Move it onto a spare bot from your pool: members and memory come with it; the old bot is parked, and everyone on it is told where to find it">🔁 Change bot…</button>` : ''}
-        ${canChange ? `<button ${onAction('click', 'chanRemove', [`${id ?? ''}`, `${kind}`])}>Detach…</button>` : ''}
+        ${httpsUrl(c.deepLink) ? html`<a class="btn" href="${c.deepLink}" target="_blank" rel="noopener">Open in ${label}</a>` : ''}
+        ${kind === 'telegram' && httpsUrl(c.deepLink) ? html`<a class="btn" href="${tgWebLink(a.botUsername || c.deepLink.replace(/^https:\/\/t\.me\//, ''))}" target="_blank" rel="noopener" title="Open it in Telegram in your browser — on a computer without the Telegram app">Telegram Web</a>` : ''}
+        ${httpsUrl(c.addToServerUrl) ? html`<a class="btn" href="${c.addToServerUrl}" target="_blank" rel="noopener">Add to a server</a>` : ''}
+        ${canChange && spares > 0 ? html`<button ${onAction('click', 'chanSwap', [`${id ?? ''}`, `${kind}`])} title="Move it onto a spare bot from your pool: members and memory come with it; the old bot is parked, and everyone on it is told where to find it">🔁 Change bot…</button>` : ''}
+        ${canChange ? html`<button ${onAction('click', 'chanRemove', [`${id ?? ''}`, `${kind}`])}>Detach…</button>` : ''}
       </div>
       <div class="v2chan-people">
         <b>People on ${label}</b>
-        ${people.length ? `<span>${people.map(p => `<span class="member linked">${p.you ? 'You' : `<span class="pii">${esc(p.displayName || p.userId.slice(0, 8))}</span>`}${p.role === 'owner' ? ' ★' : ''}</span>`).join(' ')}</span>` : `<span class="sub">Nobody linked yet.</span>`}
-        ${knocks.map(p => `<div class="pair"><span class="grow">🔑 <b class="pii">${esc(who(p))}</b> wants to talk to it on ${label}</span>
+        ${people.length ? html`<span>${people.map((p, i) => html`${i ? ' ' : ''}<span class="member linked">${p.you ? 'You' : html`<span class="pii">${p.displayName || p.userId.slice(0, 8)}</span>`}${p.role === 'owner' ? ' ★' : ''}</span>`)}</span>` : html`<span class="sub">Nobody linked yet.</span>`}
+        ${knocks.map(p => html`<div class="pair"><span class="grow">🔑 <b class="pii">${who(p)}</b> wants to talk to it on ${label}</span>
           <button ${onAction('click', 'denyPair', [`${id ?? ''}`, `${p.code ?? ''}`, `${who(p) ?? ''}`, `${kind}`])} title="Turn this request away. They can ask again by messaging the bot.">Not now</button>
           <button ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${who(p) ?? ''}`])} title="This is you on ${label}: link it to your login">That's me</button>
-          ${a.ops ? '' : `<button class="primary" ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}</div>`).join('')}
-        <span class="sub" style="flex-basis:100%">${a.ops ? 'Your Hatchabot agent is yours alone: only you can link to it.' : 'Members, invites and people you already know are under <b>Sharing</b>; removing a member takes them off every app.'}</span>
+          ${a.ops ? '' : html`<button class="primary" ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}</div>`)}
+        <span class="sub" style="flex-basis:100%">${a.ops ? 'Your Hatchabot agent is yours alone: only you can link to it.' : html`Members, invites and people you already know are under <b>Sharing</b>; removing a member takes them off every app.`}</span>
       </div>
       <div class="v2chan-rooms">
         <label for="chanRoomMode-${kind}" style="margin:0">Group chats</label>
         <select id="chanRoomMode-${kind}" style="width:auto" ${onAction('change', 'chanRoomModeChanged', [`${kind}`, { $: 'value' }])}>
-          ${modeOptions.map(([v, t]) => `<option value="${v}"${rooms.mode === v ? ' selected' : ''}>${t}</option>`).join('')}
+          ${modeOptions.map(([v, t]) => html`<option value="${v}"${rooms.mode === v ? ' selected' : ''}>${t}</option>`)}
         </select>${roomPicker}
-        <input type="text" id="chanRoom-${kind}" placeholder="${{ slack: 'C0123ABCD', discord: '123456789' + '012345678' /* split: a secret scanner takes it whole for a Discord client id */, telegram: '-1001234567890' }[kind]}" value="${esc(rooms.roomId || '')}"${roomInputHidden ? ' hidden' : ''} autocomplete="off">
-        ${canChange ? `<button ${onAction('click', 'chanSaveRooms', [`${id ?? ''}`, `${kind}`, { $: 'el' }])}>Save</button>` : ''}
+        <input type="text" id="chanRoom-${kind}" placeholder="${{ slack: 'C0123ABCD', discord: '123456789' + '012345678' /* split: a secret scanner takes it whole for a Discord client id */, telegram: '-1001234567890' }[kind]}" value="${rooms.roomId || ''}"${roomInputHidden ? ' hidden' : ''} autocomplete="off">
+        ${canChange ? html`<button ${onAction('click', 'chanSaveRooms', [`${id ?? ''}`, `${kind}`, { $: 'el' }])}>Save</button>` : ''}
         <span class="sub" style="flex-basis:100%">In a group it answers members only, and only when @mentioned. ${roomHelp}</span>
       </div>
-      ${a.ops ? '' : `<div class="v2chan-rooms">
+      ${a.ops ? '' : html`<div class="v2chan-rooms">
         <label for="chanKnocks-${kind}" style="margin:0">Who can reach it</label>
         <select id="chanKnocks-${kind}" style="width:auto"${canChange ? '' : ' disabled'} data-saves ${onAction('change', 'chanAllowKnocksFrom', [`${id ?? ''}`, { $: 'el' }])}>
           <option value="off"${r.allowKnocks ? '' : ' selected'}>Invite only (default)</option>
@@ -125,7 +124,7 @@ async function v2LoadChans(id) {
         </select>
         <span class="sub" style="flex-basis:100%">${r.allowKnocks ? 'Anyone who finds a bot of this agent can ask, and waits under Alerts.' : 'Only people you invite, or already know from another agent. Strangers get no answer — except while an invite or ‘Let them in again’ window is open (30 minutes): then anyone who messages gets a pairing reply, and the first one is let in unless the invite named their @handle.'} One setting for every app this agent is on.</span>
       </div>`}
-      ${kind === 'telegram' ? `<div class="v2chan-rooms">
+      ${kind === 'telegram' ? html`<div class="v2chan-rooms">
         <label for="chanRich-telegram" style="margin:0">Rich messages</label>
         <select id="chanRich-telegram" style="width:auto"${canChange ? '' : ' disabled'} data-saves ${onAction('change', 'chanRichMessagesFrom', [`${id ?? ''}`, { $: 'el' }])}>
           <option value="on"${c.richMessages === false ? '' : ' selected'}>On (default)</option>
@@ -138,7 +137,7 @@ async function v2LoadChans(id) {
   // renders (never strand an agent that has one), the rest wait for preview.
   // Discord is offered to everyone; Slack waits for preview (untried against a real app) — an attached one always shows.
   const shown = kinds;
-  box.innerHTML = shown.map(card).join('');
+  box.innerHTML = html`${shown.map(card)}`;
 }
 
 /** Move an agent onto a spare bot of the same app, telling everyone on the old one first. */
@@ -193,7 +192,7 @@ async function chanFindRooms(id, btn) {
     if (!mine()) return;
     if (!rooms.length) { toast('No group chats seen yet — add the bot to the group (privacy OFF at BotFather), say anything in it, then try again.', 9000); return; }
     const cur = room.value;
-    pick.innerHTML = rooms.map(r => `<option value="${esc(r.id)}"${r.id === cur ? ' selected' : ''}>room ${esc(r.id)}</option>`).join('');
+    pick.innerHTML = html`${rooms.map(r => html`<option value="${r.id}"${r.id === cur ? ' selected' : ''}>room ${r.id}</option>`)}`;
     room.value = pick.value;
   } catch (e) { if (mine()) toast(e.message); }
   finally { btn.disabled = false; }
@@ -219,17 +218,17 @@ async function openChanSetup(id, kind) {
   }
   if (!current()) return;
   const fields = connectors.find(c => c.kind === kind)?.fields ?? [];
-  const steps = kind === 'slack' ? `
+  const steps = kind === 'slack' ? html`
     <ol class="v2steps">
       <li><b>Create the app.</b> <button type="button" ${onAction('click', 'chanCopyManifest', [{ $: 'el' }])}>Copy app manifest</button>
         <a class="btn" id="chanSlackNew" href="https://api.slack.com/apps?new_app=1" target="_blank" rel="noopener">Open Slack with the manifest</a><br>
         The manifest is filled in for you: pick your workspace and press <i>Create</i>. (If the page arrives empty, choose <i>From a manifest</i> and paste it.)</li>
       <li><b>Install it.</b> On <i>Install App</i>, press <i>Install to Workspace</i> and allow it. Copy the <i>Bot User OAuth Token</i> (starts with <code>xoxb-</code>).</li>
       <li><b>Make its connection token.</b> On <i>Basic Information</i> → <i>App-Level Tokens</i>, press <i>Generate Token and Scopes</i>, add <code>connections:write</code>, and copy it (starts with <code>xapp-</code>).</li>
-    </ol>` : `
+    </ol>` : html`
     <ol class="v2steps">
       <li><b>Create the bot.</b> <a class="btn" href="https://discord.com/developers/applications" target="_blank" rel="noopener">Open Discord developer portal</a><br>
-        Press <i>New Application</i> and name it <b>${esc(a.name)}</b>.</li>
+        Press <i>New Application</i> and name it <b>${a.name}</b>.</li>
       <li><b>Let it read messages.</b> On <i>Bot</i>, under <i>Privileged Gateway Intents</i>, turn on <i>Message Content Intent</i> and save.</li>
       <li><b>Copy its token.</b> Same page: press <i>Reset Token</i> and copy it. After you connect, you'll add the bot to a server of yours.</li>
     </ol>`;
@@ -244,29 +243,28 @@ async function openChanSetup(id, kind) {
     // Only what this person can take: their own and the shared ones (the
     // machine's owner also sees other people's in Settings, not here).
     pool = pool.filter(b => b.mine || b.shared);
-    if (pool.length) parkedHtml = `<div class="v2chan" style="margin-bottom:10px"><b>Use a parked ${kind === 'slack' ? 'app' : 'bot'}</b>
+    if (pool.length) parkedHtml = html`<div class="v2chan" style="margin-bottom:10px"><b>Use a parked ${kind === 'slack' ? 'app' : 'bot'}</b>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
         <select id="chanPooled" style="flex:1;min-width:200px"><option value="">— make a new ${kind === 'slack' ? 'app' : 'bot'} instead (steps below) —</option>
-          ${pool.map(b => `<option value="${esc(b.applicationId)}">${esc(b.botName || b.applicationId)}${b.servers?.length ? ` — in ${esc(b.servers.map(g => g.name || g.id).join(', '))}` : ' — not in any server yet'}</option>`).join('')}</select>
+          ${pool.map(b => html`<option value="${b.applicationId}">${b.botName || b.applicationId}${b.servers?.length ? ` — in ${b.servers.map(g => g.name || g.id).join(', ')}` : ' — not in any server yet'}</option>`)}</select>
       </div><div class="sub" style="margin-top:4px">Parked when ${V2_CHAN_LABEL[kind]} was removed from an agent, or parked ahead under Settings → Messaging. It keeps its name and ${kind === 'slack' ? 'channels' : 'servers'}.</div></div>`;
   }
   // Slack: one box takes both tokens at once, pasted from either page; the two boxes below fill themselves.
-  const pasteBox = kind === 'slack' ? `<label for="chanPaste">Paste both tokens here — or fill the two boxes below</label>
+  const pasteBox = kind === 'slack' ? html`<label for="chanPaste">Paste both tokens here — or fill the two boxes below</label>
     <textarea id="chanPaste" rows="2" autocomplete="off" spellcheck="false" placeholder="xoxb-… and xapp-…, in any order, with anything else around them" ${onAction('input', 'chanPasteTokens', [{ $: 'el' }])}></textarea>` : '';
-  $('chanBody').innerHTML = parkedHtml + steps + pasteBox + fields.map(f => `
-    <label for="chanF-${esc(f.key)}">${esc(f.label)}</label>
-    <input type="password" id="chanF-${esc(f.key)}" data-key="${esc(f.key)}" data-pattern="${esc(f.pattern)}" autocomplete="off" spellcheck="false"
+  $('chanBody').innerHTML = html`${parkedHtml}${steps}${pasteBox}${fields.map(f => html`
+    <label for="chanF-${f.key}">${f.label}</label>
+    <input type="password" id="chanF-${f.key}" data-key="${f.key}" data-pattern="${f.pattern}" autocomplete="off" spellcheck="false"
       ${onAction('input', 'chanCheckField', [{ $: 'el' }])}>
-    <div class="sub" id="chanH-${esc(f.key)}">${esc(f.help)}</div>`).join('') +
-    `<div class="sub" style="margin-top:10px">The tokens are stored with this agent's other secrets and never shown to an AI. Connecting restarts the agent; it keeps its memory.</div>`;
+    <div class="sub" id="chanH-${f.key}">${f.help}</div>`)}<div class="sub" style="margin-top:10px">The tokens are stored with this agent's other secrets and never shown to an AI. Connecting restarts the agent; it keeps its memory.</div>`;
   $('chanTitle').textContent = `Connect ${a.name} to ${V2_CHAN_LABEL[kind]}`;
   $('chanErr').textContent = '';
   $('chanGo').hidden = false; $('chanGo').disabled = false; $('chanGo').textContent = 'Connect';
   $('chanClose').textContent = 'Cancel';
   chanFor = id; chanKind = kind;
   chanShownGen = gen;
-  if (!chanDlg.open) chanDlg.showModal();
-  chanDlg.querySelector('input')?.focus();
+  if (!$('chanDlg').open) $('chanDlg').showModal();
+  $('chanDlg').querySelector('input')?.focus();
   if (kind === 'slack') void chanPrefillSlackLink(a.name, gen);
 }
 /** Its own browser (docs/browser.md): switching rebuilds it. */
@@ -305,19 +303,19 @@ async function v2LoadSkills(id) {
   const version = skillsWriteVersions.get(id) || 0;
   el.dataset.read = read;
   const current = () => epoch === skillsEpoch && person === pagePerson && v2SkillsOwner(id)
-    && v2AgentDlg.open && v2AgentId === id && $('v2Skills') === el && el.dataset.read === read;
+    && $('v2AgentDlg').open && v2AgentId === id && $('v2Skills') === el && el.dataset.read === read;
   try {
     const r = v2SkillsResult(await api(`/v1/agents/${id}/skills`));
     if (!current()) return;
     if ((skillsWriteVersions.get(id) || 0) !== version) throw new Error('The selection changed while reading. Open the library to recheck.');
-    el.innerHTML = `<span class="sub">${esc(v2SkillsSummary(r))}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Choose skills</button>`;
+    el.innerHTML = html`<span class="sub">${v2SkillsSummary(r)}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Choose skills</button>`;
   } catch (e) {
-    if (current()) el.innerHTML = `<span class="sub">${esc(e.message)}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Open library</button>`;
+    if (current()) el.innerHTML = html`<span class="sub">${e.message}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Open library</button>`;
   }
 }
 function v2SkillsCurrent(ctx = skillsOpening) {
   return !!ctx && ctx === skillsOpening && ctx.epoch === skillsEpoch && ctx.person === pagePerson
-    && $('skillsDlg').open && v2AgentDlg.open && v2AgentId === ctx.id && v2SkillsOwner(ctx.id);
+    && $('skillsDlg').open && $('v2AgentDlg').open && v2AgentId === ctx.id && v2SkillsOwner(ctx.id);
 }
 function v2SkillsClose() {
   skillsOpening = null;
@@ -332,9 +330,9 @@ function v2SkillsForget() {
   const el = $('v2Skills'); if (el) el.textContent = 'Sign in again to read this agent’s skill selection.';
 }
 $('skillsDlg').addEventListener('close', () => { if (!$('skillsDlg').open) v2SkillsClose(); });
-$('v2AgentDlg').addEventListener('close', () => { if (!v2AgentDlg.open) v2SkillsClose(); });
+$('v2AgentDlg').addEventListener('close', () => { if (!$('v2AgentDlg').open) v2SkillsClose(); });
 async function v2SkillsOpen(id) {
-  if (!v2SkillsOwner(id) || !v2AgentDlg.open || v2AgentId !== id) return;
+  if (!v2SkillsOwner(id) || !$('v2AgentDlg').open || v2AgentId !== id) return;
   const ctx = skillsOpening = { id, epoch: skillsEpoch, person: pagePerson, read: 0, data: null, choices: new Set(), dirty: false, saving: false, loading: false, readFailed: false, availability: null, availabilityRead: 0, availabilityRuntime: null, checking: false };
   $('skillsAgent').textContent = v2Find(id).name;
   $('skillsChoices').textContent = ''; $('skillsChoices').hidden = true; $('skillsErr').textContent = '';
@@ -370,13 +368,16 @@ function v2SkillPaint(ctx, detail) {
   if (!v2SkillCurrent(ctx, detail)) return;
   const el = $('skillDetail'), skill = ctx.data.skills.find(s => s.id === detail.id), view = detail.data;
   el.hidden = false;
-  const pre = text => `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;font-size:12px">${esc(text)}</pre>`;
-  el.innerHTML = `<h4>${esc(skill.name)}</h4>${skill.setup?.length ? '<p class="sub">' + skill.setup.map(esc).join('<br>') + '</p>' : ''}
-    ${skill.examples?.length ? '<p class="sub">Example: ' + skill.examples.map(esc).join('<br>') + '</p>' : ''}
-    ${detail.loading ? '<p>Reading instructions…</p>' : ''}${detail.error ? '<p class="err" role="alert">' + esc(detail.error) + '</p>' : ''}`;
-  if (!view) { if (!detail.loading) el.innerHTML += `<button ${onAction('click', 'v2SkillOpen', [`${detail.id ?? ''}`])}>Refresh preview</button>`; return; }
+  // Instructions and a practice run's output go in as text once their markup is placed (HB-1623).
+  const texts = untrustedTexts('skill');
+  const pre = text => html`<pre ${texts.slot(text)} style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;font-size:12px"></pre>`;
+  const lines = list => list.map((line, i) => i ? html`<br>${line}` : line);
+  el.innerHTML = html`<h4>${skill.name}</h4>${skill.setup?.length ? html`<p class="sub">${lines(skill.setup)}</p>` : ''}
+    ${skill.examples?.length ? html`<p class="sub">Example: ${lines(skill.examples)}</p>` : ''}
+    ${detail.loading ? html`<p>Reading instructions…</p>` : ''}${detail.error ? html`<p class="err" role="alert">${detail.error}</p>` : ''}`;
+  if (!view) { if (!detail.loading) el.innerHTML += html`<button ${onAction('click', 'v2SkillOpen', [`${detail.id ?? ''}`])}>Refresh preview</button>`; return; }
   const labels = { current: 'Matches the catalog', update_available: 'Catalog update available', customized: 'Customized instructions — automatic replacement refused', untracked: 'Local instructions; original version unknown', missing: 'Not installed', unavailable: 'No agent volume to inspect yet' };
-  el.innerHTML += `<p class="sub">${esc(labels[view.state] || 'Could not determine the installed version')}. Catalog ${esc(view.catalog.version)}; installed ${esc(view.installed.version || 'unknown')}.</p>
+  el.innerHTML += html`<p class="sub">${labels[view.state] || 'Could not determine the installed version'}. Catalog ${view.catalog.version}; installed ${view.installed.version || 'unknown'}.</p>
     <details><summary>Catalog instructions</summary>${pre(view.catalog.content)}</details>
     <details><summary>Installed instructions</summary>${pre(view.installed.content === null ? 'No installed instructions.' : view.installed.content)}</details>
     <details open><summary>Changes from installed to catalog</summary>${pre(v2SkillDiff(view.installed.content, view.catalog.content))}</details>
@@ -388,15 +389,17 @@ function v2SkillPaint(ctx, detail) {
     </div>
     <p class="sub">File changes are immediate and keep a previous copy for rollback. Start a new conversation afterward. The skill selection is saved separately.</p>
     <h4 style="margin-top:14px">Try this skill</h4>
-    ${skill.trial ? `<p><b>${esc(skill.trial.title)}</b></p><p class="sub">${esc(skill.trial.prompt)}</p>` : ''}
+    ${skill.trial ? html`<p><b>${skill.trial.title}</b></p><p class="sub">${skill.trial.prompt}</p>` : ''}
     <p class="sub">One AI practice task with these installed instructions and made-up sample data. It can only read its temporary workspace. It does not test external accounts or services. The model run is limited to 60 seconds and requests at most 512 output tokens per response; metered AI charges apply, with no guaranteed dollar cap. Closing this dialog does not cancel an active run.</p>
     <button id="skillTry" ${onAction('click', 'v2SkillTry')}${view.installed.content === null || v2Find(ctx.id)?.state !== 'RUNNING' || detail.working || skillsWrites.has(ctx.id) ? ' disabled' : ''}>Run practice task</button>
-    <div id="skillTrialResult" class="sub" role="status" style="margin-top:8px"></div>`;
+    <div id="skillTrialResult" class="sub" role="status" style="margin-top:8px" data-untrusted></div>`;
+  texts.fill(el);
   if (detail.working) $('skillTrialResult').textContent = detail.working === 'trial' ? 'Running one practice task…' : 'Changing instructions…';
   if (detail.trial) {
     const r = detail.trial, evidence = r.evidence || {};
-    $('skillTrialResult').innerHTML = `<p>${esc(r.message || 'Practice finished.')}</p><p>Skill read: ${evidence.skillRead ? 'observed' : 'not observed'} · sample read: ${evidence.fixtureRead ? 'observed' : 'not observed'} · tool calls: ${Number.isInteger(evidence.toolCalls) ? evidence.toolCalls : 0}</p>`
-      + (r.output ? pre(r.output) : '') + (r.usage ? `<p>Reported usage: ${Number.isFinite(r.usage.total) ? r.usage.total + ' tokens' : 'token total unavailable'}${Number.isFinite(r.usage.costUsd) ? ' · $' + r.usage.costUsd.toFixed(4) : ' · cost unavailable'}.</p>` : '<p>Usage and cost were not reported.</p>');
+    $('skillTrialResult').innerHTML = html`<p>${r.message || 'Practice finished.'}</p><p>Skill read: ${evidence.skillRead ? 'observed' : 'not observed'} · sample read: ${evidence.fixtureRead ? 'observed' : 'not observed'} · tool calls: ${Number.isInteger(evidence.toolCalls) ? evidence.toolCalls : 0}</p>${
+      r.output ? pre(r.output) : ''}${r.usage ? html`<p>Reported usage: ${Number.isFinite(r.usage.total) ? r.usage.total + ' tokens' : 'token total unavailable'}${Number.isFinite(r.usage.costUsd) ? ' · $' + r.usage.costUsd.toFixed(4) : ' · cost unavailable'}.</p>` : html`<p>Usage and cost were not reported.</p>`}`;
+    texts.fill($('skillTrialResult'));
   }
 }
 async function v2SkillOpen(id) {
@@ -490,15 +493,15 @@ function v2SkillsPaintAvailability(ctx) {
     },
   };
   const rows = new Map(r.skills.filter(s => s && typeof s.id === 'string').map(s => [s.id, s]));
-  const checked = Number.isFinite(Date.parse(r.checkedAt)) ? `<div>Checked ${esc(new Date(r.checkedAt).toLocaleString())}.</div>` : '';
-  el.innerHTML = checked + ctx.data.skills.map(skill => {
+  const checked = Number.isFinite(Date.parse(r.checkedAt)) ? html`<div>Checked ${new Date(r.checkedAt).toLocaleString()}.</div>` : '';
+  el.innerHTML = html`${checked}${ctx.data.skills.map(skill => {
     const status = rows.get(skill.id) || {}, words = Object.hasOwn(labels, status.status) ? labels[status.status] : labels.unavailable;
     const missing = [['tools', 'tool'], ['environment', 'environment setting'], ['configuration', 'configuration setting'], ['platform', 'platform requirement']]
       .flatMap(([key, noun]) => { const n = status.missing?.[key]; return Number.isInteger(n) && n > 0 ? [`${n} ${noun}${n === 1 ? '' : 's'}`] : []; });
     const deps = (Array.isArray(status.dependencies) ? status.dependencies : []).filter(d => d && Object.hasOwn(prerequisite, d.kind));
-    return `<div style="margin-top:10px"><b>${esc(skill.name)}: ${words}</b>${missing.length ? '<div>Missing: ' + missing.join(', ') + '.</div>' : ''}
-      ${deps.map(d => `<div>${Object.hasOwn(prerequisite[d.kind], d.status) ? prerequisite[d.kind][d.status] : prerequisite[d.kind].unchecked}${d.kind === 'image_generation' ? ' Diagrams, charts and SVG artwork written as code need no image-provider key.' : ''}${d.kind === 'google_accounts' ? ' <button data-skills-setup="google_accounts" ' + onAction('click', 'v2SkillsSetup', ['google_accounts']) + '>Connections</button>' : d.kind === 'browser' ? ' <button data-skills-setup="browser" ' + onAction('click', 'v2SkillsSetup', ['browser']) + '>Browser settings</button>' : ''}</div>`).join('')}</div>`;
-  }).join('');
+    return html`<div style="margin-top:10px"><b>${skill.name}: ${words}</b>${missing.length ? html`<div>Missing: ${missing.join(', ')}.</div>` : ''}
+      ${deps.map(d => html`<div>${Object.hasOwn(prerequisite[d.kind], d.status) ? prerequisite[d.kind][d.status] : prerequisite[d.kind].unchecked}${d.kind === 'image_generation' ? ' Diagrams, charts and SVG artwork written as code need no image-provider key.' : ''}${d.kind === 'google_accounts' ? html` <button data-skills-setup="google_accounts" ${onAction('click', 'v2SkillsSetup', ['google_accounts'])}>Connections</button>` : d.kind === 'browser' ? html` <button data-skills-setup="browser" ${onAction('click', 'v2SkillsSetup', ['browser'])}>Browser settings</button>` : ''}</div>`)}</div>`;
+  })}`;
 }
 async function v2SkillsCheck() {
   const ctx = skillsOpening;
@@ -552,12 +555,12 @@ function v2SkillsPaint(ctx) {
     : `${v2SkillsSummary(r)}. ${r.message || ''}${skillsWrites.has(ctx.id) && !ctx.saving ? ' A previous save is still finishing. Recheck before changing the selection.' : ''}`;
   $('skillsChoices').hidden = !r;
   if (!r) return;
-  $('skillsChoices').innerHTML = r.skills.map(s => `<div style="padding:12px 0;border-bottom:1px solid var(--line)">
-    <label style="display:flex;gap:9px;align-items:flex-start;margin:0"><input type="checkbox" data-skill="${esc(s.id)}" style="width:auto;margin-top:3px"${ctx.choices.has(s.id) ? ' checked' : ''}${editable ? '' : ' disabled'} ${onAction('change', 'v2SkillsChanged')}>
-      <span style="min-width:0"><b>${esc(s.name)}</b> <span class="sub">Catalog v${esc(s.version)}</span><br><span class="sub">${esc(s.description)}</span></span></label>
-    <div class="sub" style="margin:5px 0 0 25px">${s.applied === null ? 'Last build selection unknown' : s.applied ? 'Applied at last build' : 'Not applied at last build'}${s.requirements?.length ? '<br>Requires: ' + s.requirements.map(esc).join('; ') : ''}</div>
-    <button data-skill-preview="${esc(s.id)}" ${onAction('click', 'v2SkillOpen', [`${s.id ?? ''}`])}${ctx.loading || ctx.saving || skillsWrites.has(ctx.id) ? ' disabled' : ''}>Preview, update and try</button>
-  </div>`).join('');
+  $('skillsChoices').innerHTML = html`${r.skills.map(s => html`<div style="padding:12px 0;border-bottom:1px solid var(--line)">
+    <label style="display:flex;gap:9px;align-items:flex-start;margin:0"><input type="checkbox" data-skill="${s.id}" style="width:auto;margin-top:3px"${ctx.choices.has(s.id) ? ' checked' : ''}${editable ? '' : ' disabled'} ${onAction('change', 'v2SkillsChanged')}>
+      <span style="min-width:0"><b>${s.name}</b> <span class="sub">Catalog v${s.version}</span><br><span class="sub">${s.description}</span></span></label>
+    <div class="sub" style="margin:5px 0 0 25px">${s.applied === null ? 'Last build selection unknown' : s.applied ? 'Applied at last build' : 'Not applied at last build'}${s.requirements?.length ? html`<br>Requires: ${s.requirements.join('; ')}` : ''}</div>
+    <button data-skill-preview="${s.id}" ${onAction('click', 'v2SkillOpen', [`${s.id ?? ''}`])}${ctx.loading || ctx.saving || skillsWrites.has(ctx.id) ? ' disabled' : ''}>Preview, update and try</button>
+  </div>`)}`;
 }
 function v2SkillsChanged() {
   const ctx = skillsOpening;
@@ -635,11 +638,11 @@ async function v2LoadVoice(id) {
   const el = $('v2Voice'), a = v2Find(id);
   if (!el || el.dataset.agent !== id || !a || !v2Mine(a) || pagePersonAway || pageSignedOut) return;
   const epoch = voiceEpoch, person = pagePerson, read = String(Number(el.dataset.read || 0) + 1);
-  const setupHint = `<p class="sub">Set up Talk links voice to <code>${esc(a.slug)}</code> and uses voice credentials already available to this agent. Your provider, model and voice choices are kept.</p>`;
+  const setupHint = html`<p class="sub">Set up Talk links voice to <code>${a.slug}</code> and uses voice credentials already available to this agent. Your provider, model and voice choices are kept.</p>`;
   el.dataset.read = read; el.dataset.status = 'checking';
-  el.innerHTML = '<b>Browser Talk</b><p class="sub" role="status">Checking voice configuration…</p>' + setupHint + '<button disabled>Recheck</button>';
+  el.innerHTML = html`<b>Browser Talk</b><p class="sub" role="status">Checking voice configuration…</p>${setupHint}<button disabled>Recheck</button>`;
   const current = () => epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut
-    && v2AgentDlg.open && v2AgentId === id && $('v2Voice') === el && el.dataset.read === read && !!v2Find(id) && v2Mine(v2Find(id));
+    && $('v2AgentDlg').open && v2AgentId === id && $('v2Voice') === el && el.dataset.read === read && !!v2Find(id) && v2Mine(v2Find(id));
   let r;
   try { r = await api(`/v1/agents/${id}/voice`); }
   catch { r = { status: 'unavailable' }; }
@@ -665,26 +668,26 @@ async function v2LoadVoice(id) {
   const saving = voiceWrites.has(id);
   const configure = running && window.isSecureContext && ['configured', 'unconfigured', 'unavailable'].includes(status);
   const tryVoice = running && status === 'configured' && !browserNote;
-  el.innerHTML = `<b>Browser Talk${provider ? ' · ' + esc(provider) : ''}</b>
+  el.innerHTML = html`<b>Browser Talk${provider ? ' · ' + provider : ''}</b>
     <p class="sub" role="status">${words[status]}</p>
     ${setupHint}
-    ${a.ops ? '<p class="sub">For the manager, Set up Talk also allows its detected Google or OpenAI voice provider through its network restrictions.</p>' : ''}
-    ${browserNote ? `<p class="sub">${esc(browserNote)}</p>` : ''}
+    ${a.ops ? html`<p class="sub">For the manager, Set up Talk also allows its detected Google or OpenAI voice provider through its network restrictions.</p>` : ''}
+    ${browserNote ? html`<p class="sub">${browserNote}</p>` : ''}
     <div class="actions" style="justify-content:flex-start;flex-wrap:wrap">
-      ${status !== 'configured' ? `<button id="v2VoiceSetup" class="primary" ${onAction('click', 'v2SetupVoice', [`${id ?? ''}`])}${configure && !saving ? '' : ' disabled'}>${saving ? 'Setting up Talk…' : 'Set up Talk'}</button>` : ''}
+      ${status !== 'configured' ? html`<button id="v2VoiceSetup" class="primary" ${onAction('click', 'v2SetupVoice', [`${id ?? ''}`])}${configure && !saving ? '' : ' disabled'}>${saving ? 'Setting up Talk…' : 'Set up Talk'}</button>` : ''}
       <button id="v2VoiceRecheck" ${onAction('click', 'v2LoadVoice', [`${id ?? ''}`])}${saving ? ' disabled' : ''}>Recheck</button>
       <button id="v2VoiceConfigure" ${onAction('click', 'v2VoiceOpen', [`${id ?? ''}`, "voice-settings"])}${configure && !saving ? '' : ' disabled'}>Voice settings</button>
       <button id="v2VoiceTry" ${onAction('click', 'v2VoiceOpen', [`${id ?? ''}`, "chat"])}${tryVoice && !saving ? '' : ' disabled'}>Try voice</button>
-      ${r?.reason === 'credentials' ? `<button id="v2VoiceKeys" ${onAction('click', 'v2VoiceKeySettings', [`${id ?? ''}`])}${saving ? ' disabled' : ''}>Voice key settings</button>` : ''}
+      ${r?.reason === 'credentials' ? html`<button id="v2VoiceKeys" ${onAction('click', 'v2VoiceKeySettings', [`${id ?? ''}`])}${saving ? ' disabled' : ''}>Voice key settings</button>` : ''}
     </div>
     <p class="sub">Try voice opens this agent's conversation. Press the microphone there to start; opening this card does not record audio.</p>
     <p class="sub">Switching agents ends the voice call. Text chat tabs stay open.</p>
-    ${r?.reason === 'credentials' ? '<p class="sub">For a shared Gemini key, open Settings → Connections → Voice &amp; media, save the key, then Rebuild the agent so it receives it. Google and OpenAI AI sources can supply their own credentials. Recheck afterward.</p>' : ''}
+    ${r?.reason === 'credentials' ? html`<p class="sub">For a shared Gemini key, open Settings → Connections → Voice &amp; media, save the key, then Rebuild the agent so it receives it. Google and OpenAI AI sources can supply their own credentials. Recheck afterward.</p>` : ''}
     <p class="sub">Telegram voice-note transcription is separate. Its shared Gemini key is under Settings → Connections.</p>`;
 }
 function v2VoiceKeySettings(id) {
   const a = v2Find(id);
-  if (!a || !v2Mine(a) || !v2AgentDlg.open || v2AgentId !== id || $('v2Voice')?.dataset.agent !== id
+  if (!a || !v2Mine(a) || !$('v2AgentDlg').open || v2AgentId !== id || $('v2Voice')?.dataset.agent !== id
     || voiceWrites.has(id) || pagePersonAway || pageSignedOut) return;
   v2Close();
   void openAiDlg('conn').catch(() => toast('Could not load Connections. Open Settings and try again.', 8000));
@@ -693,7 +696,7 @@ function v2VoiceKeySettings(id) {
 }
 async function v2SetupVoice(id) {
   const a = v2Find(id), el = $('v2Voice');
-  if (!a || !v2Mine(a) || a.state !== 'RUNNING' || !window.isSecureContext || !v2AgentDlg.open || v2AgentId !== id
+  if (!a || !v2Mine(a) || a.state !== 'RUNNING' || !window.isSecureContext || !$('v2AgentDlg').open || v2AgentId !== id
     || el?.dataset.agent !== id || !['unconfigured', 'unavailable'].includes(el.dataset.status)
     || voiceWrites.has(id) || pagePersonAway || pageSignedOut) return;
   const epoch = voiceEpoch, person = pagePerson;
@@ -703,7 +706,7 @@ async function v2SetupVoice(id) {
   for (const btn of el.querySelectorAll('button')) btn.disabled = true;
   el.querySelector('[role="status"]').textContent = 'Setting up Talk for this agent…';
   const here = () => epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut
-    && v2AgentDlg.open && v2AgentId === id && !!v2Find(id) && v2Mine(v2Find(id));
+    && $('v2AgentDlg').open && v2AgentId === id && !!v2Find(id) && v2Mine(v2Find(id));
   const current = () => here() && $('v2Voice') === el && el.dataset.read === read;
   try {
     const r = await api(`/v1/agents/${id}/voice`, { method: 'POST', body: {} });
@@ -724,7 +727,7 @@ async function v2SetupVoice(id) {
 }
 async function v2VoiceOpen(id, view) {
   const a = v2Find(id), el = $('v2Voice');
-  if (!a || !v2Mine(a) || !v2AgentDlg.open || v2AgentId !== id || el?.dataset.agent !== id || pagePersonAway || pageSignedOut) return;
+  if (!a || !v2Mine(a) || !$('v2AgentDlg').open || v2AgentId !== id || el?.dataset.agent !== id || pagePersonAway || pageSignedOut) return;
   if ((view !== 'voice-settings' && view !== 'chat') || voiceWrites.has(id)) return;
   const allowed = a.state === 'RUNNING' && window.isSecureContext && (view === 'chat'
     ? el.dataset.status === 'configured' && !voiceBrowserNote()
@@ -747,7 +750,7 @@ async function v2LoadBrowser(id) {
     if (sites) {
       const list = b.keepsLogins ? (b.sites || []).slice(0, 12) : [];
       sites.hidden = !list.length;
-      sites.innerHTML = list.length ? 'Signed in through its panel: ' + list.map((x) => `${esc(x.site)} <span style="opacity:.75">(${esc(new Date(x.at).toLocaleDateString([], { month: 'short', day: 'numeric' }))})</span>`).join(', ') : '';
+      sites.innerHTML = list.length ? html`Signed in through its panel: ${list.map((x, i) => html`${i ? ', ' : ''}${x.site} <span style="opacity:.75">(${new Date(x.at).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`)}` : '';
     }
   } catch { if (el) el.textContent = ''; }
 }
@@ -797,7 +800,7 @@ async function v2ForgetLogins(id) {
  */
 let bp = { gen: 0, q: [] };
 const BP_KEYS = new Set(['Enter', 'Backspace', 'Tab', 'Delete', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
-function bpState(text, warn = false) { const el = $('bpState'); el.textContent = text || ''; el.classList.toggle('warn', !!warn); }
+function bpSay(text, warn = false) { const el = $('bpState'); el.textContent = text || ''; el.classList.toggle('warn', !!warn); }
 function bpClearView() {
   $('bpScreen').removeAttribute('src');
   $('bpUrl').value = ''; $('bpType').value = '';
@@ -822,14 +825,14 @@ async function bpOpen(id) {
   $('bpNote').textContent = `Click a box in the page and type. What you type goes to that page only; Hatchabot keeps none of it. The agent stays signed in ${a?.keepsLogins ? 'until you forget its logins (it keeps them)' : 'until it restarts'} and can act as you there: sign it in only where you would let it act for you.`;
   bpClearView();
   $('bpAgain').hidden = true;
-  bpDlg.classList.remove('bp-done');
-  if (!bpDlg.open) bpDlg.showModal();
-  bpState('Opening its browser…');
+  $('bpDlg').classList.remove('bp-done');
+  if (!$('bpDlg').open) $('bpDlg').showModal();
+  bpSay('Opening its browser…');
   try {
     const r = await api(`/v1/agents/${id}/browser/panel`, { method: 'POST', body: bpWrapSize() });
     if (gen !== bp.gen) { bpRelease(id, r.panel); return; }
     bp.panel = r.panel;
-    bpState('Connecting…');
+    bpSay('Connecting…');
     void bpStream(gen);
     // With a mouse, straight to the address; on a phone no keyboard springs up over the page.
     if (!matchMedia('(pointer: coarse)').matches) $('bpUrl').focus();
@@ -839,16 +842,16 @@ function bpEnded(why) {
   if (bp.ended) return;
   bp.ended = true; bp.panel = null; bp.q = [];
   bp.abort?.abort();
-  bpDlg.classList.add('bp-done');
-  bpState(why, true);
-  $('bpAgain').hidden = !bpDlg.open || !bp.agent;
+  $('bpDlg').classList.add('bp-done');
+  bpSay(why, true);
+  $('bpAgain').hidden = !$('bpDlg').open || !bp.agent;
 }
 function bpClose() {
   const { agent, panel, ended } = bp;
   if (agent && panel && !ended) bpRelease(agent, panel);
   bp.gen++; bp.abort?.abort(); bp.panel = null; bp.ended = true; bp.q = [];
   bpClearView();
-  if (bpDlg.open) bpDlg.close();
+  if ($('bpDlg').open) $('bpDlg').close();
 }
 async function bpStream(gen) {
   const ctl = new AbortController();
@@ -875,12 +878,12 @@ async function bpStream(gen) {
 function bpEvent(ev, gen) {
   if (gen !== bp.gen || bp.ended) return;
   if (ev.t === 'frame') {
-    if (!bp.fw) bpState('');
+    if (!bp.fw) bpSay('');
     bp.fw = ev.w; bp.fh = ev.h;
     $('bpScreen').src = `data:image/jpeg;base64,${ev.data}`;
   } else if (ev.t === 'url') { if (!bp.urlTyped) $('bpUrl').value = ev.url === 'about:blank' ? '' : ev.url; } // not over an address being typed
-  else if (ev.t === 'loading') { if (!$('bpState').classList.contains('warn')) bpState(ev.on ? 'Loading…' : ''); }
-  else if (ev.t === 'note') bpState(ev.text, true);
+  else if (ev.t === 'loading') { if (!$('bpState').classList.contains('warn')) bpSay(ev.on ? 'Loading…' : ''); }
+  else if (ev.t === 'note') bpSay(ev.text, true);
   else if (ev.t === 'closed') bpEnded(ev.why);
 }
 /** Inputs go one post at a time, in order; what piles up meanwhile goes in the next (moves and scrolls merged, text joined). */
@@ -893,7 +896,7 @@ function bpSend(...ops) {
     else if (op.k === 'text' && last?.k === 'text' && last.text.length + op.text.length <= 4000) last.text += op.text;
     else bp.q.push({ ...op });
   }
-  if (ops.some((o) => o.k !== 'mouse' || o.type !== 'move') && $('bpState').classList.contains('warn')) bpState('');
+  if (ops.some((o) => o.k !== 'mouse' || o.type !== 'move') && $('bpState').classList.contains('warn')) bpSay('');
   void bpFlush();
 }
 async function bpFlush() {
@@ -910,7 +913,7 @@ async function bpFlush() {
     bytes += next; ops.push(bp.q.shift());
   }
   try { await api(`/v1/agents/${agent}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } }); }
-  catch (e) { if (gen === bp.gen && !bp.ended) (/has closed/.test(e.message) ? bpEnded(e.message) : bpState(e.message, true)); }
+  catch (e) { if (gen === bp.gen && !bp.ended) (/has closed/.test(e.message) ? bpEnded(e.message) : bpSay(e.message, true)); }
   finally { if (gen === bp.gen) { bp.busy = false; void bpFlush(); } }
 }
 function bpGo() {
@@ -1014,19 +1017,19 @@ const bpMods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 
     if (BP_KEYS.has(e.key)) { e.preventDefault(); bpSend({ k: 'key', key: e.key, mods: bpMods(e) }); return; }
     if ([...e.key].length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); bpSend({ k: 'text', text: e.key }); }
   });
-  bpDlg.addEventListener('paste', (e) => {
+  $('bpDlg').addEventListener('paste', (e) => {
     if (document.activeElement !== scr) return;
     const text = e.clipboardData?.getData('text');
     if (text) { e.preventDefault(); bpText(text); }
   });
   // Escape can arrive before the opening request answers. Invalidate that request too;
   // a delayed close event from the previous panel must not close a new one.
-  bpDlg.addEventListener('close', () => { if (!bpDlg.open && !bp.ended) bpClose(); });
+  $('bpDlg').addEventListener('close', () => { if (!$('bpDlg').open && !bp.ended) bpClose(); });
   $('bpUrl').addEventListener('input', () => { bp.urlTyped = true; });
   // A turned phone or a resized window: the page is told its new size.
   let resizing;
   addEventListener('resize', () => {
-    if (!bpDlg.open || !bp.panel) return;
+    if (!$('bpDlg').open || !bp.panel) return;
     clearTimeout(resizing);
     resizing = setTimeout(() => { if (bp.panel) bpSend({ k: 'size', ...bpWrapSize() }); }, 300);
   });
@@ -1063,19 +1066,19 @@ async function chanCopyManifest(btn, fallbackName) {
     try { if (!(await copyText(text))) throw new Error('no clipboard'); btn.textContent = '✓ Copied'; }
     catch {
       // No clipboard (plain http off this machine): show it to copy by hand.
-      btn.insertAdjacentHTML('afterend', `<textarea readonly rows="8" style="width:100%;margin-top:6px;font-family:ui-monospace,monospace;font-size:12px">${esc(text)}</textarea>`);
+      btn.insertAdjacentHTML('afterend', html`<textarea readonly rows="8" style="width:100%;margin-top:6px;font-family:ui-monospace,monospace;font-size:12px">${text}</textarea>`);
       btn.remove();
     }
   } catch (e) { toast(e.message); }
 }
 async function chanConnect(btn) {
   const id = chanFor, kind = chanKind, gen = chanOpenGen, person = pagePerson;
-  const current = () => gen === chanOpenGen && chanDlg.open && chanFor === id && chanKind === kind && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const current = () => gen === chanOpenGen && $('chanDlg').open && chanFor === id && chanKind === kind && person === pagePerson && !pagePersonAway && !pageSignedOut;
   const body = {};
   const pooled = $('chanPooled')?.value;
   if (pooled) body.pooled = pooled;
   else {
-    for (const el of chanDlg.querySelectorAll('input[data-key]')) body[el.dataset.key] = el.value.trim();
+    for (const el of $('chanDlg').querySelectorAll('input[data-key]')) body[el.dataset.key] = el.value.trim();
     if (Object.values(body).some(v => !v)) { $('chanErr').textContent = 'Fill in every box first, or pick a parked bot.'; return; }
   }
   if (!confirmRebuild(id, `Connecting ${V2_CHAN_LABEL[kind] ?? kind}`)) return;
@@ -1095,12 +1098,12 @@ function chanShowConnected(c) {
   $('chanTitle').textContent = `Connected to ${label}`;
   $('chanGo').hidden = true;
   $('chanClose').textContent = 'Done';
-  $('chanBody').innerHTML = `
-    <p>It is <b>${esc(c.displayName || label)}</b>. ${c.atNextStart ? 'It stays stopped, and picks this up when it next starts (its memory is kept).' : 'It restarts now to pick this up (its memory is kept).'}</p>
-    ${c.warnings?.length ? `<ul class="v2chan-warn">${c.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+  $('chanBody').innerHTML = html`
+    <p>It is <b>${c.displayName || label}</b>. ${c.atNextStart ? 'It stays stopped, and picks this up when it next starts (its memory is kept).' : 'It restarts now to pick this up (its memory is kept).'}</p>
+    ${c.warnings?.length ? html`<ul class="v2chan-warn">${c.warnings.map(w => html`<li>${w}</li>`)}</ul>` : ''}
     <ol class="v2steps">
-      ${httpsUrl(c.addToServerUrl) ? `<li><a class="btn primary" href="${esc(c.addToServerUrl)}" target="_blank" rel="noopener">Add it to your server</a>. People can only message it once they share a server with it.</li>` : ''}
-      <li>${httpsUrl(c.deepLink) ? `<a class="btn${httpsUrl(c.addToServerUrl) ? '' : ' primary'}" href="${esc(c.deepLink)}" target="_blank" rel="noopener">Open ${label}</a>` : `Open ${label}`} and send it a direct message. ${c.youAreLinked ? 'It already knows you.' : `Your message shows up here as a request: approve it with <b>That's me</b>. (A ${label} bot can be seen by a whole server, so nobody is linked on their first message alone.)`}</li>
+      ${httpsUrl(c.addToServerUrl) ? html`<li><a class="btn primary" href="${c.addToServerUrl}" target="_blank" rel="noopener">Add it to your server</a>. People can only message it once they share a server with it.</li>` : ''}
+      <li>${httpsUrl(c.deepLink) ? html`<a class="btn${httpsUrl(c.addToServerUrl) ? '' : ' primary'}" href="${c.deepLink}" target="_blank" rel="noopener">Open ${label}</a>` : `Open ${label}`} and send it a direct message. ${c.youAreLinked ? 'It already knows you.' : html`Your message shows up here as a request: approve it with <b>That's me</b>. (A ${label} bot can be seen by a whole server, so nobody is linked on their first message alone.)`}</li>
     </ol>
     <div class="v2wait" id="chanWait"><span class="spinner" aria-hidden="true"></span> ${c.atNextStart ? 'Waiting for it to be started…' : c.youAreLinked ? 'Restarting…' : 'Waiting for your request…'}</div>`;
   clearInterval(chanWatch);
@@ -1109,7 +1112,7 @@ function chanShowConnected(c) {
   // A check can take longer than the 4 s between them: only the newest answer so far counts (review of HB-0411).
   let asked = 0, answered = 0;
   const watch = chanWatch = setInterval(async () => {
-    if (!chanDlg.open) return clearInterval(watch);
+    if (!$('chanDlg').open) return clearInterval(watch);
     const turn = ++asked;
     try {
       const r = await api(`/v1/agents/${id}/channels`);
@@ -1117,12 +1120,12 @@ function chanShowConnected(c) {
       // stopped until someone starts it, rebuilding, or still RUNNING with its rebuild
       // queued (an operation). "Now" only once it is up.
       const a = await api(`/v1/agents/${id}`).catch(() => null);
-      if (chanWatch !== watch || !chanDlg.open || turn < answered) return;
+      if (chanWatch !== watch || !$('chanDlg').open || turn < answered) return;
       answered = turn;
       const up = a?.state === 'RUNNING' && !a.rebuildOnStart && !a.operation;
       if (Array.isArray(r?.channels) && r.channels.find(x => x.kind === kind)?.youAreLinked) {
         if (up) clearInterval(watch);
-        $('chanWait').innerHTML = `✓ Linked. It answers you on ${label} ${up ? 'now' : a?.state === 'STOPPED' ? 'once it is started' : 'once it is back up'}.`;
+        $('chanWait').innerHTML = html`✓ Linked. It answers you on ${label} ${up ? 'now' : a?.state === 'STOPPED' ? 'once it is started' : 'once it is back up'}.`;
         if ((up || !linkShown) && $('v2Chans')) void v2LoadChans(id);
         linkShown = true;
       } else if (up && c.atNextStart) {
@@ -1131,11 +1134,11 @@ function chanShowConnected(c) {
     } catch { /* keep waiting */ }
   }, 4000);
 }
-chanDlg.addEventListener('close', () => {
-  if (chanDlg.open) return; // a late close event belongs to the previous opening
+$('chanDlg').addEventListener('close', () => {
+  if ($('chanDlg').open) return; // a late close event belongs to the previous opening
   clearInterval(chanWatch); chanWatch = null;
   if (chanShownGen === chanOpenGen) chanOpenGen++;
-  chanDlg.querySelectorAll('input, textarea').forEach(i => { i.value = ''; });
+  $('chanDlg').querySelectorAll('input, textarea').forEach(i => { i.value = ''; });
 });
 
 async function chanRecheck(id, kind, btn) {

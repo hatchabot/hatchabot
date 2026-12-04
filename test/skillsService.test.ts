@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { createSkills, type SkillCaller, type Skills } from '../src/orchestrator/skills/skills.js';
 import { createCoreFileTurns } from '../src/orchestrator/files/coreFileTurns.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { mutateSkillFile, readSkillFile, type SkillFileView } from '../src/orchestrator/skills/skillFiles.js';
 import { runSkillTrial, SKILL_TRIAL_LIMITS } from '../src/orchestrator/skills/skillTrials.js';
 import { readSkillsStatus } from '../src/orchestrator/skills/skillsStatus.js';

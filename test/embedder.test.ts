@@ -213,9 +213,9 @@ describe('what provisioning is handed', () => {
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     const provider = new MockProvider();
     const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
-    const adapter = (f as unknown as { embedderForProvision: { credentialsFor(id: string): Promise<{ baseUrl: string; token: string; model: string }> } }).embedderForProvision;
-    const svc = (f as unknown as { embedder: EmbedderService }).embedder;
+    const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    const adapter = routes.services.memorySearch.forProvision;
+    const svc = routes.services.memorySearch.local;
     return { store, provider, adapter, svc };
   }
 

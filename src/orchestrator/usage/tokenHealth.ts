@@ -1,10 +1,10 @@
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store, TokenActionRow, TokenIncidentRow } from '../../store/store.js';
 import type { CacheTally, Mix4, TokenHealthRaw } from './usage.js';
-import { openclawAtLeast, priceMix } from '../sources/modelOptions.js';
-import { effectiveModel } from '../lifecycle/provision.js';
+import { openclawAtLeast, priceMix } from '../../domain/modelOptions.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
 import { channelHandlerTimeoutMs, OPENCLAW_HANDLER_TIMEOUT_MS } from '../channels/channelTimeout.js';
-import { compactingNow } from '../memory/compactionState.js';
+import { compactingNow } from '../coordination/compactionState.js';
 export { LOOP_LINE, parseLoopLines, type LoopMark, type LoopMarkKind } from '../../domain/loopLines.js';
 
 /**

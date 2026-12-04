@@ -87,8 +87,8 @@ function showTab(name) {
   for (const h of document.querySelectorAll('.v2settingshead')) h.hidden = shown.length < 2;
   $('v2MsgPick').hidden = g[0] !== 'messaging';
   if (g[0] === 'messaging') $('v2MsgApp').value = shown[0];
-  $('v2SettingsTabs').innerHTML = V2_SETTINGS.map(([k, label]) =>
-    `<button class="tab" role="tab" aria-selected="${k === g[0]}" ${onAction('click', 'showTab', [`${k}`])}>${label}</button>`).join('');
+  $('v2SettingsTabs').innerHTML = html`${V2_SETTINGS.map(([k, label]) =>
+    html`<button class="tab" role="tab" aria-selected="${String(k === g[0])}" ${onAction('click', 'showTab', [`${k}`])}>${label}</button>`)}`;
   settingsAdvUnfold(name);
   // On a phone the row scrolls: keep the open tab (Advanced is last) in sight —
   // after the dialog has opened (openAiDlg shows the tab first).
@@ -135,7 +135,7 @@ function settingsAdvToggled(d) {
   const pane = d.dataset.pane, open = settingsAdvOpenSet();
   if (d.open) open.add(pane); else open.delete(pane);
   try { localStorage.setItem(SETTINGS_ADV_KEY, JSON.stringify([...open])); } catch { /* a private window */ }
-  if (d.open && v2SettingsGroup === 'advanced' && aiDlg.open) loadSettingsPane(pane);
+  if (d.open && v2SettingsGroup === 'advanced' && $('aiDlg').open) loadSettingsPane(pane);
 }
 /** A link to a part (openAiDlg('servers'), the old 'images' tab…) lands on it unfolded. */
 function settingsAdvUnfold(name) {
@@ -146,10 +146,10 @@ function settingsAdvUnfold(name) {
 }
 function initSettingsAdvanced() {
   const open = settingsAdvOpenSet();
-  $('paneOperator').insertAdjacentHTML('afterend', `<section id="paneAdvanced" role="tabpanel" hidden data-sectioned="1">
+  $('paneOperator').insertAdjacentHTML('afterend', html`<section id="paneAdvanced" role="tabpanel" hidden data-sectioned="1">
     <div class="sub">For running several Hatchabot servers, and building your own runtime images. A household needs none of this.</div>
-    ${SETTINGS_ADV.map(([pane, title, what]) => `<details class="sec-drawer" id="advPart-${pane}" data-pane="${pane}"${open.has(pane) ? ' open' : ''} ${onAction('toggle', 'settingsAdvToggled', [{ $: 'el' }])}>
-      <summary><b>${title}</b> <span class="sub">— ${what}</span></summary></details>`).join('')}
+    ${SETTINGS_ADV.map(([pane, title, what]) => html`<details class="sec-drawer" id="advPart-${pane}" data-pane="${pane}"${open.has(pane) ? html` open` : ''} ${onAction('toggle', 'settingsAdvToggled', [{ $: 'el' }])}>
+      <summary><b>${title}</b> <span class="sub">— ${what}</span></summary></details>`)}
   </section>`);
   for (const [pane] of SETTINGS_ADV) $('advPart-' + pane).append($(TABS[pane]));
   TABS.advanced = 'paneAdvanced';
@@ -214,24 +214,25 @@ async function saveOperator() {
 const ACCESS_MISMATCH_WORDS = { extra: 'should not be there', differs: 'a different token is running', 'stale-removal': 'removal pending over a day', missing: 'not found' };
 /** ✓ found as intended (or verified gone), ⚠ a mismatch, ? not checked / not Hatchabot's. */
 function accessMark(r) {
-  if (r.mismatch) return `<span class="warn" title="${esc(ACCESS_MISMATCH_WORDS[r.mismatch] || r.mismatch)}">⚠</span>`;
-  if (r.verified.status === 'enforced') return '<span title="Checked by Hatchabot on every call">✓</span>';
-  if (r.verified.status === 'present' && r.intended && r.managed) return '<span title="Found in the running agent">✓</span>';
-  if (r.verified.status === 'absent' && !r.intended) return '<span title="Verified gone">✓</span>';
-  if (r.pendingRemoval) return '<span title="Removal pending">…</span>';
-  return `<span class="sub" title="${r.managed ? 'Not checked yet' : 'Not managed by Hatchabot'}">?</span>`;
+  if (r.mismatch) return html`<span class="warn" title="${ACCESS_MISMATCH_WORDS[r.mismatch] || r.mismatch}">⚠</span>`;
+  if (r.verified.status === 'enforced') return html`<span title="Checked by Hatchabot on every call">✓</span>`;
+  if (r.verified.status === 'present' && r.intended && r.managed) return html`<span title="Found in the running agent">✓</span>`;
+  if (r.verified.status === 'absent' && !r.intended) return html`<span title="Verified gone">✓</span>`;
+  if (r.pendingRemoval) return html`<span title="Removal pending">…</span>`;
+  return html`<span class="sub" title="${r.managed ? 'Not checked yet' : 'Not managed by Hatchabot'}">?</span>`;
 }
 function accessRowsHTML(ov) {
-  if (!ov.groups.length) return '<div class="sub">Nothing: no accounts, bots, folders, variables or people beyond you.</div>';
-  return ov.groups.map(g => `<div class="v2accgroup"><b>${esc(g.title)}</b>${g.rows.map(r => `
-      <div class="v2accrow" data-kind="${esc(r.kind)}" data-mismatch="${esc(r.mismatch || '')}">
+  if (!ov.groups.length) return html`<div class="sub">Nothing: no accounts, bots, folders, variables or people beyond you.</div>`;
+  return html`${ov.groups.map(g => html`<div class="v2accgroup"><b>${g.title}</b>${g.rows.map(r => html`
+      <div class="v2accrow" data-kind="${r.kind}" data-mismatch="${r.mismatch || ''}">
         ${accessMark(r)}
-        <span>${esc(r.label)}${r.managed ? '' : ' <span class="sub">· not managed</span>'}${r.mismatch ? ` <span class="warn">— ${esc(ACCESS_MISMATCH_WORDS[r.mismatch] || r.mismatch)}</span>` : ''}${r.pendingRemoval ? `<span class="sub"> · removal pending${r.pendingRemoval.since ? ` since ${esc(ago(r.pendingRemoval.since))}` : ''}</span>` : ''}${r.note ? `<span class="sub"> · ${esc(r.note)}</span>` : ''}</span>
-        <span class="sub">${r.verified.at ? esc(ago(r.verified.at)) : ''}</span>
-      </div>`).join('')}</div>`).join('');
+        <span>${r.label}${r.managed ? '' : html` <span class="sub">· not managed</span>`}${r.mismatch ? html` <span class="warn">— ${ACCESS_MISMATCH_WORDS[r.mismatch] || r.mismatch}</span>` : ''}${r.pendingRemoval ? html`<span class="sub"> · removal pending${r.pendingRemoval.since ? ` since ${ago(r.pendingRemoval.since)}` : ''}</span>` : ''}${r.note ? html`<span class="sub"> · ${r.note}</span>` : ''}</span>
+        <span class="sub">${r.verified.at ? ago(r.verified.at) : ''}</span>
+      </div>`)}</div>`)}`;
 }
+/** Text: when the running agent was last looked inside. */
 function accessCheckedLine(ov) {
-  return ov.checkedAt ? `Last looked inside: ${esc(ago(ov.checkedAt))}.` : 'Not looked inside yet.';
+  return ov.checkedAt ? `Last looked inside: ${ago(ov.checkedAt)}.` : 'Not looked inside yet.';
 }
 // The sheet redraws on every refresh; a reading is reused for 30 s (Verify now reloads it).
 let v2AccessCache = null;
@@ -260,12 +261,12 @@ function sharingForget() {
   sendOpening = null; sendAgentId = null; inboxShares = []; inboxNext = null; inboxTotal = 0; updateInboxBadge(0);
   for (const id of ['tgMemberList', 'tgKnownPeople', 'tgSharePerson', 'agentPeerList', 'peerPick', 'v2Access', 'accessMapOut', 'sendScan', 'accountEmails', 'inboxBody']) { const el = $(id); if (el) el.textContent = ''; }
   for (const id of ['sendToEmail', 'sendMessage']) $(id).value = '';
-  for (const dlg of [sendAgentDlg, inboxDlg]) if (dlg.open) dlg.close();
+  for (const dlg of [$('sendAgentDlg'), $('inboxDlg')]) if (dlg.open) dlg.close();
   $('tgShareRow').hidden = true;
   invWebFor = null; invShare = null;
   for (const id of ['invWebLink', 'invLink', 'invTgLink']) $(id).textContent = '';
   $('invTgQr').removeAttribute('src');
-  if (inviteDlg.open) inviteDlg.close();
+  if ($('inviteDlg').open) $('inviteDlg').close();
 }
 async function v2LoadAccess(id, fresh = false, given = null) {
   const el = $('v2Access'); if (!el) return;
@@ -273,18 +274,19 @@ async function v2LoadAccess(id, fresh = false, given = null) {
   let ov = given || (!fresh && v2AccessCache && v2AccessCache.id === id && Date.now() - v2AccessCache.at < 30_000 ? v2AccessCache.ov : null);
   if (!ov) {
     try { ov = await api(`/v1/agents/${id}/access`); }
-    catch (e) { if (current()) el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; return; }
+    catch (e) { if (current()) el.innerHTML = html`<div class="sub">${e.message}</div>`; return; }
   }
   if (!current()) return;
   v2AccessCache = { id, at: Date.now(), ov };
   const s = ov.summary;
-  const head = [s.mismatches ? `<span class="warn">⚠ ${s.mismatches} it should not have</span>` : '', s.missing ? `<span class="warn">${s.missing} not found</span>` : '', s.pending ? `${s.pending} removal${s.pending === 1 ? '' : 's'} pending` : ''].filter(Boolean).join(' · ');
-  el.innerHTML = `<div class="v2acchead">
-      <span class="grow sub" id="v2AccessWhen">${accessCheckedLine(ov)}${head ? ` ${head}` : ''}</span>
+  const head = [s.mismatches ? html`<span class="warn">⚠ ${s.mismatches} it should not have</span>` : '', s.missing ? html`<span class="warn">${s.missing} not found</span>` : '', s.pending ? `${s.pending} removal${s.pending === 1 ? '' : 's'} pending` : ''].filter(Boolean)
+    .map((part, i) => html`${i ? ' · ' : ''}${part}`);
+  el.innerHTML = html`<div class="v2acchead">
+      <span class="grow sub" id="v2AccessWhen">${accessCheckedLine(ov)}${head.length ? html` ${head}` : ''}</span>
       <button id="v2AccessVerify" ${onAction('click', 'v2VerifyAccess', [`${id ?? ''}`, { $: 'el' }])} title="Look inside the running agent now: its Google accounts, bot, folders, keys, variable names and who it lets in. Nothing is changed.">Verify now</button>
     </div>
     <div id="v2AccessRows">${accessRowsHTML(ov)}</div>
-    <div class="sub" style="margin-top:10px">Not checked: ${ov.notChecked.map(esc).join(' ')}</div>`;
+    <div class="sub" style="margin-top:10px">Not checked: ${ov.notChecked.join(' ')}</div>`;
 }
 async function v2VerifyAccess(id, btn) {
   const current = sharingRead(btn || $('v2Access'), id);
@@ -305,20 +307,20 @@ async function loadAccessMap() {
   const current = sharingRead(el);
   el.innerHTML = '<div class="sub">Loading…</div>';
   let r;
-  try { r = await api('/v1/access'); } catch (e) { if (current()) el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; return; }
+  try { r = await api('/v1/access'); } catch (e) { if (current()) el.innerHTML = html`<div class="sub">${e.message}</div>`; return; }
   if (!current()) return;
   if (!r.agents.length) { el.innerHTML = '<div class="sub">No agents yet.</div>'; return; }
-  el.innerHTML = r.agents.map(ov => {
+  el.innerHTML = html`${r.agents.map(ov => {
     const s = ov.summary, bad = s.mismatches > 0;
-    const counts = ov.groups.map(g => `${g.rows.length} × ${esc(g.title.replace(/ \(names only\)$/, '').toLowerCase())}`).join(' · ');
-    return `<details class="v2accagent" data-agent="${esc(ov.agentId)}" style="border-top:1px solid var(--line);padding:6px 0"${bad ? ' open' : ''}>
-      <summary><span class="${bad || s.missing ? 'warn' : ''}">${bad || s.missing ? '⚠' : '✓'}</span> <b>${esc(ov.name)}</b>
-        <span class="sub">${bad ? `· ${s.mismatches} it should not have ` : ''}${s.missing ? `· ${s.missing} not found ` : ''}${s.pending ? `· ${s.pending} removal${s.pending === 1 ? '' : 's'} pending ` : ''}· ${ov.checkedAt ? `checked ${esc(ago(ov.checkedAt))}` : 'not checked yet'}${ov.ownerId ? " · someone else's" : ''}</span></summary>
+    const counts = ov.groups.map(g => `${g.rows.length} × ${g.title.replace(/ \(names only\)$/, '').toLowerCase()}`).join(' · ');
+    return html`<details class="v2accagent" data-agent="${ov.agentId}" style="border-top:1px solid var(--line);padding:6px 0"${bad ? html` open` : ''}>
+      <summary><span class="${bad || s.missing ? 'warn' : ''}">${bad || s.missing ? '⚠' : '✓'}</span> <b>${ov.name}</b>
+        <span class="sub">${bad ? `· ${s.mismatches} it should not have ` : ''}${s.missing ? `· ${s.missing} not found ` : ''}${s.pending ? `· ${s.pending} removal${s.pending === 1 ? '' : 's'} pending ` : ''}· ${ov.checkedAt ? `checked ${ago(ov.checkedAt)}` : 'not checked yet'}${ov.ownerId ? " · someone else's" : ''}</span></summary>
       <div class="sub" style="margin:2px 0 4px">${counts || 'nothing beyond its owner'}</div>
       ${accessRowsHTML(ov)}
-      ${ov.ownerId ? '' : `<div style="margin-top:4px"><button ${onAction('click', 'closeDialog openV2Agent', [["aiDlg"], [`${ov.agentId ?? ''}`, "sharing"]])}>Open its Sharing tab</button></div>`}
+      ${ov.ownerId ? '' : html`<div style="margin-top:4px"><button ${onAction('click', 'closeDialog openV2Agent', [["aiDlg"], [`${ov.agentId ?? ''}`, "sharing"]])}>Open its Sharing tab</button></div>`}
     </details>`;
-  }).join('');
+  })}`;
 }
 
 // ---- the security posture and the CLI tokens (Settings → Security) ---------------------
@@ -331,52 +333,52 @@ async function loadPosture() {
   try {
     const { report, changes, comparedToPrior } = await api('/v1/security/posture');
     const chg = (changes.added?.length || changes.removed?.length)
-      ? `<div class="pair" style="border:1px solid var(--warn);border-radius:8px;padding:8px 10px;margin-bottom:10px;color:var(--warn)">
+      ? html`<div class="pair" style="border:1px solid var(--warn);border-radius:8px;padding:8px 10px;margin-bottom:10px;color:var(--warn)">
            ⚠ <span class="grow"><b>Changes since the last check:</b>
-           ${changes.added.length ? `<div>appeared: ${changes.added.map(esc).join(', ')}</div>` : ''}
-           ${changes.removed.length ? `<div>resolved: ${changes.removed.map(esc).join(', ')}</div>` : ''}</span></div>`
-      : (comparedToPrior ? '<div class="sub" style="margin-bottom:10px">No change since the last check.</div>' : '');
+           ${changes.added.length ? html`<div>appeared: ${changes.added.join(', ')}</div>` : ''}
+           ${changes.removed.length ? html`<div>resolved: ${changes.removed.join(', ')}</div>` : ''}</span></div>`
+      : (comparedToPrior ? html`<div class="sub" style="margin-bottom:10px">No change since the last check.</div>` : '');
 
     const install = report.install.length
-      ? report.install.map(c => `<div class="pair" style="align-items:baseline;gap:6px${c.level === 'critical' || c.level === 'warn' ? ';color:var(--warn)' : ''}">
+      ? report.install.map(c => html`<div class="pair" style="align-items:baseline;gap:6px${c.level === 'critical' || c.level === 'warn' ? ';color:var(--warn)' : ''}">
           <span>${POSTURE_DOT[c.level] ?? '•'}</span>
-          <span class="grow"><b>${esc(c.title)}</b><span class="sub"> — ${esc(c.detail)}</span></span></div>`).join('')
-      : '<div class="sub">(install-level checks are shown to the host owner)</div>';
+          <span class="grow"><b>${c.title}</b><span class="sub"> — ${c.detail}</span></span></div>`)
+      : html`<div class="sub">(install-level checks are shown to the host owner)</div>`;
 
     // WHO can reach it, by name — a count never answered the question a
     // security review actually asks. Someone invited who has not messaged the
     // bot yet is shown as pending: they cannot reach it until they do.
     const audienceLine = (a) => {
       const who = a.audience ?? [];
-      if (!who.length) return '<br>nobody but you can message it';
-      return `<br>can message it: ` + who.map(m =>
-        `${esc(m.name)}${m.role === 'owner' ? ' (you)' : ''}${m.pending ? ' <i>— invited, not yet linked</i>'
-          : m.channels.length > 1 ? ` <span class="sub">(${m.channels.map(esc).join(', ')})</span>` : ''}`).join(', ');
+      if (!who.length) return 'nobody but you can message it';
+      return html`can message it: ${who.map((m, i) =>
+        html`${i ? ', ' : ''}${m.name}${m.role === 'owner' ? ' (you)' : ''}${m.pending ? html` <i>— invited, not yet linked</i>`
+          : m.channels.length > 1 ? html` <span class="sub">(${m.channels.join(', ')})</span>` : ''}`)}`;
     };
 
     // One row per agent: name and level on the first line, who can reach it
     // and what it can do below, each on its own line — the old single run-on
     // line was the hardest part of the tab to read.
-    const agentRow = (a) => `<div class="posture-row${a.exposure === 'high' ? ' posture-hot' : ''}">
+    const agentRow = (a) => html`<div class="posture-row${a.exposure === 'high' ? ' posture-hot' : ''}">
         <div class="posture-head"><span>${EXPOSURE_DOT[a.exposure]}</span>
-          <b class="grow">${esc(a.name)}</b><span class="posture-level">${esc(a.exposure)} exposure</span></div>
-        ${a.reasons.length ? `<div class="sub">${a.reasons.map(esc).join(' · ')}</div>` : ''}
-        <div class="sub">${audienceLine(a).replace(/^<br>/, '')}</div>
-        ${a.capabilities.length ? `<div class="sub">can: ${a.capabilities.map(esc).join(', ')}</div>` : ''}
+          <b class="grow">${a.name}</b><span class="posture-level">${a.exposure} exposure</span></div>
+        ${a.reasons.length ? html`<div class="sub">${a.reasons.join(' · ')}</div>` : ''}
+        <div class="sub">${audienceLine(a)}</div>
+        ${a.capabilities.length ? html`<div class="sub">can: ${a.capabilities.join(', ')}</div>` : ''}
       </div>`;
     $('exposureOut').innerHTML = report.agents.length
-      ? report.agents.map(agentRow).join('')
+      ? html`${report.agents.map(agentRow)}`
       : '<div class="sub">No live agents.</div>';
 
     const lim = report.limits;
     // Say when: the report runs on open as well, so without this the button
     // looked like it did nothing.
-    const when = `<div class="sub" style="margin-bottom:8px">Checked ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}.</div>`;
-    el.innerHTML = `${when}${chg}
+    const when = html`<div class="sub" style="margin-bottom:8px">Checked ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}.</div>`;
+    el.innerHTML = html`${when}${chg}
       <div class="posture-group"><div class="posture-label">This machine</div>${install}</div>
       <div class="posture-group"><div class="posture-label">Limits</div>
         <div class="sub">Agents: ${lim.liveAgents}${lim.agentCap ? ` / ${lim.agentCap}` : ' (no cap set)'} · Disk warning at ${lim.diskWarnGB} GB per agent (measured daily)</div>
-        ${(lim.overDisk || []).map(d => `<div class="sub" style="color:var(--warn)">⚠ <b>${esc(d.name)}</b> uses ${(d.bytes / 1e9).toFixed(1)} GB (measured ${esc(new Date(d.measuredAt).toLocaleDateString())})</div>`).join('')}</div>`;
+        ${(lim.overDisk || []).map(d => html`<div class="sub" style="color:var(--warn)">⚠ <b>${d.name}</b> uses ${(d.bytes / 1e9).toFixed(1)} GB (measured ${new Date(d.measuredAt).toLocaleDateString()})</div>`)}</div>`;
   } catch (e) {
     el.textContent = e.message;
   } finally {
@@ -407,16 +409,16 @@ async function loadCliTokens() {
   try {
     const rows = await api('/v1/cli-tokens');
     el.innerHTML = rows.length
-      ? rows.map(t => `<div class="pair" style="align-items:baseline;padding:4px 0;border-top:1px solid var(--line)">
-          <span class="grow"><b>${esc(t.label || 'CLI')}</b>${t.scope === 'rehost' ? ' <span class="sub">(moving agents here only)</span>' : ''} <span class="sub">· made ${ago(t.createdAt)}${t.lastUsedAt ? ` · last used ${ago(t.lastUsedAt)}` : ' · never used'}</span></span>
+      ? html`${rows.map(t => html`<div class="pair" style="align-items:baseline;padding:4px 0;border-top:1px solid var(--line)">
+          <span class="grow"><b>${t.label || 'CLI'}</b>${t.scope === 'rehost' ? html` <span class="sub">(moving agents here only)</span>` : ''} <span class="sub">· made ${ago(t.createdAt)}${t.lastUsedAt ? ` · last used ${ago(t.lastUsedAt)}` : ' · never used'}</span></span>
           <button class="danger" ${onAction('click', 'revokeCliToken', [`${t.id ?? ''}`, `${(t.label || 'CLI') ?? ''}`])}>Revoke</button>
-        </div>`).join('')
+        </div>`)}`
       : 'No tokens.';
   } catch (e) { el.textContent = e.message; }
 }
 
 async function revokeCliToken(id, label) {
-  if (!confirm(`Revoke the "${label}" token?\n\nAnything signed in with it — a terminal, a cluster server — stops working immediately.`)) return;
+  if (!await askConfirm(`Revoke the "${label}" token?\n\nAnything signed in with it — a terminal, a cluster server — stops working immediately.`)) return;
   try { await api(`/v1/cli-tokens/${id}`, { method: 'DELETE' }); toast('Revoked.'); loadCliTokens(); }
   catch (e) { toast(e.message); }
 }
@@ -429,7 +431,7 @@ async function loadMediaKey() {
     const el = $('mediaKeyStatus');
     if (r.set) {
       el.style.color = 'var(--dim)';
-      el.innerHTML = '<b>Shared Gemini key saved</b> — not tested. Existing agents pick up changes on their next Rebuild; a Gemini AI source\'s own key takes precedence. <button class="hbtn" ' + onAction('click', 'revealFleetKey', ['media', { $: 'el' }]) + '>Show</button> <code id="fleetkey-media" style="display:none;user-select:all;word-break:break-all"></code> <span class="sub">Paste a new one to replace it.</span>';
+      el.innerHTML = html`<b>Shared Gemini key saved</b> — not tested. Existing agents pick up changes on their next Rebuild; a Gemini AI source's own key takes precedence. <button class="hbtn" ${onAction('click', 'revealFleetKey', ['media', { $: 'el' }])}>Show</button> <code id="fleetkey-media" style="display:none;user-select:all;word-break:break-all"></code> <span class="sub">Paste a new one to replace it.</span>`;
       $('mediaKey').placeholder = 'Replace key…';
     } else {
       el.style.color = 'var(--dim)';
@@ -450,13 +452,13 @@ async function revealFleetKey(kind, btn) {
     toast(await copyText(out.textContent) ? 'Copied.' : 'Select it and copy by hand.');
     return;
   }
-  btn.disabled = true;
-  try {
-    const r = await api(kind === 'media' ? '/v1/media-key/reveal' : '/v1/search-key/reveal');
-    out.textContent = r.key; out.style.display = '';
-    btn.textContent = 'Copy';
-  } catch (e) { toast(e.message, 10000); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await api(kind === 'media' ? '/v1/media-key/reveal' : '/v1/search-key/reveal');
+      out.textContent = r.key; out.style.display = '';
+      btn.textContent = 'Copy';
+    } catch (e) { toast(e.message, 10000); }
+  });
 }
 async function saveMediaKey() {
   const key = $('mediaKey').value.trim();
@@ -469,7 +471,7 @@ async function saveMediaKey() {
   } catch (e) { toast(e.message, 10000); }
 }
 async function removeMediaKey() {
-  if (!confirm('Remove the shared Gemini key? Agents holding it keep it until their next Rebuild. A Gemini AI source\'s own key is unchanged. Browser Talk is configured separately.')) return;
+  if (!await askConfirm('Remove the shared Gemini key? Agents holding it keep it until their next Rebuild. A Gemini AI source\'s own key is unchanged. Browser Talk is configured separately.')) return;
   try { await api('/v1/media-key', { method: 'DELETE' }); loadMediaKey(); }
   catch (e) { toast(e.message, 10000); }
 }
@@ -481,7 +483,7 @@ async function loadSearchKey() {
     const el = $('searchKeyStatus');
     if (r.set) {
       el.style.color = 'var(--ok)';
-      el.innerHTML = '✓ <b>Fleet search key set</b> — agents holding it use Brave; others get it at their next Rebuild. <button class="hbtn" ' + onAction('click', 'revealFleetKey', ['search', { $: 'el' }]) + '>Show</button> <code id="fleetkey-search" style="display:none;user-select:all;word-break:break-all"></code> <span class="sub">Paste a new one to replace.</span>';
+      el.innerHTML = html`✓ <b>Fleet search key set</b> — agents holding it use Brave; others get it at their next Rebuild. <button class="hbtn" ${onAction('click', 'revealFleetKey', ['search', { $: 'el' }])}>Show</button> <code id="fleetkey-search" style="display:none;user-select:all;word-break:break-all"></code> <span class="sub">Paste a new one to replace.</span>`;
       $('searchKey').placeholder = 'Replace key…';
     } else {
       el.style.color = 'var(--dim)';
@@ -497,22 +499,22 @@ async function loadSearchKey() {
 let searchHealthTimer;
 const SEARCH_NAMES = { brave: 'Brave', duckduckgo: 'DuckDuckGo' };
 function renderSearchHealth(s) {
-  const row = (p) => p ? `<div>${p.status === 'ok' ? '✓' : '⚠'} ${esc(p.detail)}</div>` : '';
+  const row = (p) => p ? html`<div>${p.status === 'ok' ? '✓' : '⚠'} ${p.detail}</div>` : '';
   const when = (t) => t ? new Date(t).toLocaleString() : '';
   // DuckDuckGo turning this machine away (HB-0455): there is no free search here, so say what that means for the fleet.
   const away = s.duckduckgo?.status === 'turned-away';
   const awayLine = !away ? ''
     : s.active === 'duckduckgo'
-      ? `<div id="searchTurnedAway" style="font-size:14px;color:var(--warn);margin-top:4px">⚠ <b>Agents have no working web search.</b> This machine gets no free search from DuckDuckGo, so a Brave key is needed${s.brave?.status === 'ok' ? ': yours works, so choose "Brave, and DuckDuckGo when it runs out" below.' : ', with quota left. Paste one above.'}</div>`
+      ? html`<div id="searchTurnedAway" style="font-size:14px;color:var(--warn);margin-top:4px">⚠ <b>Agents have no working web search.</b> This machine gets no free search from DuckDuckGo, so a Brave key is needed${s.brave?.status === 'ok' ? ': yours works, so choose "Brave, and DuckDuckGo when it runs out" below.' : ', with quota left. Paste one above.'}</div>`
       : s.brave?.status === 'low'
-        ? '<div id="searchTurnedAway" style="font-size:14px;color:var(--warn);margin-top:4px">⚠ <b>The Brave key is nearly out</b>, and this machine gets no free search from DuckDuckGo: agents stay on Brave until it runs out, and then have no search. Replace the key above, or wait for its quota to return.</div>'
-        : '<div id="searchTurnedAway" style="margin-top:4px">⚠ This machine gets no free search from DuckDuckGo, so agents stay on Brave even when it runs low, and have no search once its key runs out.</div>';
-  $('searchHealth').innerHTML = `<div style="font-size:14px">In use: <b>${esc(SEARCH_NAMES[s.active] || s.active)}</b>${s.why ? ` — ${esc(s.why)}` : ''}</div>${awayLine}
+        ? html`<div id="searchTurnedAway" style="font-size:14px;color:var(--warn);margin-top:4px">⚠ <b>The Brave key is nearly out</b>, and this machine gets no free search from DuckDuckGo: agents stay on Brave until it runs out, and then have no search. Replace the key above, or wait for its quota to return.</div>`
+        : html`<div id="searchTurnedAway" style="margin-top:4px">⚠ This machine gets no free search from DuckDuckGo, so agents stay on Brave even when it runs low, and have no search once its key runs out.</div>`;
+  $('searchHealth').innerHTML = html`<div style="font-size:14px">In use: <b>${SEARCH_NAMES[s.active] || s.active}</b>${s.why ? ` — ${s.why}` : ''}</div>${awayLine}
     <div class="sub">${row(s.brave)}${row(s.duckduckgo)}
-    ${s.checkedAt ? `<div>Checked ${esc(when(s.checkedAt))}${s.brave?.resetsAt && s.active !== 'brave' ? `; Brave's quota returns about ${esc(when(s.brave.resetsAt))}` : ''}.</div>` : '<div>Not checked yet.</div>'}
-    ${s.moving ? '<div>Agents are moving now.</div>' : ''}
-    ${s.applied?.rebuild ? `<div>⚠ ${s.applied.rebuild} on DuckDuckGo until their next Rebuild, which gives them this key.</div>` : ''}
-    ${s.applied?.failed?.length ? `<div>⚠ Not moved yet, tried again soon: ${esc(s.applied.failed.join(', '))}.</div>` : ''}</div>`;
+    ${s.checkedAt ? html`<div>Checked ${when(s.checkedAt)}${s.brave?.resetsAt && s.active !== 'brave' ? `; Brave's quota returns about ${when(s.brave.resetsAt)}` : ''}.</div>` : html`<div>Not checked yet.</div>`}
+    ${s.moving ? html`<div>Agents are moving now.</div>` : ''}
+    ${s.applied?.rebuild ? html`<div>⚠ ${s.applied.rebuild} on DuckDuckGo until their next Rebuild, which gives them this key.</div>` : ''}
+    ${s.applied?.failed?.length ? html`<div>⚠ Not moved yet, tried again soon: ${s.applied.failed.join(', ')}.</div>` : ''}</div>`;
   $('searchMode').value = s.mode || 'auto';
   // Agents move after the check answers: look again until they are done, while this is on screen.
   clearTimeout(searchHealthTimer);
@@ -522,11 +524,10 @@ async function loadSearchHealth() {
   try { renderSearchHealth(await api('/v1/web-search')); } catch { /* not the host owner */ }
 }
 async function testFleetSearch() {
-  const btn = $('searchTestBtn');
-  btn.disabled = true;
-  try { renderSearchHealth(await api('/v1/web-search/check', { method: 'POST' })); loadSearchUsage(); }
-  catch (e) { toast(e.message, 10000); }
-  finally { btn.disabled = false; }
+  await withBusy($('searchTestBtn'), async () => {
+    try { renderSearchHealth(await api('/v1/web-search/check', { method: 'POST' })); loadSearchUsage(); }
+    catch (e) { toast(e.message, 10000); }
+  });
 }
 /** The month's Brave searches: what is left, a bar per day, who searches most, and the cost (HB-0532). */
 async function loadSearchUsage() {
@@ -534,7 +535,7 @@ async function loadSearchUsage() {
   try { renderSearchUsage(await api('/v1/web-search/usage')); } catch { /* not the host owner */ }
 }
 function renderSearchUsage(u) {
-  $('searchUsage').innerHTML = searchUsageHTML(u);
+  $('searchUsage').innerHTML = html`${searchUsageHTML(u)}`;
   const a = u?.allowance;
   $('searchUsageSum').textContent = !u?.keySet || !u.period ? ''
     : a?.kind === 'credit' ? ` · ${a.used.toLocaleString()} of ${a.free.toLocaleString()} free searches used this month`
@@ -549,7 +550,7 @@ function searchUsageHTML(u) {
   const total = u.brave + u.other;
   if (!u.keySet && !total) return '';
   const a = u.allowance, p = u.price;
-  const head = `<div class="sv-head"><b>Brave searches this month</b><span class="sub">${esc(day(u.period.start))} – ${esc(day(lastDay))}</span></div>`;
+  const head = html`<div class="sv-head"><b>Brave searches this month</b><span class="sub">${day(u.period.start)} – ${day(lastDay)}</span></div>`;
   // What is left: Brave's own count on a capped plan, else the month's free credit against the counted searches.
   let left = '';
   if (a) {
@@ -558,49 +559,49 @@ function searchUsageHTML(u) {
     const pct = (x) => Math.max(0, Math.min(100, cap ? (x / cap) * 100 : 0));
     const over = a.kind === 'credit' && a.used > a.free;
     const words = a.kind === 'quota'
-      ? `<b>${n(a.remaining)}</b> of ${n(a.limit)} searches left <span class="sub">— Brave's count${a.checkedAt ? ` at the last check, ${esc(new Date(a.checkedAt).toLocaleString())}` : ''}${a.resetsAt ? `; it resets ${esc(day(a.resetsAt))}` : ''}</span>`
-      : over ? `⚠ <b>Over the free credit</b> by ${n(a.used - a.free)} searches <span class="sub">— ${n(a.free)} free a month</span>`
-      : `<b>${n(a.left)}</b> of ${n(a.free)} free searches left <span class="sub">— ${esc(v2Money(p.monthlyCredit))} of credit a month</span>`;
-    const proj = u.projected > used ? `<div class="sv-proj" style="left:${pct(u.projected).toFixed(1)}%" title="At this pace: about ${n(u.projected)} by ${esc(day(lastDay))}"></div>` : '';
-    left = `<div class="sv-big">${words}</div>
+      ? html`<b>${n(a.remaining)}</b> of ${n(a.limit)} searches left <span class="sub">— Brave's count${a.checkedAt ? ` at the last check, ${new Date(a.checkedAt).toLocaleString()}` : ''}${a.resetsAt ? `; it resets ${day(a.resetsAt)}` : ''}</span>`
+      : over ? html`⚠ <b>Over the free credit</b> by ${n(a.used - a.free)} searches <span class="sub">— ${n(a.free)} free a month</span>`
+      : html`<b>${n(a.left)}</b> of ${n(a.free)} free searches left <span class="sub">— ${v2Money(p.monthlyCredit)} of credit a month</span>`;
+    const proj = u.projected > used ? html`<div class="sv-proj" style="left:${pct(u.projected).toFixed(1)}%" title="At this pace: about ${n(u.projected)} by ${day(lastDay)}"></div>` : '';
+    left = html`<div class="sv-big">${words}</div>
       <div class="sv-meter" role="img" aria-label="${n(used)} of ${n(cap)} used"><div class="sv-used" style="width:${pct(used).toFixed(1)}%"></div>${proj}</div>`;
   }
-  const pace = u.brave ? `<div class="sub">At this pace: about ${n(u.projected)} Brave searches by ${esc(day(lastDay))}${u.runsOut ? ` — ⚠ the ${a?.kind === 'quota' ? 'quota' : 'free credit'} runs out about <b>${esc(day(u.runsOut))}</b>` : ''}.</div>` : '';
-  const cost = u.keySet || u.brave ? `<div style="font-size:14px;margin-top:6px">Estimated cost: <b>${esc(v2Money(u.cost.net))}</b> so far${u.cost.gross > u.cost.net ? ` <span class="sub">(${esc(v2Money(u.cost.gross))} of searches, less the ${esc(v2Money(p.monthlyCredit))} credit)</span>` : ''}${u.brave ? ` · about <b>${esc(v2Money(u.cost.projectedNet))}</b> by month end` : ''}</div>` : '';
+  const pace = u.brave ? html`<div class="sub">At this pace: about ${n(u.projected)} Brave searches by ${day(lastDay)}${u.runsOut ? html` — ⚠ the ${a?.kind === 'quota' ? 'quota' : 'free credit'} runs out about <b>${day(u.runsOut)}</b>` : ''}.</div>` : '';
+  const cost = u.keySet || u.brave ? html`<div style="font-size:14px;margin-top:6px">Estimated cost: <b>${v2Money(u.cost.net)}</b> so far${u.cost.gross > u.cost.net ? html` <span class="sub">(${v2Money(u.cost.gross)} of searches, less the ${v2Money(p.monthlyCredit)} credit)</span>` : ''}${u.brave ? html` · about <b>${v2Money(u.cost.projectedNet)}</b> by month end` : ''}</div>` : '';
   // A bar per day: Brave at the base, other providers above it; each bar's title says the numbers.
   const top = niceTop(Math.max(1, ...u.byDay.map((d) => d.brave + d.other)));
   const today = new Date().toISOString().slice(0, 10);
   const bars = u.byDay.map((d) => {
     const tip = `${day(d.day)}${d.day === today ? ' (today)' : ''}: ${n(d.brave)} Brave${d.other ? `, ${n(d.other)} other` : ''}`;
-    const seg = (cls, x) => x ? `<i class="${cls}" style="height:${((x / top) * 100).toFixed(2)}%"></i>` : '';
-    return `<div class="sv-day" title="${esc(tip)}" aria-label="${esc(tip)}">${seg('sv-o', d.other)}${seg('sv-b', d.brave)}</div>`;
-  }).join('');
-  const legend = u.other ? `<div class="sub" style="margin-top:2px"><span class="sv-key"><i class="sv-b"></i>Brave</span><span class="sv-key"><i class="sv-o"></i>DuckDuckGo and others</span></div>` : '';
-  const chart = total ? `<div class="sv-sec">${u.other ? 'Searches per day' : 'Brave searches per day'} <span class="sub" style="font-weight:400">· up to ${n(top)} a day</span></div>
+    const seg = (cls, x) => x ? html`<i class="${cls}" style="height:${((x / top) * 100).toFixed(2)}%"></i>` : '';
+    return html`<div class="sv-day" title="${tip}" aria-label="${tip}">${seg('sv-o', d.other)}${seg('sv-b', d.brave)}</div>`;
+  });
+  const legend = u.other ? html`<div class="sub" style="margin-top:2px"><span class="sv-key"><i class="sv-b"></i>Brave</span><span class="sv-key"><i class="sv-o"></i>DuckDuckGo and others</span></div>` : '';
+  const chart = total ? html`<div class="sv-sec">${u.other ? 'Searches per day' : 'Brave searches per day'} <span class="sub" style="font-weight:400">· up to ${n(top)} a day</span></div>
     <div class="sv-days">${bars}</div>
-    <div class="su-cap"><span>${esc(day(u.byDay[0]?.day || u.period.start))}</span><span>${esc(day(lastDay))}</span></div>${legend}` : '<div class="sub" style="margin-top:8px">No searches counted yet this month.</div>';
+    <div class="su-cap"><span>${day(u.byDay[0]?.day || u.period.start)}</span><span>${day(lastDay)}</span></div>${legend}` : html`<div class="sub" style="margin-top:8px">No searches counted yet this month.</div>`;
   // Who searches most: Brave searches first, their share and cost.
   const rows = u.byAgent.filter((r) => r.brave || r.other);
   const shown = rows.slice(0, 12);
   const amax = Math.max(1, ...shown.map((r) => r.brave));
-  const who = shown.length ? `<div class="sv-sec">Who searches most</div><div class="sv-rows">${shown.map((r) => `<div class="sv-row">
-      <span class="sv-name" title="${esc(r.name)}">${esc(r.name)}</span>
+  const who = shown.length ? html`<div class="sv-sec">Who searches most</div><div class="sv-rows">${shown.map((r) => html`<div class="sv-row">
+      <span class="sv-name" title="${r.name}">${r.name}</span>
       <span class="sv-bar" title="${n(r.brave)} Brave searches"><i style="width:${((r.brave / amax) * 100).toFixed(1)}%"></i></span>
-      <span class="sv-num">${n(r.brave)}${u.brave && r.brave ? ` · ${Math.round((r.brave / u.brave) * 100)}%` : ''}${r.cost ? ` · ${esc(v2Money(r.cost))}` : ''}${r.other ? ` <span class="sub">+${n(r.other)} other</span>` : ''}</span></div>`).join('')}</div>
-    ${rows.length > shown.length ? `<div class="sub">and ${rows.length - shown.length} more</div>` : ''}` : '';
-  const cached = u.cached ? `<div class="sub" style="margin-top:4px">${n(u.cached)} more were answered from OpenClaw's cache, at no cost.</div>` : '';
+      <span class="sv-num">${n(r.brave)}${u.brave && r.brave ? ` · ${Math.round((r.brave / u.brave) * 100)}%` : ''}${r.cost ? ` · ${v2Money(r.cost)}` : ''}${r.other ? html` <span class="sub">+${n(r.other)} other</span>` : ''}</span></div>`)}</div>
+    ${rows.length > shown.length ? html`<div class="sub">and ${rows.length - shown.length} more</div>` : ''}` : '';
+  const cached = u.cached ? html`<div class="sub" style="margin-top:4px">${n(u.cached)} more were answered from OpenClaw's cache, at no cost.</div>` : '';
   // Searches that failed (HB-1599): who they were, most first. A search that fails spends nothing, so it is in no count above.
   const failing = u.byAgent.filter((r) => r.failed).sort((x, y) => y.failed - x.failed);
-  const failed = u.failed ? `<div class="sub" style="margin-top:4px">⚠ ${n(u.failed)} ${u.failed === 1 ? 'search' : 'searches'} failed this period: ${esc(failing.slice(0, 6).map((r) => `${r.name} (${n(r.failed)})`).join(', '))}${failing.length > 6 ? `, and ${failing.length - 6} more` : ''}. Test an agent's search in its settings (Advanced → Test web search) to see why.</div>` : '';
-  const price = `<details style="margin-top:10px"><summary class="sub">Price: ${esc(v2Money(p.per1000))} per 1,000 searches, ${esc(v2Money(p.monthlyCredit))} of free credit a month — change</summary>
+  const failed = u.failed ? html`<div class="sub" style="margin-top:4px">⚠ ${n(u.failed)} ${u.failed === 1 ? 'search' : 'searches'} failed this period: ${failing.slice(0, 6).map((r) => `${r.name} (${n(r.failed)})`).join(', ')}${failing.length > 6 ? `, and ${failing.length - 6} more` : ''}. Test an agent's search in its settings (Advanced → Test web search) to see why.</div>` : '';
+  const price = html`<details style="margin-top:10px"><summary class="sub">Price: ${v2Money(p.per1000)} per 1,000 searches, ${v2Money(p.monthlyCredit)} of free credit a month — change</summary>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
-        <label class="sub">$ <input id="searchPricePer" type="number" min="0" max="1000" step="0.01" value="${esc(String(p.per1000))}" style="width:6em"> per 1,000 searches</label>
-        <label class="sub">$ <input id="searchPriceCredit" type="number" min="0" step="0.01" value="${esc(String(p.monthlyCredit))}" style="width:6em"> of credit a month</label>
+        <label class="sub">$ <input id="searchPricePer" type="number" min="0" max="1000" step="0.01" value="${String(p.per1000)}" style="width:6em"> per 1,000 searches</label>
+        <label class="sub">$ <input id="searchPriceCredit" type="number" min="0" step="0.01" value="${String(p.monthlyCredit)}" style="width:6em"> of credit a month</label>
         <button class="hbtn" id="searchPriceSaveBtn" ${onAction('click', 'saveSearchPrice')}>Save</button>
       </div>
       <div class="sub" style="margin-top:4px">Brave's Search plan in November 2026: $5 per 1,000 searches, with $5 of credit each month. Yours is on <a href="https://api-dashboard.search.brave.com/" target="_blank" rel="noopener">Brave's dashboard</a>.</div></details>`;
-  const note = '<div class="sub" style="margin-top:6px">Counted from the agents\' conversations about once an hour, with the Hatchabot agent\'s searches and Hatchabot\'s own checks. Searches made with this key outside Hatchabot show only in Brave\'s dashboard, which has the real bill.</div>';
-  return `${head}${left}${pace}${cost}${chart}${who}${cached}${failed}${note}${price}`;
+  const note = html`<div class="sub" style="margin-top:6px">Counted from the agents' conversations about once an hour, with the Hatchabot agent's searches and Hatchabot's own checks. Searches made with this key outside Hatchabot show only in Brave's dashboard, which has the real bill.</div>`;
+  return html`${head}${left}${pace}${cost}${chart}${who}${cached}${failed}${note}${price}`;
 }
 async function saveSearchPrice() {
   const per1000 = Number($('searchPricePer').value), monthlyCredit = Number($('searchPriceCredit').value);
@@ -640,7 +641,7 @@ async function saveSearchKey() {
   } catch (e) { toast(e.message, 10000); }
 }
 async function removeSearchKey() {
-  if (!confirm('Remove the fleet search key? Agents move to DuckDuckGo within a few minutes.')) return;
+  if (!await askConfirm('Remove the fleet search key? Agents move to DuckDuckGo within a few minutes.')) return;
   try { await api('/v1/search-key', { method: 'DELETE' }); loadSearchKey(); }
   catch (e) { toast(e.message, 10000); }
 }
@@ -666,19 +667,18 @@ function matchBotFather() {
   const matched = listed.filter(u => here.has(u));
   const dead = matched.filter(u => here.get(u).alive === false);
   const group = (title, colour, items, note) => items.length
-    ? `<div style="margin-top:10px"><b style="color:${colour}">${title} (${items.length})</b>
+    ? html`<div style="margin-top:10px"><b style="color:${colour}">${title} (${items.length})</b>
         <div class="sub">${note}</div>
-        <div style="margin-top:4px">${items.map(u => `<code class="pii" style="display:inline-block;margin:2px 6px 2px 0">@${esc(u)}</code>`).join('')}</div></div>`
+        <div style="margin-top:4px">${items.map(u => html`<code class="pii" style="display:inline-block;margin:2px 6px 2px 0">@${u}</code>`)}</div></div>`
     : '';
-  out.innerHTML =
-    `<div class="sub">${listed.length} handle${listed.length === 1 ? '' : 's'} pasted · ${here.size} known here · <b>${matched.length}</b> matched.</div>`
-    + group('Strays at BotFather', 'var(--warn)', strays,
-        'At BotFather, unknown to this server. Each one occupies a slot. Check it is not serving another Hatchabot server or another app, then <code>/deletebot</code> it.')
-    + group('Known here but not in what you pasted', 'var(--info)', missing,
-        'This server holds a token for these. Either the paste was partial, or they were minted by a different Telegram account — that account is where they can be deleted.')
-    + group('Matched but dead', 'var(--bad)', dead,
-        'Both lists have them, but Telegram rejects the token here. Delete at BotFather to free the slot, and remove the row above.')
-    + (!strays.length && !missing.length ? '<div class="sub" style="margin-top:10px;color:var(--ok)">✓ The two lists agree — nothing is orphaned.</div>' : '');
+  out.innerHTML = html`<div class="sub">${listed.length} handle${listed.length === 1 ? '' : 's'} pasted · ${here.size} known here · <b>${matched.length}</b> matched.</div>${
+    group('Strays at BotFather', 'var(--warn)', strays,
+      html`At BotFather, unknown to this server. Each one occupies a slot. Check it is not serving another Hatchabot server or another app, then <code>/deletebot</code> it.`)}${
+    group('Known here but not in what you pasted', 'var(--info)', missing,
+      'This server holds a token for these. Either the paste was partial, or they were minted by a different Telegram account — that account is where they can be deleted.')}${
+    group('Matched but dead', 'var(--bad)', dead,
+      'Both lists have them, but Telegram rejects the token here. Delete at BotFather to free the slot, and remove the row above.')}${
+    !strays.length && !missing.length ? html`<div class="sub" style="margin-top:10px;color:var(--ok)">✓ The two lists agree — nothing is orphaned.</div>` : ''}`;
 }
 
 async function loadBotInventory() {
@@ -688,7 +688,7 @@ async function loadBotInventory() {
     const { bots } = await api('/v1/bot-inventory');
     botInvLast = bots;
     const WHERE = {
-      'agent': b => `serving <b>${esc(b.agentName)}</b>${b.agentState !== 'RUNNING' ? ` (${esc(b.agentState)})` : ''}`,
+      'agent': b => html`serving <b>${b.agentName}</b>${b.agentState !== 'RUNNING' ? ` (${b.agentState})` : ''}`,
       'pool-leased': () => 'pool (leased)',
       'pool-free': () => 'pool — free stock',
       'orphan-token': () => '⚠ orphaned token — nothing references it',
@@ -708,27 +708,26 @@ async function loadBotInventory() {
       'agent': 'This server no longer has this bot\'s token, so it cannot be given to the agent again (at a rebuild or a move). Detach… it on the agent\'s card, then add it again with its token from @BotFather (/token).',
       'orphan-token': 'A record of a token this server no longer has, which nothing uses. Harmless.',
     };
-    $('botInvList').innerHTML = bots.map(b => `
+    $('botInvList').innerHTML = bots.length ? html`${bots.map(b => html`
       <div class="pair" style="gap:8px;align-items:baseline;flex-wrap:wrap">
-        <span class="grow"><code class="pii">@${esc(b.username)}</code>
-          <span class="sub">${b.displayName ? `<span class="pii">“${esc(b.displayName)}”</span> · ` : ''}${WHERE[b.where] ? WHERE[b.where](b) : esc(b.where)}</span>
-          ${b.alive === false ? `<div class="sub" style="color:var(--warn);flex-basis:100%">${DEAD[b.where] ?? 'Telegram rejects this token.'}</div>` : ''}
-          ${b.tokenMissing ? `<div class="sub" style="color:var(--warn);flex-basis:100%">${MISSING[b.where] ?? 'This server no longer has this bot\'s token.'}</div>` : ''}
-          ${b.tokenUnreadable ? '<div class="sub" style="color:var(--warn);flex-basis:100%">This server could not read this bot\'s token, so Telegram was not asked. Look again in a moment; if this lasts, this install\'s secret key may have changed.</div>' : ''}</span>
-        ${(b.alive === false || b.tokenMissing) && b.where === 'pool-free' ? `<button class="hbtn" ${onAction('click', 'removePoolBotAndList', [`${b.username ?? ''}`])}>Remove</button>` : ''}
-        ${b.tokenMissing ? '' : `<button class="hbtn" ${onAction('click', 'revealInvToken', [{ $: 'el' }, `${b.username ?? ''}`])} title="Show this bot's token — for moving it to another machine">🔑 Show</button>`}
+        <span class="grow"><code class="pii">@${b.username}</code>
+          <span class="sub">${b.displayName ? html`<span class="pii">“${b.displayName}”</span> · ` : ''}${WHERE[b.where] ? WHERE[b.where](b) : b.where}</span>
+          ${b.alive === false ? html`<div class="sub" style="color:var(--warn);flex-basis:100%">${DEAD[b.where] ?? 'Telegram rejects this token.'}</div>` : ''}
+          ${b.tokenMissing ? html`<div class="sub" style="color:var(--warn);flex-basis:100%">${MISSING[b.where] ?? 'This server no longer has this bot\'s token.'}</div>` : ''}
+          ${b.tokenUnreadable ? html`<div class="sub" style="color:var(--warn);flex-basis:100%">This server could not read this bot's token, so Telegram was not asked. Look again in a moment; if this lasts, this install's secret key may have changed.</div>` : ''}</span>
+        ${(b.alive === false || b.tokenMissing) && b.where === 'pool-free' ? html`<button class="hbtn" ${onAction('click', 'removePoolBotAndList', [`${b.username ?? ''}`])}>Remove</button>` : ''}
+        ${b.tokenMissing ? '' : html`<button class="hbtn" ${onAction('click', 'revealInvToken', [{ $: 'el' }, `${b.username ?? ''}`])} title="Show this bot's token — for moving it to another machine">🔑 Show</button>`}
         <span title="${b.alive === true ? 'token works' : b.alive === false ? 'token revoked/dead — the bot may still exist at BotFather' : b.tokenMissing ? 'no token here — Telegram was not asked' : b.tokenUnreadable ? 'its token could not be read — Telegram was not asked' : 'Telegram unreachable — unknown'}">
           ${b.alive === true ? '✅' : b.alive === false ? '❌' : b.tokenMissing || b.tokenUnreadable ? '⚠' : '❓'}</span>
         <code class="invtok" hidden style="flex-basis:100%;word-break:break-all;font-size:11.5px"></code>
-      </div>`).join('') || '<div class="sub">No bots known to this server.</div>';
+      </div>`)}` : '<div class="sub">No bots known to this server.</div>';
     const n = (f) => bots.filter(f).length;
-    $('botInvStatus').innerHTML =
-      `<b>${bots.length}</b> bots — ✅ ${n(b => b.alive === true)} working` +
-      `${n(b => b.alive === false) ? ` · ❌ ${n(b => b.alive === false)} dead` : ''}` +
-      `${n(b => b.tokenMissing) ? ` · ⚠ ${n(b => b.tokenMissing)} with no token here` : ''}` +
-      `${n(b => b.tokenUnreadable) ? ` · ⚠ ${n(b => b.tokenUnreadable)} whose token could not be read` : ''}` +
-      `${n(b => b.alive === undefined && !b.tokenMissing && !b.tokenUnreadable) ? ` · ❓ ${n(b => b.alive === undefined && !b.tokenMissing && !b.tokenUnreadable)} unknown` : ''}` +
-      ` <span class="sub">(${n(b => b.where === 'agent')} on agents · ${n(b => b.where.startsWith('pool'))} pool · ${n(b => b.where === 'orphan-token')} orphan${n(b => b.where === 'orphan-token') ? ` · ⚠ ${n(b => b.where === 'orphan-token')} orphaned` : ''})</span>`;
+    // Text only: the counts that are not none.
+    const tally = `${n(b => b.alive === false) ? ` · ❌ ${n(b => b.alive === false)} dead` : ''}`
+      + `${n(b => b.tokenMissing) ? ` · ⚠ ${n(b => b.tokenMissing)} with no token here` : ''}`
+      + `${n(b => b.tokenUnreadable) ? ` · ⚠ ${n(b => b.tokenUnreadable)} whose token could not be read` : ''}`
+      + `${n(b => b.alive === undefined && !b.tokenMissing && !b.tokenUnreadable) ? ` · ❓ ${n(b => b.alive === undefined && !b.tokenMissing && !b.tokenUnreadable)} unknown` : ''}`;
+    $('botInvStatus').innerHTML = html`<b>${bots.length}</b> bots — ✅ ${n(b => b.alive === true)} working${tally} <span class="sub">(${n(b => b.where === 'agent')} on agents · ${n(b => b.where.startsWith('pool'))} pool · ${n(b => b.where === 'orphan-token')} orphan${n(b => b.where === 'orphan-token') ? ` · ⚠ ${n(b => b.where === 'orphan-token')} orphaned` : ''})</span>`;
   } catch (e) { $('botInvStatus').textContent = e.message; }
   finally { $('botInvBtn').disabled = false; }
 }
@@ -746,9 +745,9 @@ async function loadPool() {
     // The at-a-glance answer to "can I make an agent instantly?"
     const ready = p.availableBots ?? bots.filter(b => !b.leasedTo).length;
     const inUse = bots.filter(b => b.leasedTo).length;
-    $('poolStatus').innerHTML = `<span class="pool-dot"${ready > 0 ? '' : ' style="color:var(--off)"'}>●</span>
-      <b>${ready}</b> instant bot${ready === 1 ? '' : 's'} ready${inUse ? ` <span class="sub">· ${inUse} in use by agents</span>` : ''}
-      ${ready ? '' : '<span class="sub">· a new agent will ask for a BotFather token, or can go without Telegram</span>'}`;
+    $('poolStatus').innerHTML = html`<span class="pool-dot"${ready > 0 ? '' : html` style="color:var(--off)"`}>●</span>
+      <b>${ready}</b> instant bot${ready === 1 ? '' : 's'} ready${inUse ? html` <span class="sub">· ${inUse} in use by agents</span>` : ''}
+      ${ready ? '' : html`<span class="sub">· a new agent will ask for a BotFather token, or can go without Telegram</span>`}`;
     // Four answers to four different questions — "can I make an agent right
     // now?", "what is this bot doing?", "what has the house lent me?" — rather
     // than one flat list you have to read every line of. Empty groups are not
@@ -759,23 +758,23 @@ async function loadPool() {
       ['Free — shared with you', b => !b.mine && !b.leasedTo, myAccount.prefs?.ownBotsOnly ? 'Parked by someone else on this server. Not for your agents: you chose your own bots only.' : 'Parked by someone else on this server; your next agent can take one.'],
       ['In use — someone else’s', b => !b.mine && b.leasedTo, ''],
     ];
-    const row = (b) => `<div class="pair" style="align-items:center;padding:6px 0;border-top:1px solid var(--line)">
-        <span class="grow">🤖 <b class="pii">@${esc(b.username)}</b>${b.shared ? ' <span class="chip">shared</span>' : ''}
-          ${b.leasedTo ? `<span class="sub">· ${esc(b.leasedToName || 'an agent')}</span>` : ''}</span>
+    const row = (b) => html`<div class="pair" style="align-items:center;padding:6px 0;border-top:1px solid var(--line)">
+        <span class="grow">🤖 <b class="pii">@${b.username}</b>${b.shared ? html` <span class="chip">shared</span>` : ''}
+          ${b.leasedTo ? html`<span class="sub">· ${b.leasedToName || 'an agent'}</span>` : ''}</span>
         ${b.leasedTo
-          ? `<span class="sub" title="Its agent would lose the bot it answers on. Delete or archive the agent instead — that parks the bot back here.">in use</span>`
-          : `<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><button ${onAction('click', 'recheckPoolBot', [`${b.username ?? ''}`, { $: 'el' }])} title="Ask Telegram again: does the token still work, and what is the bot called">↻ Re-check</button>
-             ${b.mine || myAccount.hostOwner ? `<button class="hbtn danger" ${onAction('click', 'removePoolBot', [`${b.username ?? ''}`])} title="Discard the stored token. The bot itself still exists at @BotFather.">🗑 Delete</button>` : ''}</span>`}
+          ? html`<span class="sub" title="Its agent would lose the bot it answers on. Delete or archive the agent instead — that parks the bot back here.">in use</span>`
+          : html`<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><button ${onAction('click', 'recheckPoolBot', [`${b.username ?? ''}`, { $: 'el' }])} title="Ask Telegram again: does the token still work, and what is the bot called">↻ Re-check</button>
+             ${b.mine || myAccount.hostOwner ? html`<button class="hbtn danger" ${onAction('click', 'removePoolBot', [`${b.username ?? ''}`])} title="Discard the stored token. The bot itself still exists at @BotFather.">🗑 Delete</button>` : ''}</span>`}
       </div>`;
     el.innerHTML = bots.length
-      ? GROUPS.map(([label, pick, hint]) => {
+      ? html`${GROUPS.map(([label, pick, hint]) => {
           const mine = bots.filter(pick);
           if (!mine.length) return '';
-          return `<div style="margin:10px 0 0"><b style="font-size:13px">${label}</b> <span class="sub">· ${mine.length}</span>
-            ${hint ? `<div class="sub" style="margin:2px 0 0">${hint}</div>` : ''}</div>${mine.map(row).join('')}`;
-        }).join('')
+          return html`<div style="margin:10px 0 0"><b style="font-size:13px">${label}</b> <span class="sub">· ${mine.length}</span>
+            ${hint ? html`<div class="sub" style="margin:2px 0 0">${hint}</div>` : ''}</div>${mine.map(row)}`;
+        })}`
       : '<div class="sub">Empty — add a spare bot above, or park one when deleting an agent.</div>';
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 /** Settings → Messaging → Telegram: my agents take only my own bots. Saved at once; the ready count follows. */
@@ -789,12 +788,12 @@ async function setPoolOwnOnly(on) {
 }
 
 async function recheckPoolBot(username, btn) {
-  btn.disabled = true;
-  try {
-    const r = await api(`/v1/pool/${encodeURIComponent(username)}/recheck`, { method: 'POST', body: {} });
-    toast(r.alive ? `@${username} answers${r.botName ? ` as “${r.botName}”` : ''}.${r.warnings?.length ? ` ⚠ ${r.warnings.join(' ')}` : ''}` : `⚠ ${r.warnings?.[0] || `@${username} does not answer.`}`, 9000);
-  } catch (e) { toast(e.message, 8000); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await api(`/v1/pool/${encodeURIComponent(username)}/recheck`, { method: 'POST', body: {} });
+      toast(r.alive ? `@${username} answers${r.botName ? ` as “${r.botName}”` : ''}.${r.warnings?.length ? ` ⚠ ${r.warnings.join(' ')}` : ''}` : `⚠ ${r.warnings?.[0] || `@${username} does not answer.`}`, 9000);
+    } catch (e) { toast(e.message, 8000); }
+  });
 }
 
 /**
@@ -808,33 +807,33 @@ async function revealInvToken(btn, username) {
     toast(await copyText(out.textContent) ? 'Token copied' : 'Select it and copy');
     return;
   }
-  btn.disabled = true;
-  try {
-    const r = await api(`/v1/bots/${encodeURIComponent(username)}/token`);
-    out.textContent = r.token;
-    out.hidden = false;
-    btn.textContent = 'Copy';
-  } catch (e) { toast(e.message, 8000); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await api(`/v1/bots/${encodeURIComponent(username)}/token`);
+      out.textContent = r.token;
+      out.hidden = false;
+      btn.textContent = 'Copy';
+    } catch (e) { toast(e.message, 8000); }
+  });
 }
 
 async function addPoolBot() {
   const token = $('poolToken').value.trim();
   $('poolErr').textContent = '';
   if (!token) { $('poolErr').textContent = 'Paste a bot token first.'; return; }
-  $('poolAddBtn').disabled = true;
-  try {
-    const r = await api('/v1/pool', { method: 'POST', body: { token, shared: $('poolShared').checked } });
-    $('poolToken').value = ''; $('poolShared').checked = false;
-    toast(`@${r.username} added — ${r.availableBots} instant bot${r.availableBots === 1 ? '' : 's'} ready.`);
-    await loadPool();
-    refresh(true); // header "N instant bots ready"
-  } catch (e) { $('poolErr').textContent = e.message; }
-  finally { $('poolAddBtn').disabled = false; }
+  await withBusy($('poolAddBtn'), async () => {
+    try {
+      const r = await api('/v1/pool', { method: 'POST', body: { token, shared: $('poolShared').checked } });
+      $('poolToken').value = ''; $('poolShared').checked = false;
+      toast(`@${r.username} added — ${r.availableBots} instant bot${r.availableBots === 1 ? '' : 's'} ready.`);
+      await loadPool();
+      refresh(true); // header "N instant bots ready"
+    } catch (e) { $('poolErr').textContent = e.message; }
+  });
 }
 
 async function removePoolBot(username) {
-  if (!confirm(`Delete @${username} from the pool?\n\nHatchabot discards its stored token and forgets the bot. The bot itself still exists — remove it for good at @BotFather → /mybots → /deletebot, which also frees one of your ~20 bot slots.`)) return;
+  if (!await askConfirm(`Delete @${username} from the pool?\n\nHatchabot discards its stored token and forgets the bot. The bot itself still exists — remove it for good at @BotFather → /mybots → /deletebot, which also frees one of your ~20 bot slots.`)) return;
   try {
     await api(`/v1/pool/${encodeURIComponent(username)}`, { method: 'DELETE' });
     await loadPool();
@@ -860,9 +859,9 @@ async function loadPoolPane(kind) {
     const spare = pool.filter(b => !b.archivedFor);
     const ready = Number(r.availableBots ?? spare.filter(b => b.mine || b.shared).length);
     const st = $(`${U.pfx}Status`);
-    if (st) st.innerHTML = `<span class="pool-dot"${ready > 0 ? '' : ' style="color:var(--off)"'}>●</span>
-      <b>${ready}</b> spare ${kind === 'slack' ? 'app' : 'bot'}${ready === 1 ? '' : 's'} ready${inUse.length ? ` <span class="sub">· ${inUse.length} in use by agents</span>` : ''}
-      ${ready ? '' : `<span class="sub">· an agent’s Set up… will ask for ${kind === 'slack' ? 'the app’s tokens' : 'a bot token'}</span>`}`;
+    if (st) st.innerHTML = html`<span class="pool-dot"${ready > 0 ? '' : html` style="color:var(--off)"`}>●</span>
+      <b>${ready}</b> spare ${kind === 'slack' ? 'app' : 'bot'}${ready === 1 ? '' : 's'} ready${inUse.length ? html` <span class="sub">· ${inUse.length} in use by agents</span>` : ''}
+      ${ready ? '' : html`<span class="sub">· an agent’s Set up… will ask for ${kind === 'slack' ? 'the app’s tokens' : 'a bot token'}</span>`}`;
     // The same four questions Settings → Messaging → Telegram answers, in the same order.
     const rows = [
       ...spare.map(b => ({ ...b, free: true })),
@@ -876,28 +875,29 @@ async function loadPoolPane(kind) {
       ['Free — shared with you', b => b.free && !b.mine && !b.kept, 'Parked by someone else on this server; your next agent can take one.'],
       ['In use — someone else’s', b => !b.free && !b.mine, ''],
     ];
-    const mark = `<span class="v2chan-mark v2mk-${U.mark}" style="background:${U.bg};width:18px;height:18px;vertical-align:-4px">${V2_MARK_SVG[U.mark]}</span>`;
-    const row = (b) => `<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)">
-        <span class="grow">${mark} <b class="pii">${esc(b.botName || b.applicationId)}</b>${b.shared ? ' <span class="chip">shared</span>' : ''}${b.team ? ` <span class="sub">in ${esc(b.team)}</span>` : ''}
-          ${!b.free ? `<span class="sub">· ${esc(b.agentName || 'an agent')}</span>` : ''}
-          <div class="sub">${b.servers?.length ? `In ${b.servers.map(g => esc(g.name || g.id)).join(', ')}` : `Not in any ${U.room} yet`}${b.checkedAt ? ` · checked ${esc(ago(b.checkedAt))}` : ''}</div>
-          ${b.warnings?.length ? `<ul class="v2chan-warn">${b.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}</span>
+    // V2_MARK_SVG: the page's own pictures (web/app/home.js), nothing from the server.
+    const mark = html`<span class="v2chan-mark v2mk-${U.mark}" style="background:${U.bg};width:18px;height:18px;vertical-align:-4px">${raw(V2_MARK_SVG[U.mark])}</span>`;
+    const row = (b) => html`<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)">
+        <span class="grow">${mark} <b class="pii">${b.botName || b.applicationId}</b>${b.shared ? html` <span class="chip">shared</span>` : ''}${b.team ? html` <span class="sub">in ${b.team}</span>` : ''}
+          ${!b.free ? html`<span class="sub">· ${b.agentName || 'an agent'}</span>` : ''}
+          <div class="sub">${b.servers?.length ? `In ${b.servers.map(g => g.name || g.id).join(', ')}` : `Not in any ${U.room} yet`}${b.checkedAt ? ` · checked ${ago(b.checkedAt)}` : ''}</div>
+          ${b.warnings?.length ? html`<ul class="v2chan-warn">${b.warnings.map(w => html`<li>${w}</li>`)}</ul>` : ''}</span>
         <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
           ${b.free
-            ? `${httpsUrl(b.addToServerUrl) ? `<a class="btn" href="${esc(b.addToServerUrl)}" target="_blank" rel="noopener">Add to a server</a>` : ''}
+            ? html`${httpsUrl(b.addToServerUrl) ? html`<a class="btn" href="${b.addToServerUrl}" target="_blank" rel="noopener">Add to a server</a>` : ''}
                <button ${onAction('click', 'recheckPoolApp', [`${kind}`, `${b.applicationId ?? ''}`, { $: 'el' }])} title="Ask ${U.label} again: ${U.rooms}, and whether anything still needs fixing">↻ Re-check</button>
-               ${b.mine || myAccount.hostOwner ? `<button class="hbtn danger" ${onAction('click', 'removePoolApp', [`${kind}`, `${b.applicationId ?? ''}`, `${(b.botName || b.applicationId) ?? ''}`])} title="Discard the stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists at ${U.label}.">🗑 Delete</button>` : ''}`
-            : `<span class="sub" title="Its agent would lose the ${kind === 'slack' ? 'app' : 'bot'} it answers on. Remove ${U.label} from the agent (or delete or archive it) — that parks it back here.">in use</span>`}
+               ${b.mine || myAccount.hostOwner ? html`<button class="hbtn danger" ${onAction('click', 'removePoolApp', [`${kind}`, `${b.applicationId ?? ''}`, `${(b.botName || b.applicationId) ?? ''}`])} title="Discard the stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists at ${U.label}.">🗑 Delete</button>` : ''}`
+            : html`<span class="sub" title="Its agent would lose the ${kind === 'slack' ? 'app' : 'bot'} it answers on. Remove ${U.label} from the agent (or delete or archive it) — that parks it back here.">in use</span>`}
         </span></div>`;
     el.innerHTML = rows.length
-      ? GROUPS.map(([label, pick, hint]) => {
+      ? html`${GROUPS.map(([label, pick, hint]) => {
           const mine = rows.filter(pick);
           if (!mine.length) return '';
-          return `<div style="margin:10px 0 0"><b style="font-size:13px">${label}</b> <span class="sub">· ${mine.length}</span>
-            ${hint ? `<div class="sub" style="margin:2px 0 0">${hint}</div>` : ''}</div>${mine.map(row).join('')}`;
-        }).join('')
-      : `<div class="sub">Empty — add a spare above, or park one when removing ${U.label} from an agent.</div>`;
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+          return html`<div style="margin:10px 0 0"><b style="font-size:13px">${label}</b> <span class="sub">· ${mine.length}</span>
+            ${hint ? html`<div class="sub" style="margin:2px 0 0">${hint}</div>` : ''}</div>${mine.map(row)}`;
+        })}`
+      : html`<div class="sub">Empty — add a spare above, or park one when removing ${U.label} from an agent.</div>`;
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 async function addChannelPoolBot(kind) {
   const U = POOL_UI[kind];
@@ -906,15 +906,15 @@ async function addChannelPoolBot(kind) {
     : { token: $('dpoolToken').value.trim(), shared: $('dpoolShared').checked };
   $(`${U.pfx}Err`).textContent = '';
   if (kind === 'slack' ? !(body.botToken && body.appToken) : !body.token) { $(`${U.pfx}Err`).textContent = kind === 'slack' ? 'Paste both tokens first.' : 'Paste the bot token first.'; return; }
-  $(`${U.pfx}AddBtn`).disabled = true;
-  try {
-    const r = await api(U.path, { method: 'POST', body });
-    if (kind === 'slack') { $('spoolBot').value = ''; $('spoolApp').value = ''; $('spoolShared').checked = false; }
-    else { $('dpoolToken').value = ''; $('dpoolShared').checked = false; }
-    toast(`${r.bot.botName || 'It'} is parked${r.bot.warnings?.length ? ` — ${r.bot.warnings.length} thing${r.bot.warnings.length === 1 ? '' : 's'} to fix` : ''}.`);
-    await loadPoolPane(kind);
-  } catch (e) { $(`${U.pfx}Err`).textContent = e.message; }
-  finally { $(`${U.pfx}AddBtn`).disabled = false; }
+  await withBusy($(`${U.pfx}AddBtn`), async () => {
+    try {
+      const r = await api(U.path, { method: 'POST', body });
+      if (kind === 'slack') { $('spoolBot').value = ''; $('spoolApp').value = ''; $('spoolShared').checked = false; }
+      else { $('dpoolToken').value = ''; $('dpoolShared').checked = false; }
+      toast(`${r.bot.botName || 'It'} is parked${r.bot.warnings?.length ? ` — ${r.bot.warnings.length} thing${r.bot.warnings.length === 1 ? '' : 's'} to fix` : ''}.`);
+      await loadPoolPane(kind);
+    } catch (e) { $(`${U.pfx}Err`).textContent = e.message; }
+  });
 }
 async function recheckPoolApp(kind, id, btn) {
   btn.disabled = true;
@@ -923,7 +923,7 @@ async function recheckPoolApp(kind, id, btn) {
 }
 async function removePoolApp(kind, id, name) {
   const U = POOL_UI[kind];
-  if (!confirm(`Delete ${name} from the pool?\n\nHatchabot discards its stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists — remove it for good at ${U.label}.`)) return;
+  if (!await askConfirm(`Delete ${name} from the pool?\n\nHatchabot discards its stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists — remove it for good at ${U.label}.`)) return;
   try { await api(`${U.path}/${encodeURIComponent(id)}`, { method: 'DELETE' }); await loadPoolPane(kind); }
   catch (e) { toast(e.message, 10000); }
 }
@@ -935,13 +935,13 @@ async function loadMachineDefaults() {
   const box = $('machineDefaults'); if (!box) return;
   let r; try { r = await api('/v1/machine-defaults'); } catch { box.hidden = true; return; } // not this machine's owner
   box.hidden = false;
-  box.innerHTML = `<div><b>⚙️ Defaults for this machine</b></div>
-    <div class="sub" style="margin:2px 0 8px">What every agent here gets unless it says otherwise. Saved to this machine's <code>.env</code>, so they survive a restart; each applies as it says, without a rebuild.</div>`
-    + r.defaults.map(d => `<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line);flex-wrap:wrap;gap:6px">
-      <label for="md-${d.key}" class="grow" style="margin:0;min-width:220px"><b>${esc(d.label)}</b>
-        <div class="sub">${esc(d.help)}</div><div class="sub">Applies ${esc(d.applies)}.${d.set ? '' : ` Default: ${esc(d.fallback)}.`}</div>${d.note ? `<div class="sub" id="md-note-${d.key}">${esc(d.note)}</div>` : ''}</label>
-      <span style="display:flex;gap:6px;align-items:center"><input id="md-${d.key}" value="${esc(d.value)}" style="width:7em" autocomplete="off" spellcheck="false"
-        ${onAction('keydown', 'saveMachineDefault', [`${d.key}`, { $: 'el' }], 'key=Enter')}><button class="hbtn" ${onAction('click', 'saveMachineDefaultOf', [`${d.key}`])}>Save</button></span></div>`).join('');
+  box.innerHTML = html`<div><b>⚙️ Defaults for this machine</b></div>
+    <div class="sub" style="margin:2px 0 8px">What every agent here gets unless it says otherwise. Saved to this machine's <code>.env</code>, so they survive a restart; each applies as it says, without a rebuild.</div>${
+    r.defaults.map(d => html`<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line);flex-wrap:wrap;gap:6px">
+      <label for="md-${d.key}" class="grow" style="margin:0;min-width:220px"><b>${d.label}</b>
+        <div class="sub">${d.help}</div><div class="sub">Applies ${d.applies}.${d.set ? '' : ` Default: ${d.fallback}.`}</div>${d.note ? html`<div class="sub" id="md-note-${d.key}">${d.note}</div>` : ''}</label>
+      <span style="display:flex;gap:6px;align-items:center"><input id="md-${d.key}" value="${d.value}" style="width:7em" autocomplete="off" spellcheck="false"
+        ${onAction('keydown', 'saveMachineDefault', [`${d.key}`, { $: 'el' }], 'key=Enter')}><button class="hbtn" ${onAction('click', 'saveMachineDefaultOf', [`${d.key}`])}>Save</button></span></div>`)}`;
 }
 async function saveMachineDefault(key, input) {
   try {
@@ -958,24 +958,24 @@ async function loadHosts() {
   const el = $('hostList');
   try {
     hosts = await api('/v1/hosts');
-    el.innerHTML = hosts.map(h => {
+    el.innerHTML = html`${hosts.map(h => {
       const local = h.kind === 'local';
       const where = local ? 'this machine · Claude Max or API key'
-        : `${esc(h.settings?.dockerHost || '')} · API key or Max setup-token`;
-      const check = local ? '' : `<button class="hbtn" ${onAction('click', 'pingHost', [`${h.id ?? ''}`])}>Check</button>`;
-      const drain = !local && h.agentCount ? `<button class="hbtn" ${onAction('click', 'drainHost', [`${h.id ?? ''}`, `${h.name ?? ''}`])}>Drain</button>` : '';
-      const del = local || h.agentCount ? '' : `<button class="hbtn" ${onAction('click', 'deleteHost', [`${h.id ?? ''}`, `${h.name ?? ''}`])}>Remove</button>`;
-      return `<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)">
-        <span class="grow">${local ? '🖥️' : '☁️'} <b>${esc(h.name)}</b>
+        : `${h.settings?.dockerHost || ''} · API key or Max setup-token`;
+      const check = local ? '' : html`<button class="hbtn" ${onAction('click', 'pingHost', [`${h.id ?? ''}`])}>Check</button>`;
+      const drain = !local && h.agentCount ? html`<button class="hbtn" ${onAction('click', 'drainHost', [`${h.id ?? ''}`, `${h.name ?? ''}`])}>Drain</button>` : '';
+      const del = local || h.agentCount ? '' : html`<button class="hbtn" ${onAction('click', 'deleteHost', [`${h.id ?? ''}`, `${h.name ?? ''}`])}>Remove</button>`;
+      return html`<div class="pair" style="align-items:flex-start;padding:6px 0;border-top:1px solid var(--line)">
+        <span class="grow">${local ? '🖥️' : '☁️'} <b>${h.name}</b>
           <span class="sub">· ${h.agentCount ?? 0} agent${h.agentCount === 1 ? '' : 's'}</span>
           <div class="sub">${where}</div>
-          ${local ? '' : `<div class="sub hostembed">Memory search <span id="hostembed-${esc(h.id)}">…</span> <span id="hostembedacts-${esc(h.id)}" style="display:inline-flex;gap:6px"></span></div>`}
-          <div class="sub" id="hostping-${esc(h.id)}"></div></span>
+          ${local ? '' : html`<div class="sub hostembed">Memory search <span id="hostembed-${h.id}">…</span> <span id="hostembedacts-${h.id}" style="display:inline-flex;gap:6px"></span></div>`}
+          <div class="sub" id="hostping-${h.id}"></div></span>
         <span style="display:flex;gap:6px">${check}${drain}${del}</span>
       </div>`;
-    }).join('');
+    })}`;
     for (const h of hosts) if (h.kind !== 'local') loadHostEmbedder(h.id);
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 // A runner's own memory search service (2.147): its agents use it on their own machine.
@@ -992,8 +992,8 @@ async function loadHostEmbedder(hostId) {
     const h = (hosts || []).find(x => x.id === hostId);
     const mine = !h?.ownerId || h.ownerId === myAccount.ownerId;
     acts.innerHTML = !mine ? '' : up
-      ? `<button class="hbtn" ${onAction('click', 'embedderAction', ["restart", `${hostId ?? ''}`])}>Restart</button><button class="hbtn" ${onAction('click', 'embedderAction', ["stop", `${hostId ?? ''}`])}>Stop</button>`
-      : `<button class="hbtn" ${onAction('click', 'embedderAction', ["start", `${hostId ?? ''}`])}>Start</button>`;
+      ? html`<button class="hbtn" ${onAction('click', 'embedderAction', ["restart", `${hostId ?? ''}`])}>Restart</button><button class="hbtn" ${onAction('click', 'embedderAction', ["stop", `${hostId ?? ''}`])}>Stop</button>`
+      : html`<button class="hbtn" ${onAction('click', 'embedderAction', ["start", `${hostId ?? ''}`])}>Start</button>`;
   } catch (e) { st.textContent = `· ${e.message}`; acts.innerHTML = ''; }
 }
 
@@ -1009,8 +1009,8 @@ async function loadEmbedder() {
       : up ? `· running${r.doorAddress ? ` at ${r.doorAddress}` : ''}` : `· ${r.enabled ? 'restarting' : 'stopped'} (engine ${r.embedder ?? 'absent'}, door ${r.door ?? 'absent'})`;
     st.style.color = up ? 'var(--ok)' : '';
     acts.innerHTML = !myAccount.hostOwner || r.external ? '' : up
-      ? `<button class="hbtn" ${onAction('click', 'embedderAction', ["restart"])}>Restart</button><button class="hbtn" ${onAction('click', 'embedderAction', ["stop"])}>Stop</button>`
-      : `<button class="primary" ${onAction('click', 'embedderAction', ["start"])}>Start</button>`;
+      ? html`<button class="hbtn" ${onAction('click', 'embedderAction', ["restart"])}>Restart</button><button class="hbtn" ${onAction('click', 'embedderAction', ["stop"])}>Stop</button>`
+      : html`<button class="primary" ${onAction('click', 'embedderAction', ["start"])}>Start</button>`;
   } catch (e) { st.textContent = `· ${e.message}`; }
 }
 async function embedderAction(action, hostId) {
@@ -1032,11 +1032,11 @@ async function loadEmbedFleet() {
     const r = await api('/v1/embed-default');
     row.hidden = false;
     const rest = r.total - r.shared;
-    el.innerHTML = `<span>${r.shared} of ${r.total} agent${r.total === 1 ? '' : 's'} on the shared service${r.pending ? ` <span class="sub">· ${r.pending} waiting for a rebuild</span>` : ''}</span>
+    el.innerHTML = html`<span>${r.shared} of ${r.total} agent${r.total === 1 ? '' : 's'} on the shared service${r.pending ? html` <span class="sub">· ${r.pending} waiting for a rebuild</span>` : ''}</span>
       <label style="margin:0;display:inline-flex;align-items:center;gap:6px">New agents use
-        <select style="width:auto" ${onAction('change', 'setEmbedDefault', [{ $: 'value' }])}><option value="baked"${r.default === 'baked' ? ' selected' : ''}>their own engine</option><option value="shared"${r.default === 'shared' ? ' selected' : ''}>the shared service</option></select></label>
-      ${rest ? `<button ${onAction('click', 'embedMoveAll', ["shared", "now"])}>Move the rest now (idle ones)</button><button ${onAction('click', 'embedMoveAll', ["shared", "quiet"])}>Move the rest overnight</button>` : ''}
-      ${r.shared ? `<button ${onAction('click', 'embedMoveAll', ["baked", "quiet"])}>Move all back to their own engine</button>` : ''}
+        <select style="width:auto" ${onAction('change', 'setEmbedDefault', [{ $: 'value' }])}><option value="baked"${r.default === 'baked' ? html` selected` : ''}>their own engine</option><option value="shared"${r.default === 'shared' ? html` selected` : ''}>the shared service</option></select></label>
+      ${rest ? html`<button ${onAction('click', 'embedMoveAll', ["shared", "now"])}>Move the rest now (idle ones)</button><button ${onAction('click', 'embedMoveAll', ["shared", "quiet"])}>Move the rest overnight</button>` : ''}
+      ${r.shared ? html`<button ${onAction('click', 'embedMoveAll', ["baked", "quiet"])}>Move all back to their own engine</button>` : ''}
       <span class="sub">A move applies as a rebuild — memory kept, the index rebuilt — never while an agent is mid-conversation. Overnight means the quiet hours of the rebuild policy.</span>`;
   } catch (e) { row.hidden = true; }
 }
@@ -1069,13 +1069,13 @@ async function pingHost(id) {
       if (!r.reachable) { el.textContent = `⚠ unreachable — ${r.error || 'no response'}`; return; }
       // Reachable but missing the runtime image = provision will fail — offer
       // the fix right here instead of letting the first create explain it.
-      el.innerHTML = `✓ reachable · Docker ${esc(r.serverVersion || '')}` +
-        (r.hasImage === false
-          ? ` · <span style="color:var(--warn)">runtime image missing</span> <button class="hbtn" ${onAction('click', 'installImage', [`${id ?? ''}`])}>Install image</button>`
+      el.innerHTML = html`✓ reachable · Docker ${r.serverVersion || ''}${
+        r.hasImage === false
+          ? html` · <span style="color:var(--warn)">runtime image missing</span> <button class="hbtn" ${onAction('click', 'installImage', [`${id ?? ''}`])}>Install image</button>`
           : r.imageVersion && r.currentVersion && r.imageVersion !== r.currentVersion
-          ? ` · <span style="color:var(--warn)">OpenClaw ${esc(r.imageVersion)} (this machine: ${esc(r.currentVersion)})</span> <button class="hbtn" ${onAction('click', 'installImage', [`${id ?? ''}`])}>Update image</button>`
-          : r.imageVersion ? ` · OpenClaw ${esc(r.imageVersion)}` : '') +
-        (r.swap ? ` · swap: ${r.swap.compressed ? esc(r.swap.summary || r.swap.kind) : `<span class="sub">${esc(r.swap.kind === 'unknown' ? 'could not be read (agents there get none)' : 'not compressed (agents there get none)')}</span>`}` : '');
+          ? html` · <span style="color:var(--warn)">OpenClaw ${r.imageVersion} (this machine: ${r.currentVersion})</span> <button class="hbtn" ${onAction('click', 'installImage', [`${id ?? ''}`])}>Update image</button>`
+          : r.imageVersion ? ` · OpenClaw ${r.imageVersion}` : ''}${
+        r.swap ? html` · swap: ${r.swap.compressed ? r.swap.summary || r.swap.kind : html`<span class="sub">${r.swap.kind === 'unknown' ? 'could not be read (agents there get none)' : 'not compressed (agents there get none)'}</span>`}` : ''}`;
     }
   } catch (e) { if (el) { el.style.color = 'var(--warn)'; el.textContent = e.message; } }
 }
@@ -1103,25 +1103,26 @@ async function followImageCopy(id) {
   const h = hosts.find(x => x.id === id);
   const gb = (b) => (b / 1e9).toFixed(1);
   try {
-    for (;;) {
+    // Read every 3 s while it copies; each read that says it ended, or that no copy is under way, ends it.
+    await poll(async () => {
       const j = await api(`/v1/hosts/${id}/install-image`).catch(() => null);
       const el = $(`hostping-${id}`);
-      if (!j || j.idle) return;
+      if (!j || j.idle) return true;
       if (j.done === true) {
         // Installed on the published image of another CPU, not built as this machine's (HB-1189).
         if (j.ok && j.differs) toast(`⚠ Runtime image installed on ${h?.name ?? 'the runner'}. ${j.differs}`, 20000);
         else if (j.ok) toast(`✅ Runtime image installed on ${h?.name ?? 'the runner'}.`, 10000);
         else toast(j.error || 'Image install failed.', 20000);
         pingHost(id);
-        return;
+        return true;
       }
-      if (!imageCopyUnderWay(j)) return;
+      if (!imageCopyUnderWay(j)) return true;
       if (el) {
         el.style.color = 'var(--dim)';
         el.textContent = `copying the runtime image… ${gb(j.bytes)}${j.total ? ` of ${gb(j.total)}` : ''} GB`;
       }
-      await new Promise(r => setTimeout(r, 3000));
-    }
+      return false;
+    }, { every: 3000 }).ended;
   } finally { imageCopyFollowing.delete(id); }
 }
 
@@ -1144,21 +1145,21 @@ async function addHost() {
   const dockerHost = $('hostEndpoint').value.trim();
   $('hostErr').textContent = '';
   if (!name || !dockerHost) { $('hostErr').textContent = 'Give it a name and an endpoint.'; return; }
-  $('hostAddBtn').disabled = true;
-  try {
-    const h = await api('/v1/hosts', { method: 'POST', body: { name, dockerHost } });
-    $('hostName').value = ''; $('hostEndpoint').value = '';
-    await loadHosts();
-    toast(h.reachable
-      ? `Runner "${name}" added — Docker ${h.serverVersion} reachable${h.hasImage === false ? '. The runtime image is missing — use Install image on its row.' : '.'}${h.warning ? ` ${h.warning}` : ''}`
-      : `Runner "${name}" added, but it didn't answer yet (${h.pingError || 'unreachable'}) — check step 2, then Check its row.`, 20000);
-    if (h.reachable) pingHost(h.id);
-  } catch (e) { $('hostErr').textContent = e.message; }
-  finally { $('hostAddBtn').disabled = false; }
+  await withBusy($('hostAddBtn'), async () => {
+    try {
+      const h = await api('/v1/hosts', { method: 'POST', body: { name, dockerHost } });
+      $('hostName').value = ''; $('hostEndpoint').value = '';
+      await loadHosts();
+      toast(h.reachable
+        ? `Runner "${name}" added — Docker ${h.serverVersion} reachable${h.hasImage === false ? '. The runtime image is missing — use Install image on its row.' : '.'}${h.warning ? ` ${h.warning}` : ''}`
+        : `Runner "${name}" added, but it didn't answer yet (${h.pingError || 'unreachable'}) — check step 2, then Check its row.`, 20000);
+      if (h.reachable) pingHost(h.id);
+    } catch (e) { $('hostErr').textContent = e.message; }
+  });
 }
 
 async function drainHost(id, name) {
-  if (!confirm(`Drain "${name}"? Every running agent on it is stopped (take the runner out of service). You can delete or move them afterward.`)) return;
+  if (!await askConfirm(`Drain "${name}"? Every running agent on it is stopped (take the runner out of service). You can delete or move them afterward.`)) return;
   try {
     const r = await api(`/v1/hosts/${id}/drain`, { method: 'POST', body: {} });
     await loadHosts();
@@ -1169,14 +1170,14 @@ async function drainHost(id, name) {
 }
 
 async function deleteHost(id, name) {
-  if (!confirm(`Remove runner "${name}"? Agents can no longer be placed there.`)) return;
+  if (!await askConfirm(`Remove runner "${name}"? Agents can no longer be placed there.`)) return;
   try {
     let r;
     try { r = await api(`/v1/hosts/${id}`, { method: 'DELETE' }); }
     catch (e) {
       // An image copy under way to it: Remove anyway stops it (HB-1254); waiting for it took up to hours.
       if (e.code !== 'image_copy') throw e;
-      if (!confirm(`${e.message}\n\nRemove anyway? That stops the copy to "${name}" where it is.`)) { toast('Not removed.', 6000); return; }
+      if (!await askConfirm(`${e.message}\n\nRemove anyway? That stops the copy to "${name}" where it is.`)) { toast('Not removed.', 6000); return; }
       r = await api(`/v1/hosts/${id}`, { method: 'DELETE', body: { stopImageCopy: true } });
     }
     await loadHosts();
@@ -1218,7 +1219,7 @@ function renderRebuildMaxAge(r) {
   if (!known) return;
   // The usual choices, and whatever .env says when it is none of them.
   const days = [...new Set([7, 14, 30, 60, 90, r.maxAgeDays].filter((d) => d > 0))].sort((a, b) => a - b);
-  sel.innerHTML = days.map((d) => `<option value="${d}">${d} days</option>`).join('') + '<option value="0">Never</option>';
+  sel.innerHTML = html`${days.map((d) => html`<option value="${d}">${d} days</option>`)}<option value="0">Never</option>`;
   sel.value = String(r.maxAgeDays);
   note.textContent = r.policy === 'manual' ? 'Not while "Only when I press Rebuild" is chosen: nothing happens on its own.'
     : r.maxAgeDays > 0 ? `An agent whose last rebuild is ${r.maxAgeDays} days back is rebuilt in the quiet hours (${r.quietHours}h), once it is idle: it picks up the current image and setup. Never a stopped agent or the Hatchabot agent.`
@@ -1235,7 +1236,7 @@ async function loadRebuildAtOnce() {
   try {
     const r = await api('/v1/rebuild-concurrency');
     const sel = $('rbAtOnce'); if (!sel) return;
-    sel.innerHTML = Array.from({ length: r.max }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
+    sel.innerHTML = html`${Array.from({ length: r.max }, (_, i) => html`<option value="${i + 1}">${i + 1}</option>`)}`;
     sel.value = String(r.atOnce);
     if (appConfig) appConfig.rebuildConcurrency = r.atOnce;
   } catch { /* older server */ }
@@ -1281,9 +1282,9 @@ async function loadBackups() {
     // Agents the newest set does not hold (one on a runner is never in it), and
     // a set whose run did not finish, said rather than shown green (review, 2026-09-29).
     const missing = (r.missing ?? []).length
-      ? `<div class="sub" style="color:var(--warn);padding:4px 0 8px">⚠ Not in the newest backup: ${r.missing.map(m => `${esc(m.name)}${m.host ? ` (${esc(m.host)})` : ''}`).join(', ')}.
+      ? html`<div class="sub" style="color:var(--warn);padding:4px 0 8px">⚠ Not in the newest backup: ${r.missing.map(m => `${m.name}${m.host ? ` (${m.host})` : ''}`).join(', ')}.
           Nightly backups cover the agents on this machine only; use <b>Download copy</b> for an agent that lives elsewhere.</div>` : '';
-    el.innerHTML = missing + r.backups.map(b => {
+    el.innerHTML = html`${missing}${r.backups.map(b => {
       // Left out while their files were replaced (a restore, an import, a move) is no failure: the next backup
       // takes them (HB-1205). Such a volume is in failedVolumes too, for a reader from before the list.
       const replacing = b.replacing ?? [];
@@ -1295,37 +1296,37 @@ async function loadBackups() {
         ? [failedN ? `${failedN} agent${failedN === 1 ? '' : 's'} failed` : '', replacing.length ? `${replacing.length} left out while their files were replaced` : ''].filter(Boolean).join(', ')
         : skippedN ? `${skippedN} left out: ${skippedN === 1 ? 'its runner' : 'their runners'} did not answer`
         : b.finishedAt ? 'the run ended with a problem' : 'the run did not finish';
-      const warn = !b.hasDb ? `<span style="color:var(--warn)"> · ⚠ no registry</span>`
-        : b.complete === false ? `<span style="color:var(--warn)"> · ⚠ incomplete (${why})</span>`
-        : !b.hasKey ? `<span style="color:var(--warn)"> · ⚠ no key (can't decrypt)</span>`
-        : b.running ? `<span class="sub"> · still running</span>` : '';
+      const warn = !b.hasDb ? html`<span style="color:var(--warn)"> · ⚠ no registry</span>`
+        : b.complete === false ? html`<span style="color:var(--warn)"> · ⚠ incomplete (${why})</span>`
+        : !b.hasKey ? html`<span style="color:var(--warn)"> · ⚠ no key (can't decrypt)</span>`
+        : b.running ? html`<span class="sub"> · still running</span>` : '';
       // Made by another install, or under an earlier key: listed, never deleted from here; a restore asks first.
-      const other = b.foreign ? `<div class="sub" style="margin-top:2px">Made by another install, or under an earlier key — the nightly clean-up and Delete leave it alone; a restore from it asks first.</div>` : '';
+      const other = b.foreign ? html`<div class="sub" style="margin-top:2px">Made by another install, or under an earlier key — the nightly clean-up and Delete leave it alone; a restore from it asks first.</div>` : '';
       const orphans = (b.orphans ?? []).length
-        ? `<div class="sub" style="margin-top:4px">Left out: ${b.orphans.map(esc).join(', ')} — no agent uses ${b.orphans.length === 1 ? 'this volume' : 'these volumes'}; remove by hand once you have looked (docker volume rm).</div>` : '';
+        ? html`<div class="sub" style="margin-top:4px">Left out: ${b.orphans.join(', ')} — no agent uses ${b.orphans.length === 1 ? 'this volume' : 'these volumes'}; remove by hand once you have looked (docker volume rm).</div>` : '';
       // Each agent in the set gets a Restore, but only when it maps to an agent
       // that still exists (the server attaches agentId then). Others are shown
       // greyed — there's no live agent to restore into.
       const rows = b.volumes.map(v => {
         const btn = v.agentId
-          ? `<button class="hbtn" ${onAction('click', 'restoreFromBackup', [`${v.agentId ?? ''}`, `${b.date ?? ''}`, `${v.name ?? ''}`])}>Restore</button>`
-          : `<span class="sub" title="No current agent matches this backup">deleted</span>`;
-        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:3px 0">
-          <span${v.agentId ? '' : ' style="color:var(--dim)"'}>${esc(v.name)} <span class="sub">· ${fmtBytes(v.sizeBytes)}</span></span>
+          ? html`<button class="hbtn" ${onAction('click', 'restoreFromBackup', [`${v.agentId ?? ''}`, `${b.date ?? ''}`, `${v.name ?? ''}`])}>Restore</button>`
+          : html`<span class="sub" title="No current agent matches this backup">deleted</span>`;
+        return html`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:3px 0">
+          <span${v.agentId ? '' : html` style="color:var(--dim)"`}>${v.name} <span class="sub">· ${fmtBytes(v.sizeBytes)}</span></span>
           ${btn}
         </div>`;
-      }).join('');
-      return `<div style="padding:8px 0;border-top:1px solid var(--line)">
+      });
+      return html`<div style="padding:8px 0;border-top:1px solid var(--line)">
         <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
-          <div><b>${esc(b.date)}</b> · ${fmtBytes(b.sizeBytes)} · ${b.volumes.length} agent${b.volumes.length === 1 ? '' : 's'}${warn}</div>
-          ${b.foreign ? '' : `<button class="hbtn" ${onAction('click', 'pruneBackup', [`${b.date ?? ''}`])}>Delete set</button>`}
+          <div><b>${b.date}</b> · ${fmtBytes(b.sizeBytes)} · ${b.volumes.length} agent${b.volumes.length === 1 ? '' : 's'}${warn}</div>
+          ${b.foreign ? '' : html`<button class="hbtn" ${onAction('click', 'pruneBackup', [`${b.date ?? ''}`])}>Delete set</button>`}
         </div>
         ${other}
-        ${rows ? `<div style="margin-top:6px">${rows}</div>` : ''}
+        ${rows.length ? html`<div style="margin-top:6px">${rows}</div>` : ''}
         ${orphans}
       </div>`;
-    }).join('');
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+    })}`;
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 function renderBackupRun(run) {
@@ -1432,33 +1433,33 @@ async function v2LoadReadinessPaint(force = false) {
 const RECOVERY_BAD = ['stale', 'not covered', 'drill failed'];
 
 /** The guided restore open in the agent's Recovery row: { id, date, sets } (sets: the ones a restore can use). */
-let v2RecoveryPick = null;
+let v2RecoveryChoice = null;
 async function v2PaintRecovery(id) {
   if (!v2Readiness) await v2LoadReadiness(true);
   const el = $('v2RecoveryRow'); if (!el || el.dataset.agent !== id) return;
   const r = v2RecoveryOf(id), a = v2Find(id);
   if (!r || !a) { el.innerHTML = '<span class="sub">Nothing is known about its backups yet.</span>'; return; }
   const can = !!v2Readiness.canRestore && !!r.latestUsable;
-  const pick = v2RecoveryPick?.id === id ? v2RecoveryPick : null;
+  const pick = v2RecoveryChoice?.id === id ? v2RecoveryChoice : null;
   const guided = pick ? (() => {
     const sets = pick.sets || [];
-    if (!sets.length) return '<div class="sub" style="flex-basis:100%">Loading the backups that hold it…</div>';
+    if (!sets.length) return html`<div class="sub" style="flex-basis:100%">Loading the backups that hold it…</div>`;
     const s = sets.find(x => x.date === pick.date) || sets[0];
-    return `<div id="v2RecoveryPick" style="flex-basis:100%;margin-top:6px">
+    return html`<div id="v2RecoveryPick" style="flex-basis:100%;margin-top:6px">
       <fieldset style="border:0;padding:0;margin:0"><legend class="sub">Restore it from the backup of</legend>
-      ${sets.map(x => `<label style="display:block;margin:2px 0"><input type="radio" name="v2RecDate" value="${esc(x.date)}"${x.date === s.date ? ' checked' : ''} ${onAction('change', 'v2RecoveryChoose', [`${id ?? ''}`, { $: 'value' }])}>
-        ${esc(x.date)} <span class="sub">· ${fmtBytes(x.sizeBytes)}${x.complete === false ? ' · a set that was not complete; its own copy is whole' : ''}${x.otherKey ? ' · made by another install, or under an earlier key' : ''}${x.drill ? ` · drill ${x.drill === 'passed' ? 'passed' : 'failed'}` : ''}</span></label>`).join('')}
+      ${sets.map(x => html`<label style="display:block;margin:2px 0"><input type="radio" name="v2RecDate" value="${x.date}"${x.date === s.date ? html` checked` : ''} ${onAction('change', 'v2RecoveryChoose', [`${id ?? ''}`, { $: 'value' }])}>
+        ${x.date} <span class="sub">· ${fmtBytes(x.sizeBytes)}${x.complete === false ? ' · a set that was not complete; its own copy is whole' : ''}${x.otherKey ? ' · made by another install, or under an earlier key' : ''}${x.drill ? ` · drill ${x.drill === 'passed' ? 'passed' : 'failed'}` : ''}</span></label>`)}
       </fieldset>
       <div class="sub" style="margin:6px 0">What it holds: its whole memory, files and OpenClaw settings as they were that night.
-        What is undone: everything it learned or changed since ${esc(s.date)}. Its current Telegram bot, the people who may use it and its model stay as they are now.
+        What is undone: everything it learned or changed since ${s.date}. Its current Telegram bot, the people who may use it and its model stay as they are now.
         It is stopped for the swap${a.state === 'RUNNING' ? ' and started again after' : ''}; you type its name to confirm.</div>
-      <button type="button" class="primary" ${onAction('click', 'v2RecoveryGo', [`${id ?? ''}`])}>Restore from ${esc(s.date)}…</button>
+      <button type="button" class="primary" ${onAction('click', 'v2RecoveryGo', [`${id ?? ''}`])}>Restore from ${s.date}…</button>
       <button type="button" ${onAction('click', 'v2RecoveryToggle', [`${id ?? ''}`])}>Cancel</button>
     </div>`;
   })() : '';
-  el.innerHTML = `<span id="v2RecoveryLine"${RECOVERY_BAD.includes(r.status) ? ' class="warn"' : ''}>${esc(r.line)}</span>
-    ${can ? `<button type="button" id="v2RecoveryBtn" aria-expanded="${!!pick}" ${onAction('click', 'v2RecoveryToggle', [`${id ?? ''}`])}>Restore…</button>` : ''}
-    ${!v2Readiness.canRestore && r.latestUsable ? '<span class="sub" style="flex-basis:100%">Only this machine\'s owner can restore it.</span>' : ''}
+  el.innerHTML = html`<span id="v2RecoveryLine"${RECOVERY_BAD.includes(r.status) ? html` class="warn"` : ''}>${r.line}</span>
+    ${can ? html`<button type="button" id="v2RecoveryBtn" aria-expanded="${String(!!pick)}" ${onAction('click', 'v2RecoveryToggle', [`${id ?? ''}`])}>Restore…</button>` : ''}
+    ${!v2Readiness.canRestore && r.latestUsable ? html`<span class="sub" style="flex-basis:100%">Only this machine's owner can restore it.</span>` : ''}
     ${guided}`;
 }
 /**
@@ -1468,33 +1469,33 @@ async function v2PaintRecovery(id) {
  * asks first (restoreFromBackup).
  */
 async function v2RecoveryToggle(id) {
-  if (v2RecoveryPick?.id === id) { v2RecoveryPick = null; void v2PaintRecovery(id); return; }
+  if (v2RecoveryChoice?.id === id) { v2RecoveryChoice = null; void v2PaintRecovery(id); return; }
   const r = v2RecoveryOf(id);
-  v2RecoveryPick = { id, date: (r?.ownLatest || r?.latestUsable)?.date, sets: [] };
+  v2RecoveryChoice = { id, date: (r?.ownLatest || r?.latestUsable)?.date, sets: [] };
   void v2PaintRecovery(id);
   try {
     const one = await api(`/v1/backups/readiness?agentId=${encodeURIComponent(id)}`);
     const sets = (one?.agents || []).find(x => x.agentId === id)?.restorable || [];
-    if (v2RecoveryPick?.id !== id) return;
-    v2RecoveryPick.sets = sets;
-    if (!sets.some(x => x.date === v2RecoveryPick.date)) v2RecoveryPick.date = (sets.find(x => !x.otherKey) || sets[0])?.date;
-    if (!sets.length) { v2RecoveryPick = null; toast('No backup that holds it could be found now.', 8000); }
-  } catch (e) { v2RecoveryPick = null; toast(e.message, 8000); }
+    if (v2RecoveryChoice?.id !== id) return;
+    v2RecoveryChoice.sets = sets;
+    if (!sets.some(x => x.date === v2RecoveryChoice.date)) v2RecoveryChoice.date = (sets.find(x => !x.otherKey) || sets[0])?.date;
+    if (!sets.length) { v2RecoveryChoice = null; toast('No backup that holds it could be found now.', 8000); }
+  } catch (e) { v2RecoveryChoice = null; toast(e.message, 8000); }
   void v2PaintRecovery(id);
 }
 async function v2RecoveryChoose(id, date) {
-  if (v2RecoveryPick?.id !== id) return;
-  v2RecoveryPick.date = date;
+  if (v2RecoveryChoice?.id !== id) return;
+  v2RecoveryChoice.date = date;
   await v2PaintRecovery(id);
   [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find(i => i.value === date)?.focus(); // the keyboard stays on the choice
 }
 /** The chosen date into the existing restore (its typed-name confirm and /v1/backups/restore). */
 async function v2RecoveryGo(id) {
-  const a = v2Find(id), date = v2RecoveryPick?.id === id ? v2RecoveryPick.date : null;
+  const a = v2Find(id), date = v2RecoveryChoice?.id === id ? v2RecoveryChoice.date : null;
   if (!a || !date) return;
   // A wrong name or Cancel restores nothing: the choices stay open.
   if (!(await restoreFromBackup(id, date, a.name))) return;
-  v2RecoveryPick = null;
+  v2RecoveryChoice = null;
   void v2PaintRecovery(id);
   void v2LoadReadinessPaint(true);
 }
@@ -1512,26 +1513,26 @@ async function loadReadiness() {
     const l = x.leftOut || {};
     if (!l.count) return '—';
     const why = [l.asleep ? 'machine asleep' : '', l.replacing ? 'files being replaced' : '', l.failed ? 'failed' : '', l.missing ? 'volume missing' : '', l.other ? 'not taken' : ''].filter(Boolean).join(', ');
-    return `${l.count} of ${l.of} <span class="sub">(${why})</span>`;
+    return html`${l.count} of ${l.of} <span class="sub">(${why})</span>`;
   };
-  const cell = 'style="padding:4px 8px 4px 0;border-top:1px solid var(--line);vertical-align:top"';
+  const cell = html`style="padding:4px 8px 4px 0;border-top:1px solid var(--line);vertical-align:top"`;
   // This install's own newest, as the Status reads it; another install's newer
   // copy is named beside it, so the date and the Status agree (ninth review).
   const latest = (x) => {
     const own = x.ownLatest || (x.latestUsable && !x.latestUsable.otherKey ? x.latestUsable : null);
     const other = x.latestUsable?.otherKey && (!own || x.latestUsable.date > own.date) ? x.latestUsable : null;
-    return (own ? `${esc(own.date)}${own.ageDays ? ` <span class="sub">(${own.ageDays}d ago)</span>` : ''}` : '<span class="warn">none</span>')
-      + (other ? ` <span class="sub">(a newer copy from another install: ${esc(other.date)})</span>` : '');
+    return html`${own ? html`${own.date}${own.ageDays ? html` <span class="sub">(${own.ageDays}d ago)</span>` : ''}` : html`<span class="warn">none</span>`}${
+      other ? html` <span class="sub">(a newer copy from another install: ${other.date})</span>` : ''}`;
   };
-  el.innerHTML = `<table id="bkReadyTable" style="width:100%;border-collapse:collapse;font-size:13px">
+  el.innerHTML = html`<table id="bkReadyTable" style="width:100%;border-collapse:collapse;font-size:13px">
     <thead><tr class="sub" style="text-align:left"><th ${cell}>Agent</th><th ${cell}>Latest usable</th><th ${cell}>Left out of</th><th ${cell}>Last drill</th><th ${cell}>Status</th></tr></thead>
-    <tbody>${r.agents.map(x => `<tr data-agent="${esc(x.agentId)}">
-      <td ${cell}>${esc(x.name)}${x.runner ? ` <span class="sub">(${esc(x.runner.name)}${x.runner.reachable === false ? ', not answering' : ''})</span>` : ''}</td>
+    <tbody>${r.agents.map(x => html`<tr data-agent="${x.agentId}">
+      <td ${cell}>${x.name}${x.runner ? html` <span class="sub">(${x.runner.name}${x.runner.reachable === false ? ', not answering' : ''})</span>` : ''}</td>
       <td ${cell}>${latest(x)}</td>
       <td ${cell}>${lo(x)}</td>
-      <td ${cell}>${x.drill ? `${esc(x.drill.at.slice(0, 10))} ${x.drill.passed ? 'passed' : '<span class="warn">failed</span>'}` : 'never'}</td>
-      <td ${cell} title="${esc(x.line)}"${RECOVERY_BAD.includes(x.status) ? ' class="warn"' : ''}>${esc(x.status)}</td>
-    </tr>`).join('')}</tbody></table>`;
+      <td ${cell}>${x.drill ? html`${x.drill.at.slice(0, 10)} ${x.drill.passed ? 'passed' : html`<span class="warn">failed</span>`}` : 'never'}</td>
+      <td ${cell} title="${x.line}"${RECOVERY_BAD.includes(x.status) ? html` class="warn"` : ''}>${x.status}</td>
+    </tr>`)}</tbody></table>`;
 }
 function renderDrillRun(d) {
   const el = $('bkDrill'), btn = $('bkDrillBtn'); if (!el || !btn) return;

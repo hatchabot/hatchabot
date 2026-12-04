@@ -415,7 +415,7 @@ export const REST_TOOLS: RestTool[] = [
     done: (r) => (r && typeof r === 'object' && 'message' in r ? String((r as { message: string }).message) : undefined),
   },
 
-  // ---- long operations (orchestrator/lifecycle/operations.ts) ----
+  // ---- long operations (orchestrator/coordination/operations.ts) ----
   {
     name: 'list_operations', tier: 'read',
     description:

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { dockerfileProblem } from '../src/orchestrator/machines/derivedImage.js';
-import { sharePathProblem } from '../src/orchestrator/lifecycle/provision.js';
+import { sharePathProblem } from '../src/domain/sharePaths.js';
 import { defaultDbPath, defaultBackupsDir } from '../src/envCompat.js';
 
 describe('sharePathProblem (audit 2026-09-13)', () => {

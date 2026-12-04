@@ -25,7 +25,7 @@ function installSteps() {
   const ua = navigator.userAgent;
   const criOS = /crios/i.test(ua), fxiOS = /fxios/i.test(ua), android = /android/i.test(ua);
   if (isIOS && (criOS || fxiOS)) {
-    return `<b>On this iPhone/iPad (${criOS ? 'Chrome' : 'Firefox'}):</b>
+    return html`<b>On this iPhone/iPad (${criOS ? 'Chrome' : 'Firefox'}):</b>
       <ol style="padding-left:20px;line-height:1.7;margin:6px 0 0">
         <li>Tap the <b>Share</b> icon — a square with an arrow up (⬆︎).</li>
         <li>Tap <b>“Add to Home Screen”</b>, then <b>“Add”</b>.</li>
@@ -33,7 +33,7 @@ function installSteps() {
       <div class="sub" style="margin-top:6px">Safari usually makes this easiest on iPhone if you'd rather switch.</div>`;
   }
   if (isIOS) {
-    return `<b>On this iPhone/iPad (Safari):</b>
+    return html`<b>On this iPhone/iPad (Safari):</b>
       <ol style="padding-left:20px;line-height:1.7;margin:6px 0 0">
         <li>Tap the <b>Share</b> button — a <b>square with an arrow pointing up (⬆︎)</b>, in the bar at the <b>bottom</b> of the screen.</li>
         <li>Scroll down the list and tap <b>“Add to Home Screen”</b>.</li>
@@ -42,13 +42,13 @@ function installSteps() {
       <div class="sub" style="margin-top:6px">No “Add to Home Screen” in the list? You're in an in-app browser (opened from Telegram, etc.) — open this page in Safari first.</div>`;
   }
   if (android) {
-    return `<b>On this phone (Android):</b>
+    return html`<b>On this phone (Android):</b>
       <ol style="padding-left:20px;line-height:1.7;margin:6px 0 0">
         <li>Open the browser menu (<b>⋮</b>, top-right).</li>
         <li>Tap <b>“Install app”</b> or <b>“Add to Home screen”</b>, then confirm.</li>
       </ol>`;
   }
-  return `<b>On this computer:</b>
+  return html`<b>On this computer:</b>
     <ol style="padding-left:20px;line-height:1.7;margin:6px 0 0">
       <li>Click the <b>install icon</b> in the address bar, or open the browser menu.</li>
       <li>Choose <b>“Install Hatchabot”</b>.</li>
@@ -64,27 +64,27 @@ async function installApp() {
   // The code encodes the server's public address when it has one — the
   // browser's own address may be localhost, which a phone cannot open.
   const url = (appConfig?.appUrl || location.origin).replace(/\/$/, '');
-  $('installUrl').innerHTML = `It opens <code>${esc(url)}</code>${/^https:/.test(url) ? '' : ' — your phone must be on this network (or your tailnet) to reach it.'}`;
+  $('installUrl').innerHTML = html`It opens <code>${url}</code>${/^https:/.test(url) ? '' : ' — your phone must be on this network (or your tailnet) to reach it.'}`;
   $('installBody').innerHTML = deferredInstall
-    ? `<button class="primary" ${onAction('click', 'installHere', [{ $: 'el' }])}>Install on this computer</button>
+    ? html`<button class="primary" ${onAction('click', 'installHere', [{ $: 'el' }])}>Install on this computer</button>
        <div class="sub" style="margin-top:8px">Or scan the code below to open it on your phone and add it there.</div>`
-    : installSteps();
-  installDlg.showModal();
+    : html`${installSteps()}`;
+  $('installDlg').showModal();
 }
 
 /** The browser's own install prompt, from inside the dialog. */
 async function installHere(btn) {
-  if (!deferredInstall) { $('installBody').innerHTML = installSteps(); return; }
+  if (!deferredInstall) { $('installBody').innerHTML = html`${installSteps()}`; return; }
   btn.disabled = true;
   deferredInstall.prompt();
   const { outcome } = await deferredInstall.userChoice;
   deferredInstall = null;
   if (outcome === 'accepted') {
-    installDlg.close();
+    $('installDlg').close();
     toast('Installed — Hatchabot is on this computer now.');
   } else {
     // They said no: leave the per-browser steps, which still work.
-    $('installBody').innerHTML = installSteps();
+    $('installBody').innerHTML = html`${installSteps()}`;
   }
 }
 window.installHere = installHere;

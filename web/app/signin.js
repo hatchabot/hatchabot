@@ -13,7 +13,7 @@ function sfShowBlock(text) {
   const el = $('sfBlock');
   if (!el || !el.hidden) return;
   el.hidden = false;
-  el.innerHTML = `<div>🔐 ${esc(text)}</div><div style="margin-top:8px"><button ${onAction('click', 'signOut')}>Sign out</button></div>`;
+  el.innerHTML = html`<div>🔐 ${text}</div><div style="margin-top:8px"><button ${onAction('click', 'signOut')}>Sign out</button></div>`;
 }
 
 /**
@@ -24,7 +24,7 @@ function sfShowBlock(text) {
 let sfPending = null;
 function askSecondFactor(kind) {
   // Still waiting for an answer: the same prompt, shown again if something took it off the screen.
-  if (sfPending) { if (!sfDlg.open) sfDlg.showModal(); return sfPending.promise; }
+  if (sfPending) { if (!$('sfDlg').open) $('sfDlg').showModal(); return sfPending.promise; }
   let resolve, reject;
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   sfPending = { promise, resolve, reject, kind, for: pagePersonAway ? '' : (pagePerson || '') };
@@ -35,8 +35,8 @@ function askSecondFactor(kind) {
     : 'This Hatchabot is being opened from the internet, so it asks for your second factor.';
   $('sfErr').textContent = ''; $('sfCode').value = '';
   $('sfPasskeyRow').hidden = true;
-  if (loginDlg.open) loginDlg.close();
-  if (!sfDlg.open) sfDlg.showModal();
+  if ($('loginDlg').open) $('loginDlg').close();
+  if (!$('sfDlg').open) $('sfDlg').showModal();
   $('sfCode').focus();
   // Which factors this person has decides what is offered.
   api('/v1/second-factor', { _afterSecondFactor: true }).then((st) => {
@@ -52,12 +52,12 @@ function sfDrop() {
   const was = sfPending;
   if (!was) return;
   sfPending = null;
-  if (sfDlg.open) sfDlg.close();
+  if ($('sfDlg').open) $('sfDlg').close();
   was.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 }));
 }
 async function sfDone() {
   const was = sfPending;
-  if (!was) { if (sfDlg.open) sfDlg.close(); return; }
+  if (!was) { if ($('sfDlg').open) $('sfDlg').close(); return; }
   // Raised for someone this page knew: the request goes again only under their session. Another tab or window may
   // have signed in as someone else meanwhile, and the factor just given was theirs. Read who the session is first;
   // anyone else, or no answer, and the request is answered "not given", not sent (review of HB-0491).
@@ -74,7 +74,7 @@ async function sfDone() {
       return;
     }
   }
-  if (sfDlg.open) sfDlg.close();
+  if ($('sfDlg').open) $('sfDlg').close();
   was.resolve();
   // Signed in through a prompt that no sign-in form raised (another tab signed in, and this page's poll was asked):
   // the sign-in finishes here, so who it is is read and the page is cleared for them, as a sign-in form does.
@@ -122,7 +122,7 @@ function sfOpen(ev, el, probe) {
 }
 async function sfCancel() {
   const kind = sfPending?.kind;
-  if (sfDlg.open) sfDlg.close();
+  if ($('sfDlg').open) $('sfDlg').close();
   sfPending?.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 })); // refused, as a 401 is: the request never went on
   pageReloadWhenQuiet();
   // At sign-in there is nothing to use without it: back to the sign-in screen, signed out.
@@ -166,14 +166,14 @@ function showBackupCodes(codes, ownerId) {
   if (pageSecretNotHere(ownerId)) return Promise.resolve();
   $('backupCodes').textContent = codes.join('\n');
   $('backupSaved').checked = false; $('backupDone').disabled = true;
-  backupDlg.showModal();
-  pageSecretShown(backupDlg, ownerId);
+  $('backupDlg').showModal();
+  pageSecretShown($('backupDlg'), ownerId);
   return new Promise((res) => { backupResolve = res; });
 }
 function closeBackupCodes() {
   // Gone from the page at once: one-time codes must not sit in the DOM for the next person at the keyboard.
   $('backupCodes').textContent = '';
-  if (backupDlg.open) backupDlg.close();
+  if ($('backupDlg').open) $('backupDlg').close();
   const done = backupResolve; backupResolve = null;
   done?.();
   pageReloadWhenQuiet(); // one waiting for these (HB-0491); not on the close event, which can come much later
@@ -205,18 +205,18 @@ async function loadSecondFactor() {
   $('sfStatus').innerHTML = st.hidden
     ? 'Give your second factor to see and change what you have.'
     : st.factors.length
-    ? `Asked for when you sign in at the public address, and again there before sensitive changes. ${st.backupCodes} backup code${st.backupCodes === 1 ? '' : 's'} left.`
+    ? html`Asked for when you sign in at the public address, and again there before sensitive changes. ${st.backupCodes} backup code${st.backupCodes === 1 ? '' : 's'} left.`
     : st.ownerRights
       ? '<b style="color:var(--warn)">You have none.</b> You own this machine, so you need one before it can be made reachable from the internet.'
       : st.need === 'no'
         ? 'You have none. You sign in with Google, which is your second step at the public address; if you add one here, it is asked for there as well.'
         : st.need === 'guest'
           ? 'You have none. At the public address you can chat without one; everything else there needs one.'
-          : `<b style="color:var(--warn)">You have none, and the public address asks everyone for one.</b> ${st.publicAddress ? 'Add one now if you just used an invitation or reset link; otherwise add it at the private address, or ask whoever runs this Hatchabot for a reset link.' : 'Add one here, so you can sign in from the internet too.'}`;
-  $('sfList').innerHTML = st.factors.map((f) => `<div class="pair" style="gap:8px;align-items:center">
-      <span><b>${esc(f.kind === 'passkey' ? (f.label || 'Passkey') : 'Authenticator app')}</b>
-        <span class="sub">· added ${esc(new Date(f.createdAt).toLocaleDateString())}${f.lastUsedAt ? ` · last used ${esc(new Date(f.lastUsedAt).toLocaleDateString())}` : ''}${f.kind === 'passkey' && !f.worksAtPublicAddress ? ` · made for ${esc(f.madeFor || 'another address')}` : ''}</span></span>
-      <button class="sfRemove" data-id="${esc(f.id)}" ${onAction('click', 'sfRemove', [{ $: 'el' }])}>Remove</button></div>`).join('');
+          : html`<b style="color:var(--warn)">You have none, and the public address asks everyone for one.</b> ${st.publicAddress ? 'Add one now if you just used an invitation or reset link; otherwise add it at the private address, or ask whoever runs this Hatchabot for a reset link.' : 'Add one here, so you can sign in from the internet too.'}`;
+  $('sfList').innerHTML = html`${st.factors.map((f) => html`<div class="pair" style="gap:8px;align-items:center">
+      <span><b>${f.kind === 'passkey' ? (f.label || 'Passkey') : 'Authenticator app'}</b>
+        <span class="sub">· added ${new Date(f.createdAt).toLocaleDateString()}${f.lastUsedAt ? ` · last used ${new Date(f.lastUsedAt).toLocaleDateString()}` : ''}${f.kind === 'passkey' && !f.worksAtPublicAddress ? ` · made for ${f.madeFor || 'another address'}` : ''}</span></span>
+      <button class="sfRemove" data-id="${f.id}" ${onAction('click', 'sfRemove', [{ $: 'el' }])}>Remove</button></div>`)}`;
   $('sfNote').textContent = st.passkeyAddress
     ? `A passkey belongs to the address it is made at: add it while you have Hatchabot open at ${st.passkeyAddress}. An authenticator app works at any address.`
     : 'A passkey needs this Hatchabot\'s https address (the setup guide\'s "Turn on HTTPS" step). An authenticator app works without one.';
@@ -240,7 +240,7 @@ async function sfStartTotp(btn) {
     $('sfTotpBox').hidden = false;
     $('sfTotpBox').dataset.id = r.id;
     // The server's own SVG (the qrcode library's output): an image, never markup from a person.
-    $('sfTotpQr').innerHTML = `<img alt="QR code for your authenticator app" width="138" height="138" src="data:image/svg+xml;base64,${btoa(r.qr)}">`;
+    $('sfTotpQr').innerHTML = html`<img alt="QR code for your authenticator app" width="138" height="138" src="data:image/svg+xml;base64,${btoa(r.qr)}">`;
     $('sfTotpSecret').textContent = r.secret.match(/.{1,4}/g).join(' ');
     $('sfTotpCode').value = ''; $('sfTotpCode').focus();
   } catch (e) { sfFail(e); }
@@ -326,17 +326,17 @@ function reachRender(r) {
   const left = r.recovered?.funnelError;
   $('reachErr').textContent = left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : '';
   $('reachStatus').innerHTML = r.on
-    ? (r.serving ? `<b>On.</b> This Hatchabot's sign-in page is reachable from the internet.`
-        : `<b style="color:var(--bad)">On, but refused.</b> A safeguard below is off, so the public address answers nothing until it is fixed.`)
+    ? (r.serving ? html`<b>On.</b> This Hatchabot's sign-in page is reachable from the internet.`
+        : html`<b style="color:var(--bad)">On, but refused.</b> A safeguard below is off, so the public address answers nothing until it is fixed.`)
     : '<b>Off.</b> Reachable only on your network and your tailnet.';
   const addr = $('reachAddress');
   addr.hidden = !(r.on && r.url);
-  addr.innerHTML = r.on && r.url ? `<img src="/v1/public-access/qr.svg?${Date.now()}" alt="QR code for the public address" width="104" height="104" style="background:#fff;border-radius:8px;padding:4px">
-      <div><div class="sub">The public address</div><code style="word-break:break-all;user-select:all">${esc(r.url)}</code>
-      <div style="margin-top:6px"><button data-copy="${esc(r.url)}" ${onAction('click', 'copyAndSay', [{ $: 'data', k: 'copy' }, "Copied", "Select it and copy"])}>Copy</button></div></div>` : '';
-  const missing = (r.tailscale?.missing || []).map((m) => `<div class="pair reachCheck" data-ok="0" style="gap:8px"><span>✗ <b>Tailscale:</b> ${esc(m.what)} <span class="sub">${esc(m.fix)}${/^https:\/\//.test(m.link || '') ? ` <a href="${esc(m.link)}" target="_blank" rel="noopener">Open</a>` : ''}</span></span></div>`).join('');
-  $('reachChecks').innerHTML = (r.safeguards || []).map((c) => `<div class="pair reachCheck" data-id="${esc(c.id)}" data-ok="${c.ok ? 1 : 0}" style="gap:8px">
-      <span>${c.ok ? '✓' : '✗'} <b>${esc(c.title)}</b>${c.ok ? '' : `<br><span class="sub">${esc(c.detail)}${c.fix ? ` <i>${esc(c.fix)}</i>` : ''}</span>`}</span></div>`).join('') + missing;
+  addr.innerHTML = r.on && r.url ? html`<img src="/v1/public-access/qr.svg?${Date.now()}" alt="QR code for the public address" width="104" height="104" style="background:#fff;border-radius:8px;padding:4px">
+      <div><div class="sub">The public address</div><code style="word-break:break-all;user-select:all">${r.url}</code>
+      <div style="margin-top:6px"><button data-copy="${r.url}" ${onAction('click', 'copyAndSay', [{ $: 'data', k: 'copy' }, "Copied", "Select it and copy"])}>Copy</button></div></div>` : '';
+  const missing = (r.tailscale?.missing || []).map((m) => html`<div class="pair reachCheck" data-ok="0" style="gap:8px"><span>✗ <b>Tailscale:</b> ${m.what} <span class="sub">${m.fix}${/^https:\/\//.test(m.link || '') ? html` <a href="${m.link}" target="_blank" rel="noopener">Open</a>` : ''}</span></span></div>`);
+  $('reachChecks').innerHTML = html`${(r.safeguards || []).map((c) => html`<div class="pair reachCheck" data-id="${c.id}" data-ok="${c.ok ? 1 : 0}" style="gap:8px">
+      <span>${c.ok ? '✓' : '✗'} <b>${c.title}</b>${c.ok ? '' : html`<br><span class="sub">${c.detail}${c.fix ? html` <i>${c.fix}</i>` : ''}</span>`}</span></div>`)}${missing}`;
   $('reachInvited').checked = !!r.invitedOnly;
   $('reachInvited').disabled = !!r.on;
   $('reachGuests').checked = !!r.guestsWithoutSecondFactor;
@@ -345,10 +345,11 @@ function reachRender(r) {
   const none = (r.withoutSecondFactor || []).filter((p) => !(r.guestsWithoutSecondFactor && p.chatOnlyGuest));
   const guests = (r.withoutSecondFactor || []).filter((p) => r.guestsWithoutSecondFactor && p.chatOnlyGuest);
   $('reachNoFactor').hidden = !(none.length || guests.length);
-  $('reachNoFactor').innerHTML = [
-    none.length ? `<b>No second factor yet:</b> ${none.map((p) => esc(p.name)).join(', ')}. They are stopped at the public address until they add one: send each a reset link (Accounts, above), which lets them add it right after using it, or have them add it at the private address.` : '',
-    guests.length ? `<b>Let in with a password alone (chat only):</b> ${guests.map((p) => esc(p.name)).join(', ')}.` : '',
-  ].filter(Boolean).join('<br>');
+  const said = [
+    none.length ? html`<b>No second factor yet:</b> ${none.map((p) => p.name).join(', ')}. They are stopped at the public address until they add one: send each a reset link (Accounts, above), which lets them add it right after using it, or have them add it at the private address.` : '',
+    guests.length ? html`<b>Let in with a password alone (chat only):</b> ${guests.map((p) => p.name).join(', ')}.` : '',
+  ].filter(Boolean);
+  $('reachNoFactor').innerHTML = html`${said.map((line, i) => html`${i ? html`<br>` : ''}${line}`)}`;
   $('reachOnBtn').hidden = !!(r.on && r.serving);
   $('reachOnBtn').disabled = (r.failing || []).length > 0;
   $('reachOnBtn').title = (r.failing || []).length ? 'Every safeguard above has to be in place first' : '';
@@ -376,11 +377,11 @@ async function reachTurnOn(btn) {
       for (const m of data.missing || []) parts.push(`${m.what} ${m.fix}`);
       // It took itself back, but Tailscale kept its entry: with the command to remove it (HB-0449).
       if (data.warning) parts.push(data.warning);
-      $('reachErr').innerHTML = parts.map(esc).join('<br>') + (/^https:\/\//.test(data.link || '') ? `<br><a href="${esc(data.link)}" target="_blank" rel="noopener">Open Tailscale to allow Funnel</a>` : '');
+      const why = html`${parts.map((part, i) => html`${i ? html`<br>` : ''}${part}`)}${/^https:\/\//.test(data.link || '') ? html`<br><a href="${data.link}" target="_blank" rel="noopener">Open Tailscale to allow Funnel</a>` : ''}`;
+      $('reachErr').innerHTML = html`${why}`;
       // Check again (something may have changed), and keep the reason on screen: the re-render clears it.
-      const why = $('reachErr').innerHTML;
       await loadReach(true).catch(() => {});
-      $('reachErr').innerHTML = why;
+      $('reachErr').innerHTML = html`${why}`;
       return;
     }
     reachRender(data);
@@ -415,12 +416,12 @@ async function reachToggleLog() {
   el.hidden = false; el.textContent = 'Loading…';
   try {
     const { entries } = await api('/v1/security/log');
-    el.innerHTML = entries.length ? entries.map((e) => {
+    el.innerHTML = entries.length ? html`${entries.map((e) => {
       const d = e.detail || {};
       const bits = [d.device, d.from && `from ${d.from}`, d.newDevice && 'new device', d.method, d.at && `at ${d.at}`, d.bucket, d.why].filter(Boolean).join(' · ');
-      return `<div class="pair" style="gap:8px;align-items:center"><span><span class="sub">${esc(new Date(e.at).toLocaleString())}</span> ${esc(REACH_KINDS[e.kind] || e.kind)}${e.who ? ` — <b>${esc(e.who)}</b>` : ''}${bits ? ` <span class="sub">${esc(bits)}</span>` : ''}</span>
-        ${e.kind === 'public.signin' && e.ownerId ? `<button data-owner="${esc(e.ownerId)}" data-who="${esc(e.who || '')}" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign out everywhere</button>` : ''}</div>`;
-    }).join('') : '<span class="sub">Nothing yet.</span>';
+      return html`<div class="pair" style="gap:8px;align-items:center"><span><span class="sub">${new Date(e.at).toLocaleString()}</span> ${REACH_KINDS[e.kind] || e.kind}${e.who ? html` — <b>${e.who}</b>` : ''}${bits ? html` <span class="sub">${bits}</span>` : ''}</span>
+        ${e.kind === 'public.signin' && e.ownerId ? html`<button data-owner="${e.ownerId}" data-who="${e.who || ''}" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign out everywhere</button>` : ''}</div>`;
+    })}` : '<span class="sub">Nothing yet.</span>';
   } catch (e) { el.textContent = e.message; }
 }
 async function reachSignOut(btn) {
@@ -440,10 +441,10 @@ async function loadSecurityNotices() {
   el.hidden = !n;
   if (!n) return;
   const aboutMe = !n.aboutOwner || !r.canSignOutOthers || !/sign .* out everywhere/.test(n.text);
-  el.innerHTML = `<div>🔐 ${esc(n.text)}</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-    ${aboutMe ? '<button ' + onAction('click', 'signOutEverywhere') + '>Sign out on every device</button>'
-      : `<button data-owner="${esc(n.aboutOwner)}" data-who="" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign them out everywhere</button>`}
-    <button data-id="${esc(n.id)}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>It was expected</button></div>`;
+  el.innerHTML = html`<div>🔐 ${n.text}</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+    ${aboutMe ? html`<button ${onAction('click', 'signOutEverywhere')}>Sign out on every device</button>`
+      : html`<button data-owner="${n.aboutOwner}" data-who="" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign them out everywhere</button>`}
+    <button data-id="${n.id}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>It was expected</button></div>`;
 }
 async function dismissSecurityNotice(btn) {
   try { await api(`/v1/security/notices/${encodeURIComponent(btn.dataset.id)}/seen`, { method: 'POST', body: {} }); } catch { /* shown again next time */ }
@@ -464,7 +465,7 @@ async function loadConfig() {
   const runBy = $('managedBy');
   if (runBy) {
     runBy.hidden = !appConfig.managed;
-    if (appConfig.managed) runBy.innerHTML = `Run by <b>${esc(appConfig.managed.by)}</b>: it keeps this Hatchabot upgraded, reachable and backed up.${/^https?:\/\//i.test(appConfig.managed.supportUrl || '') ? ` <a href="${esc(appConfig.managed.supportUrl)}" target="_blank" rel="noopener">Get help</a>` : ''}`;
+    if (appConfig.managed) runBy.innerHTML = html`Run by <b>${appConfig.managed.by}</b>: it keeps this Hatchabot upgraded, reachable and backed up.${/^https?:\/\//i.test(appConfig.managed.supportUrl || '') ? html` <a href="${appConfig.managed.supportUrl}" target="_blank" rel="noopener">Get help</a>` : ''}`;
   }
   const identity = appConfig.authMode === 'identity';
   const accounts = appConfig.authMode === 'accounts';
@@ -564,7 +565,7 @@ async function startSession(idToken) {
   // The cookie only carries the subject — remember the email locally so the
   // header can say WHO this browser is signed in as (all tabs share it).
   if (out.email) { try { localStorage.setItem('hatchabot_email', out.email); } catch {} }
-  loginDlg.close();
+  $('loginDlg').close();
   $('loginIdPw').value = '';
   await pageSignedIn();
   } finally { pageSignInEnded(); }
@@ -678,14 +679,14 @@ let loginOpening = null;
 function showLogin() {
   pageSessionEnded();
   if ($('sfBlock')) $('sfBlock').hidden = true; // the next sign-in is judged afresh
-  if (!loginDlg.open && !loginOpening) {
+  if (!$('loginDlg').open && !loginOpening) {
     $('loginErr').textContent = '';
     $('idVerify').hidden = true;
     $('loginPlainHttp').hidden = !plainHttpFromAfar();
     loginOpening = loadConfig().then(() => {
       // Signed in meanwhile (another tab, or a read that found a session): no sign-in screen.
-      if (loginDlg.open || !pageSignedOut) return;
-      loginDlg.showModal();
+      if ($('loginDlg').open || !pageSignedOut) return;
+      $('loginDlg').showModal();
       (appConfig.authMode === 'identity' ? $('loginEmail') : $('loginPw')).focus();
     }).finally(() => { loginOpening = null; });
   }
@@ -702,11 +703,11 @@ async function forgotPassword() {
   const out = $('forgotOut');
   out.textContent = 'Sending…';
   try { await api('/v1/local-accounts/recover', { method: 'POST', body: { username } }); } catch { /* same answer regardless */ }
-  out.innerHTML = `If <b>${esc(username)}</b> has used Telegram with Hatchabot, a reset link is on its way there now —
+  out.innerHTML = html`If <b>${username}</b> has used Telegram with Hatchabot, a reset link is on its way there now —
     from one of your agents' bots, valid for 15 minutes. Your current password keeps working until you use it.
     <br><br>No message? Use your <a href="#" ${onAction('click', 'showRecoverForm', [], 'prevent')}>recovery code</a>,
     or ask whoever runs this machine to send you a reset link from ⚙ Settings → You.
-    If that is <b>you</b> and you have no code, run <code>hatchabot accounts reset-password ${esc(username)}</code> on the machine itself.${appConfig.publicAddress ? `
+    If that is <b>you</b> and you have no code, run <code>hatchabot accounts reset-password ${username}</code> on the machine itself.${appConfig.publicAddress ? html`
     <br><br>This is the public address: here a reset can be asked for once an hour, and <b>an account that owns this machine is recovered at the private address only</b> (on your network or your tailnet), by link or by recovery code.` : ''}`;
 }
 
@@ -726,10 +727,10 @@ async function loadClaim(code) {
     // A reset reads as one, not as a second invitation. The whole lede is
     // written each time, never patched.
     $('claimLede').innerHTML = r.reset
-      ? `Choose a new password for <b>${esc(r.username)}</b>. Your old one stops working once you do.`
+      ? html`Choose a new password for <b>${r.username}</b>. Your old one stops working once you do.`
       : r.owner
-        ? `This Hatchabot is yours, <b>${esc(r.username)}</b>. Choose a password and you're in.`
-        : `You've been invited as <b>${esc(r.username)}</b>. Choose a password and you're in.`;
+        ? html`This Hatchabot is yours, <b>${r.username}</b>. Choose a password and you're in.`
+        : html`You've been invited as <b>${r.username}</b>. Choose a password and you're in.`;
   } catch (e) {
     claimLoaded = null;
     $('loginErr').textContent = e.message;
@@ -738,7 +739,7 @@ async function loadClaim(code) {
   }
 }
 
-async function acctClaim() {
+async function acctClaimSubmit() {
   const code = new URLSearchParams(location.search).get('claim');
   $('claimBtn').disabled = true;
   pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
@@ -748,7 +749,7 @@ async function acctClaim() {
     const r = await api('/v1/local-accounts/claim', { method: 'POST', body: { code, password } });
     await rememberPassword(r.username, password);
     history.replaceState(null, '', location.pathname);   // the code is spent
-    loginDlg.close(); $('claimPw').value = '';
+    $('loginDlg').close(); $('claimPw').value = '';
     await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined); // the owner, arriving from a command-line setup
   } catch (e) { $('loginErr').textContent = e.message; }
   finally { $('claimBtn').disabled = false; pageSignInEnded(); }
@@ -774,7 +775,7 @@ async function acctSignIn() {
   try {
     await api('/v1/login', { method: 'POST', body: { username, password } });
     await rememberPassword(username, password);
-    loginDlg.close(); $('loginAcctPw').value = '';
+    $('loginDlg').close(); $('loginAcctPw').value = '';
     await loadConfig(); await pageSignedIn();
   } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong username or password' : e.message; }
   finally { $('acctLoginBtn').disabled = false; pageSignInEnded(); }
@@ -789,7 +790,7 @@ async function acctBootstrap() {
   try {
     const r = await api('/v1/local-accounts/bootstrap', { method: 'POST', body: { username, password, setupCode: $('setupCode').value.trim() || undefined } });
     await rememberPassword(username, password);
-    loginDlg.close(); $('setupPw').value = '';
+    $('loginDlg').close(); $('setupPw').value = '';
     if (r.adopted) toast(`Account created — it adopted ${r.adopted} existing record${r.adopted === 1 ? '' : 's'}.`);
     await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined);
   } catch (e) { $('loginErr').textContent = e.message; }
@@ -826,16 +827,16 @@ async function loadAccounts() {
   try {
     const rows = await api('/v1/local-accounts');
     $('acctAdmin').hidden = false;
-    $('acctList').innerHTML = rows.map(a => `<div class="pair" style="gap:8px;align-items:center">
-      <b>${esc(a.username)}</b>${a.hostOwner ? ' <span class="chip">host owner</span>' : ''}
-      ${a.pending ? '<span class="chip">invitation not accepted yet</span>' : a.invitationExpired ? '<span class="chip">invitation expired</span>' : `<span class="sub">${a.agents} agent${a.agents === 1 ? '' : 's'}</span>`}
+    $('acctList').innerHTML = html`${rows.map(a => html`<div class="pair" style="gap:8px;align-items:center">
+      <b>${a.username}</b>${a.hostOwner ? html` <span class="chip">host owner</span>` : ''}
+      ${a.pending ? html`<span class="chip">invitation not accepted yet</span>` : a.invitationExpired ? html`<span class="chip">invitation expired</span>` : html`<span class="sub">${a.agents} agent${a.agents === 1 ? '' : 's'}</span>`}
       <span style="margin-left:auto;display:flex;gap:6px">
-        ${a.pending && !a.claimPath ? `<span class="sub" title="An invitation link is a way into that account, so it is not listed at the public address">invitation link: at the private address</span>`
-          : a.pending ? `<button ${onAction('click', 'copyAccountInvite', [`${(a.claimPath ?? '') ?? ''}`, `${(a.claimExpires ?? '') ?? ''}`])}>Copy invitation</button>`
-          : a.invitationExpired ? `<button ${onAction('click', 'sendResetLink', [`${a.id ?? ''}`, `${a.username ?? ''}`, true])} title="The old link no longer works; this makes a new one">Send a new invitation</button>`
-          : a.hostOwner ? '' : `<button ${onAction('click', 'sendResetLink', [`${a.id ?? ''}`, `${a.username ?? ''}`])} title="They choose a new password themselves; you never see it">Send a reset link</button>`}
-        ${a.hostOwner ? '' : `<button class="danger" ${onAction('click', 'removeAccount', [`${a.id ?? ''}`, `${a.username ?? ''}`])}>Remove</button>`}
-      </span></div>`).join('');
+        ${a.pending && !a.claimPath ? html`<span class="sub" title="An invitation link is a way into that account, so it is not listed at the public address">invitation link: at the private address</span>`
+          : a.pending ? html`<button ${onAction('click', 'copyAccountInvite', [`${(a.claimPath ?? '') ?? ''}`, `${(a.claimExpires ?? '') ?? ''}`])}>Copy invitation</button>`
+          : a.invitationExpired ? html`<button ${onAction('click', 'sendResetLink', [`${a.id ?? ''}`, `${a.username ?? ''}`, true])} title="The old link no longer works; this makes a new one">Send a new invitation</button>`
+          : a.hostOwner ? '' : html`<button ${onAction('click', 'sendResetLink', [`${a.id ?? ''}`, `${a.username ?? ''}`])} title="They choose a new password themselves; you never see it">Send a reset link</button>`}
+        ${a.hostOwner ? '' : html`<button class="danger" ${onAction('click', 'removeAccount', [`${a.id ?? ''}`, `${a.username ?? ''}`])}>Remove</button>`}
+      </span></div>`)}`;
   } catch (e) { if (googleOwner) $('acctAdmin').hidden = true; else $('acctList').textContent = e.message; }
 }
 
@@ -855,13 +856,13 @@ async function turnOnFamilyAccounts(btn) {
       await showRecoveryCode(r.recoveryCode, 'Your recovery code. You own this machine, so nobody can send you a reset link: this code is how you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.ownerId, { here: true });
     }
     if (!r.restarting) {
-      $('famErr').innerHTML = 'Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>' + esc(username) + '</b>.';
+      $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>.`;
       return;
     }
     toast('Switching to family accounts — back in a few seconds.', 10000);
     // Wait for the restart, then land on the sign-in screen.
     for (let i = 0; i < 40; i++) {
-      await new Promise(res => setTimeout(res, 1000));
+      await sleep(1000);
       try { const c = await fetch('/v1/config').then(x => x.json()); if (c.authMode === 'accounts') { location.reload(); return; } } catch {}
     }
     location.reload();
@@ -955,7 +956,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // so an Esc whose target is outside the dialog (the page behind, the body) is stopped too.
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    if (sfDlg.open || (recoveryDlg.open && !$('recoverySaved').checked) || (backupDlg.open && !$('backupSaved').checked)) e.preventDefault();
+    if ($('sfDlg').open || ($('recoveryDlg').open && !$('recoverySaved').checked) || ($('backupDlg').open && !$('backupSaved').checked)) e.preventDefault();
   }, true);
   // Gone from the page when the dialog closes: a one-time code must not sit in the DOM for the next person at the keyboard.
   // (Not when it is open again by then: the event comes a task after the close, and a code put away can be back.)
@@ -966,18 +967,19 @@ document.addEventListener('DOMContentLoaded', () => {
   // The second-factor prompt goes only by its own buttons: closed any other way, its request waited for ever, and so did every later prompt.
   $('sfDlg')?.addEventListener('cancel', (e) => e.preventDefault());
   // Closed anyway (a browser that lets a second Esc through) while its request still waits: shown again.
-  $('sfDlg')?.addEventListener('close', () => { if (sfPending && !sfDlg.open) sfDlg.showModal(); });
+  $('sfDlg')?.addEventListener('close', () => { if (sfPending && !$('sfDlg').open) $('sfDlg').showModal(); });
 });
-function closeRecoveryCode() { recoveryDlg.close(); recoveryCodeClosed(); }
+function closeRecoveryCode() { $('recoveryDlg').close(); recoveryCodeClosed(); }
 function recoveryCodeClosed() {
-  if (recoveryDlg.open) return;
+  if ($('recoveryDlg').open) return;
   $('recoveryCode').textContent = '';
   const done = recoveryResolve; recoveryResolve = null;
   done?.();
   pageReloadWhenQuiet(); // one waiting for it (HB-0491)
 }
 /**
- * Shows the code once; resolves when it is closed. `ownerId`: whose it is, when the server said (pageSecretShown).
+ * Shows the code once; resolves when it is closed. `lede`: the words over it, as text or html`…` (none: the words there stay).
+ * `ownerId`: whose it is, when the server said (pageSecretShown).
  * `here`: for whoever is at this page now, whatever the page last read or could not read: what their own sign-in brought,
  * or the shared password's owner becoming an account.
  */
@@ -986,11 +988,11 @@ function showRecoveryCode(code, lede, ownerId, { here = false } = {}) {
   if (!here && pageSignedOut) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId));
   if (!here && pageSecretNotHere(ownerId)) return Promise.resolve();
   $('recoveryCode').textContent = code;
-  if (lede) $('recoveryLede').innerHTML = lede;
+  if (lede) $('recoveryLede').innerHTML = html`${lede}`;
   $('recoverySaved').checked = false;
   $('recoveryDone').disabled = true;
-  recoveryDlg.showModal();
-  pageSecretShown(recoveryDlg, ownerId);
+  $('recoveryDlg').showModal();
+  pageSecretShown($('recoveryDlg'), ownerId);
   return new Promise((res) => { recoveryResolve = res; });
 }
 function downloadRecoveryCode() {
@@ -1017,7 +1019,7 @@ function renderRecoveryStatus(createdAt) {
   const el = $('recoveryStatus');
   if (!el) return;
   el.innerHTML = createdAt
-    ? `You have one, made ${esc(new Date(createdAt).toLocaleDateString())}. If you have lost it, make a new one.`
+    ? html`You have one, made ${new Date(createdAt).toLocaleDateString()}. If you have lost it, make a new one.`
     : '<b style="color:var(--warn)">You have none.</b> Without one, a forgotten password needs Telegram or a terminal on this machine. Make one and keep it somewhere safe.';
 }
 function showRecoverForm() {
@@ -1032,16 +1034,16 @@ function hideRecoverForm() {
   $('acctLogin').style.display = '';
   $('loginErr').textContent = '';
 }
-async function acctRecover() {
+async function acctRecoverSubmit() {
   $('recBtn').disabled = true;
   pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
   const password = $('recPw').value; // as sent, also saved (HB-1133)
   try {
     const r = await api('/v1/local-accounts/recover-with-code', { method: 'POST', body: { username: $('recUser').value.trim(), code: $('recCode').value, password } });
     await rememberPassword(r.username, password);
-    loginDlg.close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
+    $('loginDlg').close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
     await loadConfig();
-    await pageSignedIn(() => showRecoveryCode(r.recoveryCode, '<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.', r.ownerId, { here: true }));
+    await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: true }));
   } catch (e) { $('loginErr').textContent = e.message; }
   finally { $('recBtn').disabled = false; pageSignInEnded(); }
 }
@@ -1061,20 +1063,20 @@ async function doLogin() {
   pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
   try {
     await api('/v1/login', { method: 'POST', body: { password: $('loginPw').value } });
-    loginDlg.close(); $('loginPw').value = '';
+    $('loginDlg').close(); $('loginPw').value = '';
     await pageSignedIn();
   } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong password' : e.message; }
   finally { $('loginBtn').disabled = false; pageSignInEnded(); }
 }
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' || !loginDlg.open) return;
+  if (e.key !== 'Enter' || !$('loginDlg').open) return;
   // Forms handle Enter themselves; only the Google panel needs this.
   if (e.target instanceof HTMLElement && e.target.closest('form')) return;
   if (appConfig.authMode === 'identity') idSignIn();
 });
 // dialogs shouldn't be escapable into a broken page when auth is required
-loginDlg?.addEventListener('cancel', (e) => e.preventDefault());
-loginDlg?.addEventListener('keydown', (e) => { if (e.key === 'Escape') e.preventDefault(); });
+$('loginDlg')?.addEventListener('cancel', (e) => e.preventDefault());
+$('loginDlg')?.addEventListener('keydown', (e) => { if (e.key === 'Escape') e.preventDefault(); });
 
 // The caller's own account (email + linked Telegram). Drives the "That's me"
 // button on pairing cards and the Telegram line under Settings → You.
@@ -1095,7 +1097,7 @@ function paintMachineOwnerOnly() {
  * last one's, here or in what the page held for them. Read again on each meta refresh,
  * which also catches another tab having signed in as someone else.
  */
-let pagePerson = null, pagePersonAway = false, pagePersonRead = 0, pageCleared = false, pageSignedOut = false;
+let pagePerson = null, pagePersonAway = false, pageCleared = false, pageSignedOut = false;
 function pageSessionEnded() {
   sfDrop(); // a request waiting on a prompt for this session is not sent under the next one
   sharingForget();
@@ -1106,7 +1108,7 @@ function pageSessionEnded() {
   pageSignedOut = true;
   pagePersonAway = true; pageCleared = false;
   window.__sfEnrolShown = false; // whoever comes next is taken to add a factor if they need one
-  pagePersonRead++; // a read begun in that session does not say who comes next
+  latest('account'); // a read begun in that session does not say who comes next
   pageSecretsPutAway();
   webChatPutAway();
 }
@@ -1141,8 +1143,8 @@ async function pageSigningIn(fn) { pageSignIns++; try { return await fn(); } fin
 /** A request whose answer must be seen (new codes, a setup, a passkey being made, what a prompt was for): held until it settles. */
 async function pageHold(fn) { pageHolds++; try { return await fn(); } finally { pageHolds--; pageReloadWhenQuiet(); } }
 function pageSecondFactorBusy() {
-  return pageSignIns > 0 || pageHolds > 0 || loginDlg.open || sfDlg.open || (aiDlg.open && !$('sfTotpBox').hidden)
-    || backupDlg.open || recoveryDlg.open || pageSecretsAway.length > 0;
+  return pageSignIns > 0 || pageHolds > 0 || $('loginDlg').open || $('sfDlg').open || ($('aiDlg').open && !$('sfTotpBox').hidden)
+    || $('backupDlg').open || $('recoveryDlg').open || pageSecretsAway.length > 0;
 }
 function pageReloadWhenQuiet() {
   if (!pageReloadWanted || pageReloadTimer) return;
@@ -1180,23 +1182,24 @@ function pageSecretNotHere(ownerId) {
 function pageSecretLater(whose, show) {
   const waiting = new Promise((res) => { pageSecretsAway.push({ whose: whose || '', back: () => show().then(res), drop: () => res() }); });
   // Signed in, but not read yet (a first factor added at the public address): read now, so they come back at once.
-  if (!loginDlg.open && !pageSignIns) loadMyAccount().catch(() => {});
+  if (!$('loginDlg').open && !pageSignIns) loadMyAccount().catch(() => {});
   return waiting;
 }
 function pageSecretShown(dlg, ownerId) {
   pageSecretOwner.set(dlg, ownerId || '');
 }
 function pageSecretsPutAway() {
-  if (backupDlg.open) {
-    const codes = $('backupCodes').textContent.split('\n'), whose = pageSecretOwner.get(backupDlg), done = backupResolve;
+  if ($('backupDlg').open) {
+    const codes = $('backupCodes').textContent.split('\n'), whose = pageSecretOwner.get($('backupDlg')), done = backupResolve;
     backupResolve = null;
-    $('backupCodes').textContent = ''; backupDlg.close();
+    $('backupCodes').textContent = ''; $('backupDlg').close();
     pageSecretsAway.push({ whose, back: () => showBackupCodes(codes, whose).then(done), drop: () => done?.() });
   }
-  if (recoveryDlg.open) {
-    const code = $('recoveryCode').textContent, lede = $('recoveryLede').innerHTML, whose = pageSecretOwner.get(recoveryDlg), done = recoveryResolve;
+  if ($('recoveryDlg').open) {
+    // raw: the dialog's own words, read back from the page as it drew them, to draw them again when it is back.
+    const code = $('recoveryCode').textContent, lede = raw($('recoveryLede').innerHTML), whose = pageSecretOwner.get($('recoveryDlg')), done = recoveryResolve;
     recoveryResolve = null;
-    $('recoveryCode').textContent = ''; recoveryDlg.close();
+    $('recoveryCode').textContent = ''; $('recoveryDlg').close();
     pageSecretsAway.push({ whose, back: () => showRecoveryCode(code, lede, whose).then(done), drop: () => done?.() });
   }
 }
@@ -1216,9 +1219,9 @@ function pageClearLast(next = '') {
   consoleTabs = [];
   pairingsDrop(); // who knocked on the last person's agents, with their names and the buttons to let them in
   const theirs = (dlg) => !!next && dlg.open && pageSecretOwner.get(dlg) === next;
-  if (backupDlg.open && !theirs(backupDlg)) closeBackupCodes(); // off the page too, and what waits on them goes on
+  if ($('backupDlg').open && !theirs($('backupDlg'))) closeBackupCodes(); // off the page too, and what waits on them goes on
   sfCloseTotp(); $('sfCurPw').value = ''; // Access is drawn again for whoever comes next: not a setup or a password of the last person's
-  const keep = [backupDlg, recoveryDlg].filter(theirs).map((d) => `:not(#${d.id})`).join('');
+  const keep = [$('backupDlg'), $('recoveryDlg')].filter(theirs).map((d) => `:not(#${d.id})`).join('');
   document.querySelectorAll(`dialog[open]:not(#loginDlg):not(#sfDlg)${keep}`).forEach((d) => d.close());
   recoveryCodeClosed(); // its code off the page, and what waits on it goes on, now (unless it is theirs, and open)
   aiRowsDrawn = {}; moveSourceState = null; applyModelState = null; migrateState = null;
@@ -1249,7 +1252,7 @@ async function pageSignedIn(show) {
     if (pagePersonAway && !pageCleared) {
       pageClearLast();
       pageCleared = true;
-      if (window.__sfEnrolShown && !aiDlg.open) void openAiDlg('access'); // drawn for them, not what the last person left
+      if (window.__sfEnrolShown && !$('aiDlg').open) void openAiDlg('access'); // drawn for them, not what the last person left
     }
     await refresh(true);
   } finally {
@@ -1257,24 +1260,24 @@ async function pageSignedIn(show) {
   }
 }
 async function loadMyAccount() {
-  const read = ++pagePersonRead;
+  const read = latest('account');
   try {
     const account = await api('/v1/account');
-    if (read !== pagePersonRead) return;
+    if (!read.ok()) return;
     myAccount = account;
     pagePersonIs(myAccount.ownerId);
-  } catch { if (read !== pagePersonRead) return; myAccount = {}; }
+  } catch { if (!read.ok()) return; myAccount = {}; }
   paintMachineOwnerOnly();
   loadRebuildPolicy(); // the cards' wording depends on it
   const el = $('tgLinkStatus');
   if (el) el.innerHTML = myAccount.telegramUserId
-    ? `✓ Linked (Telegram id <code class="pii">${esc(myAccount.telegramUserId)}</code>) — agents you create admit you automatically.
+    ? html`✓ Linked (Telegram id <code class="pii">${myAccount.telegramUserId}</code>) — agents you create admit you automatically.
        <button class="hbtn" ${onAction('click', 'unlinkTelegram')}>Unlink</button>`
     : `Not linked — message one of your agents on Telegram and choose <b>That's me — link</b> on the request card.
        Linked, every agent you create admits your Telegram without pairing again.`;
   const dc = $('dcLinkStatus');
   if (dc) dc.innerHTML = myAccount.discordUserId
-    ? `✓ Linked (Discord id <code class="pii">${esc(myAccount.discordUserId)}</code>) — every Discord bot you attach admits you from its first build.
+    ? html`✓ Linked (Discord id <code class="pii">${myAccount.discordUserId}</code>) — every Discord bot you attach admits you from its first build.
        <button class="hbtn" ${onAction('click', 'unlinkDiscord')}>Unlink</button>`
     : `Not linked — send one of your agents a direct message on Discord and choose <b>That's me</b> on the request card.
        Linked, every Discord bot you attach admits you without pairing again.`;

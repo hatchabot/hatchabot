@@ -9,11 +9,12 @@ import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orche
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import type { Agent } from '../src/domain/types.js';
 import {
-  budgetLine, budgetView, dailyCosts, dayKey, levelOf, MACHINE, MAX_BUDGET, monthElapsed, monthKey, nextMonth, parseNewAgentBudget, PAUSE_WAIT_MS, pausedReplySweep, pausedReplyText, prevMonth, REPLY_EVERY_MS, runBudgets, suggestBudget, type BudgetDeps,
+  budgetLine, budgetView, dailyCosts, dayKey, levelOf, MACHINE, monthElapsed, monthKey, nextMonth, PAUSE_WAIT_MS, pausedReplySweep, pausedReplyText, prevMonth, REPLY_EVERY_MS, runBudgets, suggestBudget, type BudgetDeps,
 } from '../src/orchestrator/usage/budgets.js';
+import { MAX_BUDGET, parseNewAgentBudget } from '../src/domain/budgetRules.js';
 import { MACHINE_DEFAULTS } from '../src/orchestrator/settings/machineDefaults.js';
 import { primeSpendAlert, QUEUE_FULL_TOLD, stepLine, stepView, STEP_TELL_EVERY_MS } from '../src/orchestrator/usage/budgets.js';
-import { createAgentRecord } from '../src/orchestrator/lifecycle/provision.js';
+import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { evaluateModelChanges, recordChange, rightSizeSavings } from '../src/orchestrator/usage/modelLedger.js';
 import { REST_BY_NAME } from '../src/mgmt/restTools.js';
 import { riskOf } from '../src/mgmt/broker.js';

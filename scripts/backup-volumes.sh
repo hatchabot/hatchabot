@@ -613,7 +613,7 @@ fi
 # that begins once this run holds its lock is refused (backupFiles.ts,
 # backupRunning); a restore from a snapshot, an import or a move is not, so
 # each archive is asked about again before it is kept. The kinds are the
-# app's FILES_REPLACED_BY (src/orchestrator/lifecycle/operations.ts), held
+# app's FILES_REPLACED_BY (src/orchestrator/coordination/operations.ts), held
 # the same by test/backupCompleteness.test.ts. A registry that cannot be read
 # prints nothing: the volume is taken, as above.
 #

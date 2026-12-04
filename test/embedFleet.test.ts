@@ -7,9 +7,8 @@ import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { createAgentRecord } from '../src/orchestrator/lifecycle/provision.js';
+import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { pickAutoRebuilds } from '../src/domain/rebuildPolicy.js';
-import { EmbedderService } from '../src/embedder/embedder.js';
 
 /** Step 3 of the embedder: the fleet default for new agents, and moving the rest. */
 const OWNER = 'o';
@@ -22,8 +21,8 @@ async function box() {
   const provider = new MockProvider();
   const provision = vi.spyOn(provider, 'provision');
   const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
-  const svc = (f as unknown as { embedder: EmbedderService }).embedder;
+  const routes = await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+  const svc = routes.services.memorySearch.local;
   Object.defineProperty(svc, 'enabled', { value: true }); // the owner turned the service on
   // …and it is running: provisioning must never reach for the model or the key file here.
   svc.status = async () => ({ embedder: 'running', door: 'running', doorAddress: '172.17.0.1:8093', enabled: true, modelPresent: true });
@@ -32,7 +31,7 @@ async function box() {
     id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
     persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
   } as never);
-  return { store, provider, provision, f, agent };
+  return { store, provider, provision, f, agent, routes };
 }
 
 describe('the fleet default', () => {
@@ -84,7 +83,7 @@ describe('moving the rest', () => {
 describe('a retired key (HB-0027)', () => {
   it('archive and delete rewrite the door\'s key file at once, not at the next health tick', async () => {
     const b = await box();
-    const svc = (b.f as unknown as { embedder: EmbedderService }).embedder;
+    const svc = b.routes.services.memorySearch.local;
     let synced = 0;
     svc.syncKeys = () => { synced++; };
     b.agent('kept'); b.agent('gone');

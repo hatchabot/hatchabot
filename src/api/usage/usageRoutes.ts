@@ -1,10 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { COST_BANDS, COST_PERIODS, costBadgesOn, costsFor, DEFAULT_COST_PERIOD, isCostPeriod, isSpendRange, spendSeries, SPEND_RANGES, windowPricing } from '../../orchestrator/usage/agentCosts.js';
-import { MACHINE, MAX_BUDGET, MIN_BUDGET, budgetView, machineTz, monthKey, monthSpend, monthUnpriced, priceGapNote, prevMonth, stepView, suggestBudget, type BudgetView, type StepView } from '../../orchestrator/usage/budgets.js';
+import { MAX_BUDGET, MIN_BUDGET } from '../../domain/budgetRules.js';
+import { MACHINE, budgetView, machineTz, monthKey, monthSpend, monthUnpriced, priceGapNote, prevMonth, stepView, suggestBudget, type BudgetView, type StepView } from '../../orchestrator/usage/budgets.js';
 import { computeUsagePeriod, USAGE_PERIODS, type UsagePeriod } from '../../orchestrator/usage/fleetUsage.js';
 import { rightSizeSavings } from '../../orchestrator/usage/modelLedger.js';
-import { modelOption } from '../../orchestrator/sources/modelOptions.js';
+import { modelOption } from '../../domain/modelOptions.js';
 import { buildScorecard } from '../../orchestrator/usage/modelScorecard.js';
 import { foldPractice, practiceSummary } from '../../orchestrator/usage/practiceUsage.js';
 import { CACHE_READ_DEFAULT, CACHE_WRITE_MULTIPLIER, priceList, PRICES_CHECKED, PRICES_SOURCE } from '../../orchestrator/usage/pricing.js';
@@ -62,7 +63,6 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   const { store, providerFor, ownedAgent, ownsLocalHost, runningAgent, ledgerMeta } = ctx;
   const { sampler, recommended } = ctx.usage;
   const { billingOf, unpricedModelOf, priceNoteOf, machinePriceNote, chatNoteOf, machineBudgetView } = ctx.usage.budgets;
-  (app as unknown as { runPausedReplies?: () => Promise<void> }).runPausedReplies = ctx.usage.budgets.runPausedReplies;
 
   // ---- AI-source usage: requests, tokens and rate-limit hits per source -------
   // Sampled in the background from each agent's own logs (see sourceUsage.ts).

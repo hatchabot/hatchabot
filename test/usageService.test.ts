@@ -1,21 +1,19 @@
+import type { CapOutcome } from '../src/domain/capOutcome.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { beginOperation, oweStart, startOwedIn } from '../src/orchestrator/lifecycle/operations.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { beginOperation, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
 import { MACHINE, machineTz, monthKey, recordCostDays } from '../src/orchestrator/usage/budgets.js';
 import { HOUR_FIELDS, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import { createUsageAndBudgets, type UsageAndBudgetsDeps } from '../src/orchestrator/usage/usageAndBudgets.js';
 import { NO_CHAT_NOTE } from '../src/orchestrator/usage/monthlyBudgets.js';
+import { cappedModelOf } from '../src/orchestrator/memory/compaction.js';
 import { fakeUsage } from './helpers/usageFake.js';
 
 // The context cap's write, held by the test: what each call answers, and who was asked.
-const caps = vi.hoisted(() => ({ calls: [] as string[], answer: 'applied' as string }));
-vi.mock('../src/orchestrator/memory/compaction.js', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../src/orchestrator/memory/compaction.js')>();
-  return { ...real, syncContextCap: async (_deps: unknown, agent: { id: string }) => { caps.calls.push(agent.id); return caps.answer; } };
-});
+const caps = { calls: [] as string[], answer: 'applied' as CapOutcome };
 
 // The reading of every agent's logs, held by the test: each pass waits for `release`.
 const reading = vi.hoisted(() => ({ calls: 0, hold: undefined as undefined | Promise<void> }));
@@ -78,6 +76,8 @@ function world(over: Partial<UsageAndBudgetsDeps> = {}) {
     inFlight: () => false,
     applyModelToRuntime: async () => 'live',
     subscriptionRuntimeProblem: async () => undefined,
+    cappedModelOf,
+    syncContextCap: async (_deps, agent) => { caps.calls.push(agent.id); return caps.answer; },
     log: { info: () => {}, warn: (_d, msg) => { warned.push(msg); } },
     warn: (_d, msg) => { warned.push(msg); },
     sampleEveryMs: 0,

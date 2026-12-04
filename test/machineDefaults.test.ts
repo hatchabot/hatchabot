@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 import { filesMb } from '../src/domain/filesLimit.js';
-import { hibernateAfterMs } from '../src/orchestrator/lifecycle/hibernate.js';
+import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 
@@ -112,7 +112,7 @@ describe('machine defaults', () => {
       const id = await seedRunningAgent(w);
       const { setDmPolicy } = await import('../src/orchestrator/members/members.js');
       // The door as an earlier test left it is remembered per agent, process-wide: this write must run.
-      (await import('../src/orchestrator/channels/dmPolicyMemo.js')).forgetDmPolicy(id);
+      (await import('../src/orchestrator/coordination/dmPolicyMemo.js')).forgetDmPolicy(id);
       let release!: () => void;
       const held = new Promise<void>((r) => { release = r; });
       const landed: string[] = [];
@@ -248,7 +248,7 @@ describe('machine defaults', () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
     const ref = w.store.getAgent(id)!.runtimeRef!;
-    const sweep = (w.f as unknown as { retargetCronSweep: () => Promise<void> }).retargetCronSweep;
+    const sweep = w.routes!.services.schedules.sweeps.retargetCronSweep;
     const sets = () => w.provider.execLog.filter((c) => c[0] === 'config' && c[1] === 'set' && String(c[2]).endsWith('.mediaMaxMb'));
     // The config says Telegram lacks it.
     w.provider.execResponses.set('sh', { code: 0, stdout: '["telegram"]', stderr: '' });

@@ -4,7 +4,7 @@ import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, INSTALL_HEADING, OPERATO
 import { OPS_MANAGED_HEADINGS, OPS_RENAMED_HEADINGS } from '../../ops/opsAgent.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
@@ -12,7 +12,7 @@ import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, Snapsh
 import { applyParamValues, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
 
-/** The AGENTS.md sections Hatchabot keeps (provision.ts, syncDataSourceDocs), but its install section. */
+/** The AGENTS.md sections Hatchabot keeps (files/agentsMd.ts, syncDataSourceDocs), but its install section. */
 const KEPT_SECTIONS = [DATA_SOURCES_HEADING, '## Memory policy', '## Memory budget', OPERATOR_HEADING, GOOGLE_ACCOUNTS_HEADING, SCHEDULED_RESULTS_HEADING, PEERS_HEADING];
 
 /**

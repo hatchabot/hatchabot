@@ -29,7 +29,7 @@ reuses this box's `~/.claude` in place — a host mount that a remote daemon can
 see — so it stays local. A **setup-token** (`claude setup-token`) is a portable
 credential injected as `CLAUDE_CODE_OAUTH_TOKEN`, so it rides to a runner. The
 runtime **enforces** this: provisioning a machine-login subscription on a non-local
-host fails and rolls back (`provision.ts`, `test/provision.test.ts`); a setup-token
+host fails and rolls back (`provisioning/runtimeSpec.ts`, `test/provision.test.ts`); a setup-token
 one is allowed. Minting a setup-token under your own Max account and running it on
 your own runner is within the personal-use bounds of the subscription.
 

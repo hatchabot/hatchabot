@@ -1,4 +1,4 @@
-import type { ChannelKind } from '../../domain/types.js';
+import type { ChannelKind } from './types.js';
 
 /**
  * The only shapes a channel user id may have before it reaches a script on

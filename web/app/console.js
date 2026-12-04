@@ -124,8 +124,8 @@ function consoleUnloadAll() {
 function renderConsoleChannels(a) {
   const box = $('consoleChans');
   if (!box) return;
-  box.innerHTML = agentChannelLinks(a).map((l) =>
-    `<button class="cbtn" title="Open this agent in ${V2_CHAN_LABEL[l.kind]}" aria-label="Open this agent in ${V2_CHAN_LABEL[l.kind]}" ${onAction('click', 'openInNewTab', [`${l.url ?? ''}`])}>${chanIcon(l.kind)}</button>`).join('');
+  box.innerHTML = html`${agentChannelLinks(a).map((l) =>
+    html`<button class="cbtn" title="Open this agent in ${V2_CHAN_LABEL[l.kind]}" aria-label="Open this agent in ${V2_CHAN_LABEL[l.kind]}" ${onAction('click', 'openInNewTab', [`${l.url ?? ''}`])}>${raw(chanIcon(l.kind)) /* the page's own pictures (V2_MARK_SVG) */}</button>`)}`;
 }
 /**
  * Switch to an agent already loaded in a tab. False when it has to be opened. `view`: a named
@@ -184,13 +184,13 @@ function renderConsoleTabs() {
   if (consoleDragId) return;
   box.hidden = consoleGuest || !consoleTabs.length;
   $('consoleAddTab').hidden = consoleGuest;
-  box.innerHTML = consoleTabs.map(t => {
+  box.innerHTML = html`${consoleTabs.map(t => {
     const a = (agents || []).find(x => x.id === t.id);
     const name = a?.name || t.slug, on = t.id === consoleAgentId;
-    return `<div class="ctab${on ? ' on' : ''}${t.frame ? '' : ' cold'}" role="tab" aria-selected="${on}" draggable="true" data-tab="${esc(t.id)}">`
-      + `<button type="button" class="ctabgo" data-id="${esc(t.id)}" title="${esc(name)}${t.frame ? '' : ' — loads when opened'}${consoleTabs.length > 1 ? ' · drag to move it, or Alt+← / Alt+→' : ''}"><span>${esc(name)}</span>${a?.unread && !on ? '<i class="cdot" aria-label="new reply"></i>' : ''}</button>`
-      + `<button type="button" class="ctabx" data-x="${esc(t.id)}" aria-label="Close ${esc(name)}">×</button></div>`;
-  }).join('');
+    const go = html`<button type="button" class="ctabgo" data-id="${t.id}" title="${name}${t.frame ? '' : ' — loads when opened'}${consoleTabs.length > 1 ? ' · drag to move it, or Alt+← / Alt+→' : ''}"><span>${name}</span>${a?.unread && !on ? html`<i class="cdot" aria-label="new reply"></i>` : ''}</button>`;
+    const close = html`<button type="button" class="ctabx" data-x="${t.id}" aria-label="Close ${name}">×</button>`;
+    return html`<div class="ctab${on ? ' on' : ''}${t.frame ? '' : ' cold'}" role="tab" aria-selected="${String(on)}" draggable="true" data-tab="${t.id}">${go}${close}</div>`;
+  })}`;
   box.querySelector('.ctab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 $('consoleTabs')?.addEventListener('click', (e) => {
@@ -267,9 +267,9 @@ function renderConsoleSwitcher() {
   const items = consoleSwitcherItems();
   cswSel = Math.max(0, Math.min(cswSel, items.length - 1));
   const open = new Set(consoleTabs.map(t => t.id));
-  $('cswList').innerHTML = items.length ? items.map((a, i) =>
-    `<button type="button" role="option" data-id="${esc(a.id)}" class="${i === cswSel ? 'sel' : ''}"><span>${esc(a.name)}</span><span class="sub">${a.id === consoleAgentId ? 'open here' : open.has(a.id) ? 'in a tab' : a.hibernatedAt && a.state === 'STOPPED' ? 'asleep' : ''}</span></button>`).join('')
-    : '<div class="sub" style="padding:6px 9px">No agent by that name.</div>';
+  $('cswList').innerHTML = items.length ? html`${items.map((a, i) =>
+    html`<button type="button" role="option" data-id="${a.id}" class="${i === cswSel ? 'sel' : ''}"><span>${a.name}</span><span class="sub">${a.id === consoleAgentId ? 'open here' : open.has(a.id) ? 'in a tab' : a.hibernatedAt && a.state === 'STOPPED' ? 'asleep' : ''}</span></button>`)}`
+    : html`<div class="sub" style="padding:6px 9px">No agent by that name.</div>`;
   $('cswList').querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
 }
 function consoleSwitcherPick(id) {
@@ -386,7 +386,7 @@ document.addEventListener('visibilitychange', consoleSeenTick); // shown again: 
 async function consolePairingWatch(frame, stillOurs) {
   for (let i = 0; i < 60 && stillOurs(); i++) {
     if (consolePairingShown(frame) !== false) { $('consoleApproveBtn').hidden = false; return; }
-    await new Promise((r) => setTimeout(r, 1000));
+    await sleep(1000);
   }
 }
 /**
@@ -442,7 +442,7 @@ async function autoApproveConsole(id) {
   const manual = () => consolePairingWatch(frame, stillOurs);
   // Checking is cheap now (a 50 ms file read), so look often, for ~12 s.
   for (let i = 0; i < 40 && stillOurs(); i++) {
-    await new Promise((r) => setTimeout(r, 300));
+    await sleep(300);
     if (!stillOurs()) return;
     let pending = 0;
     try { pending = (await api(`/v1/agents/${id}/console/pending`)).pending || 0; } catch { uncover(); await manual(); return; }
@@ -474,7 +474,7 @@ async function autoApproveConsole(id) {
     const fr = consoleTabs.find(t => t.id === id)?.frame ?? $('consoleFrame'), again = consoleTabs.find(t => t.id === id)?.url ?? consoleUrl;
     fr.src = 'about:blank';
     setTimeout(() => { if (stillOurs()) fr.src = again; }, 50);
-    await new Promise((res) => setTimeout(res, 1500)); // let the console connect before showing it
+    await sleep(1500); // let the console connect before showing it
     uncover();
     if (!sure) await manual();
     return;
@@ -517,7 +517,7 @@ async function approveConsoleBrowser(btn) {
     }
   } finally { if (current()) btn.disabled = false; }
   if (!watch) return;
-  await new Promise((r) => setTimeout(r, 1500));
+  await sleep(1500);
   await consolePairingWatch(frame, current);
 }
 
@@ -645,7 +645,7 @@ async function openGateway(id, slug, view) {
       try { await api(`/v1/agents/${id}/wake`, { method: 'POST', body: {} }); }
       catch (e) { if (current()) $('consoleCover').lastElementChild.textContent = `Could not wake it: ${e.message}`; return; }
       for (let i = 0; i < 150; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
+        await sleep(1000);
         if (!current() || !$('consoleDlg').open) return;
         // "reachable" is the gateway answering at all; its own ok can be false with a plugin warning.
         try { const h = await api(`/v1/agents/${id}/health`); if (h.reachable || h.healthy || h.ok) break; } catch { /* not yet */ }

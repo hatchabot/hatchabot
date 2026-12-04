@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { busyWaiters, heldFor, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { busyWaiters, heldFor, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 
 /** The profile sync and model retry wake together, then contend for the same agent again. */

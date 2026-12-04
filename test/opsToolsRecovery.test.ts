@@ -9,8 +9,8 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { refreshOpsAgentTools } from '../src/orchestrator/ops/opsToolsRefresh.js';
 import { createPower } from '../src/orchestrator/lifecycle/power.js';
 import { createHosts } from '../src/orchestrator/machines/hosts.js';
-import { settleStartsOwedOn } from '../src/orchestrator/lifecycle/operations.js';
-import { isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { settleStartsOwedOn } from '../src/orchestrator/coordination/operations.js';
+import { isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
 
 const clean: Array<() => void> = [];

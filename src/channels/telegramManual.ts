@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { SecretStore } from '../secrets/secretStore.js';
 import { ChannelSetupRequired } from './channel.js';
+import { revisions } from '../util/queues.js';
 import type {
   ChannelProvisioner,
   ChannelProvisionRequest,
@@ -35,15 +36,15 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
   /** The boot read (loadHeld); every look waits for it. */
   #loaded: Promise<void> = Promise.resolve();
   /**
-   * When each agent's held token last changed here (held, let go or taken),
-   * by a counter: what a boot read found on disk does not bring back one
-   * that changed after that read began.
+   * Each change of an agent's held token here (held, let go or taken), by
+   * agent: what a boot read found on disk does not bring back one that
+   * changed after that read began (its check per agent, begun as it is
+   * asked for, and ended once it is done).
    */
-  readonly #changedAt = new Map<string, number>();
-  #changes = 0;
+  readonly #changes = revisions();
 
   #changed(agentId: string): void {
-    this.#changedAt.set(agentId, ++this.#changes);
+    this.#changes.bump(agentId);
   }
 
   constructor(private readonly secrets: SecretStore) {}
@@ -55,23 +56,27 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
    */
   loadHeld(agentIds: string[]): void {
     const before = this.#loaded;
-    const began = this.#changes;
-    const since = (id: string) => (this.#changedAt.get(id) ?? 0) > began;
+    const unchanged = new Map(agentIds.map((id) => [id, this.#changes.begin(id)]));
+    const since = (id: string) => !unchanged.get(id)?.current();
     this.#loaded = (async () => {
-      await before;
-      // All at once: the store has no listing, and one at a time held every
-      // look for a fleet's worth of reads in a row.
-      const read = await Promise.all(agentIds.filter((id) => !this.#pending.has(id) && !since(id)).map(async (id) =>
-        [id, await this.secrets.get(TelegramManualProvisioner.pendingRef(id)).catch(() => undefined)] as const));
-      for (const [id, raw] of read) {
-        try {
-          const p = raw ? JSON.parse(raw) as { username?: unknown; token?: unknown } : undefined;
-          // Held, let go or taken meanwhile (a discard does not wait for this
-          // read): what the read found is out of date.
-          if (p && typeof p.username === 'string' && typeof p.token === 'string' && !this.#pending.has(id) && !since(id)) {
-            this.#pending.set(id, { username: p.username, token: p.token });
-          }
-        } catch { /* not a held token: nothing held */ }
+      try {
+        await before;
+        // All at once: the store has no listing, and one at a time held every
+        // look for a fleet's worth of reads in a row.
+        const read = await Promise.all(agentIds.filter((id) => !this.#pending.has(id) && !since(id)).map(async (id) =>
+          [id, await this.secrets.get(TelegramManualProvisioner.pendingRef(id)).catch(() => undefined)] as const));
+        for (const [id, raw] of read) {
+          try {
+            const p = raw ? JSON.parse(raw) as { username?: unknown; token?: unknown } : undefined;
+            // Held, let go or taken meanwhile (a discard does not wait for this
+            // read): what the read found is out of date.
+            if (p && typeof p.username === 'string' && typeof p.token === 'string' && !this.#pending.has(id) && !since(id)) {
+              this.#pending.set(id, { username: p.username, token: p.token });
+            }
+          } catch { /* not a held token: nothing held */ }
+        }
+      } finally {
+        for (const check of unchanged.values()) check.end();
       }
     })();
   }

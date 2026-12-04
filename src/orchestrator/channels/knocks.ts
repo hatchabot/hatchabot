@@ -6,8 +6,9 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import { normalizeHandle, type Store } from '../../store/store.js';
 import { doorAsItIs, listPairingRequests } from '../members/claim.js';
 import { AdmitError, ChannelConfigBusyError, denyPairing, REQUESTS_UNREAD, setDmPolicy, writeDmPolicy } from '../members/members.js';
-import { busyDone } from '../lifecycle/busy.js';
-import { containerUp, type UpWait } from '../lifecycle/afterRestart.js';
+import { busyDone } from '../coordination/busy.js';
+import { containerUp, type UpWait } from '../coordination/afterRestart.js';
+import { coalescer } from '../../util/queues.js';
 
 /**
  * Knocks (HB-0808): the people asking
@@ -158,7 +159,7 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     // are only never claimed (claim.ts, excludeKnocks).
     if (windows.some((win) => win.excludeIds?.includes(r.id))) return false;
     // An agent NOBODY can reach yet is in pairing mode by our own rule
-    // (provision.ts) — precisely so its first person can get in. Hiding the
+    // (provisioning/runtimeSpec.ts) — precisely so its first person can get in. Hiding the
     // knock it just answered would leave a fresh agent greeting its owner with
     // a pairing code while the app said nothing and the sweep quietly turned
     // them away. Once one person is admitted the agent goes to `allowlist` and
@@ -227,27 +228,17 @@ export function createKnocks(deps: KnocksDeps): Knocks {
   // and a few open dashboards were a burst of them (HB-0948). Forgotten with
   // the cache, so a read that began before an approve or a deny neither
   // answers a later caller nor becomes the cached answer.
-  const knockReads = new Map<string, Promise<Awaited<ReturnType<typeof pairingRequestsFor>>>>();
+  const knockReads = coalescer<Awaited<ReturnType<typeof pairingRequestsFor>>>();
   const KNOCK_CACHE_MS = deps.knockCacheMs;
-  const forgetKnocks = (agentId: string) => { knockCache.delete(agentId); knockReads.delete(agentId); };
+  const forgetKnocks = (agentId: string) => { knockCache.delete(agentId); knockReads.forget(agentId); };
   const cachedKnocks = async (agent: Agent) => {
     const hit = knockCache.get(agent.id);
     if (hit && Date.now() - hit.at < KNOCK_CACHE_MS) return hit.value;
     if (KNOCK_CACHE_MS <= 0) return pairingRequestsFor(agent);
-    const under = knockReads.get(agent.id);
-    if (under) return under;
-    const read: Promise<Awaited<ReturnType<typeof pairingRequestsFor>>> = pairingRequestsFor(agent).then(
-      (value) => {
-        if (knockReads.get(agent.id) === read) { knockCache.set(agent.id, { at: Date.now(), value }); knockReads.delete(agent.id); }
-        return value;
-      },
-      (err: unknown) => {
-        if (knockReads.get(agent.id) === read) knockReads.delete(agent.id);
-        throw err;
-      },
-    );
-    knockReads.set(agent.id, read);
-    return read;
+    return knockReads.run(agent.id, (current) => pairingRequestsFor(agent).then((value) => {
+      if (current()) knockCache.set(agent.id, { at: Date.now(), value });
+      return value;
+    }));
   };
 
   /**

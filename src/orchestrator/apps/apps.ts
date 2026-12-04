@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { z } from 'zod';
 import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
-import { SimulatedCrash } from '../lifecycle/operations.js';
+import { SimulatedCrash } from '../coordination/operations.js';
 import { keyedLock } from '../../util/queues.js';
 
 export const MANIFEST_FILE = 'hatchabot.json';

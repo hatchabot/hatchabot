@@ -1,6 +1,6 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { searchTroubleOf } from '../settings/searchUsage.js';
-import { formatMemoryCap } from '../../domain/memoryCap.js';
+import { formatMemoryCap, memoryCapFor } from '../../domain/memoryCap.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -8,7 +8,6 @@ import { accessAlertOf, accessOverview, agentsWithAccessFindings } from '../goog
 import { MACHINE, budgetLine, budgetView, endedPauseLine, endedPauseOwed, endedSwitchLine, endedSwitchOwed, machineTz, monthKey, monthName, monthSpend, nextMonth, stepLine, stepView, type EndedPause, type EndedSwitch, type StepView } from '../usage/budgets.js';
 import type { MonthlyBudgets } from '../usage/monthlyBudgets.js';
 import { diskWarnBytes } from '../health/posture.js';
-import { memoryCapFor } from './provision.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 import { localModelListed } from '../sources/warmModels.js';
 import { ownersModel } from '../transfer/transfer.js';

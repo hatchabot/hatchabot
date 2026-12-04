@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createSourceHolds, type SourceHolds } from '../src/orchestrator/lifecycle/sourceHolds.js';
 import {
   checkLocalServer, createAiSources, CURATED_ANTHROPIC_MODELS, keptLine, limitsSaid, usesSource,

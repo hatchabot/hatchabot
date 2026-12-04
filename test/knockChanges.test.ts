@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { registerChannelRoutes } from '../src/api/chat/channelRoutes.js';
+import { createPairingChanges } from '../src/orchestrator/channels/pairingChanges.js';
 
 const deferred = () => {
   let resolve!: (value: any) => void;
@@ -18,8 +19,11 @@ function world() {
   const openDoor = vi.fn().mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
   const routes = new Map<string, any>();
   const app = new Proxy({}, { get: (_o, method) => (path: string, ...args: any[]) => routes.set(`${String(method)} ${path}`, args.at(-1)) });
+  // The pairing part with the door stubbed: openDoor answers when each test says.
+  const knocks = { openDoor, restDoor, openDoorWhenFree() {}, kindForCode: vi.fn(), forgetKnocks() {} };
+  const pairing = createPairingChanges({ store, trace: () => () => {}, providerFor: () => { throw new Error('no machine here'); }, isArchiving: () => false }, knocks as any);
   registerChannelRoutes(app as any, { store, deps: {}, trace: () => () => {}, ownedAgent: () => store.getAgent('a'),
-    channels: { bots: {}, knocks: { openDoor, restDoor, openDoorWhenFree() {} } } } as any);
+    channels: { bots: {}, knocks, changes: {}, spares: {}, pairing } } as any);
   const route = routes.get('post /v1/agents/:id/allow-knocks');
   const request = (on: boolean) => {
     const reply = { status: 200, code(n: number) { this.status = n; return this; }, send(body: any) { return body; } };

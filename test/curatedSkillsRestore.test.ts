@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agentArchiveName, recoverBackupRestore, restoreAgentFromBackup, resumeBackupRestore } from '../src/orchestrator/backups/backupFiles.js';
-import { reapplyCurrentSettings } from '../src/orchestrator/lifecycle/provision.js';
-import { SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { reapplyCurrentSettings } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 
 let directory: string;

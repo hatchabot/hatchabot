@@ -1,4 +1,4 @@
-import { MODEL_CATALOG, modelKey, modelOption } from '../sources/modelOptions.js';
+import { MODEL_CATALOG, modelKey, modelOption } from '../../domain/modelOptions.js';
 
 /**
  * Model prices in USD per 1M tokens, as [input, output]. The source of truth

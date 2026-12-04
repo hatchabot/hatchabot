@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import type { Agent, ChannelKind } from '../../domain/types.js';
 import { VOLUME_GONE, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { ACCOUNT_SHAPE, ID_SHAPE } from '../channels/channelIds.js';
+import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
 import { approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, pairingStorePath } from './claim.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { keyedLock, type KeyedLock } from '../../util/queues.js';
-import { beginDmPolicyAssertion, dmPolicyAsserted, forgetDmPolicy, rememberDmPolicy } from '../channels/dmPolicyMemo.js';
+import { beginDmPolicyAssertion, dmPolicyAsserted, forgetDmPolicy, rememberDmPolicy } from '../coordination/dmPolicyMemo.js';
 
 /**
  * Each agent's turns at its chat apps' access on its volume (HB-1554): the
@@ -843,7 +843,7 @@ export interface DmPolicyTarget {
  * What a door write found: written; already so; no such account (or no
  * config at all) on the volume, so nothing there to change, as when the
  * agent's image has no plugin for that app and its build left it out
- * (provision.ts); or a write that failed. setDmPolicy is this as a yes or
+ * (provisioning/runtimeSpec.ts); or a write that failed. setDmPolicy is this as a yes or
  * no; a caller that must tell "nothing to change" from "refused" asks this
  * (HB-0995).
  */

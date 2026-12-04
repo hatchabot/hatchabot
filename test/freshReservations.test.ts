@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isBusy, markBusy, whileBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 
 /**

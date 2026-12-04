@@ -218,12 +218,12 @@ async function world(opts: {
     const u = /hbu=([\w-]+)/.exec(h ?? '')?.[1];
     return u ? { ownerId: u, via: 'identity' as const } : undefined;
   });
-  await registerRoutes(app, { store, secrets: { get: async () => '', put: async () => {}, delete: async () => {} } as never, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never, ...(opts.authMode ? { authMode: opts.authMode } : {}) });
+  const routes = await registerRoutes(app, { store, secrets: { get: async () => '', put: async () => {}, delete: async () => {} } as never, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never, ...(opts.authMode ? { authMode: opts.authMode } : {}) });
   app.post('/v1/logout', async (req) => { await opts.logoutWaits?.(req); return { ok: true }; }); // stateless-cookie logout; hooks must still retire console access
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push({ close: () => { const raw = app.server as Server; raw.closeAllConnections?.(); raw.close(); } });
   const port = (app.server.address() as { port: number }).port;
-  const access = (app as unknown as { consoleAccess: ConsoleAccess }).consoleAccess;
+  const access = routes.services.consoles.gateway.consoleAccess;
   return { app, port, gw, store, provider, token, ownerId, guestId: consoleIdentity(token, 'guest', GUEST), access, writes, grantOwnerRole: () => { ownerHasRole = true; } };
 }
 

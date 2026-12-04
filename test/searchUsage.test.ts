@@ -17,9 +17,9 @@ import { Store } from '../src/store/store.js';
 import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 import { createSearchWatch, type WebSearchState } from '../src/orchestrator/settings/webSearch.js';
 import {
-  DEFAULT_SEARCH_PRICE, FAILED_SEARCHES, monthBefore, OPS_AGENT_SEARCHES, OWN_BRAVE, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchPeriod, searchTroubleOf, searchUsageReport,
+  DEFAULT_SEARCH_PRICE, FAILED_SEARCHES, monthBefore, OPS_AGENT_SEARCHES, OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchPeriod, searchTroubleOf, searchUsageReport,
 } from '../src/orchestrator/settings/searchUsage.js';
-import { attributeBrave, ownSearchKey, storeSearchHours } from '../src/orchestrator/usage/sourceUsage.js';
+import { attributeBrave, storeSearchHours } from '../src/orchestrator/usage/sourceUsage.js';
 import { urlHost } from './helpers/urlHost.js';
 
 const HOUR = 3_600_000;

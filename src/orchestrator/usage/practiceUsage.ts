@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
+import type { PracticeSpent } from '../../domain/practiceSpent.js';
 import type { PracticeUsageRow, Store } from '../../store/store.js';
-import type { PracticeSpent } from '../skills/skillTrials.js';
-import { LOCAL_MODEL, priceMix, type TokenMix } from '../sources/modelOptions.js';
+import { LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { dayKey, MACHINE, machineTz, monthKey, monthName, nextMonth, pauseDue } from './budgets.js';
 
 /**

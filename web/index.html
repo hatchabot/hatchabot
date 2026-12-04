@@ -1228,7 +1228,7 @@
     <div class="v2foothelp"><button type="button" class="v2more" id="v2ReportLink" data-on-click="openReport">Something not working? Report a problem</button></div>
   </div>
 </div>
-<div class="v2tip" id="v2Tip" hidden></div>
+<div class="v2tip" id="v2Tip" hidden data-untrusted></div>
 <div class="v2menu" id="v2Menu" role="menu" tabindex="-1" hidden></div>
 
 <dialog id="v2AgentDlg" class="v2sheet" aria-label="Agent settings">
@@ -1254,7 +1254,7 @@
     <span id="v2IconPreview"></span>
     <div style="flex:1;min-width:0">
       <label for="v2IconInput" style="margin-top:0">Emoji</label>
-      <input type="text" id="v2IconInput" maxlength="16" placeholder="Pick one below, or paste any emoji" data-on-input="v2IconPreview">
+      <input type="text" id="v2IconInput" maxlength="16" placeholder="Pick one below, or paste any emoji" data-on-input="v2IconDrawPreview">
     </div>
   </div>
   <label for="v2IconWant">What should it show? <span class="sub">(optional, for ✨ Ideas)</span></label>
@@ -1269,7 +1269,7 @@
   <div class="v2swatches" id="v2Swatches"></div>
   <div class="err" id="v2IconErr"></div>
   <div class="actions">
-    <button id="v2IconAutoBtn" data-on-click="v2IconIdeas" data-on-click-args="[{&quot;$&quot;:&quot;el&quot;}]" title="Hatchabot's AI suggests icons from what you asked for, or else its name and description. Nothing changes until you Save.">✨ Ideas from Hatchabot</button>
+    <button id="v2IconAutoBtn" data-on-click="v2IconAskIdeas" data-on-click-args="[{&quot;$&quot;:&quot;el&quot;}]" title="Hatchabot's AI suggests icons from what you asked for, or else its name and description. Nothing changes until you Save.">✨ Ideas from Hatchabot</button>
     <span class="spacer" style="flex:1"></span>
     <button data-on-click="closeDialog" data-on-click-args="[&quot;v2IconDlg&quot;]">Cancel</button>
     <button class="primary" id="v2IconSaveBtn" data-on-click="v2IconSave" data-on-click-args="[{&quot;$&quot;:&quot;el&quot;}]">Save</button>
@@ -1354,7 +1354,7 @@
     </div>
     <div class="sub" id="forgotOut" style="margin-top:8px"></div>
   </form>
-  <form id="acctRecover" style="display:none" data-on-submit="acctRecover" data-on-submit-mods="prevent">
+  <form id="acctRecover" style="display:none" data-on-submit="acctRecoverSubmit" data-on-submit-mods="prevent">
     <div class="sub">The recovery code you saved when the account was made (or later, in ⚙ Settings → You). It works once; you get a new one straight away.</div>
     <label>Username</label>
     <input type="text" id="recUser" autocomplete="username">
@@ -1382,7 +1382,7 @@
     </div>
   </form>
 
-  <form id="acctClaim" style="display:none" data-on-submit="acctClaim" data-on-submit-mods="prevent">
+  <form id="acctClaim" style="display:none" data-on-submit="acctClaimSubmit" data-on-submit-mods="prevent">
     <div class="sub" id="claimLede">You've been invited to <b id="claimFor">this server</b>. Choose a password and you're in.</div>
     <label>Username</label>
     <input type="text" id="claimUser" autocomplete="username" readonly>
@@ -1516,7 +1516,7 @@
   <div id="appInfo"></div>
   <div id="appForm"></div>
   <div class="err" id="appErr"></div>
-  <pre id="appOut" hidden class="sub" style="white-space:pre-wrap;max-height:240px;overflow:auto"></pre>
+  <pre id="appOut" data-untrusted hidden class="sub" style="white-space:pre-wrap;max-height:240px;overflow:auto"></pre>
   <div class="actions">
     <button data-on-click="closeDialog" data-on-click-args="[&quot;appDlg&quot;]">Cancel</button>
     <button class="primary" id="appGoBtn" disabled data-on-click="appGo">Create</button>
@@ -2484,12 +2484,12 @@
   <section id="inspPaneFiles" role="tabpanel" style="margin-top:10px">
     <div style="display:flex;gap:12px;flex-wrap:wrap">
       <div id="inspFileList" style="min-width:150px;display:flex;flex-direction:column;gap:4px"></div>
-      <pre id="inspFileBody" style="flex:1;min-width:0;max-height:60vh;overflow:auto;white-space:pre-wrap;word-break:break-word;background:var(--panel-2);border-radius:8px;padding:12px;margin:0;font-size:13px">Pick a file.</pre>
+      <pre id="inspFileBody" data-untrusted style="flex:1;min-width:0;max-height:60vh;overflow:auto;white-space:pre-wrap;word-break:break-word;background:var(--panel-2);border-radius:8px;padding:12px;margin:0;font-size:13px">Pick a file.</pre>
     </div>
   </section>
   <section id="inspPaneChat" role="tabpanel" hidden style="margin-top:10px">
     <div class="sub" id="inspChatMeta" style="margin-bottom:6px"></div>
-    <div id="inspChatBody" style="max-height:60vh;overflow:auto;display:flex;flex-direction:column;gap:8px"></div>
+    <div id="inspChatBody" data-untrusted style="max-height:60vh;overflow:auto;display:flex;flex-direction:column;gap:8px"></div>
   </section>
   <div class="actions" style="justify-content:flex-end;margin-top:12px">
     <button class="primary" data-on-click="closeDialog" data-on-click-args="[&quot;inspectDlg&quot;]">Close</button>
@@ -2899,7 +2899,7 @@
     <span class="sub" style="flex-basis:100%">A new container for every running agent, memory kept. Picks up a new runtime image or network. Stopped and sleeping agents are rebuilt when they next start.</span>
   </div>
   <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-    <b>Check every agent</b><button id="faCheckAllBtn" data-on-click="closeDialog v2CheckAll" data-on-click-args="[[&quot;fleetActionsDlg&quot;],[]]">❤️ Check all</button>
+    <b>Check every agent</b><button id="faCheckAllBtn" data-on-click="closeDialog v2CheckAllAgents" data-on-click-args="[[&quot;fleetActionsDlg&quot;],[]]">❤️ Check all</button>
     <span class="sub" style="flex-basis:100%">Asks each running agent whether it answers, and checks its settings for mistakes — one at a time, a few seconds each. What it finds shows on the agent's icon and under View by → Alerts.</span>
   </div>
   <div class="actions" style="justify-content:flex-end;margin-top:12px;gap:8px;flex-wrap:wrap">
@@ -2995,6 +2995,14 @@
   <div id="choiceText" class="sub" style="margin-bottom:10px;white-space:pre-line"></div>
   <div id="choiceBtns" class="actions" style="justify-content:flex-end;gap:8px;flex-wrap:wrap"></div>
 </dialog>
+<!-- The page's own confirm(): askConfirm in web/app/core.js (HB-1626), one question at a time. -->
+<dialog id="confirmDlg" role="alertdialog" aria-labelledby="confirmText" style="width:min(480px,94vw)">
+  <div id="confirmText" style="margin-bottom:14px;white-space:pre-line"></div>
+  <div class="actions" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
+    <button id="confirmNo" data-on-click="confirmPick" data-on-click-args="[false]">Cancel</button>
+    <button id="confirmYes" class="primary" data-on-click="confirmPick" data-on-click-args="[true]">OK</button>
+  </div>
+</dialog>
 
 
 <dialog id="inviteDlg">
@@ -3070,7 +3078,7 @@
   </div>
   <div class="sub">Its memory is shared: what you tell it, it may remember and use with the others who talk to it.</div>
   <div class="sub" id="wchatNote" hidden></div>
-  <div class="wchat-log" id="wchatLog" aria-live="polite"></div>
+  <div class="wchat-log" id="wchatLog" aria-live="polite" data-untrusted></div>
   <div class="err" id="wchatErr"></div>
   <div class="wchat-send">
     <textarea id="wchatText" rows="2" maxlength="8000" placeholder="Message — Enter sends, Shift+Enter for a new line"></textarea>

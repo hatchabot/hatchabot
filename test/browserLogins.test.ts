@@ -520,7 +520,7 @@ describe('the routes', () => {
     expect(f.json().message).toMatch(/^Forgotten: its browser will not use them again\. Its machine has not deleted them yet/);
     // Once it answers, the sweep deletes the old one and starts it on the new.
     w.provider.awake = true;
-    await (w.f as unknown as { browsersNow: (only?: string) => Promise<unknown> }).browsersNow?.('a1');
+    await w.routes!.services.consoles.browsers.browsersNow('a1');
     expect([...w.provider.loginVolumes.keys()]).toEqual([browserLoginsVolume('a1', w.store.getAgent('a1')!.browserLogins!)]);
   });
 

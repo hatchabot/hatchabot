@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { openclawAtLeast, subscriptionModelProblem } from '../src/orchestrator/sources/modelOptions.js';
+import { openclawAtLeast, subscriptionModelProblem } from '../src/domain/modelOptions.js';
 import { machineTz } from '../src/orchestrator/usage/budgets.js';
 
 /**

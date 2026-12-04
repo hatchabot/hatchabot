@@ -9,7 +9,7 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { Agent } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
 import { accessAlertOf, accessOverview, accessProbeScript, REPLACED_WHILE_CHECKED, verifyAgentAccess } from '../src/orchestrator/google/accessOverview.js';
-import { noteFilesReplacing } from '../src/orchestrator/lifecycle/operations.js';
+import { noteFilesReplacing } from '../src/orchestrator/coordination/operations.js';
 import { recordGoogleSeen, syncConnections } from '../src/orchestrator/google/googleConnections.js';
 import { PAIRING_DB } from '../src/orchestrator/members/claim.js';
 import { browserSteerers } from '../src/orchestrator/console/browserLogins.js';
@@ -374,7 +374,7 @@ describe('Verify now records what is inside the running agent', () => {
       w.store.setAgentHost('a1', 'h2');
     });
     await heldWhile('gog auth list', (w) => w.store.setAgentState('a1', 'STOPPED'));
-    // A rebuild keeps the runtime's name: the count its take moves is what tells (provision.ts rebuildAgent, HB-1491).
+    // A rebuild keeps the runtime's name: the count its take moves is what tells (provisioning/rebuild.ts rebuildAgent, HB-1491).
     await heldWhile('HB_ACCESS_PROBE=', () => { noteFilesReplacing('a1'); });
     // Nothing changed meanwhile: what it found is kept.
     const w = await world();

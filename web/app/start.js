@@ -24,42 +24,42 @@ function openV2Icon(id) {
   $('v2IconIdeas').innerHTML = ''; $('v2IconIdeasBox').hidden = true; $('v2IconNote').textContent = '';
   $('v2IconAutoBtn').textContent = '✨ Ideas from Hatchabot';
   $('v2IconAutoBtn').disabled = false;
-  $('v2EmojiRow').innerHTML = V2_EMOJI.map(e => `<button type="button" data-emoji="${e}" aria-label="${e}">${e}</button>`).join('');
+  $('v2EmojiRow').innerHTML = html`${V2_EMOJI.map(e => html`<button type="button" data-emoji="${e}" aria-label="${e}">${e}</button>`)}`;
   v2RenderSwatches();
-  v2IconPreview();
-  v2IconDlg.showModal();
+  v2IconDrawPreview();
+  $('v2IconDlg').showModal();
 }
 $('v2EmojiRow').addEventListener('click', (e) => {
   const b = e.target.closest('[data-emoji]'); if (!b) return;
-  $('v2IconInput').value = b.dataset.emoji; v2IconPreview();
+  $('v2IconInput').value = b.dataset.emoji; v2IconDrawPreview();
 });
 $('v2IconIdeas').addEventListener('click', (e) => {
   const b = e.target.closest('[data-emoji]'); if (!b) return;
   $('v2IconInput').value = b.dataset.emoji;
   v2IconColor = b.dataset.color;
-  v2RenderSwatches(); v2IconPreview();
+  v2RenderSwatches(); v2IconDrawPreview();
 });
 function v2RenderSwatches() {
-  $('v2Swatches').innerHTML = V2_PALETTE.map(c => `<button type="button" data-color="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${c === v2IconColor}"></button>`).join('');
+  $('v2Swatches').innerHTML = html`${V2_PALETTE.map(c => html`<button type="button" data-color="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${String(c === v2IconColor)}"></button>`)}`;
 }
 $('v2Swatches').addEventListener('click', (e) => {
   const b = e.target.closest('[data-color]'); if (!b) return;
-  v2IconColor = b.dataset.color; v2RenderSwatches(); v2IconPreview();
+  v2IconColor = b.dataset.color; v2RenderSwatches(); v2IconDrawPreview();
 });
-function v2IconPreview() {
+function v2IconDrawPreview() {
   const a = v2Find(v2IconFor); if (!a) return;
   const icon = $('v2IconInput').value.trim();
-  $('v2IconPreview').innerHTML = v2IconHTML({ ...a, icon: icon || undefined, iconColor: v2IconColor }, { glyph: '' });
+  $('v2IconPreview').innerHTML = html`${v2IconHTML({ ...a, icon: icon || undefined, iconColor: v2IconColor }, { glyph: '' })}`;
   for (const b of $('v2IconIdeas').querySelectorAll('[data-emoji]')) b.setAttribute('aria-pressed', String(b.dataset.emoji === icon && b.dataset.color === v2IconColor));
 }
 async function v2IconSave(btn) {
   const icon = $('v2IconInput').value.trim();
   const id = v2IconFor, gen = v2IconGen;
-  const here = () => gen === v2IconGen && v2IconDlg.open;
+  const here = () => gen === v2IconGen && $('v2IconDlg').open;
   btn.disabled = true;
   try {
     await api(`/v1/agents/${id}`, { method: 'PATCH', body: { icon: icon || null, iconColor: v2IconColor } });
-    if (here()) v2IconDlg.close();
+    if (here()) $('v2IconDlg').close();
     await refresh(false);
   } catch (e) {
     const why = /single emoji/.test(e.message) ? 'That isn’t a single emoji. Pick one above, or paste just one.' : e.message;
@@ -69,9 +69,9 @@ async function v2IconSave(btn) {
   finally { if (gen === v2IconGen) btn.disabled = false; }
 }
 /** The ✨ button: ideas to choose from, added to those already on show; nothing is saved until Save. */
-async function v2IconIdeas(btn) {
+async function v2IconAskIdeas(btn) {
   const id = v2IconFor, gen = v2IconGen, person = pagePerson;
-  const here = () => gen === v2IconGen && v2IconFor === id && v2IconDlg.open && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const here = () => gen === v2IconGen && v2IconFor === id && $('v2IconDlg').open && person === pagePerson && !pagePersonAway && !pageSignedOut;
   btn.disabled = true; btn.textContent = 'Thinking…';
   $('v2IconErr').textContent = '';
   try {
@@ -81,8 +81,8 @@ async function v2IconIdeas(btn) {
     if (!here()) return;
     const ideas = r.ideas || [];
     v2IconIdeasShown.push(...ideas.map(i => i.icon));
-    $('v2IconIdeas').insertAdjacentHTML('beforeend', ideas.map(i =>
-      `<button type="button" data-emoji="${esc(i.icon)}" data-color="${esc(i.color)}" style="--tint:${esc(i.color)}" aria-label="${esc(i.icon)}" aria-pressed="false">${esc(i.icon)}</button>`).join(''));
+    $('v2IconIdeas').insertAdjacentHTML('beforeend', html`${ideas.map(i =>
+      html`<button type="button" data-emoji="${i.icon}" data-color="${i.color}" style="--tint:${i.color}" aria-label="${i.icon}" aria-pressed="false">${i.icon}</button>`)}`);
     $('v2IconIdeasBox').hidden = !v2IconIdeasShown.length;
     $('v2IconNote').textContent = r.via === 'keywords'
       ? (r.why === 'no-ai' ? 'None of your AI sources can make ideas (that takes a Claude source of your own, in ⚙ Settings)'
@@ -92,7 +92,7 @@ async function v2IconIdeas(btn) {
         + 'You can also paste any emoji in the box above.'
       : ideas.length ? 'Pick one, then Save. Press ✨ again for different ones.'
       : 'No new ideas this time. Paste any emoji in the box above, or pick from the row below.';
-    v2IconPreview();
+    v2IconDrawPreview();
   } catch (e) { if (here()) $('v2IconErr').textContent = e.message; }
   finally { if (gen === v2IconGen) { btn.disabled = false; btn.textContent = v2IconIdeasShown.length ? '✨ More ideas' : '✨ Ideas from Hatchabot'; } }
 }
@@ -157,7 +157,7 @@ function v2SetTheme(t) {
  * presses the panel's own Close/Cancel when it has one, so any tidy-up that
  * button does still runs.
  */
-const V2_BACK_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>';
+const V2_BACK_SVG = html`<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`;
 // ---- Report a problem (docs/field-reports.md) ---------------------------------------------
 // A private draft per person, written by them here or by the Hatchabot agent
 // (prepare_problem_report). The server adds the facts and masks what must not
@@ -165,7 +165,7 @@ const V2_BACK_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden
 let reportCur = null;
 // Each draft load (and each new report) numbered: only the newest paints, so
 // a slow load of the draft clicked first cannot replace the one clicked last (#146).
-let reportGen = 0, reportListRead = 0;
+let reportGen = 0;
 /** The draft the newest load is for, while it loads: a discard of that draft stops it painting (reportDiscard). */
 let reportLoading = null;
 async function openReport(id) {
@@ -173,40 +173,38 @@ async function openReport(id) {
   $('reportReview').hidden = true; $('reportForm').hidden = false;
   $('reportDrafts').replaceChildren();
   $('reportGatherBtn').disabled = false; $('reportGatherBtn').textContent = 'Gather the details';
-  $('reportAgent').innerHTML = '<option value="">— none —</option>' + (agents ?? []).filter(a => a.state !== 'DELETED' && !a.ops)
-    .map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
-  if (!reportDlg.open) reportDlg.showModal();
+  $('reportAgent').innerHTML = html`<option value="">— none —</option>${(agents ?? []).filter(a => a.state !== 'DELETED' && !a.ops)
+    .map(a => html`<option value="${a.id}">${a.name}</option>`)}`;
+  if (!$('reportDlg').open) $('reportDlg').showModal();
   await reportLoadDrafts();
-  if (gen !== reportGen || !reportDlg.open) return;
+  if (gen !== reportGen || !$('reportDlg').open) return;
   if (id) await reportShow(id);
 }
 async function reportLoadDrafts() {
-  const gen = reportGen, read = ++reportListRead, person = pagePerson;
+  const gen = reportGen, read = latest('reportDrafts'), person = pagePerson;
   let list = [];
   try { list = await api('/v1/problem-reports'); } catch { /* none */ }
-  if (gen !== reportGen || read !== reportListRead || person !== pagePerson || pagePersonAway || pageSignedOut || !reportDlg.open) return;
+  if (gen !== reportGen || !read.ok() || person !== pagePerson || pagePersonAway || pageSignedOut || !$('reportDlg').open) return;
   // Opened on GitHub is not filed: this page cannot see Submit pressed there. So
   // one opened stays listed, marked, until it is discarded here (HB-0437).
   const open = [...list.filter(r => !r.sentAt).slice(0, 5), ...list.filter(r => r.sentAt).slice(0, 5)];
-  $('reportDrafts').innerHTML = !open.length ? '' : '<div class="sub" style="margin-bottom:4px">Drafts</div>' + open.map(r =>
-    `<button type="button" class="reportdraft" data-id="${esc(r.id)}" ${onAction('click', 'reportShow', [{ $: 'data', k: 'id' }])} style="display:flex;gap:8px;width:100%;text-align:left">
-      <span class="grow">${esc(r.title)}</span><span class="sub">${r.by === 'agent' ? 'by your Hatchabot agent · ' : ''}${r.sentAt ? `opened on GitHub ${esc(ago(r.sentAt))}` : esc(ago(r.createdAt))}</span></button>`).join('');
+  $('reportDrafts').innerHTML = !open.length ? '' : html`<div class="sub" style="margin-bottom:4px">Drafts</div>${open.map(r =>
+    html`<button type="button" class="reportdraft" data-id="${r.id}" ${onAction('click', 'reportShow', [{ $: 'data', k: 'id' }])} style="display:flex;gap:8px;width:100%;text-align:left">
+      <span class="grow">${r.title}</span><span class="sub">${r.by === 'agent' ? 'by your Hatchabot agent · ' : ''}${r.sentAt ? `opened on GitHub ${ago(r.sentAt)}` : ago(r.createdAt)}</span></button>`)}`;
 }
 function reportPaint(r) {
   reportCur = r;
   $('reportForm').hidden = true; $('reportReview').hidden = false;
   $('reportRTitle').value = r.title; $('reportBody').value = r.body;
-  $('reportReviewNote').innerHTML = (r.sentAt ? `<b>You opened this on GitHub ${esc(ago(r.sentAt))}.</b> If you pressed Submit there it is filed, and Discard removes it from this list; if not, open it again. ` : '')
-    + `${r.by === 'agent' ? '<b>Your Hatchabot agent wrote this.</b> Check its diagnosis reads right. ' : ''}`
-    + '<b>Read every line:</b> it becomes a <b>public</b> issue on GitHub, and no automatic masking can make free text fully safe. '
-    + 'Masked, in your edits too: keys and settings named like them, invite and reset codes, file paths (system folders like /usr stay, as far as nothing in them looks like yours), IP and MAC addresses, email addresses and phone numbers, your username, the names of your agents and their members, and your machines\' names and addresses. '
+  const masks = 'Masked, in your edits too: keys and settings named like them, invite and reset codes, file paths (system folders like /usr stay, as far as nothing in them looks like yours), IP and MAC addresses, email addresses and phone numbers, your username, the names of your agents and their members, and your machines\' names and addresses. '
     + 'Not masked: a person, place or machine Hatchabot has no record of, a relative path, a word after a space in a path when nothing later on the line looks like a path, a program\'s name or a lowercase folder inside a system folder, a part of a name or a username that is also a common word, written in lowercase, or a password in plain words — edit those here. A sentence that names a second path can go with the first. Masks read like {path} or {name}.';
+  $('reportReviewNote').innerHTML = html`${r.sentAt ? html`<b>You opened this on GitHub ${ago(r.sentAt)}.</b> If you pressed Submit there it is filed, and Discard removes it from this list; if not, open it again. ` : ''}${
+    r.by === 'agent' ? html`<b>Your Hatchabot agent wrote this.</b> Check its diagnosis reads right. ` : ''}<b>Read every line:</b> it becomes a <b>public</b> issue on GitHub, and no automatic masking can make free text fully safe. ${masks}`;
   // The playbook may already explain it: say so before anything is filed (2026-10-07).
   const known = r.known || [];
   $('reportKnown').hidden = !known.length;
-  $('reportKnown').innerHTML = !known.length ? '' : '<b>⚠ This may be a known problem.</b> The troubleshooting playbook (docs/troubleshooting.md) has:'
-    + '<ul style="margin:4px 0 0;padding-left:18px">' + known.map(k => `<li>${esc(k.title)}${k.fixedIn ? ` <span class="sub">— fixed in ${esc(k.fixedIn)}</span>` : ''}</li>`).join('') + '</ul>'
-    + '<div class="sub" style="margin-top:4px">Check it first: if it is that problem, its fix applies and there is nothing to report.</div>';
+  const knownItems = known.map(k => html`<li>${k.title}${k.fixedIn ? html` <span class="sub">— fixed in ${k.fixedIn}</span>` : ''}</li>`);
+  $('reportKnown').innerHTML = !known.length ? '' : html`<b>⚠ This may be a known problem.</b> The troubleshooting playbook (docs/troubleshooting.md) has:<ul style="margin:4px 0 0;padding-left:18px">${knownItems}</ul><div class="sub" style="margin-top:4px">Check it first: if it is that problem, its fix applies and there is nothing to report.</div>`;
   $('reportLinkNote').hidden = !r.trimmed;
   $('reportLinkNote').textContent = r.trimmed ? `It is too long for a GitHub link: Open on GitHub also saves ${r.fileName} — drag that file into the issue to attach the rest.` : '';
 }
@@ -326,7 +324,8 @@ addEventListener('hashchange', reportFromHash);
 function v2ConvertPanels() {
   // recoveryDlg: a secret shown once stays until it is saved — no Back arrow.
   // bpDlg: the sign-in panel is the console's kind of window, the agent's browser filling it.
-  const skip = new Set(['loginDlg', 'consoleDlg', 'bpDlg', 'v2AgentDlg', 'recoveryDlg', 'sfDlg', 'backupDlg']);
+  // confirmDlg: a yes-or-no question (askConfirm) is a small box over the page, not a panel.
+  const skip = new Set(['loginDlg', 'consoleDlg', 'bpDlg', 'v2AgentDlg', 'recoveryDlg', 'sfDlg', 'backupDlg', 'confirmDlg']);
   for (const d of document.querySelectorAll('dialog')) {
     if (skip.has(d.id) || d.classList.contains('v2panel')) continue;
     d.classList.add('v2panel');
@@ -337,7 +336,7 @@ function v2ConvertPanels() {
     back.className = 'v2pback';
     back.title = 'Back';
     back.setAttribute('aria-label', 'Back');
-    back.innerHTML = V2_BACK_SVG;
+    back.innerHTML = html`${V2_BACK_SVG}`;
     // The panel's own Cancel/Done, found NOW, in the static markup: a list row
     // rendered later can carry a ✕ that deletes something, and Back pressing
     // that was a real bug (it offered to forget a cluster server).
@@ -375,8 +374,8 @@ function initV2() {
   // The tasks panel's body, as one movable block for the agent sheet.
   const cronBody = document.createElement('div');
   cronBody.id = 'cronBody';
-  for (const el of [...cronDlg.children]) if (!el.classList.contains('v2pbar')) cronBody.append(el);
-  cronDlg.append(cronBody);
+  for (const el of [...$('cronDlg').children]) if (!el.classList.contains('v2pbar')) cronBody.append(el);
+  $('cronDlg').append(cronBody);
   // Bodies the Fleet panel and the Overview borrow, each as one movable block.
   const wrapBody = (dlg, id, withTitle) => {
     const body = document.createElement('div');
@@ -386,7 +385,7 @@ function initV2() {
     for (const el of [...dlg.children]) if (!el.classList.contains('v2pbar')) body.append(el);
     dlg.append(body);
   };
-  wrapBody(healthDlg, 'healthDlgBody', false);
+  wrapBody($('healthDlg'), 'healthDlgBody', false);
   // The voice and web-search keys are outside services an agent can use —
   // they sit with the Google accounts under Connections, not with AI sources.
   $('paneConn').insertAdjacentHTML('beforeend', '<h4 class="v2sec" id="extraKeysHead">Keys for extra abilities</h4>');
@@ -409,7 +408,7 @@ function initV2() {
   $('paneV2Derived').append($('derivedSection'));
   TABS.derived = 'paneV2Derived';
   for (const [key, text] of Object.entries(V2_SETTINGS_HEAD)) {
-    $(TABS[key])?.insertAdjacentHTML('afterbegin', `<h4 class="v2sec v2settingshead" hidden>${esc(text)}</h4>`);
+    $(TABS[key])?.insertAdjacentHTML('afterbegin', html`<h4 class="v2sec v2settingshead" hidden>${text}</h4>`);
   }
   $('v2ClassicMap').hidden = !CLASSIC_WAS_ON;
   $('consoleGearBtn').hidden = false;

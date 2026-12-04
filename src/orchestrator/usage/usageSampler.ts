@@ -1,12 +1,13 @@
+import type { CapOutcome } from '../../domain/capOutcome.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
-import { cappedModelOf, syncContextCap } from '../memory/compaction.js';
+import { isBusy } from '../coordination/busy.js';
 import { snapshotDailyUsage } from './fleetUsage.js';
 import { evaluateModelChanges, fileGuardProposals } from './modelLedger.js';
 import { sampleSourceUsage } from './sourceUsage.js';
+import type { RunningSource } from './tokenHealth.js';
 import { runTokenWatch } from './tokenWatch.js';
 import { runUsageAlerts } from './usageAlerts.js';
 
@@ -57,6 +58,14 @@ export interface UsageSamplerDeps {
   tell: (ownerId: string, agent: Agent, text: string) => Promise<boolean>;
   /** A card waiting on the owner's phone (the quality guard's switch-back). Never rejects. */
   push: (ownerId: string, headline: string, detail?: string) => void;
+  /**
+   * The context cap's (memory/compaction.ts, handed in where the services are
+   * built, so the usage folder imports no memory; HB-1620): the source and
+   * model an agent's container runs, which its cap is written for, and the
+   * write of its cap into the container's config.
+   */
+  cappedModelOf: (store: Store, agent: Agent) => { profile: RunningSource; provider: string; id: string } | undefined;
+  syncContextCap: (deps: { store: Store; provider: RuntimeProvider; log?(e: string, d: Record<string, unknown>): void }, agent: Agent, runtimeRef: string) => Promise<CapOutcome>;
   /** The budgets' pass, last in each usage pass. */
   budgetPass: () => Promise<unknown>;
   /** The service log. */
@@ -66,7 +75,7 @@ export interface UsageSamplerDeps {
 }
 
 export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
-  const { store, secrets, providerFor, trace, log } = deps;
+  const { store, secrets, providerFor, trace, log, cappedModelOf, syncContextCap } = deps;
   const tellUsageSpike = deps.tell;
 
   let usageSampling: Promise<unknown> | null = null;

@@ -124,13 +124,20 @@ function world(opts: { knockCacheMs?: number; sweepEveryMs?: number; nameRetryMs
     store, secrets,
     providerFor: w.providerFor,
     trace: (agentId) => (event, detail) => { w.traced.push({ agentId: agentId ?? (detail.agentId as string | undefined), event, detail }); },
-    channel: { pool: (opts.pool ?? {}) as never },
+    channel: { pool: opts.pool ?? {} } as never,
     connectors: { slack: fakeConnector(() => w, 'slack'), discord: fakeConnector(() => w, 'discord') },
     oweRebuild: (agentId) => { w.owed.push(agentId); },
     nameRetryMs: opts.nameRetryMs ?? 0,
     opsPush: { waiting: async (ownerId, headline) => { w.pushes.push({ ownerId, headline }); return true; } },
     knockCacheMs: opts.knockCacheMs ?? 0,
     sweepEveryMs: opts.sweepEveryMs ?? 0,
+    // The bot changes (botChanges.ts) are held through the routes (test/channelChanges.test.ts).
+    isArchiving: () => false,
+    agentGone: () => false,
+    rebuildOrOwe: () => 'not-started',
+    kickRebuild: () => false,
+    warn: () => {},
+    error: () => {},
   });
   stopped.push(w.channels);
   w.agent = (id, o = {}) => {

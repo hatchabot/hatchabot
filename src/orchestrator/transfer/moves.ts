@@ -6,12 +6,12 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { allowedPeerAddress, pinnedPeerFetch, type PeerFetch } from '../../util/peerAddress.js';
-import { markBusy } from '../lifecycle/busy.js';
+import { markBusy } from '../coordination/busy.js';
 import { derivedByTag, ensureImageOn } from '../machines/imageRecipe.js';
 import { migrateAgent, moveState, preflight, type MigrateOptions, type MigrateResult, type MoveState, type Peer, type PreflightAnswer } from './migrate.js';
 import { moveAgentToHost } from './moveHost.js';
 import { TransferError } from './transfer.js';
-import type { ProvisionDeps } from '../lifecycle/provision.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 
 /** What another server asks before it sends an agent here (POST /v1/agents/preflight's body). */
 export type PreflightAsk = Parameters<typeof preflight>[2];

@@ -147,21 +147,26 @@ describe('void calls cannot end the process (HB-0374)', () => {
       const store = new Store(new Database(':memory:'));
       const f = Fastify();
       const secrets = { put: async () => {}, get: async () => 'made-up', delete: async () => {} };
-      await registerRoutes(f, { store, secrets: secrets as never, providers: new Map(), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+      const { services } = await registerRoutes(f, { store, secrets: secrets as never, providers: new Map(), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
       const fail = () => { throw new Error('SQLITE_FULL: database or disk is full'); };
       for (const m of ['getAppPending', 'getAgent', 'setAppPendingError', 'listBudgetPauses', 'listAllActiveAgents', 'listAdoptPending'] as const) (store as never as Record<string, unknown>)[m] = fail;
-      return f as unknown as Record<'runPausedReplies' | 'retargetCronSweep' | 'quickCronRetarget' | 'runPendingApp', (id?: string) => Promise<void>>;
+      return {
+        runPausedReplies: services.usage.budgets.runPausedReplies,
+        retargetCronSweep: services.schedules.sweeps.retargetCronSweep,
+        quickCronRetarget: services.schedules.sweeps.quickCronRetarget,
+        runPendingApp: services.apps.installed.runPendingApp,
+      };
     }
 
     it('none of them rejects', async () => {
       const app = await brokenStore();
-      await expect(app.runPausedReplies!()).resolves.toBeUndefined();
-      await expect(app.retargetCronSweep!()).resolves.toBeUndefined();
-      await expect(app.quickCronRetarget!()).resolves.toBeUndefined();
-      await expect(app.runPendingApp!('a1')).resolves.toBeUndefined();
+      await expect(app.runPausedReplies()).resolves.toBeUndefined();
+      await expect(app.retargetCronSweep()).resolves.toBeUndefined();
+      await expect(app.quickCronRetarget()).resolves.toBeUndefined();
+      await expect(app.runPendingApp('a1')).resolves.toBeUndefined();
       // Each can run again: the guard it holds was let go.
-      await expect(app.quickCronRetarget!()).resolves.toBeUndefined();
-      await expect(app.runPausedReplies!()).resolves.toBeUndefined();
+      await expect(app.quickCronRetarget()).resolves.toBeUndefined();
+      await expect(app.runPausedReplies()).resolves.toBeUndefined();
     });
 
     it('nor does the ops drift check', async () => {

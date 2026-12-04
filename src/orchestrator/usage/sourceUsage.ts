@@ -5,7 +5,7 @@ import { agentUsage } from './usage.js';
 import { estimateCost } from './pricing.js';
 import { parseLoopLines } from '../../domain/loopLines.js';
 import { CALL_RE, logKey, stampKey } from '../../domain/modelCallLines.js';
-import { hourOfMs, OWN_BRAVE } from '../settings/searchUsage.js';
+import { hourOfMs, OWN_BRAVE, ownSearchKey } from '../settings/searchUsage.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { keyedLock, type KeyedLock } from '../../util/queues.js';
 
@@ -70,7 +70,7 @@ const SEARCH_RETAIN_MS = 400 * DAY;
 
 /**
  * An agent's Brave searches on its own key, filed as OWN_BRAVE (HB-0578): its
- * own BRAVE_API_KEY wins over the fleet's in its container (provision.ts), so
+ * own BRAVE_API_KEY wins over the fleet's in its container (provisioning/runtimeSpec.ts), so
  * they are its own bill, not the fleet credit. The reader cannot tell the two
  * apart, so a count already stored is never filed again: for each hour, only
  * what the reading has beyond the hour's stored total, fleet and own together,
@@ -146,23 +146,6 @@ export function storeSearchHours(
     by[r.provider] = Math.max(by[r.provider] ?? 0, r.n);
   }
   store.setSearchHours(agentId, first, out);
-}
-
-/**
- * Whether the Brave key saved on an agent is its own, as the build decides
- * (buildRuntimeSpec): one equal to the fleet's key is the fleet's (HB-0578,
- * fifth review). For an agent no build has stamped since the upgrade.
- * Undefined when its secrets cannot be read: the saved key counts as its own.
- */
-export async function ownSearchKey(store: Pick<Store, 'listAgentEnv'>, secrets: Pick<SecretStore, 'get'> | undefined, agentId: string): Promise<boolean | undefined> {
-  const env = store.listAgentEnv(agentId).find((e) => e.name === 'BRAVE_API_KEY');
-  if (!env) return false;
-  if (!secrets) return undefined;
-  const { SEARCH_KEY_REF } = await import('../lifecycle/provision.js');
-  const mine = await secrets.get(env.secretRef).catch(() => undefined);
-  if (mine === undefined) return undefined;
-  const fleet = await secrets.get(SEARCH_KEY_REF).catch(() => undefined);
-  return mine !== fleet;
 }
 
 export interface SampleDeps {

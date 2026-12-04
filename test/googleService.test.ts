@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { importsTook } from '../src/providers/mockProvider.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { GOOGLE_CLIENT_REF, withConnectionLock } from '../src/orchestrator/google/googleConnections.js';
 import { createConnectionsAndAccess, type ConnectionsAndAccess } from '../src/orchestrator/google/connectionsAndAccess.js';
 import type { Agent } from '../src/domain/types.js';

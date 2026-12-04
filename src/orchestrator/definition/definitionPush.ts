@@ -3,11 +3,11 @@ import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, readSection, removeSecti
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { semaphore } from '../../util/queues.js';
-import { AgentBusyError, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { CORE_FILES_WAIT_MS } from '../files/coreFileTurns.js';
-import { operationRefusal } from '../lifecycle/operations.js';
+import { operationRefusal } from '../coordination/operations.js';
 import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
 import { applyParamValues, pushedParameters, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';

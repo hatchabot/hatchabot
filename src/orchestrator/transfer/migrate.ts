@@ -2,9 +2,9 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { exportAgent, importProfile, TransferError } from './transfer.js';
 import { existsSync } from 'node:fs';
-import type { ProvisionDeps } from '../lifecycle/provision.js';
-import { whileBusy } from '../lifecycle/busy.js';
-import { beginOperation, currentBootId, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../lifecycle/operations.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { whileBusy } from '../coordination/busy.js';
+import { beginOperation, currentBootId, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
 import { pinnedPeerFetch, type PeerFetch, type PeerRequestInit } from '../../util/peerAddress.js';
 

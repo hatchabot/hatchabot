@@ -22,8 +22,10 @@ local Docker.
 3. reconcile every agent's state with what Docker reports;
 4. register sign-in (`registerAuth`);
 5. register routes (`registerRoutes`, which builds each feature's service
-   once, puts the ones other features call on the route context, and
-   registers each feature's route file in turn);
+   once, leaves first, puts the ones other features call on the route
+   context, and registers each feature's route file in turn; where two
+   services need each other, the one built first reaches the other through
+   a named port, `src/api/latePorts.ts`);
 6. start timers (the services' timers start as each is built, and end in
    its `stop()`);
 7. listen.
@@ -36,7 +38,7 @@ one file into many).
 
 | Module | Size | Role |
 |---|---|---|
-| `src/orchestrator/` | 50k lines, 185 files in 28 folders | Use cases, a service per feature: lifecycle (provision, rebuild, create, edits), sources, usage and budgets, schedules, backups, transfer, apps, members, channels, console, machines, memory, Google and the rest |
+| `src/orchestrator/` | 64k lines, 213 files in 30 folders | Use cases, a service per feature: lifecycle (create, edits, start, stop, sleep), provisioning (setup, rebuild, the runtime spec), the shared primitives (coordination: the reservation, operations), sources, usage and budgets, schedules, backups, transfer, apps, members, channels, console, machines, memory, Google and the rest |
 | `src/api/` | 21k lines, 69 files in 8 folders | HTTP: a route file per feature, in the folder of its area (sign-in, console, agents, chat, data, usage, machine, ops), with auth and the console proxy; at the top `routes.ts`, which builds the services and registers the route files, its context, and what every folder shares: public access, trust, the request log |
 | `src/store/` | 7k lines, 2 files | One `Store` class: 89 tables and about 500 methods; the schema's numbered steps (`schemaVersion.ts`) |
 | `src/providers/` | 5.1k lines | The `RuntimeProvider` interface; local Docker, mock, runner resolution |
@@ -71,8 +73,8 @@ outward. Routes contain no SQL: all data access goes through `Store`.
 
 - Agent state changes go through `src/domain/stateMachine.ts`.
 - One operation per agent at a time: its reservation, with what it is for
-  (`src/orchestrator/lifecycle/reservations.ts`; the busy flag,
-  `src/orchestrator/lifecycle/busy.ts`, is its facade), plus
+  (`src/orchestrator/coordination/reservations.ts`; the busy flag,
+  `src/orchestrator/coordination/busy.ts`, is its facade), plus
   per-agent and per-class queues (each a `keyedLock`, `src/util/queues.ts`).
 - Every route is classified public or private
   (`src/api/publicRoutes.ts`).
@@ -84,10 +86,21 @@ outward. Routes contain no SQL: all data access goes through `Store`.
 - Secrets are encrypted at rest and never pass through a model.
 - Since 2.191.0:
   - imports point only down the direction above (`test/layers.test.ts`);
+  - no two folders of `src/orchestrator/` newly import each other: the pairs that do are listed and the list only shrinks (`test/orchestratorFolders.test.ts`, HB-1620); the shared primitives (`src/orchestrator/coordination/`: the reservation, durable operations, a confirmed stop, a wait for a container, the rebuilds refused at render, the compactions running now, the door policies last asserted) import no feature folder, and the builds (`src/orchestrator/provisioning/`: setup, rebuild, the runtime spec, the memory re-index) import no lifecycle;
   - `src/api/routes.ts` registers no route and `src/api/` casts no request
     body, both held at zero (`test/sizeRatchets.test.ts`);
+  - `registerRoutes` holds wiring, not rules (HB-1619): its length, its
+    declarations that are not wiring, the consts it names above their line
+    and the `app as unknown as` casts in `src/api/` are ceilings that only
+    fall (`test/sizeRatchets.test.ts`); no service's factory calls one of
+    its deps while it is being built (`test/wiringOrder.test.ts`); a real
+    cycle is a named port, filled where the later service is built and
+    checked filled before the routes answer (`src/api/latePorts.ts`); the
+    services `src/index.ts` and the tests reach are on the handle it
+    returns (`services`), not set on the Fastify instance;
   - every Map or Set that outlives a request, and every keyed lock
-    (`keyedLock`), is listed below ("In-memory state, sorted") as a lock or
+    (`keyedLock`), coalescer (`coalescer`) and "newest wins" check
+    (`revisions`), is listed below ("In-memory state, sorted") as a lock or
     a cache (`test/inMemoryState.test.ts`),
     and what a restart may not lose is in the store, with tests that
     restart in the middle
@@ -186,8 +199,9 @@ files; a clean result does not mean complete syntax coverage.
 Every Map and Set that outlives a request, in the routes' closure, the
 services and the modules (a fixed list of words, such as `RESERVED_ENV_EXACT`,
 is not state and is not here), and every keyed lock (`keyedLock`, a Map of
-turns of its own: each is a row under the name it is kept as). Each is one
-of three kinds:
+turns of its own), coalescer (`coalescer`, a Map of the runs under way) and
+"newest wins" check (`revisions`, a Map of each key's newest request): each
+is a row under the name it is kept as. Each is one of three kinds:
 
 - **Lock**: it orders, guards or carries work inside this process (a queue,
   a flag, a count of what is under way, a live connection, a value one step
@@ -206,8 +220,8 @@ at the start:
 | The detach waiting behind `classEditsUnderWay` (`lifecycle/classChanges.ts`, HB-0820) | The agent stayed in a class it had drifted from, and the class's next edit wrote over its owner's choice. | Stored with the write that drifted it: `agent_holds`, `class-detach`. Decided by the same process once the edit is done, or by the next process as it builds the service, before any request. |
 | The write a `modelApplies` queue still owed (`lifecycle/modelRuntime.ts`) | A model stored and not yet on its runtime waited for a rebuild, shown as pending. | Asked for in the store: `agent_holds`, `model-apply`, with the model where the caller passes `apply` to `Store.setAgentModel` (the model route, a class change, the budget), and when it is queued otherwise. The next process serves the asks it finds (`applyOwed`). |
 | The run `budgetSyncs` still owed (`lifecycle/memoryLimits.ts`) | An agent busy or being rebuilt when its cap moved kept the old budget in its AGENTS.md until its next start, wake, rebuild or change of cap. | Not stored: nothing has to say which agents were owed. The next process tells every running agent its budget once (`tellRunning`), and a section that says the cap is left as it is. |
-| `embedToIndex` (`src/orchestrator/lifecycle/provision.ts`) | A build that changed the memory search engine and was resumed after a restart skipped its re-index: memory search stayed paused. | Stored when the build's container is accepted: `agent_holds`, `embed-reindex`, until the re-index step has ended. |
-| `skipPoolOnce` (`src/orchestrator/lifecycle/provision.ts`) | A new agent whose owner declined a pool bot, cut off before its setup had parked it for a token: its Retry leased a pool bot. | Stored with the agent's row: `agent_holds`, `skip-pool`, until the step is parked or has its bot. |
+| `embedToIndex` (`src/orchestrator/provisioning/memoryIndex.ts`) | A build that changed the memory search engine and was resumed after a restart skipped its re-index: memory search stayed paused. | Stored when the build's container is accepted: `agent_holds`, `embed-reindex`, until the re-index step has ended. |
+| `skipPoolOnce` (`src/orchestrator/provisioning/setup.ts`) | A new agent whose owner declined a pool bot, cut off before its setup had parked it for a token: its Retry leased a pool bot. | Stored with the agent's row: `agent_holds`, `skip-pool`, until the step is parked or has its bot. |
 
 A hold that would change an agent is taken up by the process after the one
 that kept it, or not at all. A release from before `agent_holds` (v2.190.0 and older) neither
@@ -318,9 +332,10 @@ its place in `recovering`, the memory service's (below), through
 | `botNameCache` | `chatBots.ts` | cache | Nothing: a Telegram bot's display name is asked of Telegram again. |
 | `channelRechecks` | `chatBots.ts` | lock | Nothing: the re-check it held ends with the process. |
 | `knockCache` | `knocks.ts` | cache | Nothing: the knocks are read from the container again. |
-| `knockReads` | `knocks.ts` | lock | Nothing: the read of an agent's knocks under way, shared by the callers that miss `knockCache` meanwhile; it ends with the process. |
+| `knockReads` | `knocks.ts` | lock | Nothing: the read of an agent's knocks under way (a `coalescer`), shared by the callers that miss `knockCache` meanwhile; a read that a forget disowned does not fill the cache; it ends with the process. |
 | `announcedPairings` | `knocks.ts` | cache | A knock still waiting is pushed to the owner's phone once more by the next sweep. Kept for an agent the sweep did not read (down, or its app unread), or whose owner's manager could not be pushed to, until it is deleted, so only a restart tells a knock twice. |
 | `pairingSweeping` | `knocks.ts` | lock | Nothing: one sweep at a time; the next starts a minute after the start. |
+| `knockChanges` | `pairingChanges.ts` | lock | Latest in-flight knock-setting request owns rollback; removed on completion. A restart ends the requests, while the setting stays in the Store (HB-1584). |
 
 A Slack or Discord bot name still owed is kept in its channel's settings
 (`pendingName`) and a Telegram pool bot's in the pool's table, so the name
@@ -384,7 +399,7 @@ start, wake or rebuild.
 | `pendingConsoleSessions` | `consoleGate.ts` | lock | Nothing: the console requests and handshakes under way, each with the browser session a sign-out ends; they end with the process. |
 | `open` | `consoleSockets.ts` | lock | The open console sockets, which close with the process; a browser opens its console again. |
 | `panelAccess`, `pendingPanelOpens` | `signInPanels.ts` | lock | The open sign-in panels and the opens under way, with what let each in; they close with the process. |
-| `#pending`, `#byId`, `#byAgent` | `browserPanel.ts` | lock | The open panels. |
+| `#pending`, `#byId`, `#byAgent`, `#stepTurns` | `browserPanel.ts` | lock | The open panels, and each one's Back or Forward under way (`#stepTurns`, a `revisions()`: a reply to an older step does nothing). |
 
 Its three timers end with `stop()`: the open sockets' sweep and the panels'
 sweep (every 30 seconds, also under the tests, as before) and the browsers'
@@ -475,7 +490,7 @@ start and then every 24 hours, the quick one every `CRON_QUICK_CHECK_MS`
 three minutes after the start, as before. The quick pass gives the adopts
 still waiting for their agent (`finishDeferredAdopts`, the moves, import
 and export service's, with `adoptRan` and `adoptLastTry`) their turn first. A template's tasks parked at
-import are the store's (`getPendingSchedules`), added by provision.ts.
+import are the store's (`getPendingSchedules`), added by schedules/templateTasks.ts.
 
 **The Google connections and access service** (`src/orchestrator/google/`, HB-0808)
 
@@ -607,7 +622,7 @@ step 15 part A) has no Map or Set of its own. The one search watch it builds
 (`createSearchWatch`, webSearch.ts) keeps `settled` (below, with the
 modules) and plain variables for the check and the pass under way; a
 check or a pass cut off by a restart is made again by the tick. A key is
-the secret store's, and reaches an agent at its provision (provision.ts),
+the secret store's, and reaches an agent at its provision (provisioning/runtimeSpec.ts),
 as before; which provider an agent searches with is put right by the
 watch's next pass. The watch's tick (every ten minutes, `unref()`'d, off
 under VITEST only, as before) starts as the service is built and ends with
@@ -740,12 +755,9 @@ they were never cleared at shutdown before.
 
 | State | Kind | What a restart loses |
 | --- | --- | --- |
-| `onceHeld` | lock | Nothing: one request at a time for a key. |
 | `removingHosts` | lock | Nothing of its own. A removal cut off leaves the host's row, and Remove is pressed again. |
 | `webChatInFlight` | lock | Nothing: web chat turns in flight. |
 | `remoteProviderCache` | cache | Nothing: made again on first use. |
-| `aliasCache` | cache | Nothing: read again. |
-| `restartsSeen` | cache | A container's restart while Hatchabot was down is not noticed. |
 
 Beside these: the flags that keep one pass of a sweep at a time. All locks.
 
@@ -753,23 +765,25 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `reservations`, `freed` | `lifecycle/reservations.ts` (its facade `lifecycle/busy.ts`: the busy flag) | lock | Each agent's one reservation, with its holder (only that holder's release lets it go, HB-1385) and what it was taken for (its purpose, named at every take, HB-1465), and who waits for one to be let go. The work it guarded ends with the process, and what that work left is made up for at the start by what its purpose is: a long change is an operation on disk, settled by `resumeOperations` and left alone by reconcile meanwhile; a start, stop, sleep, wake or pause leaves the record for reconcile to judge by the container; downloads and manager tool refreshes additionally keep their owed restart in the store (`download-stop` and `ops-tools-restart`); what is owed after one is in the store (an AGENTS.md sync and a budget's pause in `agent_holds`, a bot handover's rebuild on the agent's record, template tasks still to add, an adopt's re-point); a write to its files, tasks, apps, settings or people is one change that ends where it stood, with its own snapshot or record. Cut off, some leave an agent that ran stopped until its owner starts it (see the backlog): a bot handover (Telegram's detach or swap, a Discord or Slack bot's swap or detach, `stopForBotHandover`), with only its rebuild owed at that Start (HB-0830). Downloads and manager tool refreshes now keep their owed restart in the store. The reservations themselves are never kept in the database: `test/reservations.test.ts` restarts in the middle of one of each (a Stop, an Archive, an AGENTS.md sync, a file save before its rename). |
-| `filesReplacing`, `watchers` | `lifecycle/operations.ts` | lock | Nothing: a snapshot compares the count before and after one read; a wait for an operation's row. |
-| `embedDecision`, `renderedFrom` | `lifecycle/provision.ts` | lock | Nothing: what one build hands its own next step, until its container is accepted. A build cut off before that is run again and decides again. |
-| `gitAccessTurns` | `lifecycle/provision.ts` | lock | Nothing: a key not scrubbed is a removal in the store. |
-| `renderRefused` | `lifecycle/provision.ts` | cache | A rebuild refused at render is tried once more by the sweep, sooner. |
-| `sessionsGapAfterForce` | `lifecycle/provision.ts` | cache | One forced index more at the next rebuild, at most. |
-| `unsureSaid`, `budgetUnsureSaid` | `lifecycle/provision.ts` | cache | A section its code fences leave unsure is said once more, at the next sync and at each start's `tellRunning`. |
-| `markPending`, `waking` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. |
+| `reservations`, `freed` | `coordination/reservations.ts` (its facade `coordination/busy.ts`: the busy flag) | lock | Each agent's one reservation, with its holder (only that holder's release lets it go, HB-1385) and what it was taken for (its purpose, named at every take, HB-1465), and who waits for one to be let go. The work it guarded ends with the process, and what that work left is made up for at the start by what its purpose is: a long change is an operation on disk, settled by `resumeOperations` and left alone by reconcile meanwhile; a start, stop, sleep, wake or pause leaves the record for reconcile to judge by the container; downloads and manager tool refreshes additionally keep their owed restart in the store (`download-stop` and `ops-tools-restart`); what is owed after one is in the store (an AGENTS.md sync and a budget's pause in `agent_holds`, a bot handover's rebuild on the agent's record, template tasks still to add, an adopt's re-point); a write to its files, tasks, apps, settings or people is one change that ends where it stood, with its own snapshot or record. Cut off, some leave an agent that ran stopped until its owner starts it (see the backlog): a bot handover (Telegram's detach or swap, a Discord or Slack bot's swap or detach, `stopForBotHandover`), with only its rebuild owed at that Start (HB-0830). Downloads and manager tool refreshes now keep their owed restart in the store. The reservations themselves are never kept in the database: `test/reservations.test.ts` restarts in the middle of one of each (a Stop, an Archive, an AGENTS.md sync, a file save before its rename). |
+| `aliasCache` | `lifecycle/defaultAliases.ts` | cache | Nothing: read again (HB-1619 moved it out of the routes' closure). |
+| `restartsSeen` | `lifecycle/selfRestarts.ts` | cache | A container's restart while Hatchabot was down is not noticed (HB-1619 moved it out of the routes' closure). |
+| `filesReplacing`, `watchers` | `coordination/operations.ts` | lock | Nothing: a snapshot compares the count before and after one read; a wait for an operation's row. |
+| `embedDecision`, `renderedFrom` | `provisioning/runtimeSpec.ts` | lock | Nothing: what one build hands its own next step, until its container is accepted. A build cut off before that is run again and decides again. |
+| `gitAccessTurns` | `apps/gitDataSources.ts` | lock | Nothing: a key not scrubbed is a removal in the store. |
+| `renderRefused` | `coordination/renderRefusals.ts` | cache | A rebuild refused at render is tried once more by the sweep, sooner. |
+| `sessionsGapAfterForce` | `provisioning/memoryIndex.ts` | cache | One forced index more at the next rebuild, at most. |
+| `unsureSaid`, `budgetUnsureSaid` | `files/agentsMd.ts` | cache | A section its code fences leave unsure is said once more, at the next sync and at each start's `tellRunning`. |
+| `markPending`, `waking` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. |
 | `wakeFailures`, `refusedTokens` | `lifecycle/hibernate.ts` | cache | Three more tries at a wake that fails; a refused token is said once more. |
-| `compactingNow`, `capSyncs` | `memory/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |
+| `compactingNow`, `capSyncs` | `coordination/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |
 | `sampling`, `lastStarted` | `usage/sourceUsage.ts` | lock, cache | Nothing: list order once. |
 | `refusals`, `retried` | `usage/budgets.ts`, `usage/usageAlerts.ts` | cache | A refusal's daily line, or a warning that did not arrive, once more. |
 | `setOwners`, `copiesUnderWay` | `backups/backupFiles.ts` | cache, lock | Nothing: a move's leftover copies are swept at the start. |
-| `memo`, `assertions` | `channels/dmPolicyMemo.ts` | cache | Every door policy is asserted once more. |
+| `memo`, `assertions` | `coordination/dmPolicyMemo.ts` | cache | Every door policy is asserted once more. |
 | `channelConfigTurns` | `members/members.ts` | lock | Nothing: one write of an agent's chat-app access on its volume at a time (`inChannelConfigTurn`: its door, a grant or a scrub of someone, a room's users, the rest of an app's section of openclaw.json), in the order asked for, each deciding what it writes in its turn (HB-1554); one per process, kept by its store. Each write of an owner's press waits about half a minute at most for its turn (`PRESS_WAIT_MS`: a press with several apps' doors, and a look again, a few times that), and a turn asked for inside its own agent's turn is refused (`turnsHeld`, an AsyncLocalStorage), not left waiting for itself. What waits ends with the process. A removal cut off in its turn leaves the row active (its flip is the turn's last step), so they are still listed until the owner removes them again; an old process's one-shot still writing is removed before the next process's first write on that volume (HB-0509). |
 | `cache`, `hits` | `machines/runtimeCaps.ts`, `usage/agentCosts.ts` | cache | Nothing. |
-| `probing` | `machines/runtimeCaps.ts` | lock | Nothing: the probe under way per image, which everyone asking meanwhile waits for (HB-1020). |
+| `probing` | `machines/runtimeCaps.ts` | lock | Nothing: the probe under way per image (a `coalescer`), which everyone asking meanwhile waits for (HB-1020). |
 | `settled` | `settings/webSearch.ts` | cache | Nothing: each agent's search setting is looked at once more. |
 | `warmCache` | `sources/warmModels.ts` | cache | Nothing: each model server is asked again (one question at a time per server, HB-1102). |
 | `sweeping`, `buildFailed`, `sizes` | `console/browser.ts` | lock, cache, cache | A failed browser image build is tried once more, sooner. |
@@ -785,9 +799,11 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
+| `onceHeld` | `api/requestHolds.ts` | lock | Nothing: one request at a time for a key (HB-1619 moved it out of the routes' closure). |
 | `keyedLock` | `util/queues.ts` | lock | Nothing of its own: each lock it makes is a row in these tables under the name it is kept as (`agentsMdTurns`, `rowLocks`, `envLocks` and the rest), holding each key's turns (forgotten once idle) and the deadlines of the waiters with a wait limit (brought forward by its `stop()`). What waits in one ends with the process. |
+| `coalescer`, `revisions` | `util/queues.ts` | lock | Nothing of their own: each one made is a row in these tables under the name it is kept as. A coalescer holds each key's run under way (`waking`, `probing`, `keyMaking`, `knockReads`), forgotten as it settles; a `revisions()` holds each key's newest request while it is current and not ended (`#stepTurns`, `#keyChanges`, `#changes`), and nothing for an idle key. What either holds ends with the process. |
 | `#modelGens` | `store/store.ts` | lock | Nothing: write counts that two steps of one request compare. |
-| `#pending`, `#changedAt` | `channels/telegramManual.ts` | cache | Nothing: a pasted token is held on disk and read back at the start. |
+| `#pending`, `#changes` | `channels/telegramManual.ts` | cache, lock | Nothing: a pasted token is held on disk and read back at the start. `#changes` (a `revisions()`) is each change of an agent's held token, which the boot read checks before it takes what it read; it keeps an agent only while that read runs. |
 | `#nameTurns` | `channels/telegramPool.ts` | lock | Nothing: one name write per pool bot at a time; a name still owed is in the pool's table (`desired_name`) and the sweep writes it. |
 | `#sayingGoodbye` | `channels/telegramPool.ts` | lock | Nothing: a freed pool bot is not leased while a farewell goes out (a count per bot, one for each release saying goodbye), and a lease that finds only such bots waits for the first to be out, or for any spare freed meanwhile (`#spareFreed`), 70 s at most, then looks once more. A farewell a restart cut off stops there; whom it told is in the pool's table (`farewell_told`), so the same release run again tells only the rest. |
 | `#releasedFrom` | `channels/telegramPool.ts` | lock | Nothing: which agent this process let each pool bot go from, and when, so that a lease waits for that agent's channel row to go rather than call the bot connected, for 70 s from the let-go (or its farewell's end) at most; a row still there after that is a live agent's, as after a restart. After a restart, a row a detach or delete left keeps its bot out of the pool (never offered, nor removed) until that Detach or Delete is run again. |
@@ -797,13 +813,13 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 | `#tunnels`, `#tunnelOpening` | `providers/localDockerProvider.ts` | lock | The open tunnels to runners, opened again on use. |
 | `providers`, `remoteProviders` | `index.ts` | cache | Nothing. |
 | `modelTurns`, `envLocks` | `embedder/embedder.ts`, `config/envFile.ts` | lock | Nothing: a half-made model copy is cleared at the next fetch. |
+| `#keyChanges` | `embedder/embedder.ts` | lock | Nothing: whether the keys file changed while a start copied it to a runner (a `revisions()`, one key); the next start copies it again. |
 | `buckets`, `byteBuckets`, `inflightBy` | `embedder/door.ts` (the embedding door's own process, in its container) | cache, cache, lock | Nothing at a restart of Hatchabot: the door runs on. Its own restart gives each key a full minute's calls and bytes again, and ends the calls in flight. A key's buckets are dropped once they are full again, looked at once a minute, and its count of calls in flight at zero, so a deleted agent or guest leaves nothing behind (HB-1022). |
 | `failures`, `strikes` | `api/signIn/auth.ts` | cache | A count below its limit starts again (the rest of one window's tries). A count that refuses (a lockout) and its strikes are in the store as well (`rate_hits`) and read back at the start, under the same bound (HB-0836). The bound is 10,000 counts: past it, this machine's own side's address counts below their limit and names typed there that are nobody's account go first, then that side's address lockouts (a peer on the machine can forge forwarded-for addresses); every count at the public address (all held to the public ceiling), the ceiling itself, accounts' counts and the shared ones go last. So no flood from the machine's side lets an account's lockout, a public address's lockout or the public ceiling go (HB-1389). Only a count at the public address gets a strike (a forwarded-for address that reads like one is an address on this side), and the strikes are held to the same bound (HB-1389 review). |
 | `pending` | `api/signIn/auth.ts` | lock | Nothing: guesses being checked. |
 | `revoked`, `unsaved` | `api/publicAccess.ts` | cache, lock | Nothing: the signed-out passes are in the store and read back at the start. A sign-out whose record could not be written was refused (503) and is written again until saved (HB-0957); one still not saved at a restart is lost, and its copies work again. |
 | `noticePairs`, `noticeDay`, `announced`, `perAddress` | `api/publicAccess.ts` | cache | The limits on new-device notices and the per-minute ceiling start again; a sign-in is announced once more (HB-0836). |
 | `sockets`, `upgraded`, `publicSockets`, `proxySockets`, `decided`, `#waiting`, `unanswered`, `running` | `api/publicAccess.ts`, `api/trust.ts`, `api/proxyListener.ts`, `api/console/consoleProxy.ts` | lock | The open connections, and what each console socket still waits for; for each connection to the listener for a proxy, whether its peer's user is believed, and whether a "cannot tell" is being asked again (HB-1239). |
-| `knockChanges` | `api/chat/channelRoutes.ts` | lock | Latest in-flight knock-setting request owns rollback; removed on completion. A restart ends the requests, while the setting stays in the Store (HB-1584). |
 | `challenges` | `api/signIn/secondFactor.ts` | lock | A passkey ceremony under way is begun again. |
 | `#certs`, `cache`, `files` | `api/signIn/identity.ts`, `api/console/controlUiMath.ts`, `api/machine/pageRoutes.ts` | cache | Nothing. |
 | `confirmers`, `opsBrokers`, `confirming` | `api/ops/mgmtChat.ts` | cache, cache, lock | Nothing: a card is in the store. |
@@ -822,3 +838,92 @@ service's start, stop, restart, removal and health tick (`#busy`, through
 its tail is caught where it is kept. `grantChain` has one key too, but it is
 a `keyedLock` beside the two Google turns keyed by agent and by owner
 (`connectionChains`, `vaultChains`), so the three are one kind.
+
+## Lock order (HB-1622)
+
+Measured from the code at 2.200.0. There are three kinds of lock, and they
+do not wait the same way:
+
+- **The agent's reservation** (`whileBusy`, `markBusy`;
+  `src/orchestrator/coordination/reservations.ts`) is a try lock: a take while
+  it is held is refused at once (`AgentBusyError`), never queued. Code can
+  wait for it to be let go (`busyDone`, `freedWithin`), but that is a wait
+  on its own, not a take.
+- **Keyed locks** (`keyedLock`, `src/util/queues.ts`) and the rebuild
+  queue's slots (`rebuildGate`, `checkpointGate`, `semaphore`) wait: a turn
+  or a slot that is taken is waited for, in order.
+- **A coalescer** (`coalescer`) never waits for another run of its key: an
+  ask joins the run under way. But a caller that awaits a run waits for
+  whatever that run takes: a wake (`waking`) takes the agent's reservation,
+  then its limits turn.
+
+What nests in what, outer first:
+
+1. `checkpointGate` → `rebuildGate` → the reservation (`rebuild`,
+   `rebuildQueue.ts` → `rebuildAgent`). The checkpoint slot is given back
+   inside the reservation (`afterCheckpoint`): a release, not a wait. No
+   slot is waited for while the reservation is held.
+2. Keyed locks taken inside the reservation: a setup or a rebuild
+   (`provisioning/`) takes a pool bot's name turn (`#nameTurns`,
+   `telegramPool.ts`), `gitAccessTurns`, `connectionChains`, `capSyncs`
+   and the usage `sampling` turns; a start (`power.ts`) and a wake
+   (`hibernate.ts`) take `limitApplies` (`inLimitsTurn`); a docs sync, a
+   data source added and an adopt's re-point take `agentsMdTurns`
+   (`withAgentsMdTurn`, `withCoreFilesTurn`); a Discord unlink, a
+   member's grant or removal and a restore take `channelConfigTurns`
+   (`inChannelConfigTurn`); an archive and an app's removal take
+   `rowLocks` (`dropAppPending`; a waiting app's run takes it outside the
+   reservation, `onePendingChange`, and does not start while the agent is
+   held); a move or an import that takes its image along takes
+   `recipeBuilds`.
+3. Keyed locks that take the reservation inside them, always as a try:
+   `agentsMdTurns` (a file saved or uploaded, setup values, a skill
+   change, a proposal merged, a definition pushed, a snapshot restored:
+   `withCoreFilesTurn(id, () => whileBusy(id, …))`, the files turn first,
+   then the busy flag), `appAccountLocks` (an app installed or updated),
+   and `operatorFanout` (a pushed operator profile's docs sync per agent,
+   `syncDocsHeld`, which takes the reservation and then `agentsMdTurns`;
+   a refusal is retried later).
+4. Keyed locks inside keyed locks: `limitApplies` → `channelConfigTurns`
+   (`applyFilesCap`, `src/api/routes.ts`, reached outside the
+   reservation); `vaultChains` → `grantChain` (`withGoogleGrantTurn`,
+   `google/connectionVault.ts`); `classQueues` → `classQueues` for an agent
+   moving from one class to another, the two ids de-duplicated and taken
+   in sorted order (`inClassQueue`; a class's edit or delete takes its one
+   key).
+5. Slots before keyed locks: a definition push's four slots
+   (`semaphore(4)`) → `agentsMdTurns` → the reservation (a try); the
+   limits owed after a restart, one at a time (`semaphore(1)`,
+   `limitsAfterRestart`) → `limitApplies` (`limitsAfterDetach`,
+   `limitsTold`); the model service's six slots (`slots`, `semaphore(6)`,
+   `lifecycle/modelRuntime.ts`) → `modelApplies` (`serveOwed`).
+
+The one cycle is the reservation and `agentsMdTurns`, taken in both
+orders. It cannot deadlock: the `agentsMdTurns` → reservation edge is
+always a try, so a file save whose turn comes while a docs sync holds the
+agent is refused ("Another operation is already running on this agent."),
+not left waiting. No code waits for the reservation while it holds a keyed
+lock's turn: the six waits (a docs sync owed, `src/api/routes.ts`; the
+knock door, `channels/knocks.ts`; the budget sync, `lifecycle/memoryLimits.ts`;
+the model waiter, `lifecycle/modelRuntime.ts`; an owed start,
+`lifecycle/power.ts`; template tasks, `schedules/templateTasks.ts`) each run
+outside any.
+
+The rule for new code:
+
+- Take the reservation with `whileBusy` or `markBusy` only: a try, which
+  may sit inside or outside any keyed lock. Never wait for it (`busyDone`,
+  `freedWithin`) inside a keyed lock's turn, or inside a coalesced run
+  that a holder of a keyed lock awaits: its holder may be waiting for that
+  turn.
+- Nest keyed locks only in the order above, outer first, and add a new
+  edge here, keeping the keyed locks free of cycles (the reservation is the
+  only lock allowed in both orders, because it never waits).
+- Several keys of one keyed lock are taken in sorted order, as
+  `inClassQueue` does.
+- A keyed lock is not re-entrant: a holder that asks for its own key's
+  turn waits for itself. `channelConfigTurns` refuses such an ask
+  (`turnsHeld`, `ChannelConfigTurnNested`); `limitApplies` has no guard,
+  and is safe because a class detach started inside an edit's limits turn
+  (`agentEdits.ts`) asks for the same agent's limits turn but is awaited
+  only once that turn has ended.

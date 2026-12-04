@@ -1,7 +1,7 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import type { AgentTurns } from '../consult/consults.js';
 import { contextStats, exportTranscript, recoverContext, recoveryRunning, type RecoveryProcess, type TranscriptResult } from './transcript.js';

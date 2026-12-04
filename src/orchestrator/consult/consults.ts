@@ -1,6 +1,6 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from './answers.js';
 import { createPeers, type Peers, type PeersDeps } from './peers.js';
 

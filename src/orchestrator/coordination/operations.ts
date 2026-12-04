@@ -49,7 +49,7 @@ export const FILES_REPLACED_BY: ReadonlySet<string> = new Set<OpKind>([
 const filesReplacing = new Map<string, number>();
 /**
  * Counted here as an operation row begins or starts, but not for a setup or
- * a rebuild: each counts under its own take (provision.ts runProvisionSteps,
+ * a rebuild: each counts under its own take (provisioning/: runProvisionSteps,
  * rebuildAgent, finishInterruptedRebuild), which came after its row began,
  * so one another holder refused counted all the same, and a snapshot or an
  * access check at that moment was dropped for nothing (HB-1491).

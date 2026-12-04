@@ -24,41 +24,44 @@ async function loadRecommended(agentId = '', fresh = false) {
     try {
       const r = await api(agentId ? `/v1/agents/${encodeURIComponent(agentId)}/recommendations` : '/v1/recommendations');
       items = Array.isArray(r?.items) ? r.items : [];
-    } catch (e) { const el = box(); if (el) { el.hidden = false; el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; } return; }
+    } catch (e) { const el = box(); if (el) { el.hidden = false; el.innerHTML = html`<div class="sub">${e.message}</div>`; } return; }
     v2RecCache.set(agentId, { at: Date.now(), items });
   }
   const el = box(); if (!el) return; // the sheet moved on meanwhile
   for (const it of items) v2RecItems.set(it.id, it);
   el.hidden = !items.length && !!agentId;
-  el.innerHTML = recommendedHTML(items, agentId);
+  // Their titles, concerns, evidence and effects go in as text once the list is placed (HB-1623).
+  const texts = untrustedTexts('rec');
+  el.innerHTML = html`${recommendedHTML(items, agentId, texts)}`;
+  texts.fill(el);
   if (v2RecFocus && el.querySelector(`[data-rec="${CSS.escape(v2RecFocus)}"]`)) {
     const it = el.querySelector(`[data-rec="${CSS.escape(v2RecFocus)}"]`);
     it.classList.add('rec-focus'); it.scrollIntoView?.({ block: 'nearest' });
     v2RecFocus = null;
   }
 }
-function recommendedHTML(items, agentId) {
-  const head = `<h4 class="v2sec" style="margin-top:${agentId ? 6 : 0}px">Recommended${items.length ? ` · ${items.length}` : ''}</h4>`;
-  if (!items.length) return `${head}<div class="sub" style="margin:0 0 12px">Nothing to change right now: no loop, no budget near its limit, and no cheaper model with enough evidence behind it.</div>`;
-  return `${head}<div class="rec-list">${items.map((it) => recItemHTML(it, agentId)).join('')}</div>`;
+function recommendedHTML(items, agentId, texts) {
+  const head = html`<h4 class="v2sec" style="margin-top:${agentId ? 6 : 0}px">Recommended${items.length ? ` · ${items.length}` : ''}</h4>`;
+  if (!items.length) return html`${head}<div class="sub" style="margin:0 0 12px">Nothing to change right now: no loop, no budget near its limit, and no cheaper model with enough evidence behind it.</div>`;
+  return html`${head}<div class="rec-list">${items.map((it) => recItemHTML(it, agentId, texts))}</div>`;
 }
-function recItemHTML(it, agentId) {
+function recItemHTML(it, agentId, texts) {
   const who = it.proposedBy === 'agent' ? 'Proposed by your Hatchabot agent' : it.proposedBy === 'guard' ? "Proposed by Hatchabot's quality guard" : '';
   // On an agent's own Usage tab, "Details" that would open this same tab says nothing new.
   const more = (it.secondary || []).map((a, i) => [a, i]).filter(([a]) => !(agentId && a.kind === 'open-usage' && a.agentId === agentId));
   const evidence = Array.isArray(it.evidence) ? it.evidence : [];
-  return `<div class="rec-item${it.alert ? ' rec-now' : ''}" id="rec-${esc(it.id)}" data-rec="${esc(it.id)}">
-    <div class="rec-head"><b>${esc(it.title)}</b>${it.concern ? ` — ${esc(it.concern)}` : ''}</div>
-    ${who ? `<div class="rec-who sub">${who}</div>` : ''}
-    ${evidence.length ? `<ul class="rec-ev">${evidence.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
-    ${it.effect?.text ? `<div class="rec-effect"><i>Expected effect:</i> ${esc(it.effect.text)}</div>` : ''}
-    <div class="rec-btns">${it.action ? `<button type="button" class="primary" ${onAction('click', 'recAct', [`${it.id}`, -1, { $: 'el' }])}>${esc(it.action.label)}</button>` : ''}${more.map(([a, i]) => `<button type="button" ${onAction('click', 'recAct', [`${it.id}`, (i), { $: 'el' }])}>${esc(a.label)}</button>`).join('')}<button type="button" ${onAction('click', 'recNotNow', [`${it.id}`, { $: 'el' }])}>Not now</button></div>
+  return html`<div class="rec-item${it.alert ? ' rec-now' : ''}" id="rec-${it.id}" data-rec="${it.id}">
+    <div class="rec-head"><b ${texts.slot(it.title)}></b>${it.concern ? html` — <span ${texts.slot(it.concern)}></span>` : ''}</div>
+    ${who ? html`<div class="rec-who sub">${who}</div>` : ''}
+    ${evidence.length ? html`<ul class="rec-ev">${evidence.map((e) => html`<li ${texts.slot(e)}></li>`)}</ul>` : ''}
+    ${it.effect?.text ? html`<div class="rec-effect"><i>Expected effect:</i> <span ${texts.slot(it.effect.text)}></span></div>` : ''}
+    <div class="rec-btns">${it.action ? html`<button type="button" class="primary" ${onAction('click', 'recAct', [`${it.id}`, -1, { $: 'el' }])}>${it.action.label}</button>` : ''}${more.map(([a, i]) => html`<button type="button" ${onAction('click', 'recAct', [`${it.id}`, (i), { $: 'el' }])}>${a.label}</button>`)}<button type="button" ${onAction('click', 'recNotNow', [`${it.id}`, { $: 'el' }])}>Not now</button></div>
   </div>`;
 }
 /** After an action or a Not now: every list on the page asks again. */
 async function recReload() {
   v2RecCache.clear();
-  if ($('fleetRecommended') && fleetUsageDlg.open) void loadRecommended('', true);
+  if ($('fleetRecommended') && $('fleetUsageDlg').open) void loadRecommended('', true);
   const ag = $('v2RecBody')?.dataset.agent;
   if (ag) void loadRecommended(ag, true);
 }
@@ -66,11 +69,11 @@ async function recAct(id, i, btn) {
   const it = v2RecItems.get(id); if (!it) return;
   const a = i < 0 ? it.action : it.secondary?.[i];
   if (!a) return;
-  const go = (agentId, tab) => { if (fleetUsageDlg.open) fleetUsageDlg.close(); openV2Agent(agentId, tab); };
+  const go = (agentId, tab) => { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); openV2Agent(agentId, tab); };
   if (a.kind === 'open-agent') return go(a.agentId, 'overview');
   if (a.kind === 'open-usage') return go(a.agentId, 'usage');
-  if (a.kind === 'open-sources') { if (fleetUsageDlg.open) fleetUsageDlg.close(); return void openAiDlg('ai'); }
-  if (a.kind === 'open-budgets') { if (fleetUsageDlg.open) fleetUsageDlg.close(); return void openBudgets(); }
+  if (a.kind === 'open-sources') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openAiDlg('ai'); }
+  if (a.kind === 'open-budgets') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openBudgets(); }
   if (!a.path) return;
   if (a.confirm && !confirm(a.confirm)) return;
   const row = btn?.closest('.rec-btns');
@@ -120,18 +123,17 @@ const HEALTH_BADGE = {
   degraded: ['var(--warn)', 'Degraded'],
   unreachable: ['var(--bad)', 'Not answering'],
 };
-// The health pane moves between agents' sheets (v2InlineHealth): each check numbered, and only the newest
+// The health pane moves between agents' sheets (v2InlineHealth): each check a turn (latest), and only the newest
 // drawn, for the agent it is now. A slower check of another agent painted its result under this one's name (HB-1046).
-let healthSeq = 0;
 async function loadHealth() {
   if (!healthAgentId) return;
-  const id = healthAgentId, mine = ++healthSeq;
-  const current = () => mine === healthSeq && healthAgentId === id;
+  const id = healthAgentId, mine = latest('health');
+  const current = () => mine.ok() && healthAgentId === id;
   $('healthBody').innerHTML = 'Checking…';
   try {
     const h = await api(`/v1/agents/${id}/health?doctor=1`);
     if (current()) renderHealth(h);
-  } catch (e) { if (current()) $('healthBody').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { if (current()) $('healthBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 // Resources: docker stats per host, one call each; polled while the view is open.
@@ -147,7 +149,7 @@ let fleetResLast = null;
 function fleetResDraw(r) {
   const el = $('fleetResBody');
   const mb = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.round(b / 1048576)} MB`;
-  const who = (c) => c.agentName ? esc(c.agentName) : ({ embedder: 'Memory search service', 'embed-door': 'Memory search door', doorman: 'Hatchabot agent’s doorman' })[c.role] || esc(c.name);
+  const who = (c) => c.agentName ? c.agentName : ({ embedder: 'Memory search service', 'embed-door': 'Memory search door', doorman: 'Hatchabot agent’s doorman' })[c.role] || c.name;
   const plain = (c) => c.agentName || ({ embedder: 'Memory search service', 'embed-door': 'Memory search door', doorman: 'Doorman' })[c.role] || c.name;
   const { key, dir } = fleetResSort;
   // Every column sorts (Chris, 2026-09-24); a row without a reading sorts as zero.
@@ -155,24 +157,24 @@ function fleetResDraw(r) {
     : key === 'peak' ? (c.memPeakBytes ?? 0) : key === 'hits' ? ((c.memCapHits ?? 0) + 1e6 * (c.memOomKills ?? 0)) : key === 'swap' ? (c.swapBytes ?? 0) : c.memBytes;
   const cmp = (a, b) => key === 'name' ? dir * plain(a).localeCompare(plain(b), undefined, { sensitivity: 'base' })
     : dir * (val(a) - val(b)) || plain(a).localeCompare(plain(b));
-  const th = (k, label, right) => `<th${right ? ' style="text-align:right"' : ''}><button class="res-sort${key === k ? ' on' : ''}" ${onAction('click', 'fleetResSortBy', [`${k}`])} aria-sort="${key === k ? (dir > 0 ? 'ascending' : 'descending') : 'none'}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`;
+  const th = (k, label, right) => html`<th${right ? html` style="text-align:right"` : ''}><button class="res-sort${key === k ? ' on' : ''}" ${onAction('click', 'fleetResSortBy', [`${k}`])} aria-sort="${key === k ? (dir > 0 ? 'ascending' : 'descending') : 'none'}">${label}${key === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</button></th>`;
   $('fleetResAt').textContent = `measured ${clock(r.at)}`;
-  el.innerHTML = r.hosts.map(h => {
+  el.innerHTML = r.hosts.length ? html`${r.hosts.map(h => {
     const rows = [...h.containers].sort(cmp);
-    return `<div style="padding:10px 0;border-top:1px solid var(--line)">
-      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><b>${esc(h.kind === 'local' ? 'This machine' : h.name)}</b>
-        <span class="sub">${h.error ? esc(h.error) : `${h.totals.cpuPct}% CPU · ${mb(h.totals.memBytes)} in ${h.containers.length} container${h.containers.length === 1 ? '' : 's'}${h.totals.swapBytes ? ` · ${mb(h.totals.swapBytes)} in swap` : ''}`}</span>
-        ${h.swap ? `<span class="sub" title="${esc(h.swap.summary || '')}">· ${h.swap.compressed ? `compressed swap: ${esc(h.swap.summary || h.swap.kind)}` : 'no compressed swap (agents get none)'}</span>` : ''}</div>
-      ${rows.length ? `<table class="rt-tbl" style="width:100%;margin-top:6px"><thead><tr>${th('name', 'Agent')}${th('cpu', 'CPU', true)}${th('mem', 'Memory', true)}${th('cap', 'of cap', true)}${th('peak', 'peak', true)}${th('swap', 'in swap', true)}${th('hits', 'hit cap', true)}</tr></thead><tbody>
-        ${rows.map(c => `<tr><td>${who(c)}${c.shared ? ' <span class="sub">(shared with you)</span>' : c.mine === false ? ' <span class="sub">(another account’s)</span>' : ''}</td>
+    return html`<div style="padding:10px 0;border-top:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><b>${h.kind === 'local' ? 'This machine' : h.name}</b>
+        <span class="sub">${h.error ? h.error : `${h.totals.cpuPct}% CPU · ${mb(h.totals.memBytes)} in ${h.containers.length} container${h.containers.length === 1 ? '' : 's'}${h.totals.swapBytes ? ` · ${mb(h.totals.swapBytes)} in swap` : ''}`}</span>
+        ${h.swap ? html`<span class="sub" title="${h.swap.summary || ''}">· ${h.swap.compressed ? `compressed swap: ${h.swap.summary || h.swap.kind}` : 'no compressed swap (agents get none)'}</span>` : ''}</div>
+      ${rows.length ? html`<table class="rt-tbl" style="width:100%;margin-top:6px"><thead><tr>${th('name', 'Agent')}${th('cpu', 'CPU', true)}${th('mem', 'Memory', true)}${th('cap', 'of cap', true)}${th('peak', 'peak', true)}${th('swap', 'in swap', true)}${th('hits', 'hit cap', true)}</tr></thead><tbody>
+        ${rows.map(c => html`<tr><td>${who(c)}${c.shared ? html` <span class="sub">(shared with you)</span>` : c.mine === false ? html` <span class="sub">(another account’s)</span>` : ''}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums">${c.cpuPct.toFixed(1)}%</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums">${mb(c.memBytes)}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub">${c.memLimitBytes ? Math.round(100 * c.memBytes / c.memLimitBytes) + '% of ' + mb(c.memLimitBytes) : '—'}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub"${c.clearedAt ? ` title="Since you cleared it ${esc(ago(c.clearedAt))} ago"` : ''}>${c.memPeakBytes ? mb(c.memPeakBytes) : '—'}${c.agentId && c.mine !== false ? ` <button class="hbtn" style="padding:0 4px;font-size:11px" ${onAction('click', 'fleetResClear', [`${c.agentId ?? ''}`])} title="Forget this agent's peak and cap hits; they count from now">×</button>` : ''}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub"${c.clearedAt ? html` title="Since you cleared it ${ago(c.clearedAt)} ago"` : ''}>${c.memPeakBytes ? mb(c.memPeakBytes) : '—'}${c.agentId && c.mine !== false ? html` <button class="hbtn" style="padding:0 4px;font-size:11px" ${onAction('click', 'fleetResClear', [`${c.agentId ?? ''}`])} title="Forget this agent's peak and cap hits; they count from now">×</button>` : ''}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub">${c.swapBytes ? mb(c.swapBytes) : c.swapBytes === 0 ? '0' : '—'}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums${c.memCapHits || c.memOomKills ? ';color:var(--warn);font-weight:600"' : '" class="sub"'}>${c.memCapHits === undefined ? '—' : `${c.memCapHits}${c.memOomKills ? ` · killed ${c.memOomKills}×` : ''}`}</td></tr>`).join('')}
-      </tbody></table>${h.totals?.machineMemBytes && h.totals.memPeakBytes > 0.8 * h.totals.machineMemBytes ? `<div class="sub" style="margin-top:6px;color:var(--warn)">⚠ If every container hit its peak at once they would want ${mb(h.totals.memPeakBytes)} of this machine's ${mb(h.totals.machineMemBytes)}. Caps are ceilings, not reservations — but this is close: lower some caps or move agents.</div>` : ''}${rows.some(c => c.memCapHits) ? `<div class="sub" style="margin-top:6px">⚠ ${rows.filter(c => c.memCapHits).length === 1 ? 'One container has' : `${rows.filter(c => c.memCapHits).length} containers have`} run into the memory cap. An OpenClaw 2026.9 gateway idles near 1 GB, and an agent's own jobs sit on top of that: give that agent more (its sheet → Runtime → Memory cap, applied right away) or ask it to run smaller jobs.</div>` : ''}` : ''}</div>`;
-  }).join('') || '<div class="sub">Nothing running.</div>';
+          <td style="text-align:right;font-variant-numeric:tabular-nums${c.memCapHits || c.memOomKills ? ';color:var(--warn);font-weight:600' : ''}"${c.memCapHits || c.memOomKills ? '' : html` class="sub"`}>${c.memCapHits === undefined ? '—' : `${c.memCapHits}${c.memOomKills ? ` · killed ${c.memOomKills}×` : ''}`}</td></tr>`)}
+      </tbody></table>${h.totals?.machineMemBytes && h.totals.memPeakBytes > 0.8 * h.totals.machineMemBytes ? html`<div class="sub" style="margin-top:6px;color:var(--warn)">⚠ If every container hit its peak at once they would want ${mb(h.totals.memPeakBytes)} of this machine's ${mb(h.totals.machineMemBytes)}. Caps are ceilings, not reservations — but this is close: lower some caps or move agents.</div>` : ''}${rows.some(c => c.memCapHits) ? html`<div class="sub" style="margin-top:6px">⚠ ${rows.filter(c => c.memCapHits).length === 1 ? 'One container has' : `${rows.filter(c => c.memCapHits).length} containers have`} run into the memory cap. An OpenClaw 2026.9 gateway idles near 1 GB, and an agent's own jobs sit on top of that: give that agent more (its sheet → Runtime → Memory cap, applied right away) or ask it to run smaller jobs.</div>` : ''}` : ''}</div>`;
+  })}` : html`<div class="sub">Nothing running.</div>`;
 }
 async function fleetResClear(agentId) {
   try {
@@ -184,39 +186,41 @@ async function fleetResClear(agentId) {
   try { fleetResLast = await api('/v1/resources'); fleetResDraw(fleetResLast); } catch { /* the next tick redraws */ }
 }
 async function openFleetResources() {
-  fleetResDlg.showModal();
+  $('fleetResDlg').showModal();
   const el = $('fleetResBody');
   if (!el.innerHTML) el.innerHTML = '<div class="sub">Measuring… (a second per machine)</div>';
   const draw = async () => {
     try { fleetResLast = await api('/v1/resources'); fleetResDraw(fleetResLast); }
-    catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+    catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
   };
   await draw();
   clearInterval(fleetResTimer);
   // Only while this view is the one showing: another Fleet tab, or a closed
   // panel, must not keep `docker stats` running on every machine.
   fleetResTimer = setInterval(() => {
-    const showing = fleetResDlg.open;
+    const showing = $('fleetResDlg').open;
     if (showing) draw(); else { clearInterval(fleetResTimer); fleetResTimer = null; }
   }, 5000);
 }
 
 function healthRow(label, ok, detail) {
   const dot = ok === null ? 'var(--dim)' : ok ? 'var(--ok)' : 'var(--bad)';
-  return `<div class="pair"><span class="grow"><span style="color:${dot}">●</span> ${esc(label)}</span>
-    <span class="sub">${detail ? esc(detail) : ''}</span></div>`;
+  return html`<div class="pair"><span class="grow"><span style="color:${dot}">●</span> ${label}</span>
+    <span class="sub">${detail ? detail : ''}</span></div>`;
 }
 function renderHealth(h) {
+  // A gateway's config warnings go in as text once the rows are placed (HB-1623).
+  const texts = untrustedTexts('health');
   // The gateway can answer while its AI source refuses every turn (2026-09-30).
   const refusing = h.reachable && h.aiSource?.refusingSince;
   const [color, word] = refusing ? ['var(--warn)', 'Up, but its AI source is not answering'] : HEALTH_BADGE[h.status] ?? HEALTH_BADGE.unreachable;
-  let body = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+  const body = html`<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
     <span style="color:${color};font-size:26px;line-height:1">●</span>
     <div><div style="font-size:18px;font-weight:700">${word}</div>
       <div class="sub">${h.checkedAt ? 'checked ' + ago(new Date(h.checkedAt).toISOString()) : 'just now'}</div></div>
   </div>`;
   if (!h.reachable) {
-    $('healthBody').innerHTML = body + `<div class="sub">The gateway didn't answer. If this keeps happening, try Rebuild.</div>`;
+    $('healthBody').innerHTML = html`${body}<div class="sub">The gateway didn't answer. If this keeps happening, try Rebuild.</div>`;
     return;
   }
   const rows = [];
@@ -246,14 +250,15 @@ function renderHealth(h) {
       const total = h.doctor.findings.length + (h.doctor.omittedCount || 0);
       rows.push(healthRow('Config warnings', false, `${total} finding${total > 1 ? 's' : ''}`));
       for (const f of h.doctor.findings.slice(0, 6)) {
-        rows.push(`<div class="sub" style="margin:2px 0 2px 18px">${esc(f.severity)} · ${esc(f.checkId)}: ${esc(f.message)}</div>`);
+        rows.push(html`<div class="sub" style="margin:2px 0 2px 18px" ${texts.slot(`${f.severity} · ${f.checkId}: ${f.message}`)}></div>`);
       }
-      if (total > 6) rows.push(`<div class="sub" style="margin:2px 0 2px 18px">… and ${total - 6} more</div>`);
+      if (total > 6) rows.push(html`<div class="sub" style="margin:2px 0 2px 18px">… and ${total - 6} more</div>`);
     } else {
       rows.push(healthRow('Config lint', true, `${h.doctor.checksRun} checks clean${h.doctor.mutedCount ? ` (+${h.doctor.mutedCount} known)` : ''}`));
     }
   }
-  $('healthBody').innerHTML = body + rows.join('');
+  $('healthBody').innerHTML = html`${body}${rows}`;
+  texts.fill($('healthBody'));
 }
 
 async function renderEditMembers() {
@@ -276,8 +281,9 @@ async function renderEditMembers() {
     const ms = await api(`/v1/agents/${forId}/members`);
     if (!r.mine()) return;
     members[forId] = ms;
-    el.innerHTML = ms.filter(m => m.status !== 'revoked').map(m => {
-      const label = m.role === 'owner' && (DEMO || !m.displayName) ? 'You' : `<span class="pii">${esc(m.displayName || m.userId.slice(0, 12))}</span>`;
+    const shown = ms.filter(m => m.status !== 'revoked');
+    el.innerHTML = shown.length ? html`${shown.map(m => {
+      const label = m.role === 'owner' && (DEMO || !m.displayName) ? 'You' : html`<span class="pii">${m.displayName || m.userId.slice(0, 12)}</span>`;
       // Someone who redeemed an invite and never messaged: their window has
       // almost certainly lapsed, and the agent is deaf to them outside it, so
       // offer to hold the door open again rather than leaving them stuck.
@@ -289,21 +295,21 @@ async function renderEditMembers() {
       const ids = { ...(m.channelUserId ? { telegram: m.channelUserId } : {}), ...(m.identities || {}) };
       const apps = Object.keys(ids), names = apps.map(k => V2_CHAN_LABEL[k] || k);
       const linked = apps.length
-        ? `<span class="sub" title="${esc(apps.map((k, i) => `${names[i]} id ${ids[k]}`).join(' · '))}">✓ linked on ${esc(names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0])}</span>`
+        ? html`<span class="sub" title="${apps.map((k, i) => `${names[i]} id ${ids[k]}`).join(' · ')}">✓ linked on ${names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]}</span>`
         : webOnlyMember || m.role === 'owner' && !m.channelUserId && !v2ChannelKinds(agents.find(x => x.id === forId) || {}).length ? ''
-        : `<span class="sub" style="color:var(--warn)">hasn't messaged yet</span>
+        : html`<span class="sub" style="color:var(--warn)">hasn't messaged yet</span>
            <button ${onAction('click', 'reopenDoor', [`${forId}`, `${m.userId ?? ''}`, `${m.displayName ?? ''}`, `${m.invitedAs ?? ''}`, `${m.needsHandle ? '1' : ''}`])}
-                   title="${m.invitedAs ? `Hold the door open for 30 minutes on the app they joined with, for @${esc(m.invitedAs)} only, the handle their invite named` : m.needsHandle ? 'Hold the door open for 30 minutes on the app they joined with, for their @handle only: their invite named them by a link with no name in it' : 'Hold the door open for 30 minutes on the app they joined with, so their next message is let through. Give their @handle and only they are let in (needed if we don\'t know that app); leave it empty and whoever writes first is'}">Let them in again</button>`;
+                   title="${m.invitedAs ? `Hold the door open for 30 minutes on the app they joined with, for @${m.invitedAs} only, the handle their invite named` : m.needsHandle ? 'Hold the door open for 30 minutes on the app they joined with, for their @handle only: their invite named them by a link with no name in it' : 'Hold the door open for 30 minutes on the app they joined with, so their next message is let through. Give their @handle and only they are let in (needed if we don\'t know that app); leave it empty and whoever writes first is'}">Let them in again</button>`;
       // Web chat (2026-09-29): a badge, and the switch — offered only to someone who signs in here.
       const web = m.role === 'owner' ? ''
-        : m.webChat ? `<span class="chip webchat" title="Chats with it on this page — with a member's rights, like a Telegram member">web chat</span>
+        : m.webChat ? html`<span class="chip webchat" title="Chats with it on this page — with a member's rights, like a Telegram member">web chat</span>
             <button ${onAction('click', 'setWebChat', [`${forId}`, `${m.userId ?? ''}`, `${m.displayName || 'them'}`, false])} title="They can no longer chat with it on this page">Turn off web chat</button>`
-        : m.account && appConfig.authMode !== 'password' ? `<button ${onAction('click', 'setWebChat', [`${forId}`, `${m.userId ?? ''}`, `${m.displayName || 'them'}`, true])} title="Let them chat with it on this page, signed in">Allow web chat…</button>` : '';
+        : m.account && appConfig.authMode !== 'password' ? html`<button ${onAction('click', 'setWebChat', [`${forId}`, `${m.userId ?? ''}`, `${m.displayName || 'them'}`, true])} title="Let them chat with it on this page, signed in">Allow web chat…</button>` : '';
       const kickBtn = m.role === 'owner' ? '' :
-        `<button class="danger" ${onAction('click', 'kick', [`${forId}`, `${m.userId ?? ''}`, `${(m.displayName || m.userId) ?? ''}`])}>Remove</button>`;
-      return `<div class="pair"><span class="grow"><b>${label}</b>${m.role === 'owner' ? ' ★' : ''} <span class="sub">· ${esc(m.role)}</span> ${linked}</span>${web}${kickBtn}</div>`;
-    }).join('') || '<div class="sub">Just you so far — Invite… below to add someone.</div>';
-  } catch (e) { r.draw(() => { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }); }
+        html`<button class="danger" ${onAction('click', 'kick', [`${forId}`, `${m.userId ?? ''}`, `${(m.displayName || m.userId) ?? ''}`])}>Remove</button>`;
+      return html`<div class="pair"><span class="grow"><b>${label}</b>${m.role === 'owner' ? ' ★' : ''} <span class="sub">· ${m.role}</span> ${linked}</span>${web}${kickBtn}</div>`;
+    })}` : html`<div class="sub">Just you so far — Invite… below to add someone.</div>`;
+  } catch (e) { r.draw(() => { el.innerHTML = html`<div class="sub">${e.message}</div>`; }); }
   r.draw(() => void renderKnownPeople());
 }
 
@@ -426,9 +432,9 @@ async function renderKnownPeople() {
     const people = await api(`/v1/agents/${forId}/known-people`);
     if (!people.length) return;
     r.draw(() => {
-      el.innerHTML = `<div class="sub" style="margin-bottom:4px">Already uses another of your agents — add without an invite:</div>`
-        + people.map(p => `<div class="pair"><span class="grow"><b class="pii">${esc(p.name)}</b></span>
-          <button ${onAction('click', 'addKnownPerson', [`${forId ?? ''}`, `${p.userId ?? ''}`, `${p.name ?? ''}`])}>Add</button></div>`).join('');
+      el.innerHTML = html`<div class="sub" style="margin-bottom:4px">Already uses another of your agents — add without an invite:</div>${
+        people.map(p => html`<div class="pair"><span class="grow"><b class="pii">${p.name}</b></span>
+          <button ${onAction('click', 'addKnownPerson', [`${forId ?? ''}`, `${p.userId ?? ''}`, `${p.name ?? ''}`])}>Add</button></div>`)}`;
     });
   } catch { /* a server that doesn't offer it yet, or no agents: show nothing */ }
 }
@@ -498,7 +504,7 @@ async function saveDescription() {
   finally { f.done(); }
 }
 
-let cronAgentId = null, cronRead = 0, cronTriggerWrite = 0;
+let cronAgentId = null;
 function cronScheduleLabel(c) {
   if (c.scheduleKind === 'cron') return c.scheduleExpr + (c.scheduleTz ? ' · ' + c.scheduleTz : '');
   if (c.scheduleKind === 'every' && c.everyMs) {
@@ -513,8 +519,8 @@ function cronScheduleLabel(c) {
 }
 function prepareCrons(id, name) {
   sheetFill(['cronBody'], () => { // the form as it stands for this open: a draft kept, nothing new typed
-    cronRead++; // a response from an earlier opening must not fill this one
-    cronTriggerWrite++;
+    // A response from an earlier opening must not fill this one: its turns are ended (latest).
+    latest('crons'); latest('cronTriggers');
     // Another agent's: a task typed for the one before is not carried to it, nor added there
     // (HB-0591, as the edit forms' boxes), and an Edit begun there ends: its Save would change
     // the other agent's task (a leftover edit once deleted an unrelated task, 10th audit).
@@ -541,18 +547,18 @@ function cancelCronEdit() {
 }
 async function loadCrons() {
   if (!cronAgentId) return;
-  const read = ++cronRead;
+  const read = latest('crons');
   $('cronErr').textContent = '';
   const forId = cronAgentId; // an Edit + Save on another agent's list would create its task here
   try {
     const { crons, waiting, notes, noteReach } = await api(`/v1/agents/${forId}/crons`);
-    if (cronAgentId !== forId || read !== cronRead) return;
+    if (cronAgentId !== forId || !read.ok()) return;
     cronCache = crons;
     cronNotes = new Set(notes || []);
     cronNoteReach = noteReach !== false;
     cronNoteFormState();
     renderCrons(crons, waiting || []);
-  } catch (e) { if (cronAgentId !== forId || read !== cronRead) return; $('cronList').innerHTML = ''; $('cronErr').textContent = e.message; }
+  } catch (e) { if (cronAgentId !== forId || !read.ok()) return; $('cronList').innerHTML = ''; $('cronErr').textContent = e.message; }
 }
 let cronEditingId = null, cronCache = [];
 /**
@@ -597,9 +603,9 @@ function cronNoteHint() {
   if (cronNoteReach) return '';
   const ops = (agents || []).find(a => a.ops);
   const fix = ops
-    ? `Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'closeDialog openV2Agent', [["cronDlg"], [`${ops.id ?? ''}`, "messaging"]])}>its chat apps</button>.`
+    ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'closeDialog openV2Agent', [["cronDlg"], [`${ops.id ?? ''}`, "messaging"]])}>its chat apps</button>.`
     : 'Set up your Hatchabot agent and give it a Telegram bot first.';
-  return `<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${cronNotes.size ? ' Until then, the notes already asked for are not sent.' : ''}</div>`;
+  return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${cronNotes.size ? ' Until then, the notes already asked for are not sent.' : ''}</div>`;
 }
 async function setCronNote(jobId, on, box) {
   const forId = cronAgentId;
@@ -614,12 +620,12 @@ async function setCronNote(jobId, on, box) {
   finally { if (box) box.disabled = !cronNoteReach && !box.checked; }
 }
 async function saveCronTriggers(on) {
-  const forId = cronAgentId, write = ++cronTriggerWrite;
+  const forId = cronAgentId, write = latest('cronTriggers');
   try {
     const r = await api(`/v1/agents/${forId}`, { method: 'PATCH', body: { cronTriggers: on } });
     toast(r.cronTriggersPending || (on ? 'Event-triggered tasks allowed — tell the agent it can wire its trigger script now.' : 'Event-triggered tasks disabled.'), r.cronTriggersPending ? 12000 : 7000);
     await refresh(false);
-  } catch (e) { toast(e.message, 9000); if (cronAgentId === forId && write === cronTriggerWrite) $('cronTriggers').checked = !on; }
+  } catch (e) { toast(e.message, 9000); if (cronAgentId === forId && write.ok()) $('cronTriggers').checked = !on; }
 }
 function cronModeChanged() {
   const every = $('cronMode').value === 'every';
@@ -651,7 +657,7 @@ function editCronJob(id) {
   $('cronAddBtn').textContent = 'Save changes';
   const note = $('cronEditNote');
   note.style.display = '';
-  note.innerHTML = `Editing <b>${esc(c.name || '(unnamed task)')}</b> — <button type="button" class="linkish" ${onAction('click', 'cancelCronEdit')}>cancel</button>`;
+  note.innerHTML = html`Editing <b>${c.name || '(unnamed task)'}</b> — <button type="button" class="linkish" ${onAction('click', 'cancelCronEdit')}>cancel</button>`;
   // The form sits under the list: with a dozen tasks it is off-screen, and
   // Edit looked like it did nothing (one agent, 2026-09-26). Bring it up.
   note.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -742,27 +748,28 @@ function cronRunLine(c) {
   if (c.lastRunAtMs) {
     const when = ago(new Date(c.lastRunAtMs).toISOString());
     bits.push(failing ? `last run failed ${when}${errs > 1 ? ` · ${errs} in a row` : ''}`
-      : `last run ${c.lastStatus && c.lastStatus !== 'ok' ? esc(c.lastStatus) + ' ' : 'ok '}${when}${c.lastDelivered === false ? ' · not delivered' : ''}`);
+      : `last run ${c.lastStatus && c.lastStatus !== 'ok' ? c.lastStatus + ' ' : 'ok '}${when}${c.lastDelivered === false ? ' · not delivered' : ''}`);
   } else if (failing) bits.push(errs > 1 ? `failing · ${errs} in a row` : 'last run failed');
-  if (c.enabled !== false && c.nextRunAtMs) bits.push(`next ${esc(clock(new Date(c.nextRunAtMs).toISOString()))}`);
+  if (c.enabled !== false && c.nextRunAtMs) bits.push(`next ${clock(new Date(c.nextRunAtMs).toISOString())}`);
   if (!bits.length) return '';
-  return `<div class="sub cronRuns">${failing ? '<span class="chip FAILED">failing</span> ' : ''}${bits.join(' · ')}</div>`;
+  return html`<div class="sub cronRuns">${failing ? html`<span class="chip FAILED">failing</span> ` : ''}${bits.join(' · ')}</div>`;
 }
 // Tasks its template carried that are not on the agent yet (HB-0231): each
 // with why, and one way to try again now (a start, a wake or a rebuild also does).
-function cronWaitingRows(waiting) {
+// `texts`: renderCrons's untrustedTexts, for each task's message (HB-1623).
+function cronWaitingRows(waiting, texts) {
   if (!waiting.length) return '';
-  return waiting.map((w) => {
+  return html`${waiting.map((w) => {
     const msg = (w.message || '').replace(/\s+/g, ' ').trim();
-    return `<div class="pair" style="align-items:flex-start">
+    return html`<div class="pair" style="align-items:flex-start">
       <span class="grow">
-        <b>${esc(w.name || '(unnamed task)')}</b> <span class="chip" title="From its template; not on the agent yet">waiting to be added</span>
-        <div class="sub">⏱ ${esc(cronScheduleLabel({ scheduleKind: w.cron ? 'cron' : 'every', scheduleExpr: w.cron, scheduleTz: w.tz, everyMs: w.everyMs }))}</div>
-        <div class="sub cron-waiting-why">${esc(w.why ? `Not added yet: ${w.why}.` : 'Not added yet: it is added once the agent has been set up.')} Hatchabot tries again when the agent starts, wakes or is rebuilt.</div>
-        ${msg ? `<div class="sub" style="margin-top:2px;opacity:.85">${esc(msg.slice(0, 160))}${msg.length > 160 ? '…' : ''}</div>` : ''}
+        <b>${w.name || '(unnamed task)'}</b> <span class="chip" title="From its template; not on the agent yet">waiting to be added</span>
+        <div class="sub">⏱ ${cronScheduleLabel({ scheduleKind: w.cron ? 'cron' : 'every', scheduleExpr: w.cron, scheduleTz: w.tz, everyMs: w.everyMs })}</div>
+        <div class="sub cron-waiting-why">${w.why ? `Not added yet: ${w.why}.` : 'Not added yet: it is added once the agent has been set up.'} Hatchabot tries again when the agent starts, wakes or is rebuilt.</div>
+        ${msg ? html`<div class="sub" style="margin-top:2px;opacity:.85" ${texts.slot(`${msg.slice(0, 160)}${msg.length > 160 ? '…' : ''}`)}></div>` : ''}
       </span>
     </div>`;
-  }).join('') + `<div style="margin:4px 0 8px"><button id="cronWaitingRetry" ${onAction('click', 'retryWaitingCrons')}>Try adding ${waiting.length === 1 ? 'it' : 'them'} now</button></div>`;
+  })}<div style="margin:4px 0 8px"><button id="cronWaitingRetry" ${onAction('click', 'retryWaitingCrons')}>Try adding ${waiting.length === 1 ? 'it' : 'them'} now</button></div>`;
 }
 async function retryWaitingCrons() {
   const forId = cronAgentId;
@@ -777,32 +784,35 @@ async function retryWaitingCrons() {
 /** The row's "tell me" box (HB-0537): on, or off — and off cannot be turned on while no note can reach the owner. */
 function cronNoteBox(c) {
   const on = cronNotes.has(c.id), off = !on && !cronNoteReach;
-  return `<label class="sub cron-note" style="display:inline-flex;gap:5px;align-items:center;cursor:${off ? 'default' : 'pointer'};font-weight:400;margin-top:3px${off ? ';opacity:.55' : ''}"
+  return html`<label class="sub cron-note" style="display:inline-flex;gap:5px;align-items:center;cursor:${off ? 'default' : 'pointer'};font-weight:400;margin-top:3px${off ? ';opacity:.55' : ''}"
     title="${off ? 'Your Hatchabot agent has no Telegram bot that reaches you yet — see the note above the tasks.' : 'A short message from your Hatchabot agent\'s Telegram bot each time it has run, with a link to the agent. The result itself stays in Hatchabot.'}">
     <input type="checkbox" style="width:auto;margin:0;flex:none" ${on ? 'checked' : ''} ${off ? 'disabled' : ''} ${onAction('change', 'setCronNote', [`${c.id ?? ''}`, { $: 'checked' }, { $: 'el' }])}> 📱 Tell me on Telegram when it runs</label>`;
 }
 function renderCrons(crons, waiting = []) {
+  // Each task's message goes in as text once the list is placed (HB-1623).
+  const texts = untrustedTexts('cron');
   if (!crons.length) {
-    $('cronList').innerHTML = cronWaitingRows(waiting) + (waiting.length ? '' : '<div class="sub">No scheduled tasks yet — add one below.</div>');
+    $('cronList').innerHTML = html`${cronWaitingRows(waiting, texts)}${waiting.length ? '' : html`<div class="sub">No scheduled tasks yet — add one below.</div>`}`;
+    texts.fill($('cronList'));
     return;
   }
-  $('cronList').innerHTML = cronNoteHint() + cronWaitingRows(waiting) + crons.map(c => {
+  $('cronList').innerHTML = html`${cronNoteHint()}${cronWaitingRows(waiting, texts)}${crons.map(c => {
     const msg = (c.message || '').replace(/\s+/g, ' ').trim();
     // OpenClaw's own upkeep (its weekly skill review, memory dreaming): shown so
     // nothing runs unseen, but the gateway refuses to change or remove it.
-    if (c.system) return `<div class="pair phone-stack" style="align-items:flex-start">
+    if (c.system) return html`<div class="pair phone-stack" style="align-items:flex-start">
       <span class="grow">
-        <b>${esc(c.name || '(unnamed task)')}</b> <span class="chip" title="Declared by OpenClaw itself; it cannot be changed or deleted from here">built into OpenClaw</span>
-        <div class="sub">⏱ ${esc(cronScheduleLabel(c))}</div>
+        <b>${c.name || '(unnamed task)'}</b> <span class="chip" title="Declared by OpenClaw itself; it cannot be changed or deleted from here">built into OpenClaw</span>
+        <div class="sub">⏱ ${cronScheduleLabel(c)}</div>
         ${cronRunLine(c)}
-        ${msg ? `<div class="sub" style="margin-top:2px;opacity:.85">${esc(msg.slice(0, 160))}${msg.length > 160 ? '…' : ''}</div>` : ''}
+        ${msg ? html`<div class="sub" style="margin-top:2px;opacity:.85" ${texts.slot(`${msg.slice(0, 160)}${msg.length > 160 ? '…' : ''}`)}></div>` : ''}
       </span></div>`;
-    return `<div class="pair phone-stack" style="align-items:flex-start">
+    return html`<div class="pair phone-stack" style="align-items:flex-start">
       <span class="grow">
-        <b>${esc(c.name || '(unnamed task)')}</b> ${c.enabled ? '' : '<span style="color:var(--dim)">· disabled</span>'}
-        <div class="sub">⏱ ${esc(cronScheduleLabel(c))}${c.payloadKind === 'command' ? ' · shell' : ''}</div>
+        <b>${c.name || '(unnamed task)'}</b> ${c.enabled ? '' : html`<span style="color:var(--dim)">· disabled</span>`}
+        <div class="sub">⏱ ${cronScheduleLabel(c)}${c.payloadKind === 'command' ? ' · shell' : ''}</div>
         ${cronRunLine(c)}
-        ${msg ? `<div class="sub" style="margin-top:2px;opacity:.85">${esc(msg.slice(0, 160))}${msg.length > 160 ? '…' : ''}</div>` : ''}
+        ${msg ? html`<div class="sub" style="margin-top:2px;opacity:.85" ${texts.slot(`${msg.slice(0, 160)}${msg.length > 160 ? '…' : ''}`)}></div>` : ''}
         ${cronNoteBox(c)}
       </span>
       <button ${onAction('click', 'editCronJob', [`${c.id ?? ''}`])} title="Load this task into the form below to change it">✏️ Edit</button>
@@ -810,7 +820,8 @@ function renderCrons(crons, waiting = []) {
       <button ${onAction('click', 'runCron', [`${c.id ?? ''}`, (c.payloadKind === 'command')])} title="Fire it now to test — the result arrives the task's usual way">Run now</button>
       <button ${onAction('click', 'deleteCron', [`${c.id ?? ''}`, `${(c.name || 'this task') ?? ''}`])}>Delete</button>
     </div>`;
-  }).join('');
+  })}`;
+  texts.fill($('cronList'));
 }
 async function toggleCron(jobId, enabled) {
   $('cronErr').textContent = '';
@@ -869,7 +880,7 @@ async function invite(id, name) {
   $('invWebCopy').hidden = true; $('invWebBtn').hidden = false; $('invWebBtn').disabled = false;
   $('invApps').hidden = webOnly;
   document.querySelectorAll('#inviteDlg .invAppBtn').forEach((b) => { b.hidden = webOnly; });
-  if (webOnly) { $('invAgent').textContent = name; invShare = null; mine.shown = true; inviteDlg.showModal(); return; }
+  if (webOnly) { $('invAgent').textContent = name; invShare = null; mine.shown = true; $('inviteDlg').showModal(); return; }
   try {
     // One that is no handle is asked for again, never sent to be kept as none: the invite was anyone's (HB-1439 review).
     const who = askHandle(
@@ -900,7 +911,7 @@ async function invite(id, name) {
     }
     $('invShareBtn').style.display = (link && navigator.share) ? '' : 'none';
     mine.shown = true;
-    inviteDlg.showModal();
+    $('inviteDlg').showModal();
   } catch (e) { if (inviteCurrent(mine)) toast(e.message); }
 }
 
@@ -909,25 +920,25 @@ let invWebFor = null;
 function inviteCurrent(inv) {
   return !!inv && invWebFor === inv && inv.epoch === sharingEpoch && inv.person === pagePerson && !pagePersonAway && !pageSignedOut;
 }
-inviteDlg.addEventListener('close', () => {
+$('inviteDlg').addEventListener('close', () => {
   // close is queued: the next invitation may already be waiting for its API
   // response while the dialog is still shut. Only retire an opening actually shown.
-  if (!inviteDlg.open && invWebFor?.shown) { invWebFor = null; invShare = null; }
+  if (!$('inviteDlg').open && invWebFor?.shown) { invWebFor = null; invShare = null; }
 });
 async function makeWebChatInvite() {
-  if (!inviteCurrent(invWebFor) || !inviteDlg.open) return;
+  if (!inviteCurrent(invWebFor) || !$('inviteDlg').open) return;
   // The invite this link is for: closed, and another agent's opened while it was
   // made, A's link landed in B's invite, ready to copy as B's (audit #063).
   const forInv = invWebFor;
   $('invWebBtn').disabled = true;
   try {
     const inv = await api(`/v1/agents/${forInv.id}/invites`, { method: 'POST', body: { webChat: true } });
-    if (!inviteCurrent(forInv) || !inviteDlg.open) return;
+    if (!inviteCurrent(forInv) || !$('inviteDlg').open) return;
     $('invWebLink').textContent = inv.url ?? (location.origin + inv.path);
     $('invWebLink').hidden = false;
     $('invWebBtn').hidden = true;
     $('invWebCopy').hidden = false;
-  } catch (e) { if (inviteCurrent(forInv) && inviteDlg.open) { toast(e.message, 8000); $('invWebBtn').disabled = false; } }
+  } catch (e) { if (inviteCurrent(forInv) && $('inviteDlg').open) { toast(e.message, 8000); $('invWebBtn').disabled = false; } }
 }
 async function copyWebChatInvite() {
   const ok = await copyText($('invWebLink').textContent);
@@ -956,8 +967,8 @@ async function loadWebChatPeople() {
   if (!open.length) return;
   const kind = { google: 'Google', password: 'password' };
   r.draw(() => {
-    $('tgSharePerson').innerHTML = '<option value="">Share with someone on this Hatchabot…</option>' + open.map((p) =>
-      `<option value="${esc(p.userId)}">${esc(p.label)}${p.username ? ` (${esc(p.username)})` : ''} · ${kind[p.kind] || esc(p.kind)}</option>`).join('');
+    $('tgSharePerson').innerHTML = html`<option value="">Share with someone on this Hatchabot…</option>${open.map((p) =>
+      html`<option value="${p.userId}">${p.label}${p.username ? ` (${p.username})` : ''} · ${kind[p.kind] || p.kind}</option>`)}`;
     $('tgShareNote').textContent = SHARE_NOTE;
     sharePeopleFor = { id: forId, current };
     row.hidden = false;
@@ -1003,7 +1014,7 @@ async function copyInvite() {
  * the clipboard, so the link was out with the door shut, and nothing said so (HB-1363).
  */
 async function openInviteKnockWindow(inv = invShare, sent = '') {
-  const current = () => invShare === inv && inviteCurrent(inv?.invite) && inviteDlg.open;
+  const current = () => invShare === inv && inviteCurrent(inv?.invite) && $('inviteDlg').open;
   if (!current() || !inv?.code || !inv?.id) return null;
   try {
     const r = await api(`/v1/agents/${inv.id}/invites/${encodeURIComponent(inv.code)}/knock-window`, { method: 'POST', body: {} });
@@ -1046,8 +1057,8 @@ async function shareInviteTg() {
 function updateBlurb(a) {
   const from = a.openclawVersion, to = a.latestOpenclawVersion;
   if (from && to && from !== to)
-    return `OpenClaw ${esc(from)} → ${esc(to)} is ready. Rebuild applies it — memory is kept.`;
-  return `A newer runtime image is ready${to ? ` (same OpenClaw ${esc(to)})` : ''}. Rebuild applies it — memory is kept.`;
+    return `OpenClaw ${from} → ${to} is ready. Rebuild applies it — memory is kept.`;
+  return `A newer runtime image is ready${to ? ` (same OpenClaw ${to})` : ''}. Rebuild applies it — memory is kept.`;
 }
 
 /** Rebuild reasons other than the newer image (which has its own ⬆ Update row). */

@@ -1,5 +1,17 @@
 import type { SecretStore } from '../../secrets/secretStore.js';
-import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../lifecycle/provision.js';
+
+/**
+ * Fleet-wide search key (Brave), following the media-key pattern: stored
+ * once, injected into every agent at provision as BRAVE_API_KEY — upgrading
+ * the whole fleet's search provider from the keyless DuckDuckGo baseline. A
+ * per-agent BRAVE_API_KEY env var overrides it (the spread order in buildRuntimeSpec).
+ * Verified in the runtime dist that OpenClaw reads this name (2026-09-04).
+ */
+export const SEARCH_KEY_REF = 'media/brave-api-key';
+
+/** SecretStore ref for the fleet-wide media-understanding key (Gemini) —
+ *  voice-note transcription for every agent. See buildRuntimeSpec. */
+export const MEDIA_KEY_REF = 'media/gemini-api-key';
 
 /**
  * The machine's two fleet keys (HB-0808 step 15): one Gemini key powering
@@ -7,7 +19,7 @@ import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../lifecycle/provision.js';
  * audio to an audio-capable model) and one Brave key upgrading every agent's
  * web search from the keyless DuckDuckGo baseline (`search`). Both are
  * write-only, like every credential: kept in the secret store, injected into
- * agents at provision (provision.ts), a per-agent BRAVE_API_KEY overriding
+ * agents at provision (provisioning/runtimeSpec.ts), a per-agent BRAVE_API_KEY overriding
  * the search one. A read says only whether one is set; the key itself is
  * shown again only to the machine's owner (`reveal`), and each reveal is
  * logged.
@@ -82,3 +94,4 @@ export function createFleetKeys(deps: FleetKeysDeps): FleetKeys {
     },
   };
 }
+

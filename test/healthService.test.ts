@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import type { LiveMemoryLimits, RuntimeProvider } from '../src/providers/provider.js';
 import { agentMemoryLimits, wantedLimits } from '../src/domain/swap.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createHealthChecks, type HealthChecks } from '../src/orchestrator/health/healthChecks.js';
 import { snapshotOf } from '../src/orchestrator/health/posture.js';
 import type { Agent } from '../src/domain/types.js';

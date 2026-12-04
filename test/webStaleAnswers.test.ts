@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import vm from 'node:vm';
+import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 import { resolveParamValues, type TemplateParam } from '../src/orchestrator/transfer/template.js';
 
@@ -25,23 +26,36 @@ function constant(name: string): string {
   if (!m) throw new Error(`no const ${name} in web/index.html`);
   return m[0].replace(/^const /, 'var ');
 }
-/** The page's own onAction (its event-action attributes), with esc as the sandboxes stub it. */
-const onAction = vm.runInNewContext(`(${source('onAction')})`, { esc: (v: unknown) => String(v ?? '') });
+/** The page's own markup helpers (html`…`, raw) and onAction (its event-action attributes), with esc as the sandboxes stub it. */
+const markup = pageMarkup((v: unknown) => String(v ?? ''));
+const onAction = vm.runInNewContext(`(${source('onAction')})`, markup);
 
 type El = {
   value: string; textContent: string; innerHTML: string; hidden: boolean; disabled: boolean; checked: boolean; title: string;
   style: Record<string, string>; dataset: Record<string, string>; isConnected: boolean; childElementCount: number;
   options: Array<{ value: string; defaultSelected: boolean }>;
   focus(): void; querySelectorAll(sel: string): unknown[]; contains(el: unknown): boolean;
+  /** What untrustedTexts put in its slots since its markup was last set, by slot (web/app/core.js, HB-1623). */
+  texts: Record<string, string>;
 };
 function element(): El {
   let inner = '';
   const el: El = {
     value: '', textContent: '', hidden: false, disabled: false, checked: false, title: '', style: {}, dataset: {}, isConnected: true,
-    childElementCount: 0, options: [], focus() {}, querySelectorAll: () => [], contains: () => false,
+    childElementCount: 0, options: [], focus() {}, contains: () => false, texts: {},
+    // The slots untrustedTexts fills, found in its markup as a browser finds them; anything else, none.
+    querySelectorAll: (sel: string) => {
+      const prefix = /^\[data-text-slot\^="([^"]*)"\]$/.exec(sel)?.[1];
+      if (prefix === undefined) return [];
+      return [...inner.matchAll(/<(\w+)[^>]*\bdata-text-slot="([^"]*)"/g)].filter((m) => m[2]!.startsWith(prefix)).map((m) => ({
+        localName: m[1], dataset: { textSlot: m[2] },
+        get textContent() { return el.texts[m[2]!] ?? ''; }, set textContent(v: string) { el.texts[m[2]!] = v; },
+      }));
+    },
     get innerHTML() { return inner; },
     set innerHTML(v: string) {
-      inner = v;
+      inner = String(v); // as a browser's does: html`…` is a String object (web/app/core.js)
+      el.texts = {};
       // A <select>'s options are what it holds, and its value follows its selected option, as a browser's does.
       const options = [...v.matchAll(/<option value="([^"]*)"([^>]*)>/g)];
       el.options = options.map((o) => ({ value: o[1]!, defaultSelected: /selected/.test(o[2]!) }));
@@ -72,7 +86,8 @@ function gate<T = unknown>() {
 /** The named page functions in a context of their own, with `extra` as its globals. */
 function page(names: string[], extra: Record<string, unknown> = {}) {
   const nodes = new Map<string, El>();
-  const $ = (id: string) => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
+  // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
+  const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
   const calls: Call[] = [];
   const closed: string[] = [];
   const noop = () => {};
@@ -83,17 +98,18 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     confirm: () => true, prompt: () => '', toast: noop, refresh: async () => {},
     editDlg: { open: false, close: () => closed.push('edit') }, v2AgentDlg: { open: false }, v2AgentId: null, editParamsFills: 0, inviteDlg: { open: false, showModal() { this.open = true; } }, proposalsDlg: { showModal: noop },
     peersLoadedFor: null, peersCurrent: null, peerCandidates: [], sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
-    esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, ago: () => 'just now',
+    ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, ago: () => 'just now',
     sourceOptionLabel: (p: { name: string }) => p.name, localClashWarning: () => '', confirmRebuild: () => true,
     showEditTab: noop, populateImagePicker: async () => {}, embedModeText: () => '', renderSetupValues: noop, renderBotWho: noop,
     renderEditMembers: async () => {}, renderParamList: noop, renderDataList: noop, renderEnvList: noop, renderClassList: noop,
     v2ChannelKinds: () => ['telegram'], location: { origin: 'https://hatchabot.example' }, navigator: {}, document: { querySelectorAll: () => [] },
-    editAgentId: 'a1', editLoaded: null, editLoadGen: 0, editReverting: new Set(), EDIT_REVERTING: 'Reverting…',
+    editAgentId: 'a1', editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…',
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), // the sheet's record of unsaved edits (HB-0475): not what these check
     onRepoPublic: noop, onParamTypeChange: noop, v2CtlDrawn: () => '',
-    invWebFor: null, invShare: null, proposalsMasterId: null, proposalsGen: 0,
+    invWebFor: null, invShare: null, proposalsMasterId: null,
     sharingEpoch: 0, sharingView: 0, sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
     spendRange: 'week', spendAgents: [], spendChartSeq: 0, spendChartHTML: (d: unknown) => JSON.stringify(d),
+    latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
   // Whose forms an answer is drawn in, and where it is said: the page's own helpers (forAgent, agentPrefix, and the saves, reads and fills
@@ -615,8 +631,10 @@ describe('Proposals: a master opened before lists nothing over the one open now 
     await c.openProposals('a2', 'Soccer Schedule');
     slowA.open({ proposals: [{ id: 'proposal-a', childName: 'Math', text: 'Show the working' }] }); await a;
     expect($('proposalsAgent').textContent).toBe('Soccer Schedule');
-    expect($('proposalsList').innerHTML).toContain('Practice moves to Thursday');
-    expect($('proposalsList').innerHTML).not.toContain('Show the working');
+    // A proposal's own text goes in its slot once the list is placed (HB-1623), not in the markup.
+    expect($('proposalsList').innerHTML).toContain('Soccer U10');
+    expect(Object.values($('proposalsList').texts)).toEqual(['Practice moves to Thursday']);
+    expect($('proposalsList').innerHTML).not.toContain('Math');
     // A failed read, late, does not replace it either.
     const failA = gate();
     c.api = async (url: string, init?: Init) => { calls.push({ url, ...init }); return url.includes('/a1/') ? failA.p : { proposals: [] }; };
@@ -683,7 +701,9 @@ describe('The spend chart on a phone: fitted again a frame after its width chang
       spendChartFit: { unobserve: (el: Box) => unobserved.push(el) },
     });
     const box = (w: number): Box => {
-      const pic = { innerHTML: '<svg old>' };
+      // Its markup kept as a browser keeps it: html`…` is a String object (web/app/core.js), read back as a string.
+      let drawn = '<svg old>';
+      const pic = { get innerHTML() { return drawn; }, set innerHTML(v: string) { drawn = String(v); } };
       const b: Box = { clientWidth: w, isConnected: true, _spend: { W: w - 24, boxW: w, d: { range: 'week' } }, pic, querySelector: (sel) => sel === '.spendsvg' ? pic : null };
       c.spendChartsSeen.add(b);
       return b;
@@ -744,7 +764,8 @@ describe('The spend chart: tokens with no known price are never $0 (audit #062)'
       v2Money: (v: number) => '$' + v.toFixed(2), fmtTokens: (v: number) => String(v), fmtN: String,
       modelPieSlices: () => [], agentPieSlices: () => [], donutHTML: (_s: unknown, _t: unknown, big: string) => `[${big}]`, pieLegend: () => '', niceTop: () => 1,
     });
-    return c.spendChartHTML({ range: 'day', bucketHours: 1, buckets: [], planShare: 0, models: [], choices: [], monthly: 0, ...d }) as string;
+    // html`…` is a String object (web/app/core.js): read as the string it holds.
+    return String(c.spendChartHTML({ range: 'day', bucketHours: 1, buckets: [], planShare: 0, models: [], choices: [], monthly: 0, ...d }));
   };
   it('all of it unpriced: no price, not $0.00', () => {
     const html = render({ totals: { cost: 0, tokens: 1_000_000 }, unpriced: { tokens: 1_000_000, models: ['made-up-cloud-model'] } });
@@ -779,8 +800,9 @@ describe('The setup form for a child, an import or a share (audit #066, #067)', 
   /** The form drawn from `params`, its controls as drawn (or as the test changes them), then Continue. */
   function form(change: (el: (i: number) => El & { picks: string[] }) => void = () => {}) {
     const nodes = new Map<string, El & { picks: string[] }>();
-    const $ = (id: string) => { if (!nodes.has(id)) nodes.set(id, Object.assign(element(), { picks: [] as string[] })); return nodes.get(id)!; };
-    const c = vm.createContext({ $, esc: (v: unknown) => String(v ?? ''), paramFormFields: [], paramFormResolve: null, paramFormDlg: { showModal() {}, close() {} }, String, RegExp }) as Record<string, any>;
+    // The dialog the test gives as a global is the one $() finds, as in a browser.
+    const $ = (id: string): El & { picks: string[] } => { if (id === 'paramFormDlg') return c.paramFormDlg; if (!nodes.has(id)) nodes.set(id, Object.assign(element(), { picks: [] as string[] })); return nodes.get(id)!; };
+    const c = vm.createContext({ ...markup, $, esc: (v: unknown) => String(v ?? ''), paramFormFields: [], paramFormResolve: null, paramFormDlg: { showModal() {}, close() {} }, String, RegExp }) as Record<string, any>;
     vm.runInContext([source('paramYes'), source('collectParamValues'), source('submitParamForm')].join('\n'), c as vm.Context);
     const sent: Promise<Record<string, string>> = c.collectParamValues(params, 'Homework Helper (child of Homework Helper)');
     const body = $('paramFormBody').innerHTML;

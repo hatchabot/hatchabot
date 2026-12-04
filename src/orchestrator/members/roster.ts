@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { Agent, Channel } from '../../domain/types.js';
 import { NAMES_NOBODY, type Store } from '../../store/store.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
-import { markBusy, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, markBusy, whileBusy } from '../coordination/busy.js';
 import { claimFirstContact, knockSeatFor } from './claim.js';
-import { AdmitError, grantChannelAccess, removeUnboundChannelAccess, revokeMember } from './members.js';
+import { AdmitError, allowlistScrubScript, grantChannelAccess, inChannelConfigTurn, removeUnboundChannelAccess, revokeMember } from './members.js';
 import type { MemberRefusal, MembersDeps } from './membersAndInvites.js';
 
 /**
@@ -12,7 +12,8 @@ import type { MemberRefusal, MembersDeps } from './membersAndInvites.js';
  * is in, web chat on or off for one of them, sharing an agent for web chat
  * with someone already on this Hatchabot (no link), removing a member, the
  * people already admitted to another of the owner's agents and adding one of
- * them, and holding the door open again for a member who never wrote.
+ * them, holding the door open again for a member who never wrote, and a
+ * person's Discord forgotten by every agent that knows it.
  * Admitting, revoking and the door are members.ts and claim.ts; who may open
  * a console is consoleAccess.ts, kept in step from here.
  *
@@ -64,7 +65,18 @@ export interface Roster {
    * the agent as the caller owns it now (read again after the grants).
    */
   addKnown(agent: Agent & { runtimeRef: string }, userId: string, ownedNow: () => Agent | undefined): Promise<MemberRefusal | { added: true; name: string }>;
+  /**
+   * Forget `me`'s Discord identity on every agent that knows it: the id that
+   * agent knows scrubbed from its volume's approvals, then the binding
+   * removed, each agent under its lifecycle lock. `agents`: how many forgot
+   * it; the names of those that did not, by why: the scrub failed (`failed`),
+   * the volume is gone (`volumeGone`), or the agent was busy (`busy`).
+   */
+  forgetDiscord(me: string): Promise<DiscordForgotten>;
 }
+
+/** What forgetting a person's Discord came to, agent by agent (names, or ids for an agent gone). */
+export interface DiscordForgotten { agents: number; failed: string[]; volumeGone: string[]; busy: string[] }
 
 export interface WebChatPerson {
   userId: string;
@@ -387,5 +399,62 @@ export function createRoster(deps: MembersDeps): Roster {
     }
   };
 
-  return { isAccountId, accountLabel, list, setWebChat, webChatPeople, shareWebChat, remove, knownPeople, reopen, addKnown };
+  /**
+   * Forget the caller's Discord identity on every agent: the next bot asks
+   * again ("That's me"). The approval each agent's volume holds is scrubbed
+   * too, and the agent rebuilt from its members: removing the link alone
+   * left the handed-on account able to DM every agent (night review).
+   */
+  const forgetDiscord: Roster['forgetDiscord'] = async (me) => {
+    // Only THIS id comes out of each agent's allowlists, on its volume, in any
+    // state: wiping the whole approval store locked out everyone admitted since
+    // the last rebuild, and a stopped agent kept the id until then (regression review).
+    // Per agent, with the id THAT agent knows (a person's id can differ between
+    // agents), and the binding goes only once its scrub is done: one id was
+    // scrubbed from every agent and every binding dropped first, so a failed
+    // scrub (the runner asleep) left the id admitted by an agent that no longer
+    // knew it, and a second unlink had nothing to find (review 2026-10-23).
+    const failed: string[] = [], volumeGone: string[] = [], busy: string[] = [];
+    let n = 0;
+    for (const id of store.agentsWithIdentity(me, 'discord')) {
+      // Each agent's scrub and its binding's removal under its lifecycle
+      // lock, read once the lock is held, as a member's removal is
+      // (`remove`): a move that exported the volume while the scrub
+      // waited kept the approval on the new machine, and the binding went
+      // anyway, leaving a second unlink nothing to find (HB-1090).
+      let outcome: 'done' | 'failed' | 'volume-gone';
+      try {
+        // The scrub and the binding's removal in one turn at the agent's
+        // chat-app access, as a member's removal is (HB-1554): a door rest
+        // asked for meanwhile read the id as still theirs, and its write,
+        // landing after the scrub, put it back on the agent's allowFrom.
+        outcome = await whileBusy(id, 'discord-unlink', () => inChannelConfigTurn(store, id, async () => {
+          const ownId = store.memberIdentities(id, me).discord;
+          const agent = store.getAgent(id);
+          if (ownId && /^\d{5,32}$/.test(ownId) && agent?.runtimeRef && agent.state !== 'DELETED' && store.getChannelForAgent(id, 'discord')) {
+            const script = allowlistScrubScript([{ channel: 'discord', acct: CHANNEL_ACCOUNT, id: ownId, cred: `/home/node/.openclaw/credentials/discord-${CHANNEL_ACCOUNT.toLowerCase()}-allowFrom.json` }]);
+            const res = await providerFor(agent.hostId).execShellOnVolume(agent.runtimeRef, script).catch(() => undefined);
+            if (res?.code !== 0) {
+              trace(id)('channel.unlink_scrub_failed', { kind: 'discord', ...(res?.volumeMissing ? { volumeGone: true } : {}) });
+              // Kept, as a member's removal is: another machine may still hold the
+              // allowlist. But no machine waking up brings it back (HB-0373).
+              return res?.volumeMissing ? 'volume-gone' as const : 'failed' as const;
+            }
+          }
+          n += store.unbindMemberIdentity(id, me, 'discord');
+          return 'done' as const;
+        }));
+      } catch (err) {
+        if (!(err instanceof AgentBusyError)) throw err;
+        // Mid-move or mid-rebuild: kept for a retry, as a failed scrub is.
+        busy.push(store.getAgent(id)?.name ?? id);
+        continue;
+      }
+      if (outcome === 'failed') failed.push(store.getAgent(id)?.name ?? id);
+      if (outcome === 'volume-gone') volumeGone.push(store.getAgent(id)?.name ?? id);
+    }
+    return { agents: n, failed, volumeGone, busy };
+  };
+
+  return { isAccountId, accountLabel, list, setWebChat, webChatPeople, shareWebChat, remove, knownPeople, reopen, addKnown, forgetDiscord };
 }

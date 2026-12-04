@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { buildRuntimeSpec, createAgentRecord } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';

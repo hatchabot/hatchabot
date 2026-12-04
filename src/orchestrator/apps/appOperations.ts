@@ -15,7 +15,7 @@ import {
   appJobs, appPaths, appTaskNames, clearStaging, currentSha, MANIFEST_FILE, pointBack, releaseManifest, releaseManifestState, removeTasks, settledAppJobs, sq, stagingDir, syncTasks, taskTransitionPending,
   type AppManifest, type InstallDeps,
 } from './apps.js';
-import { handleFor, stepReached, type OpHandle, type Recovery } from '../lifecycle/operations.js';
+import { handleFor, stepReached, type OpHandle, type Recovery } from '../coordination/operations.js';
 
 /** What an app operation records (never the config values: some are secrets). */
 export interface AppOpParams {

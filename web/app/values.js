@@ -14,12 +14,10 @@ let editParamsSaved = '[]';
 let editParamsFills = 0;
 
 function renderParamList() {
-  $('paramList').innerHTML = editParams.length
-    ? editParams.map((p, i) => `<div class="pair"><span class="grow">${esc(p.label || p.key)} <code>{{${esc(p.key)}}}</code>
-        <span class="sub">${esc(p.type)}${(p.type === 'choice' || p.type === 'multichoice') && p.options?.length ? ' (' + esc(p.options.join(', ')) + ')' : ''}
-          · ${p.target === 'env' ? `env: ${esc(p.key.toUpperCase())}` : p.target === 'datasource' ? 'data repo' : p.target === 'agents' ? 'AGENTS.md' : 'SOUL.md'}${p.required ? ' · <b>required</b>' : ''}${p.default != null && p.default !== '' ? ' · default: ' + esc(String(p.default)) : ''}</span></span>
-        <button class="danger" ${onAction('click', 'removeSetupField', [(i)])}>×</button></div>`).join('')
-    : '<div class="sub">None declared — sharing still asks for any <code>{{placeholder}}</code> it finds in the files.</div>';
+  $('paramList').innerHTML = editParams.length ? html`${editParams.map((p, i) => html`<div class="pair"><span class="grow">${p.label || p.key} <code>{{${p.key}}}</code>
+        <span class="sub">${p.type}${(p.type === 'choice' || p.type === 'multichoice') && p.options?.length ? ' (' + p.options.join(', ') + ')' : ''}
+          · ${p.target === 'env' ? `env: ${p.key.toUpperCase()}` : p.target === 'datasource' ? 'data repo' : p.target === 'agents' ? 'AGENTS.md' : 'SOUL.md'}${p.required ? html` · <b>required</b>` : ''}${p.default != null && p.default !== '' ? ' · default: ' + String(p.default) : ''}</span></span>
+        <button class="danger" ${onAction('click', 'removeSetupField', [(i)])}>×</button></div>`)}` : '<div class="sub">None declared — sharing still asks for any <code>{{placeholder}}</code> it finds in the files.</div>';
 }
 
 function onParamTypeChange() {
@@ -96,37 +94,37 @@ function renderSetupValues(a) {
     row.hidden = !editable;
     if (!editable) return;
     const envNote = envParams.length
-      ? `<div class="sub">🔑 ${envParams.map(p => esc(p.key.toUpperCase())).join(', ')} — credential${envParams.length > 1 ? 's' : ''}; change under Advanced → Environment.</div>`
+      ? html`<div class="sub">🔑 ${envParams.map(p => p.key.toUpperCase()).join(', ')} — credential${envParams.length > 1 ? 's' : ''}; change under Advanced → Environment.</div>`
       : '';
     const dsNote = dsParams.length
-      ? `<div class="sub">📚 ${dsParams.map(p => esc(p.label || p.key)).join(', ')} — repo binding${dsParams.length > 1 ? 's' : ''}; manage under the Data tab.</div>`
+      ? html`<div class="sub">📚 ${dsParams.map(p => (p.label || p.key)).join(', ')} — repo binding${dsParams.length > 1 ? 's' : ''}; manage under the Data tab.</div>`
       : '';
-    $('setupValuesList').innerHTML = envNote + dsNote + fileParams.map(p => {
+    $('setupValuesList').innerHTML = html`${envNote}${dsNote}${fileParams.map(p => {
       const cur = (a.paramValues ?? {})[p.key] ?? p.default ?? '';
-      const help = p.help ? `<div class="sub">${esc(p.help)}</div>` : '';
+      const help = p.help ? html`<div class="sub">${p.help}</div>` : '';
       let input;
       if (p.type === 'choice') {
         // An optional choice can be cleared: a blank first option (HB-0363).
         const pick = choiceStart(p.options ?? [], cur);
-        input = `<select id="spv-${esc(p.key)}" style="width:auto">${p.required ? '' : `<option value=""${pick === '' ? ' selected' : ''}>(none)</option>`}${(p.options ?? [])
-          .map(o => `<option value="${esc(o)}"${o === pick ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+        input = html`<select id="spv-${p.key}" style="width:auto">${p.required ? '' : html`<option value=""${pick === '' ? ' selected' : ''}>(none)</option>`}${(p.options ?? [])
+          .map(o => html`<option value="${o}"${o === pick ? ' selected' : ''}>${o}</option>`)}</select>`;
       } else if (p.type === 'multichoice') {
         const picked = String(cur).split(',').map(s => s.trim());
-        input = `<div id="spv-${esc(p.key)}" style="display:flex;flex-wrap:wrap;gap:10px">${(p.options ?? [])
-          .map(o => `<label style="display:flex;gap:5px;align-items:center;font-weight:400;margin:0;width:auto;cursor:pointer">
-            <input type="checkbox" data-opt="${esc(o)}"${picked.includes(o) ? ' checked' : ''} style="width:auto;flex:none"> ${esc(o)}</label>`).join('')}</div>`;
+        input = html`<div id="spv-${p.key}" style="display:flex;flex-wrap:wrap;gap:10px">${(p.options ?? [])
+          .map(o => html`<label style="display:flex;gap:5px;align-items:center;font-weight:400;margin:0;width:auto;cursor:pointer">
+            <input type="checkbox" data-opt="${o}"${picked.includes(o) ? ' checked' : ''} style="width:auto;flex:none"> ${o}</label>`)}</div>`;
       } else if (p.type === 'boolean') {
-        input = `<label style="display:flex;gap:6px;align-items:center;width:auto;font-weight:400;margin:0;cursor:pointer">
-          <input type="checkbox" id="spv-${esc(p.key)}" style="width:auto;flex:none"${paramYes(cur) ? ' checked' : ''}> enabled</label>`;
+        input = html`<label style="display:flex;gap:6px;align-items:center;width:auto;font-weight:400;margin:0;cursor:pointer">
+          <input type="checkbox" id="spv-${p.key}" style="width:auto;flex:none"${paramYes(cur) ? ' checked' : ''}> enabled</label>`;
       } else if (p.type === 'longtext') {
-        input = `<textarea id="spv-${esc(p.key)}" rows="2" style="flex:1;font-size:13px">${esc(cur)}</textarea>`;
+        input = html`<textarea id="spv-${p.key}" rows="2" style="flex:1;font-size:13px">${cur}</textarea>`;
       } else {
-        input = `<input type="text" id="spv-${esc(p.key)}" value="${esc(cur)}" style="flex:1;min-width:120px">`;
+        input = html`<input type="text" id="spv-${p.key}" value="${cur}" style="flex:1;min-width:120px">`;
       }
-      return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <span style="min-width:180px">${esc(p.label)}${p.required ? ' *' : ''}</span>${input}
+      return html`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="min-width:180px">${p.label}${p.required ? ' *' : ''}</span>${input}
       </div>${help}`;
-    }).join('');
+    })}`;
   });
 }
 

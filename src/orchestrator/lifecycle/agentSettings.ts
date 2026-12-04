@@ -1,9 +1,10 @@
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { UP_TRIES, sleepUnref, upEveryMs, type UpWait } from './afterRestart.js';
+import { UP_TRIES, sleepUnref, upEveryMs, type UpWait } from '../coordination/afterRestart.js';
 import { createClassChanges, type ClassChanges } from './classChanges.js';
 import { createMemoryLimits, type MemoryLimits } from './memoryLimits.js';
-import { createModelRuntime, type ModelRuntime, type OwedRefusal } from './modelRuntime.js';
+import { createModelRuntime, type ModelRuntime } from './modelRuntime.js';
+import type { OwedRefusal } from '../../domain/sourceRules.js';
 import { createSourceHolds, type SourceHolds } from './sourceHolds.js';
 
 /**

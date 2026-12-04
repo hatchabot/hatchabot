@@ -34,46 +34,46 @@ function collectParamValues(parameters, title) {
   paramFormFields = parameters;
   $('paramFormName').textContent = title || 'this agent';
   $('paramFormErr').textContent = '';
-  $('paramFormBody').innerHTML = parameters.map((p, i) => {
+  $('paramFormBody').innerHTML = html`${parameters.map((p, i) => {
     const id = `pfv-${i}`;
-    const star = p.required ? ' <span style="color:var(--warn)">*</span>' : '';
-    const help = p.help ? `<div class="sub" style="margin:-2px 0 4px">${esc(p.help)}</div>` : '';
+    const star = p.required ? html` <span style="color:var(--warn)">*</span>` : '';
+    const help = p.help ? html`<div class="sub" style="margin:-2px 0 4px">${p.help}</div>` : '';
     let input;
     if (p.target === 'env') {
       // A credential: masked entry, lands as an env var in the SecretStore —
       // write-only, never shown again, never inside the shared files.
-      input = `<input type="password" id="${id}" autocomplete="off"
-        placeholder="stored as env var ${esc(p.key.toUpperCase())} — write-only">`;
+      input = html`<input type="password" id="${id}" autocomplete="off"
+        placeholder="stored as env var ${p.key.toUpperCase()} — write-only">`;
     } else if (p.target === 'datasource') {
       // A git URL: becomes this copy's own git data source (deploy key and
       // all), cloned on first build — managed under Settings → Data after.
-      input = `<input type="text" id="${id}" autocomplete="off" spellcheck="false"
+      input = html`<input type="text" id="${id}" autocomplete="off" spellcheck="false"
         placeholder="git@github.com:owner/repo.git — becomes this copy's own data repo">`;
     } else if (p.type === 'longtext') {
-      input = `<textarea id="${id}" rows="3">${esc(p.default ?? '')}</textarea>`;
+      input = html`<textarea id="${id}" rows="3">${p.default ?? ''}</textarea>`;
     } else if (p.type === 'choice') {
       // An optional choice can be cleared with "(none)" (HB-0363), but starts,
       // as before, on its default or else its first option: left on a blank,
       // a click-through left {{key}} itself in the new agent's files.
       const pick = choiceStart(p.options ?? [], p.default ?? (p.options ?? [])[0]);
-      input = `<select id="${id}">${p.required ? '' : `<option value=""${pick.trim() === '' ? ' selected' : ''}>(none)</option>`}${(p.options ?? []).map(o =>
-        `<option${pick === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+      input = html`<select id="${id}">${p.required ? '' : html`<option value=""${pick.trim() === '' ? ' selected' : ''}>(none)</option>`}${(p.options ?? []).map(o =>
+        html`<option${pick === o ? ' selected' : ''}>${o}</option>`)}</select>`;
     } else if (p.type === 'multichoice') {
       const defaults = String(p.default ?? '').split(',').map(s => s.trim());
-      input = `<div id="${id}" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:6px">${(p.options ?? []).map(o =>
-        `<label style="display:flex;gap:5px;align-items:center;font-weight:400;margin:0;width:auto;cursor:pointer">
-          <input type="checkbox" data-opt="${esc(o)}"${defaults.includes(o) ? ' checked' : ''} style="width:auto;flex:none"> ${esc(o)}</label>`).join('')}</div>`;
+      input = html`<div id="${id}" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:6px">${(p.options ?? []).map(o =>
+        html`<label style="display:flex;gap:5px;align-items:center;font-weight:400;margin:0;width:auto;cursor:pointer">
+          <input type="checkbox" data-opt="${o}"${defaults.includes(o) ? ' checked' : ''} style="width:auto;flex:none"> ${o}</label>`)}</div>`;
     } else if (p.type === 'boolean') {
-      input = `<label style="display:flex;gap:8px;align-items:center;font-weight:400;cursor:pointer">
+      input = html`<label style="display:flex;gap:8px;align-items:center;font-weight:400;cursor:pointer">
         <input type="checkbox" id="${id}"${paramYes(p.default) ? ' checked' : ''} style="width:auto;flex:none"> Yes</label>`;
     } else {
-      input = `<input type="text" id="${id}" value="${esc(p.default ?? '')}">`;
+      input = html`<input type="text" id="${id}" value="${p.default ?? ''}">`;
     }
-    return `<label>${esc(p.label || p.key)}${star}</label>${help}${input}`;
-  }).join('');
+    return html`<label>${p.label || p.key}${star}</label>${help}${input}`;
+  })}`;
   return new Promise((resolve) => {
     paramFormResolve = resolve;
-    paramFormDlg.showModal();
+    $('paramFormDlg').showModal();
   });
 }
 // Esc / Cancel counts as Cancel — the pending promise must settle. Chrome
@@ -82,9 +82,9 @@ function collectParamValues(parameters, title) {
 // at once, and a close event that finds the dialog open again belongs to an
 // earlier form (a second import right behind the first), not to this one.
 function settleParamForm(values) { const r = paramFormResolve; paramFormResolve = null; if (r) r(values); }
-paramFormDlg.addEventListener('cancel', () => settleParamForm(null));
-paramFormDlg.addEventListener('close', () => { if (!paramFormDlg.open) settleParamForm(null); });
-function cancelParamForm() { settleParamForm(null); paramFormDlg.close(); }
+$('paramFormDlg').addEventListener('cancel', () => settleParamForm(null));
+$('paramFormDlg').addEventListener('close', () => { if (!$('paramFormDlg').open) settleParamForm(null); });
+function cancelParamForm() { settleParamForm(null); $('paramFormDlg').close(); }
 function submitParamForm() {
   const values = {};
   for (let i = 0; i < paramFormFields.length; i++) {
@@ -111,7 +111,7 @@ function submitParamForm() {
   }
   const done = paramFormResolve;
   paramFormResolve = null;
-  paramFormDlg.close();
+  $('paramFormDlg').close();
   if (done) done(values);
 }
 
@@ -225,7 +225,7 @@ function imageDecision(d) {
 let sendAgentId = null, sendOpening = null;
 /** A copy is checked and sent for this opening and signed-in person only. */
 function sendCurrent(opening) {
-  return !!opening && opening === sendOpening && sendAgentDlg.open && opening.epoch === sharingEpoch && opening.person === pagePerson
+  return !!opening && opening === sendOpening && $('sendAgentDlg').open && opening.epoch === sharingEpoch && opening.person === pagePerson
     && !pagePersonAway && !pageSignedOut && !!v2Find(opening.id) && v2Mine(v2Find(opening.id));
 }
 function openSendAgent(id, name) {
@@ -241,20 +241,20 @@ function openSendAgent(id, name) {
   api(`/v1/agents/${id}/export/scan?excludeMemory=1`).then(p => {
     if (!sendCurrent(opening)) return;
     const what = personalSummary(p), edits = editedNote(p);
-    const editsHtml = edits ? `<div style="margin-top:6px">${esc(edits)}</div>` : '';
+    const editsHtml = edits ? html`<div style="margin-top:6px">${edits}</div>` : '';
     if (edits) scan.style.color = 'var(--warn)';
-    if (!what) { scan.innerHTML = esc('The copy mentions no email addresses, phone numbers or keys.') + editsHtml; return; }
+    if (!what) { scan.innerHTML = html`The copy mentions no email addresses, phone numbers or keys.${editsHtml}`; return; }
     scan.style.color = 'var(--warn)';
-    scan.innerHTML = `This copy mentions <b>${esc(what)}</b> — read it before you send it.
-      <details><summary>Where</summary><div>${(p.hits || []).map(h => `${esc(h.where)}, line ${Number(h.line) || 0}: <span class="pii">${esc(h.sample)}</span>`).concat(p.more ? [`…and ${Number(p.more)} more`] : []).join('<br>')}</div>
+    scan.innerHTML = html`This copy mentions <b>${what}</b> — read it before you send it.
+      <details><summary>Where</summary><div>${(p.hits || []).map(h => html`${h.where}, line ${Number(h.line) || 0}: <span class="pii">${h.sample}</span>`).concat(p.more ? [`…and ${Number(p.more)} more`] : []).map((line, i) => i ? html`<br>${line}` : line)}</div>
       <div>Fix them in its Personality or Files, then send.</div></details>${editsHtml}`;
   }).catch(e => { if (sendCurrent(opening)) scan.textContent = `Couldn't check what the copy mentions: ${e.message}`; });
   $('accountEmails').textContent = '';
   api('/v1/accounts').then(r => {
     if (!sendCurrent(opening)) return;
-    $('accountEmails').innerHTML = (r.accounts || []).filter(a => a.email).map(a => `<option value="${esc(a.email)}">`).join('');
+    $('accountEmails').innerHTML = html`${(r.accounts || []).filter(a => a.email).map(a => html`<option value="${a.email}">`)}`;
   }).catch(() => {});
-  sendAgentDlg.showModal();
+  $('sendAgentDlg').showModal();
 }
 async function doSendAgent() {
   const opening = sendOpening;
@@ -265,17 +265,17 @@ async function doSendAgent() {
   try {
     await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined } });
     if (!sendCurrent(opening)) return;
-    sendAgentDlg.close();
+    $('sendAgentDlg').close();
     toast(`Sent to ${toEmail} — it's in their inbox.`);
   } catch (e) { if (sendCurrent(opening)) $('sendErr').textContent = e.message; }
   finally { if (sendCurrent(opening)) $('sendBtn').disabled = false; }
 }
-sendAgentDlg.addEventListener('close', () => { if (!sendAgentDlg.open) sendOpening = null; });
+$('sendAgentDlg').addEventListener('close', () => { if (!$('sendAgentDlg').open) sendOpening = null; });
 
 // ---- inbox: agents others sent me ------------------------------------------
-async function openInbox() { inboxDlg.showModal(); loadInbox(); }
+async function openInbox() { $('inboxDlg').showModal(); loadInbox(); }
 let inboxShares = []; // last-loaded shares — acceptShare needs their .parameters
-let inboxRead = 0, inboxBadgeRead = 0;
+let inboxRead = 0;
 /**
  * The inbox is read a page at a time (HB-1167): where the next page starts (the last page's `next`; null, none after
  * it), and how many wait in all, as the last page read said.
@@ -304,22 +304,25 @@ async function loadInbox(upTo = 0) {
     inboxShares = shares; inboxNext = page.next || null; inboxTotal = page.total ?? shares.length;
     updateInboxBadge(inboxTotal);
     renderInbox();
-  } catch (e) { if (current() && read === inboxRead) el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { if (current() && read === inboxRead) el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 /** The inbox's shares read so far, and Show more while more wait after them (HB-1167). */
 function renderInbox() {
   const el = $('inboxBody'), shares = inboxShares, left = inboxTotal - shares.length;
   if (!shares.length && !inboxNext) { el.innerHTML = '<div class="sub">Nothing waiting. Agents other users send you appear here.</div>'; return; }
-  el.innerHTML = shares.map(s => `<div class="pair" style="flex-wrap:wrap;gap:8px;align-items:flex-start">
-      <div class="grow"><b>${esc(s.agentName)}</b>
-        <div class="sub">from ${esc(s.fromEmail || 'another user')} · ${ago(s.createdAt)}${s.message ? ' — ' + esc(s.message) : ''}</div></div>
+  // The sender's message goes in as text once the list is placed (HB-1623).
+  const texts = untrustedTexts('inbox');
+  el.innerHTML = html`${shares.map(s => html`<div class="pair" style="flex-wrap:wrap;gap:8px;align-items:flex-start">
+      <div class="grow"><b>${s.agentName}</b>
+        <div class="sub">from ${s.fromEmail || 'another user'} · ${ago(s.createdAt)}${s.message ? html` — <span ${texts.slot(s.message)}></span>` : ''}</div></div>
       <button class="primary" ${onAction('click', 'acceptShare', [`${s.id}`, `${s.agentName ?? ''}`])}>Import</button>
       <button ${onAction('click', 'dismissShare', [`${s.id}`])} title="Turn it away">Dismiss</button>
-    </div>`).join('')
-    + (inboxNext ? `<div class="pair" id="inboxMore" style="align-items:center;gap:8px">
+    </div>`)}${
+    inboxNext ? html`<div class="pair" id="inboxMore" style="align-items:center;gap:8px">
       <span class="grow sub">${left > 0 ? `${left} more waiting` : 'More waiting'}</span>
       <button ${onAction('click', 'showMoreInbox', [{ $: 'el' }])}>Show more</button>
-    </div>` : '');
+    </div>` : ''}`;
+  texts.fill(el);
 }
 /**
  * The inbox's next page, added under the shares shown, while the list is still the one read (HB-1167). Its last page
@@ -375,8 +378,8 @@ function updateInboxBadge(n) {
   $('v2InboxCount').textContent = n > 0 ? String(n) : '';
 }
 async function refreshInboxBadge() {
-  const current = inboxSession(), read = ++inboxBadgeRead;
-  try { const { shares, total } = await api('/v1/inbox'); if (current() && read === inboxBadgeRead) updateInboxBadge(total ?? shares.length); } catch {}
+  const current = inboxSession(), read = latest('inboxBadge');
+  try { const { shares, total } = await api('/v1/inbox'); if (current() && read.ok()) updateInboxBadge(total ?? shares.length); } catch {}
 }
 
 async function shareTemplate(id, name) {
@@ -473,8 +476,8 @@ async function downloadAgent(id, name) {
 // click on its Telegram tab.
 // ---- template gallery (discovery over clone) --------------------------------
 
-function openGallery() { galleryDlg.showModal(); renderGallery(); }
-function createFromScratch() { galleryDlg.close(); $('fabBtn').click(); }
+function openGallery() { $('galleryDlg').showModal(); renderGallery(); }
+function createFromScratch() { $('galleryDlg').close(); $('fabBtn').click(); }
 
 function renderGallery() {
   // Your own live agents are the catalog (clone requires ownership). Children
@@ -483,20 +486,20 @@ function renderGallery() {
     (a.role ? a.role === 'owner' : true) && !a.ops &&
     a.state !== 'DELETED' && a.state !== 'ARCHIVED' && !a.parentAgentId);
   if (!mine.length) { $('galleryBody').innerHTML = '<div class="sub">No agents yet to start from — create a blank one first.</div>'; return; }
-  $('galleryBody').innerHTML = mine.map(a => {
+  $('galleryBody').innerHTML = html`${mine.map(a => {
     const wiring = [];
     if (a.parameters?.length) wiring.push(`${a.parameters.length} setup field${a.parameters.length > 1 ? 's' : ''}`);
     const ds = (a.dataSources ?? []).length; if (ds) wiring.push(`${ds} data source${ds > 1 ? 's' : ''}`);
     if ((a.envVars ?? []).length) wiring.push('env credentials');
-    const tag = wiring.length ? `<span class="sub"> · sets up ${wiring.join(', ')}</span>` : '';
-    return `<div class="pair" style="align-items:flex-start;gap:10px">
+    const tag = wiring.length ? html`<span class="sub"> · sets up ${wiring.join(', ')}</span>` : '';
+    return html`<div class="pair" style="align-items:flex-start;gap:10px">
       <span class="grow">
-        <b>${esc(a.name)}</b>${tag}
-        ${a.persona ? `<div class="sub" style="margin-top:2px">${esc(String(a.persona).replace(/\s+/g, ' ').slice(0, 130))}${String(a.persona).length > 130 ? '…' : ''}</div>` : '<div class="sub" style="margin-top:2px;opacity:.7">No description.</div>'}
+        <b>${a.name}</b>${tag}
+        ${a.persona ? html`<div class="sub" style="margin-top:2px">${String(a.persona).replace(/\s+/g, ' ').slice(0, 130)}${String(a.persona).length > 130 ? '…' : ''}</div>` : html`<div class="sub" style="margin-top:2px;opacity:.7">No description.</div>`}
       </span>
-      <button class="primary" ${onAction('click', 'closeDialog cloneAgent', [["galleryDlg"], [`${a.id}`, `${a.name ?? ''}`]])} title="Create your own copy of ${esc(a.name)}">Start from this →</button>
+      <button class="primary" ${onAction('click', 'closeDialog cloneAgent', [["galleryDlg"], [`${a.id}`, `${a.name ?? ''}`]])} title="Create your own copy of ${a.name}">Start from this →</button>
     </div>`;
-  }).join('');
+  })}`;
 }
 
 async function cloneAgent(id, name) {
@@ -542,7 +545,7 @@ function archiveAgent(id, name, state) {
   const running = state === 'RUNNING';
   $('archiveCheckpointRow').style.display = running ? 'flex' : 'none';
   $('archiveCheckpoint').checked = true; // shared control — reset to the safe default each open
-  archiveDlg.showModal();
+  $('archiveDlg').showModal();
 }
 /** Archives this page started and the server has not finished: the tile says
  *  "Archiving…" from the click, not from the first poll that sees it — the
@@ -566,7 +569,7 @@ async function confirmArchive() {
   const checkpoint = $('archiveCheckpointRow').style.display !== 'none' && $('archiveCheckpoint').checked;
   // Closed at once: the tile carries the progress from here.
   archivePending = null;
-  archiveDlg.close();
+  $('archiveDlg').close();
   archivingHere.set(id, { at: new Date().toISOString(), step: checkpoint ? 'archiving — saving its conversation to memory first' : `archiving — stopping it${was?.botUsername ? ' and handing its bot back' : ''}` });
   markArchiving(agents);
   renderV2();
@@ -606,7 +609,7 @@ function showInspTab(which) {
 async function openInspect(id, name) {
   inspectId = id;
   const gen = ++inspectGen;
-  const current = () => gen === inspectGen && inspectId === id && inspectDlg.open;
+  const current = () => gen === inspectGen && inspectId === id && $('inspectDlg').open;
   $('inspectAgent').textContent = name;
   $('inspFileBody').style.minHeight = '';
   $('inspFileBody').textContent = 'Pick a file.';
@@ -614,23 +617,22 @@ async function openInspect(id, name) {
   $('inspChatBody').innerHTML = '';
   $('inspChatMeta').textContent = '';
   showInspTab('files');
-  inspectDlg.showModal();
+  $('inspectDlg').showModal();
   try {
     const info = await api(`/v1/agents/${id}/inspect`);
     if (!current()) return;
     const KB = b => b < 1024 ? `${b} B` : `${(b / 1024).toFixed(b < 10240 ? 1 : 0)} KB`;
     $('inspFileList').innerHTML = info.files.length
-      ? info.files.map(f => `<button class="inspfile" data-name="${esc(f.name)}" ${onAction('click', 'loadInspectFile', [`${f.name ?? ''}`])} style="text-align:left">${esc(f.name)} <span class="sub">${KB(f.bytes)}</span></button>`).join('')
-      : '<span class="sub">No readable files.</span>';
+      ? html`${info.files.map(f => html`<button class="inspfile" data-name="${f.name}" ${onAction('click', 'loadInspectFile', [`${f.name ?? ''}`])} style="text-align:left">${f.name} <span class="sub">${KB(f.bytes)}</span></button>`)}`
+      : html`<span class="sub">No readable files.</span>`;
     $('inspTabChat').textContent = `💬 Chat history${info.transcriptTurns ? ` (${info.transcriptTurns})` : ''}`;
     // Auto-open MEMORY.md — the "what did we discuss" file.
     if (info.files.some(f => f.name === 'MEMORY.md')) loadInspectFile('MEMORY.md', false);
-  } catch (e) { if (current()) $('inspFileList').innerHTML = `<span class="sub">${esc(e.message)}</span>`; }
+  } catch (e) { if (current()) $('inspFileList').innerHTML = html`<span class="sub">${e.message}</span>`; }
 }
 
 // Late answers are dropped, as openInspect does: another agent (or file) may
-// be showing by the time one lands (review, 2026-10-09).
-let inspectFileGen = 0;
+// be showing by the time one lands (review, 2026-10-09). Each a turn (latest).
 async function loadInspectFile(name, picked = true) {
   for (const b of document.querySelectorAll('#inspFileList .inspfile'))
     b.style.borderColor = b.dataset.name === name ? 'var(--accent)' : '';
@@ -640,7 +642,7 @@ async function loadInspectFile(name, picked = true) {
   // (its padding and about two lines), it is scrolled into view, no further than needed, at the tap and again
   // once read: its box (60% of the screen's height at most) is then in sight whole, as much of the list above
   // it as fits. A list scrolled to where the file starts in sight stays put, for the next tap.
-  const shown = Math.min(inspectDlg.getBoundingClientRect().bottom, innerHeight);
+  const shown = Math.min($('inspectDlg').getBoundingClientRect().bottom, innerHeight);
   const before = body.getBoundingClientRect();
   const bring = picked && isPhone() && before.top > shown - 48;
   // Keep the previous file's box while loading (HB-1593). Collapsing it to
@@ -650,8 +652,8 @@ async function loadInspectFile(name, picked = true) {
   body.textContent = 'Loading…';
   if (bring) body.scrollIntoView({ block: 'nearest' });
   // A repeated tap on the same file is a newer request too.
-  const id = inspectId, gen = inspectGen, fileGen = ++inspectFileGen;
-  const late = () => gen !== inspectGen || !inspectDlg.open || inspectId !== id || inspectFileGen !== fileGen;
+  const id = inspectId, gen = inspectGen, fileTurn = latest('inspectFile');
+  const late = () => gen !== inspectGen || !$('inspectDlg').open || inspectId !== id || !fileTurn.ok();
   try {
     const f = await api(`/v1/agents/${id}/inspect/file/${encodeURIComponent(name)}`);
     if (late()) return;
@@ -669,7 +671,7 @@ async function loadInspectFile(name, picked = true) {
 async function loadInspectChat() {
   $('inspChatBody').innerHTML = '<span class="sub">Reading the transcript…</span>';
   const id = inspectId, gen = inspectGen;
-  const current = () => gen === inspectGen && inspectId === id && inspectDlg.open;
+  const current = () => gen === inspectGen && inspectId === id && $('inspectDlg').open;
   try {
     const t = await api(`/v1/agents/${id}/inspect/transcript?maxTurns=400`);
     if (!current()) return;
@@ -680,11 +682,11 @@ async function loadInspectChat() {
       : t.sessionFile && t.totalTurns > 0 ? `Nothing to show: the newest records of its main conversation (${t.totalTurns} in all) are tool steps, which are not shown here.`
       : t.sessionFile ? 'Its main conversation is empty: it was started afresh just before the agent was archived. Data → History has the earlier ones.'
       : 'No conversation found on the volume.';
-    $('inspChatBody').innerHTML = t.turns.map(turn => {
+    $('inspChatBody').innerHTML = html`${t.turns.map(turn => {
       const me = turn.role === 'user';
-      return `<div style="align-self:${me ? 'flex-end' : 'flex-start'};max-width:80%;background:${me ? 'var(--accent)' : 'var(--panel-2)'};color:${me ? '#fff' : 'var(--text)'};border-radius:10px;padding:7px 11px;font-size:13px;white-space:pre-wrap;word-break:break-word">${esc(turn.text)}</div>`;
-    }).join('');
-  } catch (e) { if (current()) $('inspChatBody').innerHTML = `<span class="sub">${esc(e.message)}</span>`; }
+      return html`<div style="align-self:${me ? 'flex-end' : 'flex-start'};max-width:80%;background:${me ? 'var(--accent)' : 'var(--panel-2)'};color:${me ? '#fff' : 'var(--text)'};border-radius:10px;padding:7px 11px;font-size:13px;white-space:pre-wrap;word-break:break-word">${turn.text}</div>`;
+    })}`;
+  } catch (e) { if (current()) $('inspChatBody').innerHTML = html`<span class="sub">${e.message}</span>`; }
 }
 
 async function restoreAgent(id, name) {
@@ -746,29 +748,31 @@ async function openProposals(id, name) {
   proposalsMasterId = id;
   $('proposalsAgent').textContent = name;
   $('proposalsList').innerHTML = 'Loading…';
-  proposalsDlg.showModal();
+  $('proposalsDlg').showModal();
   await loadMasterProposals();
 }
-// Each read numbered: master A's slow answer listed A's proposals under master B,
+// Each read a turn (latest): master A's slow answer listed A's proposals under master B,
 // whose Dismiss and Merge then went to B with A's ids (audit #064).
-let proposalsGen = 0;
 async function loadMasterProposals() {
-  const forId = proposalsMasterId, gen = ++proposalsGen;
-  const stale = () => gen !== proposalsGen || proposalsMasterId !== forId;
+  const forId = proposalsMasterId, turn = latest('masterProposals');
+  const stale = () => !turn.ok() || proposalsMasterId !== forId;
   try {
     const { proposals } = await api(`/v1/agents/${forId}/proposals`);
     if (stale()) return;
-    $('proposalsList').innerHTML = proposals.length ? proposals.map(p => `
+    // Each proposal's text goes in as text once the list is placed (HB-1623).
+    const texts = untrustedTexts('proposal');
+    $('proposalsList').innerHTML = proposals.length ? html`${proposals.map(p => html`
       <div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px">
-        <div class="sub">from <b>${esc(p.childName)}</b> · ${ago(p.createdAt)}</div>
-        <pre style="white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;max-height:240px;overflow:auto;margin:6px 0">${esc(p.text)}</pre>
+        <div class="sub">from <b>${p.childName}</b> · ${ago(p.createdAt)}</div>
+        <pre ${texts.slot(p.text)} style="white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;max-height:240px;overflow:auto;margin:6px 0"></pre>
         <div style="display:flex;gap:8px;justify-content:flex-end">
           <button ${onAction('click', 'resolveProposal', [`${p.id ?? ''}`, "dismiss", false])}>Dismiss</button>
           <button ${onAction('click', 'resolveProposal', [`${p.id ?? ''}`, "merge", false])}>Merge</button>
           <button class="primary" ${onAction('click', 'resolveProposal', [`${p.id ?? ''}`, "merge", true])}>Merge + Push to children</button>
         </div>
-      </div>`).join('') : '<div class="sub">No pending proposals. On a child agent, Sharing → Copy or share → 💡 Propose to master creates one.</div>';
-  } catch (e) { if (!stale()) $('proposalsList').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+      </div>`)}` : html`<div class="sub">No pending proposals. On a child agent, Sharing → Copy or share → 💡 Propose to master creates one.</div>`;
+    texts.fill($('proposalsList'));
+  } catch (e) { if (!stale()) $('proposalsList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 async function resolveProposal(pid, action, push) {
   const forId = proposalsMasterId;

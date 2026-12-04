@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { MACHINE_OWNER_ONLY } from '../src/api/routeContext.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { AgentEditBody, createAgentEdits, type AgentEditsDeps, type EditCaller } from '../src/orchestrator/lifecycle/agentEdits.js';
 import { patchWorld, runningAgent, type PatchWorld } from './support/patchWorld.js';
 

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Store } from '../../src/store/store.js';
 import { registerAuth, _resetLoginThrottle } from '../../src/api/signIn/auth.js';
 import { hashPassword } from '../../src/api/signIn/accountsAuth.js';
-import { registerRoutes } from '../../src/api/routes.js';
+import { registerRoutes, type RoutesHandle } from '../../src/api/routes.js';
 import { MockProvider } from '../../src/providers/mockProvider.js';
 import { totp, base32Decode } from '../../src/api/signIn/totp.js';
 import type { PublicProbes } from '../../src/api/publicAccess.js';
@@ -60,6 +60,8 @@ export interface PublicAppOptions {
 
 export interface PublicApp {
   app: FastifyInstance;
+  /** What registerRoutes handed back, with `fullRoutes` (its services: a test's reset of a limit). */
+  routes?: RoutesHandle;
   store: Store;
   /** The public listener's port. Setting it (a test that found it taken) also sets HATCHABOT_PUBLIC_PORT. */
   port: number;
@@ -94,8 +96,9 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
     password: mode === 'password' ? 'shared-pw' : undefined, secret, mode, store, verifier: opts.verifier as never,
     cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t),
   });
+  let routes: RoutesHandle | undefined;
   if (opts.fullRoutes) {
-    await registerRoutes(app, {
+    routes = await registerRoutes(app, {
       store, secrets: { put: async () => {}, get: async () => '', delete: async () => {} } as never,
       providers: new Map([['mock', new MockProvider()]]),
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
@@ -185,7 +188,7 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
   };
 
   return {
-    app, store, secret, pub, addAccount, signIn,
+    app, routes, store, secret, pub, addAccount, signIn,
     get port() { return port; },
     set port(p: number) { port = p; process.env.HATCHABOT_PUBLIC_PORT = String(p); },
     close: async () => {

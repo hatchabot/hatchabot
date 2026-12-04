@@ -10,7 +10,7 @@ import { dayKey, machineTz, monthKey, monthSpend, monthUnpriced, recordCostDays 
 import { findUsageSpikes } from '../src/orchestrator/usage/usageAlerts.js';
 import { summarizeSourceUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { practicePausedLine, practiceSummary, recordPracticeUsage } from '../src/orchestrator/usage/practiceUsage.js';
-import { priceMix } from '../src/orchestrator/sources/modelOptions.js';
+import { priceMix } from '../src/domain/modelOptions.js';
 import { fakeUsage } from './helpers/usageFake.js';
 import { costsFor, spendSeries, windowPricing } from '../src/orchestrator/usage/agentCosts.js';
 import { computeUsagePeriod } from '../src/orchestrator/usage/fleetUsage.js';

@@ -97,7 +97,7 @@ export function createBotTokenStep(deps: BotTokenStepDeps): BotTokenStep {
       if (again) return said({ username: again, stepAnswered: true });
       return refused(409, now?.pendingAction?.type === 'bot_token' ? 'A bot token came in already, and setup is taking it.' : 'This agent is not waiting for a bot token.');
     };
-    // The step stays until setup takes the answer (provision.ts), marked
+    // The step stays until setup takes the answer (provisioning/setup.ts), marked
     // answered meanwhile: cleared here, a setup still running or a restart
     // before setup ran left the agent with no step and no setup, and
     // reconcile failed it (HB-0542). Claimed with no wait between the

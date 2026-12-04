@@ -17,8 +17,8 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:
 import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearBusy, isBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { beginOperation, newBootForTests, operationRefusal, setStepHookForTests, settleStartsOwedOn, SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
+import { beginOperation, newBootForTests, operationRefusal, setStepHookForTests, settleStartsOwedOn, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'hb-adopt-cut-'));

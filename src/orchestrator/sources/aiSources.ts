@@ -2,13 +2,10 @@ import type { Agent, AIProfile } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { sixAtATime } from '../../util/queues.js';
-import { isBusy } from '../lifecycle/busy.js';
-import type { Detach } from '../lifecycle/classChanges.js';
-import type { Kept } from '../lifecycle/memoryLimits.js';
-import { machineLoginOnly, modelOverrideProblem, type ModelRuntime } from '../lifecycle/modelRuntime.js';
-import type { SourceHolds } from '../lifecycle/sourceHolds.js';
+import { isBusy } from '../coordination/busy.js';
+import { machineLoginOnly, modelOverrideProblem, type ModelApplied } from '../../domain/sourceRules.js';
 import { snapshotModels } from '../usage/modelLedger.js';
-import { foldDatedIds, openclawAtLeast } from './modelOptions.js';
+import { foldDatedIds, openclawAtLeast } from '../../domain/modelOptions.js';
 import { runtimeModels } from './runtimeModels.js';
 import { localModelListed } from './warmModels.js';
 
@@ -59,6 +56,15 @@ export interface AiSources {
   availableModels(profile: AIProfile, ownerId: string): Promise<AvailableModels>;
 }
 
+/**
+ * What lifecycle's parts answer, by their shapes (HB-1620): the limits an
+ * agent's container kept (lifecycle/memoryLimits.ts, `Kept`), and a class
+ * taken off a drifted agent, with its limits' turn (lifecycle/classChanges.ts,
+ * `Detach`).
+ */
+type Kept = { memoryPending?: string; why?: string };
+type Detach = { detached: boolean | 'pending'; limits?: Promise<Kept> };
+
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AiSourcesDeps {
   store: Store;
@@ -70,12 +76,23 @@ export interface AiSourcesDeps {
   providerFor: (hostId: string) => RuntimeProvider;
   /** Deleted or being deleted: nothing more is stored for it. */
   agentGone: (id: string) => boolean;
-  /** The agent settings service's model checks and writes (lifecycle/modelRuntime.ts). */
-  models: Pick<ModelRuntime, 'sourceSwitchRuntime' | 'subscriptionRuntimeProblem' | 'applyModelToRuntime' | 'askToApply' | 'pushModelList'>;
+  /**
+   * The agent settings service's model checks and writes
+   * (lifecycle/modelRuntime.ts, `ModelRuntime`), by their signatures: the
+   * lifecycle parts are handed in where the services are built, so this
+   * folder imports none of lifecycle (HB-1620).
+   */
+  models: {
+    sourceSwitchRuntime(a: Agent, target: AIProfile, image?: string | null): Promise<{ dropPin?: boolean; problem?: string }>;
+    subscriptionRuntimeProblem(agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null): Promise<string | undefined>;
+    applyModelToRuntime(agentId: string): Promise<ModelApplied>;
+    askToApply(agentId: string): void;
+    pushModelList(profileId: string): Promise<void>;
+  };
   /** Take the class off an agent that no longer runs what it sets (lifecycle/classChanges.ts). */
   detachClassIfDrifted: (agentId: string) => Detach;
-  /** A hold on the source a switch goes to (lifecycle/sourceHolds.ts). */
-  withSourceHold: SourceHolds['withSourceHold'];
+  /** A hold on the source a switch goes to (lifecycle/sourceHolds.ts, `SourceHolds`). */
+  withSourceHold: <T>(id: string | undefined, fn: () => Promise<T>) => Promise<T>;
   /**
    * Queue a rebuild in the background; false when none was queued (the setup
    * and rebuild queue). `recoverOn`: the recovery chained after it, kept with

@@ -5,8 +5,8 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import { pingRunner } from '../../providers/resolveProvider.js';
 import { tcpTlsProblem } from '../../providers/runnerEndpoint.js';
 import type { Store } from '../../store/store.js';
-import { isBusy, whileBusy } from '../lifecycle/busy.js';
-import { settleStartsOwedOn } from '../lifecycle/operations.js';
+import { isBusy, whileBusy } from '../coordination/busy.js';
+import { settleStartsOwedOn } from '../coordination/operations.js';
 import { ensureRunnerKey, ensureSshConfigBlock, parseSshEndpoint } from './runnerSetup.js';
 
 /** What a runner's probe said when it was added (pingRunner). */

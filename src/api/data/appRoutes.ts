@@ -115,9 +115,6 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
       canChange: ownsLocalHost(req) };
   });
 
-  // A new agent's waiting install, run by setup when it finishes and by the boot resume; exposed on app for tests.
-  (app as unknown as { runPendingApp?: typeof runPendingApp }).runPendingApp = runPendingApp;
-
   /** Install an app into this agent (or replace the one it has, from a new source). */
   app.post<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
     const a = appTarget(req, reply); if (!a) return reply;

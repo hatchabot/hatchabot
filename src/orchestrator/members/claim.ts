@@ -1,8 +1,8 @@
 import type { ChannelKind } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { expectedHandle, normalizeHandle, Store } from '../../store/store.js';
-import { ACCOUNT_SHAPE, ID_SHAPE } from '../channels/channelIds.js';
-import { forgetDmPolicy } from '../channels/dmPolicyMemo.js';
+import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
+import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 
 /**
  * First-contact claim (the §12.4 owner-lockout fix), built on OpenClaw's

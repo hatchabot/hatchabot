@@ -8,7 +8,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import * as runnerSetup from '../src/orchestrator/machines/runnerSetup.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { MemSecrets, OWNER, as, seedRunningAgent, type World } from './support/world.js';
@@ -510,7 +510,7 @@ describe('unlinking my chat identities', () => {
     const a = await seedRunningAgent(w, { id: 'a1', slug: 'one', accountId: 'onebot' });
     w.store.insertChannel({ id: 'dc-a1', agentId: a, kind: 'discord', accountId: 'app-a1', secretRef: 'chan/dc', deepLink: 'https://discord.example/x', createdAt: 'now' });
     expect(w.store.bindMemberIdentity(a, OWNER, 'discord', '111111111111111111')).toBe(true);
-    const { whileBusy, AgentBusyError } = await import('../src/orchestrator/lifecycle/busy.js');
+    const { whileBusy, AgentBusyError } = await import('../src/orchestrator/coordination/busy.js');
     let entered!: () => void, release!: () => void;
     const reached = new Promise<void>((r) => { entered = r; });
     const gate = new Promise<void>((r) => { release = r; });
@@ -564,7 +564,7 @@ describe('unlinking my chat identities', () => {
     for (const id of [a, b]) w.store.insertChannel({ id: `dc-${id}`, agentId: id, kind: 'discord', accountId: `app-${id}`, secretRef: `chan/${id}`, deepLink: 'https://discord.example/x', createdAt: 'now' });
     expect(w.store.bindMemberIdentity(a, OWNER, 'discord', '111111111111111111')).toBe(true);
     expect(w.store.bindMemberIdentity(b, OWNER, 'discord', '111111111111111111')).toBe(true);
-    const { markBusy, clearBusy } = await import('../src/orchestrator/lifecycle/busy.js');
+    const { markBusy, clearBusy } = await import('../src/orchestrator/coordination/busy.js');
     markBusy(a);
     try {
       const r = await w.f.inject({ method: 'DELETE', url: '/v1/account/discord', headers: as() });
@@ -585,7 +585,7 @@ describe('unlinking my chat identities', () => {
     expect(w.store.bindMemberIdentity(a, OWNER, 'discord', '111111111111111111')).toBe(true);
     expect(w.store.bindMemberIdentity(b, OWNER, 'discord', '111111111111111111')).toBe(true);
     w.provider.execShellOnVolume = (async () => ({ code: 1, stdout: '', stderr: 'runner offline' })) as never;
-    const { markBusy, clearBusy } = await import('../src/orchestrator/lifecycle/busy.js');
+    const { markBusy, clearBusy } = await import('../src/orchestrator/coordination/busy.js');
     markBusy(a);
     try {
       const r = await w.f.inject({ method: 'DELETE', url: '/v1/account/discord', headers: as() });

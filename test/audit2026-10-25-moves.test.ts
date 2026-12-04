@@ -9,9 +9,11 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildRuntimeSpec, rebuildAgent, recordApplied, runRebuildHook } from '../src/orchestrator/lifecycle/provision.js';
+import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
+import { runRebuildHook } from '../src/orchestrator/provisioning/readiness.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { beginOperation, newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation, newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations, type ResumeContext } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
@@ -19,7 +21,7 @@ import { archiveAgent, ArchiveError } from '../src/orchestrator/lifecycle/archiv
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { migrateAgent, moveState, preflight, receiveMove } from '../src/orchestrator/transfer/migrate.js';
 import { moveAgentToHost, recoverMoveHost, resumeMoveHost } from '../src/orchestrator/transfer/moveHost.js';
-import { clearBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy } from '../src/orchestrator/coordination/busy.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 
@@ -318,7 +320,7 @@ describe('rebuilds (audit #092, #094, #095)', () => {
       if (first) { first = false; entered(); await gate; return { code: 0, stdout: '{}', stderr: '' }; }
       return shell(r, script, opts);
     };
-    const sweeping = (w.f as unknown as { rebuildSweep(): Promise<string[]> }).rebuildSweep();
+    const sweeping = w.routes!.services.lifecycle.rebuilds.rebuildSweep();
     await reading;
     expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/stop`, headers: as() })).statusCode).toBe(200);
     go();

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { cappedModelOf, compactAgent, CompactError, finishInterruptedCompactions, syncContextCap, type CompactDeps, type CompactMode } from './compaction.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import type { ChangeMeta } from '../usage/modelLedger.js';

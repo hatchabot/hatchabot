@@ -1,7 +1,7 @@
 import type { Host } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { whileBusy } from '../lifecycle/busy.js';
+import { whileBusy } from '../coordination/busy.js';
 
 /** A restart owed only to the same manager container on the same machine. */
 interface ToolsRestart { hostId: string; runtimeRef: string }

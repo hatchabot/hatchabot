@@ -12,17 +12,17 @@ import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
 import type { ChatBots } from '../channels/chatBots.js';
 import { announceToMembers } from '../members/members.js';
 import type { CronTriggers } from '../schedules/triggers.js';
-import { isBusy } from './busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { ownModelOverClass } from '../usage/budgets.js';
-import { operationRefusal } from './operations.js';
+import { operationRefusal } from '../coordination/operations.js';
 import { OPS_NO_LOCAL } from '../ops/hatchabotAgent.js';
-import { sharePathProblem } from './provision.js';
-import { MACHINE_LOGIN_NO_RUNNER } from './agentRecords.js';
+import { sharePathProblem } from '../../domain/sharePaths.js';
 import type { ClassChanges, Detach } from './classChanges.js';
 import { keptSaid, memoryCapProblem, swapAllowanceProblem, type Kept, type MemoryLimits } from './memoryLimits.js';
 import type { RebuildQueue } from './rebuildQueue.js';
 import type { SourceHolds } from './sourceHolds.js';
-import { machineLoginOnly, modelOverrideProblem, type ModelRuntime } from './modelRuntime.js';
+import type { ModelRuntime } from './modelRuntime.js';
+import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 
 /**
  * PATCH /v1/agents/:id's body: an agent's own settings, each optional (HB-0814).

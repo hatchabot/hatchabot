@@ -188,7 +188,7 @@ describe('the list: each check becomes an item, ranked', () => {
   });
 
   it('a compaction running or done since the size was measured: the advice catches up (2026-10-10)', async () => {
-    const { compactingNow } = await import('../src/orchestrator/memory/compactionState.js');
+    const { compactingNow } = await import('../src/orchestrator/coordination/compactionState.js');
     const w = world();
     w.agent('budget', 'Budget Tracker');
     w.store.setTokenHealth('budget', health({ conv: { calls: 300, p50: 200_000, p90: 260_000, max: 320_000, over100k: 300 }, main: { budget: { ctx: 310_000, at: NOW - HOUR } } }), iso(NOW));

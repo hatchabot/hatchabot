@@ -6,7 +6,7 @@ import { Store } from '../src/store/store.js';
 import { canTransition } from '../src/domain/stateMachine.js';
 import { DISCORD_ID } from './support/fixtures.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 
 describe('parsePairingList', () => {
   it('parses the 2026.6.11 pairing file shape', () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
-import { createAgentRecord, runProvisionSteps, SKIP_POOL } from '../src/orchestrator/lifecycle/provision.js';
+import { createAgentRecord, runProvisionSteps, SKIP_POOL } from '../src/orchestrator/provisioning/setup.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';

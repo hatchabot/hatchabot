@@ -4,9 +4,9 @@ import type { Agent } from '../../domain/types.js';
 import { ProviderError, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock, sixAtATimeWhenReady } from '../../util/queues.js';
-import { containerUp, type UpWait } from './afterRestart.js';
-import { busyDone, isBusy } from './busy.js';
-import { syncMemoryBudget } from './provision.js';
+import { containerUp, type UpWait } from '../coordination/afterRestart.js';
+import { busyDone, isBusy } from '../coordination/busy.js';
+import { syncMemoryBudget } from '../files/agentsMd.js';
 
 /**
  * Memory limits (HB-0807): how an agent's memory cap and swap allowance reach

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { inFlightCountForTests, LocalDockerProvider, resetVolumeWritersForTests, setVolumeEventSink, volumeEntriesForTests } from '../src/providers/localDockerProvider.js';
-import { runtimeEventLog } from '../src/orchestrator/lifecycle/operations.js';
+import { runtimeEventLog } from '../src/orchestrator/coordination/operations.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { Store } from '../src/store/store.js';
 

@@ -4,7 +4,7 @@ import { Store } from '../src/store/store.js';
 import { createAgentDefinition, type AgentDefinition } from '../src/orchestrator/definition/agentDefinition.js';
 import { createCoreFileTurns } from '../src/orchestrator/files/coreFileTurns.js';
 import { workspacePath } from '../src/orchestrator/files/coreFiles.js';
-import { clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent, TemplateParam } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
 

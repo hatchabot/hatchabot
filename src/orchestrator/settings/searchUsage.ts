@@ -18,6 +18,7 @@
  * stored as OWN_BRAVE when they are read (sourceUsage.ts) and shown as its
  * "other" searches, so they use none of the fleet key's credit (HB-0578).
  */
+import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import type { WebSearchState } from './webSearch.js';
 
@@ -31,6 +32,23 @@ export const SEARCH_CHECKS = '__checks__';
  * "other" here, never against the fleet key's credit or cost.
  */
 export const OWN_BRAVE = 'brave-own';
+
+/**
+ * Whether the Brave key saved on an agent is its own, as the build decides
+ * (buildRuntimeSpec): one equal to the fleet's key is the fleet's (HB-0578,
+ * fifth review). For an agent no build has stamped since the upgrade.
+ * Undefined when its secrets cannot be read: the saved key counts as its own.
+ */
+export async function ownSearchKey(store: Pick<Store, 'listAgentEnv'>, secrets: Pick<SecretStore, 'get'> | undefined, agentId: string): Promise<boolean | undefined> {
+  const env = store.listAgentEnv(agentId).find((e) => e.name === 'BRAVE_API_KEY');
+  if (!env) return false;
+  if (!secrets) return undefined;
+  const { SEARCH_KEY_REF } = await import('./fleetKeys.js');
+  const mine = await secrets.get(env.secretRef).catch(() => undefined);
+  if (mine === undefined) return undefined;
+  const fleet = await secrets.get(SEARCH_KEY_REF).catch(() => undefined);
+  return mine !== fleet;
+}
 
 export interface SearchPrice {
   /** Dollars per 1,000 Brave searches. */

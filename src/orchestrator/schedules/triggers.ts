@@ -1,5 +1,5 @@
 import { keyedLock } from '../../util/queues.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import type { SchedulesDeps } from './schedules.js';
 
 /**

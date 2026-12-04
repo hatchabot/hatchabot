@@ -1,0 +1,70 @@
+/**
+ * What a build of an agent's container is handed (the store, secrets,
+ * provider and channel, and the sleep, log and notices tests replace), and
+ * what every build step shares. (HB-1620: provisioning/ was
+ * lifecycle/provision.ts.)
+ */
+import type { Store } from '../../store/store.js';
+import type { SecretStore } from '../../secrets/secretStore.js';
+import { type RuntimeProvider, ProviderError } from '../../providers/provider.js';
+import type { ChannelProvisioner } from '../../channels/channel.js';
+import { briefCause } from '../../domain/redact.js';
+
+export interface ProvisionDeps {
+  store: Store;
+  secrets: SecretStore;
+  provider: RuntimeProvider;
+  channel: ChannelProvisioner;
+  /** Injected so tests don't sleep. */
+  sleep?: (ms: number) => Promise<void>;
+  log?: (event: string, detail: Record<string, unknown>) => void;
+  /**
+   * Ask the agent to distil the live conversation into MEMORY.md before this
+   * rebuild replaces the container. Set when the rebuild will change the AI
+   * backend (a source switch), which makes OpenClaw reset the thread — the
+   * summary is what survives the reset. Best-effort; never blocks the rebuild.
+   */
+  checkpointMemory?: boolean;
+  /** Called once the checkpoint turn is over (it may have failed): the caller frees its checkpoint slot for the next agent. */
+  afterCheckpoint?: () => void;
+  /**
+   * The machine's embedding service (src/embedder), for agents switched to
+   * it: bring it up, and mint this agent's key. Absent (a runner, a test):
+   * the agent is built on the baked engine and told so.
+   */
+  embedder?: {
+    /** Bring the service up if need be and mint this agent's key — or, with an
+     *  external server configured, that server's address, key and model. */
+    /** A key for the agent on the memory search service of the machine it is being built on (a runner has its own). */
+    credentialsFor(agentId: string, hostId?: string): Promise<{ baseUrl: string; token: string; model: string }>;
+    /** Rewrite these machines' door key files from the store now (a move that rolled back put a key back). */
+    syncKeys?(hostIds: Array<string | null>): Promise<void>;
+  };
+  /** Post a line to the agent's chat (default: Telegram via notifyAgentChat).
+   *  Injectable so tests stay off the network. */
+  notify?: (agentId: string, text: string) => Promise<unknown>;
+  /**
+   * No pool bot free and no token pasted: carry on web-only (as `hbt
+   * skip-telegram` does) instead of parking on "paste a bot token". For the
+   * flows that never asked the owner about Telegram — an unarchive, a clone,
+   * a template import — where a dry pool is a surprise rather than a choice
+   * (2026-10-07: an unarchived agent sat in PROVISIONING for want of a bot).
+   * Create keeps parking: its form and the CLI ask, so a token is coming.
+   */
+  webOnlyIfNoBot?: boolean;
+}
+
+export const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export function userMessageFor(err: unknown): string {
+  if (err instanceof ProviderError) return err.userMessage;
+  if (err && typeof err === 'object' && 'userMessage' in err) {
+    return String((err as { userMessage: unknown }).userMessage);
+  }
+  // An error nobody wrote a sentence for still has to say something the owner
+  // can act on or send on. The cause is redacted, never raw (docs/audit-2026-09-19.md).
+  const cause = briefCause(err);
+  return cause
+    ? `Something went wrong setting up your agent. Try again? (${cause})`
+    : 'Something went wrong setting up your agent. Try again?';
+}

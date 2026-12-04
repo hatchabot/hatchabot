@@ -115,7 +115,7 @@ describe('AUTHORING_TOOLS ↔ manifest (audit 2026-09-03)', () => {
 
 describe('fleet search key: provision injection ↔ web hint', () => {
   it('the injected env name and the UI hint agree on BRAVE_API_KEY', async () => {
-    const prov = read('src/orchestrator/lifecycle/provision.ts');
+    const prov = read('src/orchestrator/provisioning/runtimeSpec.ts');
     expect(prov).toContain("BRAVE_API_KEY: searchKey");
     expect(readPage('web/index.html')).toContain('BRAVE_API_KEY');
   });

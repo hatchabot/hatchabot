@@ -105,3 +105,8 @@ export function memoryBudgetSection(cap: string, opts: { live?: boolean } = {}):
 - If a job genuinely needs more, say so: your owner can raise the cap from
   your settings (Runtime → Memory cap).`;
 }
+
+/** The cap this agent's container gets (memoryCap.ts): its own, its class's, or the fleet default. */
+export function memoryCapFor(store: { getAgentClass(id: string): AgentClass | undefined }, agent: Agent): string {
+  return effectiveMemoryCap(agent, agent.classId ? store.getAgentClass(agent.classId) : undefined);
+}

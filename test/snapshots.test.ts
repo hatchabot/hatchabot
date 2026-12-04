@@ -15,7 +15,7 @@ import {
   recoverSnapshotRestore,
   SnapshotError,
 } from '../src/orchestrator/files/snapshots.js';
-import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { TemplateParam } from '../src/domain/types.js';

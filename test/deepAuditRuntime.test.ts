@@ -9,7 +9,7 @@ import { Store } from '../src/store/store.js';
 import { hibernateSweep, resetHibernateState, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { archiveAgent, leaveBotToCopy } from '../src/orchestrator/lifecycle/archive.js';
-import { createAgentRecord, runProvisionSteps } from '../src/orchestrator/lifecycle/provision.js';
+import { createAgentRecord, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import { accessOverview, verifyAgentAccess } from '../src/orchestrator/google/accessOverview.js';
 import { PAIRING_DB } from '../src/orchestrator/members/claim.js';
 import { MockProvider } from '../src/providers/mockProvider.js';

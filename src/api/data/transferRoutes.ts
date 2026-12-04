@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { MigrateError, MOVE_HEADER, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
-import { publicOperation, runInBackground } from '../../orchestrator/lifecycle/operations.js';
+import { publicOperation, runInBackground } from '../../orchestrator/coordination/operations.js';
 import { ImageDecisionNeeded, ImportCleanupPending, TransferError } from '../../orchestrator/transfer/transfer.js';
 import { SourceGoneError } from '../../store/store.js';
 import { ownerIdOf, principalOf } from '../principal.js';

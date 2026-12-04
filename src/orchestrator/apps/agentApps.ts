@@ -32,9 +32,9 @@ import {
   type InstallDeps,
   type Installed,
 } from './apps.js';
-import { isBusy, whileBusy } from '../lifecycle/busy.js';
-import { beginOperation, rethrowIfCrash, type OpHandle } from '../lifecycle/operations.js';
-import { slugify } from '../lifecycle/provision.js';
+import { isBusy, whileBusy } from '../coordination/busy.js';
+import { beginOperation, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { slugify } from '../../domain/slug.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 import { keyedLock } from '../../util/queues.js';
 

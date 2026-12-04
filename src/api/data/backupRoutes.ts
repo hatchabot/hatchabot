@@ -1,9 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { BackupBusyError, pruneBackup, RestoreError } from '../../orchestrator/backups/backupFiles.js';
-import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { DRILL_EVERY, type DrillEvery } from '../../orchestrator/backups/drills.js';
-import { runInBackground } from '../../orchestrator/lifecycle/operations.js';
+import { runInBackground } from '../../orchestrator/coordination/operations.js';
 import { SnapshotError, snapshotLabel } from '../../orchestrator/files/snapshots.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
@@ -169,8 +169,7 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
     return { every: every as DrillEvery };
   });
   // The schedule itself (a drill in the quiet hours after today's backup) is
-  // the service's, every fifteen minutes; exposed on app for tests.
-  (app as unknown as { drillSweep?: typeof drills.drillSweep }).drillSweep = drills.drillSweep;
+  // the service's, every fifteen minutes.
 
   // Restore ONE agent's whole volume from a backup set. Destructive and
   // owner-only; it overwrites live memory, so it holds the busy guard for the

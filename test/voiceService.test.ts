@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { createAgentVoice, type AgentVoice, type VoiceCaller } from '../src/orchestrator/voice/agentVoice.js';
-import { isBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { configureVoice, readVoiceStatus } from '../src/orchestrator/voice/voice.js';
 import type { Agent } from '../src/domain/types.js';
 

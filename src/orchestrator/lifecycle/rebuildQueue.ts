@@ -4,10 +4,13 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { semaphore } from '../../util/queues.js';
-import { AgentBusyError, isBusy } from './busy.js';
+import { AgentBusyError, isBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
-import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OpHandle } from './operations.js';
-import { rebuildAgent, renderRefusalOf, runProvisionSteps, type ProvisionDeps } from './provision.js';
+import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OpHandle } from '../coordination/operations.js';
+import { rebuildAgent } from '../provisioning/rebuild.js';
+import { renderRefusalOf } from '../coordination/renderRefusals.js';
+import { runProvisionSteps } from '../provisioning/setup.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { contextStats } from '../memory/transcript.js';
 
 /**

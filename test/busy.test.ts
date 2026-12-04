@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentBusyError, busyDone, busyWaiters, clearBusy, isBusy, markBusy, whileBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { AgentBusyError, busyDone, busyWaiters, clearBusy, isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 
 /**
  * The busy flag knows its holder (HB-1385): the flags were a Set, so when
@@ -86,11 +86,11 @@ describe('the busy flag and its holder (HB-1385)', () => {
     const walk = (d: string) => { for (const f of readdirSync(d)) { const p = join(d, f); if (statSync(p).isDirectory()) walk(p); else if (p.endsWith('.ts')) files.push(p); } };
     walk('src');
     const calls = files
-      .filter((f) => f !== join('src', 'orchestrator', 'lifecycle', 'busy.ts'))
+      .filter((f) => f !== join('src', 'orchestrator', 'coordination', 'busy.ts'))
       .flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/\bclearBusy\s*\(/g)].map(() => f));
     expect(calls).toEqual([]);
     // And in busy.ts only its definition.
-    const own = readFileSync(join('src', 'orchestrator', 'lifecycle', 'busy.ts'), 'utf8');
+    const own = readFileSync(join('src', 'orchestrator', 'coordination', 'busy.ts'), 'utf8');
     expect(own.match(/\bclearBusy\s*\(/g)).toHaveLength(1);
     expect(own).toMatch(/export function clearBusy\s*\(/);
   });

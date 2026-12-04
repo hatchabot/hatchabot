@@ -14,7 +14,7 @@ import { estimateCost, pricesNothing, type CostRange } from './pricing.js';
 import { FIRST_READ_REACH_MS, HOUR_FIELDS } from './usage.js';
 import { hourOf, slotOf } from './sourceUsage.js';
 import { hourDays, machineTz } from './budgets.js';
-import { priceMix, type TokenMix } from '../sources/modelOptions.js';
+import { priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import type { StoredProfile } from './modelScorecard.js';
 
 export type UsagePeriod = 'hour' | '3h' | '6h' | '9h' | '12h' | 'day' | 'week';

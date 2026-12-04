@@ -1,9 +1,9 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, isBusy, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
-import { operationRefusal } from '../lifecycle/operations.js';
+import { operationRefusal } from '../coordination/operations.js';
 import { grantVoiceNetwork, voiceNetworkReady } from './voiceNetwork.js';
 import { configureVoice, readVoiceStatus, VoiceSetupError, type VoiceStatus } from './voice.js';
 

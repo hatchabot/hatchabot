@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { busyWaiters, clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
-import { createModelRuntime, type ModelRuntime, type OwedRefusal } from '../src/orchestrator/lifecycle/modelRuntime.js';
+import { busyWaiters, clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { createModelRuntime, type ModelRuntime } from '../src/orchestrator/lifecycle/modelRuntime.js';
+import type { OwedRefusal } from '../src/domain/sourceRules.js';
 
 const DEFAULT = 'claude-opus-4-8', OTHER = 'claude-haiku-4-5', LATEST = 'claude-sonnet-5';
 const AGENT = 'agent-kitchen';

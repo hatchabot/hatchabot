@@ -1,8 +1,8 @@
 import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
 import type { Agent } from '../../domain/types.js';
-import { isBusy } from '../lifecycle/busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { CRON_QUICK_CHECK_MS, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron } from './crons.js';
-import { commandOwnersFor } from '../lifecycle/provision.js';
+import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
 import type { SchedulesDeps } from './schedules.js';
 import { dueTaskNotes, taskNoteText } from './taskNotes.js';

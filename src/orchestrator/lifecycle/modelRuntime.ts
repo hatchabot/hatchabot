@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { AIProfile, Agent } from '../../domain/types.js';
-import { batchConfigCommands, hasModelPolicy, needsPortHeal, seedInvocation } from '../../openclaw/configWriter.js';
+import { batchConfigCommands, hasModelPolicy, needsPortHeal, seedInvocation, switchableModelCommands, type ConfigCommand } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock, semaphore } from '../../util/queues.js';
-import { containerUp, type UpWait } from './afterRestart.js';
-import { freedWithin, isBusy, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS } from './busy.js';
-import { SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../sources/modelOptions.js';
-import { effectiveModel, prefixedModelRef, recordApplied, switchableModelsFor } from './provision.js';
+import { containerUp, type UpWait } from '../coordination/afterRestart.js';
+import { freedWithin, isBusy, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS } from '../coordination/busy.js';
+import { SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../../domain/modelOptions.js';
+import { recordApplied } from '../provisioning/runtimeSpec.js';
+import { effectiveModel, modelProviderOf, prefixedModelRef } from '../../domain/modelRefs.js';
+import { modelOverrideProblem, type ModelApplied, type OwedRefusal } from '../../domain/sourceRules.js';
 
 /**
  * Model application (HB-0807): how an agent's model reaches its runtime, and
@@ -24,30 +26,6 @@ import { effectiveModel, prefixedModelRef, recordApplied, switchableModelsFor } 
  * is queued otherwise, and the asks an earlier process left are served by
  * the next one (`applyOwed`).
  */
-
-/**
- * A per-agent model override is only valid for a cloud profile and must be one
- * the profile actually offers — its default plus its switchable menu — so a
- * typo can't provision green and fail on first use. Returns an error string,
- * or undefined when the override is acceptable (or absent).
- */
-export function modelOverrideProblem(profile: AIProfile, model: string | null | undefined): string | undefined {
-  if (model == null) return undefined; // clearing / not setting is always fine
-  if (profile.vendor === 'local') {
-    return 'Local sources run one model at a time, so agents follow the source’s model — set it on the source, not per agent.';
-  }
-  const menu = new Set([profile.model, ...(profile.models ?? [])]);
-  if (!menu.has(model)) {
-    return `"${model}" isn’t one of this source’s models. Add it to the source’s switchable list first.`;
-  }
-  return undefined;
-}
-
-/** A machine-login Max source is this machine's ~/.claude: an agent on a runner cannot reach it. */
-export const machineLoginOnly = (p: AIProfile): boolean => p.vendor !== 'local' && p.kind === 'subscription' && !p.secretRef;
-
-/** How a model reached a runtime (applyModelToRuntime). */
-export type ModelApplied = 'live' | 'staged' | 'none' | 'failed' | 'rebuild' | 'gone';
 
 /** What model application needs from the process it runs in. */
 export interface ModelRuntimeDeps {
@@ -72,9 +50,6 @@ export interface ModelRuntimeDeps {
    */
   owedRefused?: (agentId: string, ask: string, how: OwedRefusal) => void;
 }
-
-/** Why an owed ask did not land at a start, as owedRefused is told it. */
-export type OwedRefusal = 'refused' | 'failed' | 'gone' | 'rebuild';
 
 export interface ModelRuntime {
   /**
@@ -562,4 +537,26 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
   };
 
   return { applyModelToRuntime, askToApply, applyOwed, stop: () => { stopped = true; waits.abort(); }, pushModelList, imagePinCheck, subscriptionRuntimeProblem, finalModelCheck, sourceSwitchRuntime, modelChoiceProblem };
+}
+
+/**
+ * The switchable-model commands the build writes for this agent on this
+ * source, for a live write of the same (HB-0666, HB-0668): its model first,
+ * then the source's list, on the claude-cli runtime under a machine-login
+ * subscription (no stored setup token), and the allowlist where the runtime
+ * has one.
+ */
+export function switchableModelsFor(
+  agent: { model?: string },
+  profile: { vendor: string; kind: string; model: string; models?: string[]; secretRef?: string },
+  openclawVersion: string | undefined,
+): ConfigCommand[] {
+  const provider = modelProviderOf(profile);
+  return switchableModelCommands({
+    provider,
+    model: effectiveModel(agent, profile),
+    models: profile.models,
+    claudeCliRuntime: provider === 'anthropic' && profile.kind === 'subscription' && !profile.secretRef,
+    openclawVersion,
+  });
 }

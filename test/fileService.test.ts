@@ -5,7 +5,7 @@ import { Store } from '../src/store/store.js';
 import { createFiles, type Files } from '../src/orchestrator/files/files.js';
 import { TurnRefused } from '../src/orchestrator/files/coreFileTurns.js';
 import { cleanRelPath } from '../src/orchestrator/files/agentFiles.js';
-import { AgentBusyError, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { AgentBusyError, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
 

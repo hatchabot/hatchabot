@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { claudePlanAllowed, CLAUDE_PLAN_HOSTED } from '../../config/claudePlan.js';
 import { snapshotModels } from '../../orchestrator/usage/modelLedger.js';
-import { claudeAuthDir } from '../../orchestrator/lifecycle/provision.js';
+import { claudeAuthDir } from '../../orchestrator/provisioning/runtimeSpec.js';
 import { checkLocalServer, CURATED_ANTHROPIC_MODELS, isPrivateModelUrl, limitsSaid, SOURCE_MODELS_MAX, usesSource, type KeptLine } from '../../orchestrator/sources/aiSources.js';
 import { usableForMgmt } from '../ops/mgmtLlm.js';
 import { ownerIdOf } from '../principal.js';

@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 // @ts-expect-error — a plain .mjs script, no types
 import { loadOrderProblems } from '../scripts/load-order.mjs';
+// @ts-expect-error — a plain .mjs script, no types
+import { bareIds, elementIds, freeNames, htmlWrites, idNames, nativeAsks, rawFetches, rawMarkup, staleCounters, topNames } from '../scripts/web-sinks.mjs';
 
 /**
  * scripts/check-web.mjs fails the gate on an action that names no function.
@@ -63,6 +65,12 @@ describe('check-web sees the actions the page names', () => {
     const r = check("onAction('click', 'v2AppRollback'", "onAction('click', 'v2AppRollbackElsewhere'");
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('the action "v2AppRollbackElsewhere" is not in the action table');
+  });
+  it('a toggle that names an action left out of TOGGLE_ACTIONS fails it, as does one listed that no toggle names: a toggle runs only those (HB-1623)', () => {
+    const r = check("onAction('toggle', 'noteSetupOpen'", "onAction('toggle', 'v2SetView'");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('the action "v2SetView" is named for a toggle but is not in TOGGLE_ACTIONS (web/app/actions.js), so it never runs');
+    expect(r.stderr).toContain('TOGGLE_ACTIONS (web/app/actions.js) names "noteSetupOpen", which no toggle uses: remove it');
   });
   it('an action name that is not a string literal fails it: it could not be checked', () => {
     const r = check("onAction('click', 'v2AppRollback'", "onAction('click', someName");
@@ -125,19 +133,19 @@ describe('check-web sees what splitting the page into scripts makes possible (HB
     expect(handler.status, handler.stderr).toBe(0);
   });
   it('code that runs at load and reads a const of its own script before its line fails it: the read throws and the rest of the script does not run (HB-1494)', () => {
-    // channels.js registers its dialog's close handler at load, on the dialog its first lines
-    // find: the declaration moved below that line (to the file's end).
-    const decl = "const chanDlg = $('chanDlg');\n";
-    const src = readFileSync('web/app/channels.js', 'utf8');
+    // core.js marks the page for screenshots at load, from DEMO, which it sets the line before:
+    // the declaration moved below that line (to the file's end).
+    const decl = "const DEMO = new URLSearchParams(location.search).has('demo');\n";
+    const src = readFileSync('web/app/core.js', 'utf8');
     expect(src).toContain(decl);
-    expect(src.indexOf(decl)).toBeLessThan(src.indexOf("chanDlg.addEventListener('close', () => {"));
+    expect(src.indexOf(decl)).toBeLessThan(src.indexOf("if (DEMO) document.documentElement.classList.add('demo');"));
     const d = mkdtempSync(join(tmpdir(), 'hb-checkweb-'));
     dirs.push(d);
     cpSync('web', join(d, 'web'), { recursive: true });
-    writeFileSync(join(d, 'web/app/channels.js'), `${src.replace(decl, '')}\n${decl}`);
+    writeFileSync(join(d, 'web/app/core.js'), `${src.replace(decl, '')}\n${decl}`);
     const r = spawnSync(process.execPath, [SCRIPT], { cwd: d, encoding: 'utf8' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/web\/app\/channels\.js:\d+: runs at load and reads chanDlg \(chanDlg\) before its const on line \d+ has set it/);
+    expect(r.stderr).toMatch(/web\/app\/core\.js:\d+: runs at load and reads DEMO \(DEMO\) before its const on line \d+ has set it/);
     // Through a function called at load, too; one only stored for later (a handler) is fine,
     // and so is a read below the line.
     const $ = 'const $ = (id) => document.getElementById(id);';
@@ -175,10 +183,10 @@ describe('check-web sees what splitting the page into scripts makes possible (HB
     ] as const) expect(one(code), code).toEqual([expect.stringMatching(new RegExp(`^a\\.js:1: runs at load and reads ${read.replace(/[()]/g, '\\$&')} before its const on line 2 has set it`))]);
   });
   it('a let or const declared at the top of two scripts fails it: the second would not run at all', () => {
-    // chanDlg is channels.js's; core.js runs first.
-    const r = check('const $ = (id) => document.getElementById(id);', 'const $ = (id) => document.getElementById(id);\nlet chanDlg = null;', { in: 'app/core.js' });
+    // chanFor is channels.js's; core.js runs first.
+    const r = check('const $ = (id) => document.getElementById(id);', 'const $ = (id) => document.getElementById(id);\nlet chanFor = null;', { in: 'app/core.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/web\/app\/channels\.js:\d+: "chanDlg" is declared at the top of web\/app\/core\.js too/);
+    expect(r.stderr).toMatch(/web\/app\/channels\.js:\d+: "chanFor" is declared at the top of web\/app\/core\.js too/);
   });
 });
 
@@ -299,5 +307,210 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     const r = check("sheetFill(['editEmbedMode'], () => { $('editEmbedMode').value = a.embedMode || 'baked'; });", "{ $('editEmbedMode').value = a.embedMode || 'baked'; v2SheetBaseline('editEmbedMode'); }", { in: 'app/sheet.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/web\/app\/sheet\.js:\d+: v2EmbedPanes calls v2SheetBaseline: only sheetFill\(\) does/);
+  });
+});
+
+describe('check-web holds each file to a ceiling of markup written by hand, and of raw fetches (HB-1623)', () => {
+  const $ = 'const $ = (id) => document.getElementById(id);';
+  it('counts a write of markup unless its value is html`…`, an empty string, a string with nothing put in, or a choice of those', () => {
+    const lines = [
+      'a.innerHTML = html`<b>${x}</b>`;',
+      "a.innerHTML = '';",
+      "a.innerHTML = '<hr>';",
+      'a.innerHTML = `<hr>`;',
+      "a.innerHTML = c ? html`<i>${x}</i>` : '';",
+      'a.innerHTML += html`<i>${y}</i>`;',
+      "a.insertAdjacentHTML('beforeend', html`<p>${z}</p>`);",
+      "a.outerHTML = '';",
+      'a.textContent = x;',
+      'a.innerHTML = `<b>${esc(x)}</b>`;',
+      'a.innerHTML = s;',
+      "a.innerHTML += '<b>' + s + '</b>';",
+      "a['innerHTML'] = s;",
+      'a.outerHTML = c ? html`x` : s;',
+      "a.insertAdjacentHTML('beforeend', rows.join(''));",
+      'a.innerHTML = notHtml`<b>${x}</b>`;',
+    ];
+    expect(htmlWrites(lines.join('\n'))).toEqual([
+      { line: 10, sink: 'innerHTML' }, { line: 11, sink: 'innerHTML' }, { line: 12, sink: 'innerHTML' }, { line: 13, sink: 'innerHTML' },
+      { line: 14, sink: 'outerHTML' }, { line: 15, sink: 'insertAdjacentHTML' }, { line: 16, sink: 'innerHTML' },
+    ]);
+  });
+  it('counts the other ways markup is parsed, on the same terms', () => {
+    const lines = [
+      'Object.assign(a, { innerHTML: s, title: s });',
+      "Object.assign(a, { 'outerHTML': s });",
+      'a.setHTMLUnsafe(s);',
+      'Document.parseHTMLUnsafe(s);',
+      'range.createContextualFragment(s);',
+      "new DOMParser().parseFromString(s, 'text/html');",
+      'document.write(s); document.writeln(s);',
+      'frame.srcdoc = s;',
+      "frame.setAttribute('srcdoc', s);",
+      'Object.assign(a, { innerHTML: html`<b>${s}</b>` }); a.setHTMLUnsafe(html`<i>${s}</i>`); frame.srcdoc = \'\';',
+      "a.setAttribute('title', s); other.write(s); Object.assign(a, { textContent: s });",
+    ];
+    expect(htmlWrites(lines.join('\n'))).toEqual([
+      { line: 1, sink: 'innerHTML' }, { line: 2, sink: 'outerHTML' }, { line: 3, sink: 'setHTMLUnsafe' }, { line: 4, sink: 'parseHTMLUnsafe' },
+      { line: 5, sink: 'createContextualFragment' }, { line: 6, sink: 'parseFromString' }, { line: 7, sink: 'document.write' }, { line: 7, sink: 'document.writeln' },
+      { line: 8, sink: 'srcdoc' }, { line: 9, sink: 'srcdoc' },
+    ]);
+  });
+  it('counts a fetch( made outside api() and sfFetch, naming the function it is in', () => {
+    const code = [
+      'const api = async (p) => { const r = await fetch(p); return r; };',
+      'async function sfFetch(u, i) { await fetch(u, i); return pageHold(() => fetch(u, i)); }',
+      "async function other() { return fetch('/v1/x'); }",
+      "window.fetch('/a'); self.fetch('/a2'); globalThis.fetch('/a3');",
+      "const get = () => fetch('/b');",
+      "fetchLater('/c'); x.fetch('/d');",
+      "function outer() { const api = () => fetch('/e'); function sfFetch() { return fetch('/f'); } }",
+    ].join('\n');
+    const others = [{ line: 3, within: 'other' }, { line: 4, within: '(top level)' }, { line: 4, within: '(top level)' }, { line: 4, within: '(top level)' },
+      { line: 5, within: 'get' }, { line: 7, within: 'api' }, { line: 7, within: 'sfFetch' }];
+    // Only core.js's own api and signin.js's own sfFetch, each declared at the top of its script, are passed by.
+    expect(rawFetches(code, 'core.js')).toEqual([{ line: 2, within: 'sfFetch' }, { line: 2, within: 'sfFetch' }, ...others]);
+    expect(rawFetches(code, 'signin.js')).toEqual([{ line: 1, within: 'api' }, ...others]);
+    expect(rawFetches(code, 'cards.js')).toEqual([{ line: 1, within: 'api' }, { line: 2, within: 'sfFetch' }, { line: 2, within: 'sfFetch' }, ...others].sort((a, b) => a.line - b.line));
+  });
+  it('a new raw(…) fails it: markup put in unescaped is counted per file too', () => {
+    expect(rawMarkup("const a = html`${raw(SVG)}`; const b = (s) => raw(s); rawish(s); x.raw(s);")).toEqual([{ line: 1, within: '(top level)' }, { line: 1, within: 'b' }]);
+    const r = check($, `${$}\nfunction hbProbe(s) { return html\`<b>\${raw(s)}</b>\`; }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: 1 raw\(…\) calls \(its ceiling, RAW_MARKUP_CEILING in scripts\/check-web\.mjs, is 0\): line \d+\. Put the value in html`…` as it is/);
+  });
+  it('a new write of markup by hand fails it, with its line and what to write instead; one through html`…` passes', () => {
+    const r = check($, `${$}\nfunction hbProbe(el, s) { el.innerHTML = '<b>' + s + '</b>'; }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: \d+ writes of markup that are not html`…` \(its ceiling, HTML_WRITE_CEILING in scripts\/check-web\.mjs, is \d+\): line [\d, ]*\b\d+\b[\d, ]*\. Build the markup with html`…` \(web\/app\/core\.js\), which escapes every value put in/);
+    const ok = check($, `${$}\nfunction hbProbe(el, s) { el.innerHTML = html\`<b>\${s}</b>\`; el.innerHTML = ''; el.insertAdjacentHTML('beforeend', '<hr>'); el.outerHTML = s ? html\`<i>\${s}</i>\` : ''; }`, { in: 'app/core.js' });
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+  it('no page script has a ceiling left: each went down to 0, so a write by hand fails it in any file (HB-1623)', () => {
+    for (const f of readdirSync('web/app')) expect(htmlWrites(readFileSync(join('web/app', f), 'utf8')), f).toEqual([]);
+    // The last file to get there: the join page, with its own copy of html`…`.
+    const r = check("note.innerHTML = html`", "note.innerHTML = '' + html`", { in: 'app/join.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/join\.js: 1 writes of markup that are not html`…` \(its ceiling, HTML_WRITE_CEILING in scripts\/check-web\.mjs, is 0\): line \d+\./);
+  });
+  it('a new raw fetch fails it, and one moved to api() asks for its ceiling to be lowered', () => {
+    const r = check($, `${$}\nfunction hbProbe() { return fetch('/v1/agents'); }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: 1 fetch\( calls outside api\(\) and sfFetch \(its ceiling, RAW_FETCH_CEILING in scripts\/check-web\.mjs, is 0\): line \d+\. Make the request with api\(\)/);
+    const code = readFileSync('web/app/operations.js', 'utf8');
+    const [first] = rawFetches(code), line = code.split('\n')[first.line - 1]!;
+    const n = rawFetches(code).length;
+    const moved = check(line, line.replace('fetch(', 'sfFetch('), { in: 'app/operations.js' });
+    expect(moved.status).toBe(1);
+    expect(moved.stderr).toContain(`✗ web/app/operations.js: ${n - 1} fetch( calls outside api() and sfFetch, under its ceiling of ${n}: lower RAW_FETCH_CEILING['operations.js']`);
+  });
+});
+
+describe("check-web holds each file to a ceiling of elements reached by a bare id, and of top-level names that are an id (HB-1625)", () => {
+  const $ = 'const $ = (id) => document.getElementById(id);';
+  it('finds the names no scope declares: parameters, blocks, loops, catches, classes and patterns declare theirs; a property or a key is no name', () => {
+    const code = [
+      'function f(a, { b, c: [d] = [e] }, ...g) { return a + b + d + g + h; }',
+      'const k = (x = y) => { let z; { const w = 1; z = w; } return x + z + w; };',
+      'for (const i of list) i.v; for (let j = 0; j < n; j++) j; try { t; } catch (err) { err.m; }',
+      'class C extends Base { static s = q; [r]() { return C; } }',
+      'obj.prop; obj[key]; ({ name: v, [ck]: 1 }); typeof maybe; assigned = 1; [p1, p2] = pair;',
+      'var hoistedVar = 1; function later() { return hoistedVar + inner; function inner() {} }',
+      'label: for (;;) { break label; } switch (sw) { case 1: { let inCase; inCase; } }',
+    ].join('\n');
+    expect(freeNames(code).map((r: { name: string; line: number }) => `${r.line}:${r.name}`)).toEqual([
+      '1:e', '1:h', '2:y', '2:w', '3:list', '3:n', '3:t', '4:Base', '4:q', '4:r',
+      '5:obj', '5:obj', '5:key', '5:v', '5:ck', '5:maybe', '5:assigned', '5:p1', '5:p2', '5:pair', '7:sw',
+    ]);
+  });
+  it("an element's id named bare counts unless a page script declares the name; a name declared at the top that is an id counts too", () => {
+    const ids = elementIds('<dialog id="loginDlg"></dialog><div id="toast"></div><p id="with-dash"></p>', 'el.innerHTML = `<i id="made"></i>`;');
+    expect([...ids].sort()).toEqual(['loginDlg', 'made', 'toast']);
+    const code = 'function f(loginDlg) { return loginDlg; }\nloginDlg.showModal(); made.hidden = true; toast("x"); $("loginDlg");\nfunction toast() {}\nconst made = 1;';
+    expect(bareIds(code, { ids, declared: new Set(['toast']) })).toEqual([{ line: 2, name: 'loginDlg' }]);
+    expect(idNames(code, ids)).toEqual([{ line: 3, name: 'toast' }, { line: 4, name: 'made' }]);
+  });
+  it("a name the window defines itself is never the element of that id, so it does not count", () => {
+    const ids = elementIds('<div id="confirm"></div><div id="location"></div><div id="fetch"></div><div id="JSON"></div><div id="aboutDlg"></div>', '');
+    const code = 'if (confirm("Sure?")) location.reload(); fetch("/x"); JSON.parse("1"); aboutDlg.close();';
+    expect(bareIds(code, { ids, declared: new Set() })).toEqual([{ line: 1, name: 'aboutDlg' }]);
+  });
+  it("a new bare id fails it, with its line and what to write instead; $('id') passes", () => {
+    const r = check($, `${$}\nfunction hbProbe() { return loginDlg.open; }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: \d+ elements reached by their id as a bare name \(its ceiling, BARE_ID_CEILING in scripts\/check-web\.mjs, is \d+\): line [\d, ]+\. Reach the element with \$\('id'\)/);
+    const ok = check($, `${$}\nfunction hbProbe() { return $('loginDlg').open; }`, { in: 'app/core.js' });
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+  it('a bare id moved to $() asks for its ceiling to be lowered: it only goes down', () => {
+    // The first line of any page script that names a bare id once, given $() instead.
+    let found: { file: string; line: string; name: string; n: number } | undefined;
+    const html = readFileSync('web/index.html', 'utf8'), scripts = readdirSync('web/app').filter((f) => html.includes(`app/${f}`)).sort();
+    const codes = scripts.map((f) => readFileSync(join('web/app', f), 'utf8'));
+    const page = { ids: elementIds(html, ...codes), declared: new Set(codes.flatMap((c) => topNames(c).map((t: { name: string }) => t.name))) };
+    for (const [i, f] of scripts.entries()) {
+      const lines = codes[i]!.split('\n'), bare: Array<{ line: number; name: string }> = bareIds(codes[i]!, page);
+      // A line where the name is written once, and is that bare id.
+      const b = bare.find((x) => bare.filter((y) => y.line === x.line).length === 1 && lines[x.line - 1]!.split(x.name).length === 2);
+      if (b) { found = { file: f, line: lines[b.line - 1]!, name: b.name, n: bare.length }; break; }
+    }
+    if (!found) return; // every bare id moved: nothing left to lower
+    const r = check(found.line, found.line.replace(found.name, `$('${found.name}')`), { in: `app/${found.file}` });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`✗ web/app/${found.file}: ${found.n - 1} elements reached by their id as a bare name, under its ceiling of ${found.n}: lower BARE_ID_CEILING['${found.file}'] in scripts/check-web.mjs to ${found.n - 1}`);
+  });
+  it("a new top-level name that is an element's id fails it", () => {
+    const r = check($, `${$}\nfunction loginDlg() {}`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: \d+ names declared at the top that are an element's id \(its ceiling, ID_NAME_CEILING in scripts\/check-web\.mjs, is \d+\): line [\d, ]+\. Name it for what it is/);
+  });
+});
+
+describe('check-web holds each file to a ceiling of stale-answer counters written by hand (HB-1624)', () => {
+  const $ = 'const $ = (id) => document.getElementById(id);';
+  it('counts a ++ of a …Gen, …Seq or …Epoch, and a ++ whose number is kept, whatever it is called', () => {
+    const code = [
+      'const mine = ++healthSeq;',
+      'bp.gen++; ++chanOpenGen; voiceEpoch++;',
+      'gen = ++editLoad; const turn = ++asked; const s = String(++spendChartSeq);',
+      'for (let i = 0; i < 3; i++) count++; if (!fails++) x(); total += 1; mgmtTick++ % 4;',
+      "latest('health');",
+    ].join('\n');
+    expect(staleCounters(code)).toEqual([
+      { line: 1, counter: 'healthSeq' }, { line: 2, counter: 'gen' }, { line: 2, counter: 'chanOpenGen' }, { line: 2, counter: 'voiceEpoch' },
+      { line: 3, counter: 'editLoad' }, { line: 3, counter: 'asked' }, { line: 3, counter: 'spendChartSeq' },
+    ]);
+  });
+  it('a new counter fails it, with its line and what to write instead; latest(key) passes', () => {
+    const r = check($, `${$}\nlet hbProbeSeq = 0;\nasync function hbProbe() { const mine = ++hbProbeSeq; await api('/v1/agents'); return mine === hbProbeSeq; }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: 1 stale-answer counters written by hand \(\+\+…Gen, \+\+…Seq, \+\+…Epoch, `x = \+\+n`\) \(its ceiling, STALE_COUNTER_CEILING in scripts\/check-web\.mjs, is 0\): line \d+\. Take a turn with latest\(key\)/);
+    const ok = check($, `${$}\nasync function hbProbe() { const t = latest('hbProbe'); await api('/v1/agents'); return t.ok(); }`, { in: 'app/core.js' });
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+});
+
+describe("check-web holds each file to a ceiling of the browser's own questions, confirm( and prompt( (HB-1626)", () => {
+  const $ = 'const $ = (id) => document.getElementById(id);';
+  it('counts confirm( and prompt(, bare or the window\'s, naming the function each is in; the page\'s askConfirm and other prompts are not', () => {
+    const code = [
+      "function a() { if (!confirm('x')) return; }",
+      "const b = () => prompt('y', ''); window.confirm('z'); self.prompt('w'); globalThis.confirm('v');",
+      "async function c() { if (!await askConfirm('x')) return; deferredInstall.prompt(); other.confirm('u'); confirmPick(true); }",
+    ].join('\n');
+    expect(nativeAsks(code)).toEqual([
+      { line: 1, within: 'a', call: 'confirm' }, { line: 2, within: 'b', call: 'prompt' }, { line: 2, within: '(top level)', call: 'confirm' },
+      { line: 2, within: '(top level)', call: 'prompt' }, { line: 2, within: '(top level)', call: 'confirm' },
+    ]);
+  });
+  it('a new confirm( fails it, with its line and what to ask with instead; one moved to askConfirm asks for its ceiling to be lowered', () => {
+    const r = check($, `${$}\nfunction hbProbe() { return confirm('Made up?'); }`, { in: 'app/core.js' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/✗ web\/app\/core\.js: 1 calls of confirm\( or prompt\( \(its ceiling, NATIVE_ASK_CEILING in scripts\/check-web\.mjs, is 0\): line \d+\. Ask with `await askConfirm\(text\)`/);
+    const code = readFileSync('web/app/settings.js', 'utf8');
+    const asks = nativeAsks(code), first = asks.find((a: { call: string }) => a.call === 'confirm')!, line = code.split('\n')[first.line - 1]!;
+    const moved = check(line, line.replace('!confirm(', '!await askConfirm('), { in: 'app/settings.js' });
+    expect(moved.status).toBe(1);
+    expect(moved.stderr).toContain(`✗ web/app/settings.js: ${asks.length - 1} calls of confirm( or prompt(, under its ceiling of ${asks.length}: lower NATIVE_ASK_CEILING['settings.js']`);
   });
 });

@@ -4,7 +4,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { applyWorkspace, botPollState, findExistingBot, inspectWorkspace } from './adopt.js';
-import { AgentBusyError, isBusy, whileBusy } from '../lifecycle/busy.js';
+import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
 import { listCrons } from '../schedules/crons.js';
 import { discoverOpenclawAgents, quiesceOpenclawBots, restartByHand } from './openclawImport.js';
 import { autoSnapshot } from '../files/snapshots.js';

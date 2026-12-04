@@ -147,7 +147,7 @@ describe('who may chat on the web', () => {
 
   it('409 while the agent is busy or stopped; a failed or slow turn says so without its detail', async () => {
     const w = await world();
-    const { markBusy, clearBusy } = await import('../src/orchestrator/lifecycle/busy.js');
+    const { markBusy, clearBusy } = await import('../src/orchestrator/coordination/busy.js');
     markBusy('a1');
     try { expect((await w.chat(SAM, 'hi')).statusCode).toBe(409); } finally { clearBusy('a1'); }
     w.provider.webChatReply = { code: 1, stdout: '', stderr: 'gateway said no, with config detail' };

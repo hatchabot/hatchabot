@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
-import type { LimitsCheckSummary } from '../src/domain/swap.js';
 
 const GiB = 1024 ** 3;
 const gate = () => {
@@ -24,7 +23,7 @@ async function setup() {
   const w = await makeWorld(); opened.push(w);
   const id = await seedRunningAgent(w), ref = w.store.getAgent(id)!.runtimeRef!;
   w.provider.swapState = { kind: 'zswap', compressed: true, swapDevices: [] };
-  const check = (w.f as unknown as { limitsCheck: () => Promise<LimitsCheckSummary> }).limitsCheck;
+  const check = w.routes!.services.health.limitsCheck;
   return { w, id, ref, check };
 }
 const patch = (w: World, id: string, payload: object) =>

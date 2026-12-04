@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { rebuildAgent } from '../src/orchestrator/lifecycle/provision.js';
+import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 
 describe('event-trigger permissions reach the runtime (HB-0690)', () => {

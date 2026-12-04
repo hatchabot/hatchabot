@@ -5,10 +5,10 @@ import { gzipSync } from 'node:zlib';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
-import { isBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
 
 /**
  * Sharing Phase 2a over HTTP: declaring setup fields on an agent, and filling

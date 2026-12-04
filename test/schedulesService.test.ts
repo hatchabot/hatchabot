@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { CRON_QUICK_CHECK_MS, CronSystemOwnedError } from '../src/orchestrator/schedules/crons.js';
 import { createSchedules, type Schedules, type SchedulesDeps } from '../src/orchestrator/schedules/schedules.js';
 import type { Agent } from '../src/domain/types.js';

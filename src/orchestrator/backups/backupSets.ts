@@ -16,9 +16,10 @@ import {
   type BackupSet,
   type RestoreResult,
 } from './backupFiles.js';
-import { whileBusy } from '../lifecycle/busy.js';
-import { beginOperation, type OpHandle } from '../lifecycle/operations.js';
-import { reapplyCurrentSettings, type ProvisionDeps } from '../lifecycle/provision.js';
+import { whileBusy } from '../coordination/busy.js';
+import { beginOperation, type OpHandle } from '../coordination/operations.js';
+import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 
 /**
  * Backup sets (HB-0808): the nightly

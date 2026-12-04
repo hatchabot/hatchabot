@@ -84,7 +84,18 @@ const RECORDER = `(() => {
     if (/\\/agents\\/[^/]+$/.test(path) && method === 'PATCH') return json({ ok: true, ...body });
     return json({ ok: true });
   };
-  window.confirm = (text) => { window.__confirms.push(text); return window.__confirmAnswer; };
+  // __confirmAnswer: true or false, or a function of the question asked, called once its words are in __confirms.
+  const confirmSays = (text) => { window.__confirms.push(text); return typeof window.__confirmAnswer === 'function' ? window.__confirmAnswer(text) : window.__confirmAnswer; };
+  window.confirm = confirmSays;
+  // The page's own confirm() (askConfirm, HB-1626), answered the same way, by pressing its Yes or No once it opens.
+  // window.__confirmByHand = true leaves it open, for a scenario that answers it itself.
+  document.addEventListener('DOMContentLoaded', () => {
+    const dlg = document.getElementById('confirmDlg');
+    if (dlg) new MutationObserver(() => {
+      if (!dlg.open || window.__confirmByHand) return;
+      document.getElementById(confirmSays(document.getElementById('confirmText').textContent) ? 'confirmYes' : 'confirmNo').click();
+    }).observe(dlg, { attributes: true, attributeFilter: ['open'] });
+  }, { once: true });
   window.prompt = () => window.__promptAnswer ?? null;
   window.alert = () => {};
   // A dialog's close event: Chromium sends it with the next animation frame, which a headless page
@@ -356,7 +367,7 @@ const SCENARIOS = String.raw`(() => {
         myAccount.hostOwner = owner;
         for (const k of ['/v1/events', '/v1/hosts', '/v1/backups', '/v1/runtime']) delete window.__override[k];
         try { localStorage.removeItem('hb-activity-folded'); } catch {}
-        v2Machine = null; v2PaintMachine(); await refresh(false);
+        v2MachineInfo = null; v2PaintMachine(); await refresh(false);
       }
     },
     sourceCosts: async () => {
@@ -509,7 +520,7 @@ const SCENARIOS = String.raw`(() => {
       } finally {
         mgr.attentionAck = undefined; myAccount.hostOwner = owner;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime']) delete window.__override[k];
-        v2Machine = null; v2PaintMachine(); await refresh(false);
+        v2MachineInfo = null; v2PaintMachine(); await refresh(false);
       }
     },
     viewBy: async () => {
@@ -3653,6 +3664,344 @@ const SCENARIOS = String.raw`(() => {
         await refresh(false);
       }
     },
+    // What agents, members and guests write is drawn as text by the page's html template (HB-1623): markup in it, and a " in an
+    // attribute, show as typed in the web chat, the Files tab and an agent's tile, and no element is made of it.
+    hostileTextShowsAsText: async () => {
+      const H = '<img src=x onerror="window.__hb1623=1">"q';
+      window.__hb1623 = undefined;
+      try {
+        const list = await (await fetch('/v1/agents')).json();
+        const base = list.find((a) => a.id === 'a1');
+        window.__override['/v1/agents'] = [...list,
+          { ...base, id: 'w1', name: 'Book Club', role: 'user', ownerId: 'o2', webChat: true, botUsername: undefined, deepLink: undefined, otherChannels: [] },
+          { ...base, id: 'h1', name: H, botUsername: undefined, deepLink: undefined, otherChannels: [] }];
+        window.__override['/v1/agents/w1/chat'] = { messages: [{ role: 'user', text: H }, { role: 'assistant', text: 'You said ' + H }] };
+        window.__override['/v1/agents/w1/console/access'] = { role: 'guest', console: 'needs-rebuild', reason: 'Not yet.' };
+        await refresh(false);
+        // An agent's tile: its name as text, and whole in its aria-label.
+        const tile = await until(() => document.querySelector('#v2groups [data-v2id="h1"]'));
+        eq('the tile shows the name as typed', tile.querySelector('.v2name').textContent, H);
+        ok('its aria-label holds the whole name, " and all: ' + tile.getAttribute('aria-label'), tile.getAttribute('aria-label').startsWith(H + ' — '));
+        ok('no image was made of it on the home screen', !document.querySelector('#v2groups img[src="x"]'));
+        // The web chat.
+        await openWebChatPanel('w1');
+        const log = document.getElementById('wchatLog');
+        await until(() => log.querySelectorAll('.wchat-msg').length === 2);
+        ok('the chat shows both lines as typed', log.textContent.includes(H) && log.textContent.includes('You said ' + H));
+        ok('no image was made of them in the chat', !log.querySelector('img'));
+        webChatDlg.close();
+        // The Files tab: a file's name in its link, its open action's arguments and its download.
+        window.__override['/v1/agents/a1/fs'] = { path: '', entries: [{ name: H + '.txt', type: 'file', size: 5, mtime: '' }, { name: H, type: 'dir', size: 0, mtime: '' }] };
+        v2FilesPath.delete('a1');
+        openV2Agent('a1', 'files');
+        await until(() => document.querySelectorAll('#v2FilesDrop tbody tr').length === 2);
+        const link = [...document.querySelectorAll('#v2FilesDrop tbody a')].find((a) => a.textContent.trim() === H + '.txt');
+        ok('the file\'s link shows its name as typed', !!link);
+        eq('its open action has the name whole', JSON.parse(link.getAttribute('data-on-click-args'))[2], H + '.txt');
+        ok('the folder\'s link too', [...document.querySelectorAll('#v2FilesDrop tbody a')].some((a) => a.textContent.trim() === '📁 ' + H + '/'));
+        eq('its download is named whole', JSON.parse(document.querySelector('#v2FilesDrop tbody a[download]').getAttribute('data-on-click-args'))[2], H + '.txt');
+        ok('no image was made of them in the Files tab', !document.querySelector('#v2FilesDrop img'));
+        ok('and nothing ran', window.__hb1623 === undefined);
+      } finally {
+        if (webChatDlg.open) webChatDlg.close();
+        try { v2Close(); } catch {}
+        v2FilesPath.delete('a1');
+        for (const k of ['/v1/agents', '/v1/agents/w1/chat', '/v1/agents/w1/console/access', '/v1/agents/a1/fs']) delete window.__override[k];
+        await refresh(false);
+      }
+    },
+    // Markup that got into what someone else wrote runs no action (HB-1623): an element inside one marked
+    // data-untrusted is passed by, even a <details open> whose toggle needs no click; and a toggle runs only
+    // the actions in TOGGLE_ACTIONS, wherever it is.
+    untrustedMarkupRunsNoAction: async () => {
+      const wasOpen = setupOpen, wasView = v2View;
+      const log = document.getElementById('wchatLog');
+      const added = [], restore = [];
+      const put = (where, markup) => { const t = document.createElement('template'); t.innerHTML = markup; const el = t.content.firstElementChild; where.append(el); added.push(el); return el; };
+      try {
+        ok('the chat log is marked as what others wrote', log.hasAttribute('data-untrusted'));
+        // A control first: outside any such element, a listed toggle action runs.
+        put(document.body, '<details data-on-toggle="noteSetupOpen" data-on-toggle-args="[&quot;control&quot;]"><summary>x</summary></details>').open = true;
+        await until(() => setupOpen === 'control');
+        ok('a toggle outside runs its listed action', setupOpen === 'control');
+        setupOpen = wasOpen;
+        // Inside the chat log: an injected <details open> calls nothing, and nor does a button in there.
+        put(log, '<details open data-on-toggle="noteSetupOpen" data-on-toggle-args="[&quot;injected&quot;]"><summary>x</summary></details>');
+        const view = v2View === 'attention' ? 'group' : 'attention';
+        put(log, '<button type="button" data-on-click="v2SetView" data-on-click-args="[&quot;' + view + '&quot;]">x</button>').click();
+        await sleep(150);
+        ok('the injected toggle called nothing', setupOpen === wasOpen);
+        ok('the injected button called nothing', v2View === wasView);
+        // Anywhere: a toggle naming an action not in TOGGLE_ACTIONS runs nothing.
+        put(document.body, '<details open data-on-toggle="v2SetView" data-on-toggle-args="[&quot;' + view + '&quot;]"><summary>x</summary></details>');
+        await sleep(150);
+        ok('a toggle runs no action outside TOGGLE_ACTIONS', v2View === wasView);
+        // A block drawn as a slot (the Files tab's file text): a text that closes its element, drawn with escaping
+        // gone, stays text inside the mark. It goes in as text once the markup is placed, and never meets the parser.
+        const closing = '</pre><button type="button" id="hb1623btn" data-on-click="v2SetView" data-on-click-args="[&quot;' + view + '&quot;]">x</button>'
+          + '<details open data-on-toggle="noteSetupOpen" data-on-toggle-args="[&quot;injected&quot;]"><summary>s</summary></details>';
+        window.__override['/v1/agents/a1/fs'] = { path: '', entries: [{ name: 'note.txt', type: 'file', size: 5, mtime: '' }] };
+        // The file as it is, not as JSON (the recorder's overrides are JSON).
+        const prevFetch = window.fetch;
+        window.fetch = async (input, init) => String(typeof input === 'string' ? input : input.url).startsWith('/v1/agents/a1/fs/file?')
+          ? new Response(closing, { status: 200, headers: { 'content-type': 'text/plain' } }) : prevFetch(input, init);
+        restore.push(() => { window.fetch = prevFetch; });
+        v2FilesPath.delete('a1');
+        openV2Agent('a1', 'files');
+        const link = await until(() => [...document.querySelectorAll('#v2FilesDrop tbody a')].find((a) => a.textContent.trim() === 'note.txt'));
+        const pageEsc = esc;
+        esc = (x) => String(x ?? '');
+        try {
+          link.click();
+          await until(() => document.getElementById('v2FileBody'));
+        } finally { esc = pageEsc; }
+        const body = document.getElementById('v2FileBody');
+        ok('the file text is in its marked element', body.hasAttribute('data-untrusted'));
+        eq('as its text, whole', body.textContent, closing);
+        ok('no element was made of it: ' + document.getElementById('v2Files').innerHTML.slice(0, 160), body.children.length === 0 && !document.getElementById('hb1623btn'));
+        document.getElementById('hb1623btn')?.click();
+        await sleep(150);
+        ok('and nothing ran', setupOpen === wasOpen && v2View === wasView);
+        // The same through an untrustedTexts slot (a task's message on the Schedule tab), escaping off again.
+        const closingDiv = '</div><button type="button" id="hb1623b2" data-on-click="v2SetView" data-on-click-args="[&quot;' + view + '&quot;]">x</button>';
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c8', name: 'Morning brief', scheduleKind: 'cron', scheduleExpr: '0 8 * * *', enabled: true, payloadKind: 'agentTurn', message: closingDiv, lastStatus: 'ok', consecutiveErrors: 0 }], waiting: [] };
+        esc = (x) => String(x ?? '');
+        try {
+          openV2Agent('a1', 'schedule');
+          // This list drawn: its message in a slot, or (were it in the markup) the button made of it.
+          await until(() => document.getElementById('hb1623b2') || document.querySelector('#cronList [data-text-slot]')?.textContent === closingDiv);
+        } finally { esc = pageEsc; }
+        const slot = document.querySelector('#cronList [data-text-slot]');
+        ok('the task message is in its marked slot', !!slot && slot.hasAttribute('data-untrusted'));
+        eq('as its text, whole', slot?.textContent, closingDiv);
+        ok('no element was made of it', slot?.children.length === 0 && !document.getElementById('hb1623b2'));
+        document.getElementById('hb1623b2')?.click();
+        await sleep(150);
+        ok('and nothing ran from it', v2View === wasView);
+      } finally {
+        for (const el of added) el.remove();
+        for (const undo of restore) undo();
+        try { v2Close(); } catch {}
+        v2FilesPath.delete('a1');
+        delete window.__override['/v1/agents/a1/fs']; delete window.__override['/v1/agents/a1/crons'];
+        setupOpen = wasOpen;
+        if (v2View !== wasView) v2SetView(wasView);
+      }
+    },
+    // HB-1623: the page's html template escapes once. What people name things and write, with & ' " and <b> in it, shows
+    // as typed on the migrated screens: never as &amp; &#39; &quot; &lt;b&gt;, which is what a value escaped twice (an
+    // esc() left in the template) would show.
+    specialCharactersShowAsTyped: async () => {
+      const S = (w) => w + ' & Co\'s "<b>x</b>"';
+      const NAME = S('Ann'), MEMBER = S('Cy'), TASK = S('Tea'), MSG = S('Ask'), SKILL = S('Write'), ALERT = S('Disk'), FILE = S('Plan') + '.txt', SOURCE = S('Max'), WARN = S('Lint');
+      const SYNC = S('Sync'), WAITING = S('Wait'), INBOX = S('Note'), DESC = S('Desc'), APPTASK = S('Tick');
+      const ENTITY = /&(amp|lt|gt|quot|#39);/;
+      const wasProfiles = profiles;
+      const look = (where, el, ...want) => {
+        const t = el.innerText, hit = t.match(new RegExp('.{0,40}' + ENTITY.source + '.{0,20}'));
+        ok(where + ': no entity shows' + (hit ? ': ' + hit[0] : ''), !hit);
+        for (const w of want) ok(where + ': shows ' + w + ' as typed', t.toLowerCase().includes(w.toLowerCase()));
+      };
+      const paths = ['/v1/agents', '/v1/inbox', '/v1/agents/a1/members', '/v1/agents/a1/crons', '/v1/agents/a1/fs', '/v1/agents/a1/skills', '/v1/agents/a1/skills/status', '/v1/agents/a1/health'];
+      try {
+        const list = await (await fetch('/v1/agents')).json();
+        const base = list.find((a) => a.id === 'a1');
+        window.__override['/v1/agents'] = [...list.map((a) => a.id === 'a1' ? { ...a, name: NAME, dataSources: [{ id: 'd1', mountName: 'docs', syncError: SYNC }] } : a),
+          { ...base, id: 'f1', name: 'Fixer', state: 'FAILED', stateReason: ALERT, botUsername: undefined, deepLink: undefined, otherChannels: [] }];
+        profiles = wasProfiles.map((p) => p.id === base.aiProfileId ? { ...p, name: SOURCE } : p);
+        window.__override['/v1/agents/a1/members'] = [
+          { userId: 'o1', role: 'owner', status: 'active', channelUserId: '11', identities: {}, account: true, webChat: false },
+          { userId: 'u-cy', displayName: MEMBER, role: 'member', status: 'active', identities: {}, account: true, webChat: false }];
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c8', name: TASK, scheduleKind: 'cron', scheduleExpr: '0 8 * * *', enabled: true, payloadKind: 'agentTurn', message: MSG, lastStatus: 'ok', consecutiveErrors: 0 }],
+          waiting: [{ name: 'Weekly menu', message: WAITING, cron: '0 9 * * 1', tz: 'UTC', why: 'the agent refused it: gateway busy' }] };
+        window.__override['/v1/inbox'] = { shares: [{ id: 'sh1', agentName: 'Meal Planner', fromEmail: 'you@example.com', createdAt: new Date().toISOString(), message: INBOX }], total: 1 };
+        window.__override['/v1/agents/a1/fs'] = { path: '', entries: [{ name: FILE, type: 'file', size: 5, mtime: '' }] };
+        const skills = skillReply();
+        skills.skills[0] = { ...skills.skills[0], name: SKILL };
+        window.__override['/v1/agents/a1/skills'] = skills; window.__override['/v1/agents/a1/skills/status'] = skillAvailabilityReply();
+        window.__override['/v1/agents/a1/health'] = { reachable: true, status: 'healthy', pluginErrors: [],
+          doctor: { checksRun: 9, findings: [{ severity: 'warn', checkId: 'lint-1', message: WARN }] } };
+        await refresh(false);
+        // Home.
+        await until(() => document.querySelector('#v2groups [data-v2id="a1"]'));
+        look('the home screen', document.getElementById('v2groups'), NAME);
+        // The agent sheet: its bar and Overview, with its AI source; a failed agent's reason.
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('v2Pane').innerText.toLowerCase().includes(SOURCE.toLowerCase()));
+        look('the sheet', document.getElementById('v2AgentDlg'), NAME, SOURCE, SYNC);
+        byText('#v2AgentDlg button', 'Check health').click();
+        await until(() => document.getElementById('healthBody').innerText.includes('lint-1'));
+        look('its health', document.getElementById('healthBody'), WARN);
+        openV2Agent('a1', 'sharing');
+        await until(() => document.getElementById('v2Pane').innerText.includes('Cy &'));
+        look('its Sharing', document.getElementById('v2Pane'), MEMBER);
+        openV2Agent('a1', 'schedule');
+        await until(() => document.getElementById('cronList').innerText.includes('Tea &'));
+        look('its Schedule', document.getElementById('cronList'), TASK, MSG, WAITING);
+        v2FilesPath.delete('a1');
+        openV2Agent('a1', 'files');
+        await until(() => document.querySelector('#v2FilesDrop tbody tr'));
+        look('its Files', document.getElementById('v2Files'), FILE);
+        openV2Agent('a1', 'advanced'); await v2SkillsOpen('a1'); await v2SkillsRead();
+        await until(() => document.getElementById('skillsDlg').innerText.includes('Write &'));
+        look('its skills', document.getElementById('skillsDlg'), SKILL);
+        skillsDlg.close();
+        openV2Agent('f1', 'overview');
+        await until(() => document.getElementById('v2Pane').innerText.includes('Disk &'));
+        look('a failed agent', document.getElementById('v2Pane'), ALERT);
+        v2Close();
+        // agentNotices drawn without texts, as other callers may: the reason and the sync error in its markup, escaped once.
+        const box = document.createElement('div');
+        document.body.append(box);
+        try {
+          box.innerHTML = agentNotices({ ...base, id: 'f2', name: 'Fixer', state: 'FAILED', stateReason: ALERT, dataSources: [{ id: 'd1', mountName: 'docs', syncError: SYNC }] });
+          look('agentNotices without texts', box, ALERT, SYNC);
+        } finally { box.remove(); }
+        // The inbox: a share's message.
+        await openInbox();
+        await until(() => document.getElementById('inboxBody').innerText.includes('Note &'));
+        look('the inbox', document.getElementById('inboxBody'), INBOX);
+        inboxDlg.close();
+        // An app read from a repo: its description and tasks.
+        openAppDlg('create');
+        document.getElementById('appSource').value = '~/demoapp';
+        window.__answer = window.__answer || {};
+        window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01',
+          manifest: { app: 'demoapp', name: 'Demo App', description: DESC, tasks: [{ name: APPTASK, every: '1m', command: ['true'] }], config: { fields: [] }, connections: [] } } }];
+        await appRead();
+        look('an app read from a repo', document.getElementById('appInfo'), DESC, APPTASK + ' (every 1m)');
+        appDlg.close();
+        // The screens of the second pass: Settings, AI sources, classes, Bulk actions, Runtime images, Usage, sign-in and
+        // accounts, and the join page. Each drawn from made-up answers, then drawn back as it was.
+        const ROW = S('Bot'), NOTE = S('Kept'), TOKEN = S('Laptop'), CLASS = S('Light'), WHY = S('Refused'), PIN = S('Pantry'), FIX = S('Restore');
+        const LINE = S('RUN echo'), PKG = S('ffmpeg'), USER = S('sam'), GUARD = S('Funnel'), DETAIL = S('Detail'), DEVICE = S('Phone'), FACTOR = S('Key');
+        const AGENT = S('Book'), REFUSAL = S('Give it');
+        const now = new Date().toISOString();
+        // Settings → Sharing: what each agent can reach.
+        window.__override['/v1/access'] = { agents: [{ agentId: 'a1', name: NAME, ownerId: null, checkedAt: null, summary: { mismatches: 0, missing: 0, pending: 0 },
+          groups: [{ title: 'Bots', rows: [{ kind: 'bot', label: ROW, managed: true, intended: true, verified: { status: 'enforced' }, note: NOTE }] }] }] };
+        try {
+          await loadAccessMap();
+          const agentRow = await until(() => document.querySelector('#accessMapOut details'));
+          agentRow.open = true;
+          look('Settings: what agents can reach', document.getElementById('accessMapOut'), NAME, ROW, NOTE);
+        } finally { delete window.__override['/v1/access']; document.getElementById('accessMapOut').textContent = ''; }
+        // Settings → Security: the command-line tokens.
+        window.__override['/v1/cli-tokens'] = [{ id: 't9', label: TOKEN, scope: 'full', createdAt: now }];
+        try {
+          await loadCliTokens();
+          look('Settings: command-line tokens', document.getElementById('cliTokenList'), TOKEN);
+        } finally { delete window.__override['/v1/cli-tokens']; await loadCliTokens(); }
+        // AI sources: the source renamed at the start, in the list.
+        renderAiList();
+        look('AI sources', document.getElementById('aiList'), SOURCE);
+        // A class, in the classes list.
+        const keepClasses = agentClasses;
+        try {
+          agentClasses = [{ id: 'c9', name: CLASS, model: 'claude-haiku-4-5' }];
+          renderClassList();
+          look('the classes', document.getElementById('classList'), CLASS);
+        } finally { agentClasses = keepClasses; renderClassList(); }
+        // Bulk actions: an agent saved but not applied, with its reason.
+        const fa = document.createElement('div');
+        document.body.append(fa);
+        try {
+          fa.innerHTML = faResultLine({ ok: 0, memoryLater: 0, skipped: 0, atRebuild: 0, notApplied: [{ name: NAME, why: WHY }], nothingNew: 0, nextStart: 0, marked: 0, notRebuilt: 0, notSaved: 0, failed: 0 });
+          look("Bulk actions' result", fa, NAME + ': ' + WHY);
+        } finally { fa.remove(); }
+        // Runtime images: what holds an image, and a derived image's lines and base packages.
+        window.__override['/v1/runtime/images'] = { unpinned: [], defaultInfo: { openclawVersion: '2026.9.8' }, tags: [
+          { tag: 'hatchabot-runtime:2026.7.1', exists: true, relation: 'older', pinned: [{ id: 'x1', name: PIN, state: 'ARCHIVED', mine: true, runner: null }], classes: [],
+            blockers: [{ kind: 'pin', name: PIN, label: 'archived, pinned', fix: FIX, mine: true }] }] };
+        window.__override['/v1/images'] = { images: [{ name: 'media', status: 'READY', dockerfile: LINE + '\nRUN true', base: 'hatchabot-runtime:latest',
+          tag: 'hatchabot-runtime:derived-media', builtAt: now, pinnedBy: 0, basePackages: [PKG] }] };
+        try {
+          await loadRuntimeImages();
+          await until(() => document.getElementById('rtList').textContent.includes('Pantry &'));
+          look('Runtime images', document.getElementById('rtList'), PIN, FIX);
+          await loadDerivedImages();
+          await until(() => document.getElementById('dvLines_media'));
+          look('derived images', document.getElementById('derivedList'), LINE, PKG);
+          eq('its lines, as text, whole', document.getElementById('dvLines_media').textContent, LINE + '\nRUN true');
+        } finally {
+          delete window.__override['/v1/runtime/images']; delete window.__override['/v1/images'];
+          await loadRuntimeImages(); await loadDerivedImages();
+        }
+        // Usage: spend by agent and by model.
+        window.__override['/v1/usage/spend'] = { range: 'week', bucketHours: 3, planShare: 1, monthly: 40, models: [{ model: 'claude-opus-4-8', cost: 6 }],
+          choices: [{ id: 'a1', name: NAME, cost: 4 }, { id: 'a2', name: 'Soccer Schedule', cost: 2 }],
+          buckets: [0, 1].map((i) => ({ at: new Date(Date.now() - (2 - i) * 3 * 3600e3).toISOString(), cacheWrite: 1, cacheRead: 1, output: 0.5, input: 0.5, tokens: 1e6 })),
+          totals: { cacheWrite: 2, cacheRead: 2, output: 1, input: 1, cost: 6, tokens: 2e6 }, refused: 0 };
+        const spendBox = document.createElement('div'), keepPick = spendPickOpen;
+        spendBox.innerHTML = spendChartBox('');
+        document.body.append(spendBox);
+        try {
+          await loadSpendCharts(spendBox);
+          // The agents to pick from, opened.
+          const pick = await until(() => spendBox.querySelector('details.spendpick'));
+          pick.open = true;
+          await sleep(50);
+          look('Usage: the agents to pick from', spendBox, NAME);
+        } finally { spendBox.remove(); delete window.__override['/v1/usage/spend']; await sleep(50); spendPickOpen = keepPick; }
+        // Sign-in and accounts: the accounts list, public access's checks and who has no second factor, the security
+        // record, and the second factors themselves.
+        const keepConfig = { ...appConfig }, keepPanels = ['acctSelf', 'acctAdmin'].map((id) => [id, document.getElementById(id).hidden]);
+        window.__override['/v1/local-accounts/me'] = { id: 'la-1', username: 'hostperson', hostOwner: true };
+        window.__override['/v1/local-accounts'] = [{ id: 'la-1', username: 'hostperson', hostOwner: true, agents: 1 }, { id: 'la-2', username: USER, agents: 2 }];
+        window.__override['/v1/security/log'] = { entries: [{ at: now, kind: 'public.signin', who: USER, ownerId: 'la-2', detail: { device: DEVICE } }] };
+        window.__override['/v1/second-factor'] = { factors: [{ id: 'sf-9', kind: 'passkey', label: FACTOR, createdAt: now, worksAtPublicAddress: true }], backupCodes: 3, need: 'yes',
+          methods: ['passkey', 'backup'], publicAddress: false, localAccount: false, passkeyHere: false };
+        const reachOff = { on: false, serving: false, safeguards: [], failing: [], invitedOnly: false };
+        try {
+          appConfig.authMode = 'accounts';
+          await loadAccounts();
+          await until(() => document.getElementById('acctList').textContent.includes('sam &'));
+          look('the accounts', document.getElementById('acctList'), USER);
+          reachRender({ ...reachOff, failing: ['g1'], safeguards: [{ id: 'g1', ok: false, title: GUARD, detail: DETAIL, fix: FIX }],
+            withoutSecondFactor: [{ name: USER }], tailscale: { missing: [{ what: GUARD, fix: FIX, link: 'https://login.tailscale.com/admin/acls' }] } });
+          look('public access: its checks', document.getElementById('reachChecks'), GUARD, DETAIL, FIX);
+          look('public access: who has no second factor', document.getElementById('reachNoFactor'), USER);
+          document.getElementById('reachLog').hidden = true;
+          await reachToggleLog();
+          await until(() => document.getElementById('reachLog').textContent.includes('Phone &'));
+          look('the security record', document.getElementById('reachLog'), USER, DEVICE);
+          await loadSecondFactor();
+          await until(() => document.getElementById('sfList').textContent.includes('Key &'));
+          look('the second factors', document.getElementById('sfList'), FACTOR);
+        } finally {
+          for (const k of ['/v1/local-accounts/me', '/v1/local-accounts', '/v1/security/log', '/v1/second-factor']) delete window.__override[k];
+          Object.assign(appConfig, keepConfig);
+          for (const [id, hidden] of keepPanels) document.getElementById(id).hidden = hidden;
+          reachRender(reachOff);
+          document.getElementById('reachLog').hidden = true; document.getElementById('reachLog').textContent = '';
+          document.getElementById('sfList').textContent = '';
+        }
+        // The join page (the real web/join.html in a frame): the agent's name, and why a second factor is asked for.
+        window.__answer = window.__answer || {};
+        window.__answer['GET /v1/invites/srcdoc'] = [{ body: { valid: true, webChat: true, agentName: AGENT, authMode: 'accounts', localAccounts: true,
+          factor: { error: REFUSAL, secondFactor: 'required' } } }];
+        const frame = document.createElement('iframe');
+        frame.style.cssText = 'position:fixed;left:0;top:0;width:500px;height:800px;background:#fff;z-index:99999';
+        frame.srcdoc = window.__joinPage.replace('<head>', () => '<head><script>window.fetch = (...a) => parent.fetch(...a);<\/script>');
+        document.body.appendChild(frame);
+        try {
+          await until(() => frame.contentDocument?.getElementById('joinBtn') && frame.contentDocument.getElementById('factorNote')?.hidden === false);
+          look('the join page', frame.contentDocument.body, AGENT, REFUSAL);
+        } finally { frame.remove(); delete window.__answer['GET /v1/invites/srcdoc']; }
+      } finally {
+        if (window.__answer) delete window.__answer['POST /v1/apps/inspect'];
+        if (appDlg.open) appDlg.close();
+        if (inboxDlg.open) inboxDlg.close();
+        inboxShares = []; inboxNext = null; inboxTotal = 0; document.getElementById('inboxBody').textContent = '';
+        if (skillsDlg.open) skillsDlg.close();
+        try { v2Close(); } catch {}
+        v2FilesPath.delete('a1');
+        for (const k of paths) delete window.__override[k];
+        profiles = wasProfiles;
+        renderAiList();
+        await refresh(false);
+      }
+    },
     // The full chat (2026-09-30): on a rebuilt agent a guest's 💬 Chat is OpenClaw's own console, on their own conversation — no token, nothing of the owner's.
     webChatConsole: async () => {
       // Seen marks sent since this began: the scenario before had its console's close event before it ended (HB-1280).
@@ -5946,11 +6295,11 @@ const SCENARIOS = String.raw`(() => {
         const running = agents.filter((a) => a.state === 'RUNNING' && v2Mine(a));
         for (const a of running) window.__override['/v1/agents/' + a.id + '/health'] = healthy;
         window.__override['/v1/agents/' + running[0].id + '/health'] = empty;
-        await v2CheckAll();
+        await v2CheckAllAgents();
         const said = () => document.getElementById('v2CheckAll').textContent.replace(/\s+/g, ' ');
         ok('Check all says one was not read: ' + said(), said().includes("all answered, but 1 agent's settings could not be checked") && !said().includes('settings are clean'));
         window.__override['/v1/agents/' + running[0].id + '/health'] = healthy;
-        await v2CheckAll();
+        await v2CheckAllAgents();
         ok('and clean when all were read: ' + said(), said().includes('all answered, and their settings are clean'));
       } finally {
         for (const a of agents) delete window.__override['/v1/agents/' + a.id + '/health'];
@@ -7948,7 +8297,7 @@ const SCENARIOS = String.raw`(() => {
         openV2Icon('a1');
         window.__answer = { 'POST /v1/agents/a1/icons/suggest': [{ body: { ideas: [{ icon: '🌿', color: '#779977' }], via: 'ai' } }] };
         h.once(/^\/v1\/agents\/a1\/icons\/suggest$/, 'POST');
-        old = v2IconIdeas($('v2IconAutoBtn')); await until(() => h.held.length === 1);
+        old = v2IconAskIdeas($('v2IconAutoBtn')); await until(() => h.held.length === 1);
         v2IconDlg.close(); openV2Icon('a1');
         ok('a reopened picker can request its own ideas', !$('v2IconAutoBtn').disabled);
         $('v2IconWant').value = 'Different new direction';
@@ -8675,9 +9024,8 @@ const SCENARIOS = String.raw`(() => {
         window.__answer['DELETE /v1/hosts/h2'] = [{ status: 409, body: { error: busy, code: 'image_copy' } }];
         const n = deletes().length;
         window.__confirms = [];
-        const realConfirm = window.confirm;
-        window.confirm = (text) => { window.__confirms.push(text); return window.__confirms.length === 1; };
-        try { await deleteHost('h2', 'Laptop'); } finally { window.confirm = realConfirm; }
+        window.__confirmAnswer = () => window.__confirms.length === 1;
+        try { await deleteHost('h2', 'Laptop'); } finally { window.__confirmAnswer = true; }
         await until(() => toastText() === 'Not removed.');
         eq('one DELETE only', deletes().length, n + 1);
         // Agents still there: said, no Remove anyway.
@@ -8689,6 +9037,133 @@ const SCENARIOS = String.raw`(() => {
       } finally {
         delete window.__answer['DELETE /v1/hosts/h2'];
         window.__confirms = [];
+      }
+    },
+    // HB-1626: the page's own confirm() (askConfirm): its words with their line breaks, Yes focused as a browser's OK
+    // is, No, Esc and any other close saying no, the focus back where it was, and one question at a time.
+    pageConfirmIsTheirOwnDialog: async () => {
+      const dlg = document.getElementById('confirmDlg'), text = () => document.getElementById('confirmText');
+      const yes = document.getElementById('confirmYes'), no = document.getElementById('confirmNo');
+      const opener = document.createElement('button');
+      opener.textContent = 'made-up opener';
+      document.body.append(opener);
+      window.__confirmByHand = true;
+      const answered = (p) => { let v; p.then((x) => { v = x; }); return () => v; };
+      try {
+        opener.focus();
+        let said = answered(askConfirm('Remove the made-up key?\n\nAgents keep it until their next Rebuild.'));
+        await until(() => dlg.open);
+        eq('its words, as given', text().textContent, 'Remove the made-up key?\n\nAgents keep it until their next Rebuild.');
+        eq('with their line breaks kept', getComputedStyle(text()).whiteSpace, 'pre-line');
+        // A question is a small box over the page, not one of the panels that
+        // slide in full height with a Back bar (v2ConvertPanels skips it).
+        const box = dlg.getBoundingClientRect();
+        ok('a small box, not a full-height panel', !dlg.classList.contains('v2panel') && !dlg.querySelector('.v2pbar')
+          && box.width < 600 && box.height < innerHeight * 0.8);
+        eq("a browser's words on its buttons", [no.textContent, yes.textContent], ['Cancel', 'OK']);
+        ok('Yes has the focus, as OK has', document.activeElement === yes);
+        yes.click();
+        await until(() => said() !== undefined);
+        eq('Yes says yes', said(), true);
+        ok('and it is shut, the focus back where it was', !dlg.open && document.activeElement === opener);
+        said = answered(askConfirm('Made-up question?'));
+        await until(() => dlg.open);
+        no.click();
+        await until(() => said() !== undefined);
+        eq('No says no', said(), false);
+        said = answered(askConfirm('Made-up question?', { yes: 'Delete', no: 'Keep' }));
+        await until(() => dlg.open);
+        eq('its own words when given', [no.textContent, yes.textContent], ['Keep', 'Delete']);
+        dlg.dispatchEvent(new Event('cancel', { cancelable: true }));
+        await until(() => said() !== undefined);
+        eq('Esc says no', said(), false);
+        ok('and shuts it', !dlg.open);
+        said = answered(askConfirm('Made-up question?'));
+        await until(() => dlg.open);
+        dlg.close();
+        await until(() => said() !== undefined);
+        eq('so does a close any other way', said(), false);
+        // Two at once: the second waits for the first.
+        const first = answered(askConfirm('The first made-up question?')), second = answered(askConfirm('The second made-up question?'));
+        await until(() => dlg.open);
+        eq('the first is asked first', text().textContent, 'The first made-up question?');
+        yes.click();
+        await until(() => dlg.open && text().textContent === 'The second made-up question?');
+        eq('the first answered on its own', [first(), second()], [true, undefined]);
+        no.click();
+        await until(() => second() !== undefined);
+        eq('then the second', second(), false);
+      } finally {
+        window.__confirmByHand = false;
+        if (dlg.open) no.click();
+        opener.remove();
+      }
+    },
+    // HB-1626: withBusy keeps a button disabled while its work runs, and enables it again however the work ends.
+    withBusyDisablesWhileItRuns: async () => {
+      const b = document.createElement('button');
+      let during;
+      eq('what the work returns', await withBusy(b, async () => { during = b.disabled; return 'made-up'; }), 'made-up');
+      ok('disabled while it ran, enabled after', during === true && b.disabled === false);
+      const thrown = await withBusy(b, async () => { throw new Error('made-up failure'); }).catch((e) => e.message);
+      eq('its throw, passed on', thrown, 'made-up failure');
+      ok('enabled after a throw too', b.disabled === false);
+      // Settings → Hosts' Add, which now goes through it: disabled while the server is asked, enabled after a refusal.
+      const prevFetch = window.fetch;
+      let release;
+      window.fetch = (input, init) => String(typeof input === 'string' ? input : input.url) === '/v1/hosts' && (init?.method || 'GET') === 'POST'
+        ? new Promise((r) => { release = () => r(new Response(JSON.stringify({ error: 'A made-up refusal.' }), { status: 409, headers: { 'content-type': 'application/json' } })); })
+        : prevFetch(input, init);
+      try {
+        await openAiDlg('hosts');
+        const add = document.getElementById('hostAddBtn');
+        document.getElementById('hostName').value = 'Shed'; document.getElementById('hostEndpoint').value = 'ssh://sam@shed';
+        add.click();
+        await until(() => release);
+        ok('Add is disabled while it is asked', add.disabled);
+        release();
+        await until(() => document.getElementById('hostErr').textContent === 'A made-up refusal.');
+        ok('and enabled again after the refusal', !add.disabled);
+      } finally {
+        window.fetch = prevFetch;
+        document.getElementById('hostErr').textContent = ''; document.getElementById('hostName').value = ''; document.getElementById('hostEndpoint').value = '';
+        aiDlg.close();
+      }
+    },
+    // HB-1626: Settings asks in the page's own dialog, with the words it asked with before: declined, nothing is sent.
+    settingsAsksInThePageDialog: async () => {
+      const dlg = document.getElementById('confirmDlg'), text = () => document.getElementById('confirmText').textContent;
+      const deletes = (re) => calls('DELETE', re).length;
+      window.__override['/v1/cli-tokens'] = [{ id: 't7', label: 'Laptop', scope: 'full', createdAt: new Date().toISOString() }];
+      window.__confirmByHand = true;
+      try {
+        await openAiDlg('advanced');
+        await loadCliTokens();
+        const revoke = await until(() => byText('#cliTokenList button', 'Revoke'));
+        const before = deletes(/^\/v1\/cli-tokens\/t7$/);
+        revoke.click();
+        await until(() => dlg.open);
+        eq('a token: asked in the dialog, in the same words', text(), 'Revoke the "Laptop" token?\n\nAnything signed in with it — a terminal, a cluster server — stops working immediately.');
+        document.getElementById('confirmNo').click();
+        await sleep(150);
+        eq('declined: not revoked', deletes(/^\/v1\/cli-tokens\/t7$/), before);
+        revoke.click();
+        await until(() => dlg.open);
+        document.getElementById('confirmYes').click();
+        await until(() => deletes(/^\/v1\/cli-tokens\/t7$/) === before + 1);
+        // The search key: the same.
+        const keyDeletes = deletes(/^\/v1\/search-key$/);
+        const removing = removeSearchKey();
+        await until(() => dlg.open);
+        eq('the search key: the same words', text(), 'Remove the fleet search key? Agents move to DuckDuckGo within a few minutes.');
+        document.getElementById('confirmYes').click();
+        await removing;
+        eq('accepted: removed', deletes(/^\/v1\/search-key$/), keyDeletes + 1);
+      } finally {
+        window.__confirmByHand = false;
+        if (dlg.open) document.getElementById('confirmNo').click();
+        delete window.__override['/v1/cli-tokens'];
+        if (aiDlg.open) aiDlg.close();
       }
     },
     browserSwitchWhileBusy: async () => {
@@ -8915,11 +9390,11 @@ const SCENARIOS = String.raw`(() => {
         const alerts = [...document.querySelectorAll('#v2groups .v2group')].find((g) => g.querySelector('h3').textContent.includes('Alerts'));
         ok('both under Alerts', !!alerts && alerts.textContent.includes('Homework Helper') && alerts.textContent.includes('Meal Planner'));
         // The machine line has it too (its owner's).
-        const saved = v2Machine;
-        v2Machine = { hosts: [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 12 }], backup: null, runtime: null };
+        const saved = v2MachineInfo;
+        v2MachineInfo = { hosts: [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 12 }], backup: null, runtime: null };
         v2PaintMachine();
         ok('on the machine line', !!document.getElementById('v2MachineCheckAll'));
-        v2Machine = saved; v2PaintMachine();
+        v2MachineInfo = saved; v2PaintMachine();
         // Clear: the results go, and the tiles with them.
         document.querySelector('#v2CheckAll button[aria-label="Clear the health check results"]').click();
         ok('cleared', line.hidden && !tile('Homework Helper').getAttribute('aria-label').includes('Worth a look'));
@@ -9262,7 +9737,7 @@ const SCENARIOS = String.raw`(() => {
         ok('the problem in the warning colour', document.getElementById('v2RecoveryLine').classList.contains('warn'));
         ok('no Restore… for someone who does not own the machine', !document.getElementById('v2RecoveryBtn') && document.getElementById('v2RecoveryRow').textContent.includes("Only this machine's owner can restore it"));
       } finally {
-        v2Close(); v2RecoveryPick = null; window.__promptAnswer = null; window.__answer = {};
+        v2Close(); v2RecoveryChoice = null; window.__promptAnswer = null; window.__answer = {};
         delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
       }
     },
@@ -9288,7 +9763,7 @@ const SCENARIOS = String.raw`(() => {
         // With none of its own, the other install's is chosen (and restoring from it asks first: backupOtherKey).
         const none = { ...agent, status: 'not covered', line: 'None of this install\'s backups holds it. A copy made by another install, or under an earlier key, is from 2026-10-09.', restorable: [agent.restorable[0]] };
         delete none.ownLatest;
-        v2Close(); v2RecoveryPick = null;
+        v2Close(); v2RecoveryChoice = null;
         window.__override['/v1/backups/readiness'] = answer(none);
         await v2LoadReadiness(true);
         openV2Agent('a1', 'advanced');
@@ -9297,7 +9772,7 @@ const SCENARIOS = String.raw`(() => {
         await until(() => chosen());
         eq('with none of its own, the other install\'s is chosen', chosen(), '2026-10-09');
       } finally {
-        v2Close(); v2RecoveryPick = null;
+        v2Close(); v2RecoveryChoice = null;
         delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
       }
     },
@@ -9399,7 +9874,7 @@ const SCENARIOS = String.raw`(() => {
       } finally {
         myAccount.hostOwner = owner;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime', '/v1/backups/readiness']) delete window.__override[k];
-        v2Readiness = null; v2ReadinessAt = 0; v2Machine = null; v2PaintMachine(); await refresh(false);
+        v2Readiness = null; v2ReadinessAt = 0; v2MachineInfo = null; v2PaintMachine(); await refresh(false);
       }
     },
     moveNotStarted: async () => {
@@ -13768,7 +14243,7 @@ const SCENARIOS = String.raw`(() => {
         await signIn('o-codes');
         ok('and not kept for later', offThePage());
         // A recovery code, the same way.
-        const rc = showRecoveryCode('MADE-UP-RECOVERY', '<b>Made-up lede.</b>', 'o-codes');
+        const rc = showRecoveryCode('MADE-UP-RECOVERY', raw('<b>Made-up lede.</b>'), 'o-codes'); // its words are markup (an Html), as its callers give them
         await expire();
         ok('the recovery code is off the page', !recoveryDlg.open && $('recoveryCode').textContent === '');
         await signIn('o-codes', true);
@@ -13870,7 +14345,7 @@ const SCENARIOS = String.raw`(() => {
         window.__override['/v1/account'] = { ...account, ownerId: 'recovering-person' };
         window.__answer = { 'POST /v1/local-accounts/recover-with-code': [{ body: { ok: true, username: 'recovering-person', recoveryCode: 'MADE-UP-RECOVERY', ownerId: 'recovering-person' } }] };
         $('recUser').value = 'recovering-person'; $('recCode').value = 'MADE-UP-OLD'; $('recPw').value = 'made-up-new';
-        await acctRecover();
+        await acctRecoverSubmit();
         window.__answer = {};
         ok('the new recovery code is shown', recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-RECOVERY');
         await sleep(50);
@@ -14315,7 +14790,7 @@ const SCENARIOS = String.raw`(() => {
         window.__answer = { 'POST /v1/local-accounts/recover-with-code': [{ body: { ok: true, username: 'made-up-b', recoveryCode: 'MADE-UP-NEW-CODE', ownerId: 'person-b' } }] };
         failRead = true;
         $('recUser').value = 'made-up-b'; $('recCode').value = 'MADE-UP-OLD'; $('recPw').value = 'made-up-new';
-        await acctRecover();
+        await acctRecoverSubmit();
         window.__answer = {};
         ok('the recovery code it brought is shown', recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-NEW-CODE');
         failRead = false;
@@ -15409,8 +15884,8 @@ const SCENARIOS = String.raw`(() => {
         if (path === '/v1/images/' + name + '/log') { reads++; return answer(); }
         return realFetch(input, init);
       };
-      // Its wait, the promise it awaits between reads: not a toast it shows, nor anything else's timer.
-      const theirs = () => /at new Promise[^\n]*\n\s*at pollDerivedBuild\b/.test(String(new Error().stack));
+      // Its wait, the sleep() it awaits between reads: not a toast it shows, nor anything else's timer.
+      const theirs = () => /at sleep\b[^\n]*\n\s*at pollDerivedBuild\b/.test(String(new Error().stack));
       window.setTimeout = (f, ms, ...rest) => theirs() ? (held.push({ f, ms }), 0) : realTimeout(f, ms, ...rest);
       const letGo = () => { const t = held.shift(); t.f(); return t.ms; };
       const seen = () => JSON.stringify({ reads, held: held.map((t) => t.ms), following: derivedBuilding.has(name) });
@@ -15462,7 +15937,7 @@ const SCENARIOS = String.raw`(() => {
         if (path === '/v1/images/' + name + '/log') { reads++; return new Response(JSON.stringify({ error: 'The build log could not be read.' }), { status: 500 }); }
         return realFetch(input, init);
       };
-      const theirs = () => /at new Promise[^\n]*\n\s*at pollDerivedBuild\b/.test(String(new Error().stack));
+      const theirs = () => /at sleep\b[^\n]*\n\s*at pollDerivedBuild\b/.test(String(new Error().stack));
       window.setTimeout = (f, ms, ...rest) => theirs() ? (held.push({ f, ms }), 0) : realTimeout(f, ms, ...rest);
       const seen = () => JSON.stringify({ reads, held: held.map((t) => t.ms), following: derivedBuilding.has(name) });
       try {
@@ -15936,11 +16411,11 @@ const SCENARIOS = String.raw`(() => {
         };
         await run('sign-in', '/v1/login', { ok: true }, acctSignIn,
           { loginUser: ['made-up-first', 'made-up-second'], loginAcctPw: ['first-made-up-pw', 'second-made-up-pw'] }, ['made-up-first', 'first-made-up-pw']);
-        await run('invitation', '/v1/local-accounts/claim', { username: 'made-up-invited', id: account.ownerId }, acctClaim,
+        await run('invitation', '/v1/local-accounts/claim', { username: 'made-up-invited', id: account.ownerId }, acctClaimSubmit,
           { claimPw: ['first-made-up-pw', 'second-made-up-pw'] }, ['made-up-invited', 'first-made-up-pw']);
         await run('first account', '/v1/local-accounts/bootstrap', { id: account.ownerId }, acctBootstrap,
           { setupUser: ['made-up-owner', 'made-up-other'], setupPw: ['first-made-up-pw', 'second-made-up-pw'], setupCode: ['', ''] }, ['made-up-owner', 'first-made-up-pw']);
-        await run('recovery code', '/v1/local-accounts/recover-with-code', { username: 'made-up-recovered', recoveryCode: 'MADE-UP-RECOVERY', ownerId: account.ownerId }, acctRecover,
+        await run('recovery code', '/v1/local-accounts/recover-with-code', { username: 'made-up-recovered', recoveryCode: 'MADE-UP-RECOVERY', ownerId: account.ownerId }, acctRecoverSubmit,
           { recUser: ['made-up-recovered', 'made-up-recovered'], recCode: ['MADE-UP-OLD', 'MADE-UP-OLD'], recPw: ['first-made-up-pw', 'second-made-up-pw'] }, ['made-up-recovered', 'first-made-up-pw']);
       } finally {
         window.fetch = realFetch;
@@ -16077,7 +16552,7 @@ const SCENARIOS = String.raw`(() => {
     },
     machineLineKeepsWhatItKnew: async () => {
       // HB-1043: a runner offline and a late backup, then a read of the machine that fails: both stay, on the line and in Alerts.
-      const now = Date.now(), owner = myAccount.hostOwner, was = v2Machine;
+      const now = Date.now(), owner = myAccount.hostOwner, was = v2MachineInfo;
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }, { id: 'h2', name: 'Laptop runner', kind: 'cloud', agentCount: 2, reachable: false }];
       window.__override['/v1/backups'] = { backups: [{ date: new Date(now - 5 * 864e5).toISOString().slice(0, 10), hasKey: true, complete: true }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
@@ -16100,13 +16575,13 @@ const SCENARIOS = String.raw`(() => {
       } finally {
         window.__answer = {}; myAccount.hostOwner = owner;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime']) delete window.__override[k];
-        v2Machine = was; v2PaintMachine();
+        v2MachineInfo = was; v2PaintMachine();
       }
     },
     machineAlertsSayProxyOnAppPort: async () => {
       // HB-1239 review: a reverse proxy still pointed at the app's own port puts everyone behind it in one
       // sign-in limit. The account says so for the machine's owner, and Alerts carry it with what to change.
-      const owner = myAccount.hostOwner, was = v2Machine, pa = myAccount.proxyOnAppPort;
+      const owner = myAccount.hostOwner, was = v2MachineInfo, pa = myAccount.proxyOnAppPort;
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }];
       window.__override['/v1/backups'] = { backups: [{ date: new Date().toISOString().slice(0, 10), hasKey: true, complete: true }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
@@ -16121,13 +16596,13 @@ const SCENARIOS = String.raw`(() => {
         myAccount.hostOwner = owner;
         if (pa === undefined) delete myAccount.proxyOnAppPort; else myAccount.proxyOnAppPort = pa;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime']) delete window.__override[k];
-        v2Machine = was; v2PaintMachine();
+        v2MachineInfo = was; v2PaintMachine();
       }
     },
     machineAlertsOnTheLineWithNoManager: async () => {
       // HB-1463: the machine's alerts are the Hatchabot agent's tile's. With no Hatchabot agent, the machine line at
       // the foot of the home screen carries the ones it does not say already (the proxy notice, a failed drill).
-      const owner = myAccount.hostOwner, was = v2Machine, pa = myAccount.proxyOnAppPort, today = new Date().toISOString().slice(0, 10);
+      const owner = myAccount.hostOwner, was = v2MachineInfo, pa = myAccount.proxyOnAppPort, today = new Date().toISOString().slice(0, 10);
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 },
         { id: 'h2', name: 'Laptop runner', kind: 'runner', reachable: false, agentCount: 2 }];
       window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, complete: true }], keepDays: 14, missing: [] };
@@ -16158,7 +16633,7 @@ const SCENARIOS = String.raw`(() => {
         myAccount.hostOwner = owner;
         if (pa === undefined) delete myAccount.proxyOnAppPort; else myAccount.proxyOnAppPort = pa;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime', '/v1/backups/readiness', '/v1/agents']) delete window.__override[k];
-        v2Readiness = null; v2ReadinessAt = 0; v2Machine = was; await refresh(false); v2PaintMachine();
+        v2Readiness = null; v2ReadinessAt = 0; v2MachineInfo = was; await refresh(false); v2PaintMachine();
       }
     },
     handoverCutOffIsAnAlert: async () => {
@@ -16184,9 +16659,9 @@ const SCENARIOS = String.raw`(() => {
     machineLineKeepsFocus: async () => {
       // HB-1463 review: renderV2 paints the machine line on every refresh; the same markup is left alone, so its
       // "Check all agents" button keeps keyboard focus (and a tooltip its icon) across the poll.
-      const was = v2Machine;
+      const was = v2MachineInfo;
       try {
-        v2Machine = { hosts: [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }], backup: null, runtime: { imageVersion: '2026.9.6' } };
+        v2MachineInfo = { hosts: [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }], backup: null, runtime: { imageVersion: '2026.9.6' } };
         renderV2();
         const btn = document.getElementById('v2MachineCheckAll');
         ok('the button is there', !!btn);
@@ -16196,10 +16671,10 @@ const SCENARIOS = String.raw`(() => {
         eq('still focused after the refreshes', document.activeElement?.id, 'v2MachineCheckAll');
         ok('the same button, not a new one', document.getElementById('v2MachineCheckAll') === btn);
         // A change is still painted.
-        v2Machine = { ...v2Machine, runtime: { imageVersion: '2026.9.8' } };
+        v2MachineInfo = { ...v2MachineInfo, runtime: { imageVersion: '2026.9.8' } };
         renderV2();
         ok('a change is painted: ' + document.getElementById('v2Machine').textContent, document.getElementById('v2Machine').textContent.includes('OpenClaw 2026.9.8'));
-      } finally { document.activeElement?.blur?.(); v2Machine = was; v2PaintMachine(); }
+      } finally { document.activeElement?.blur?.(); v2MachineInfo = was; v2PaintMachine(); }
     },
     membersLinkedOnAnyApp: async () => {
       // HB-1045: a member linked on Discord or Slack only is linked, with the app named: no "hasn't messaged yet", no door to open again.
@@ -16240,6 +16715,79 @@ const SCENARIOS = String.raw`(() => {
       } finally {
         try { v2Close(); } catch {}
         delete window.__override['/v1/agents/a1/members'];
+      }
+    },
+    olderAnswersDrawNothing: async () => {
+      // HB-1624: reads that take a turn with latest() and had no race of their own here: the inbox count, who is signed in,
+      // and the report's drafts. Each asked twice, the first answering last: what the second said stays.
+      const was = { ...myAccount }, at = new Date().toISOString();
+      const drafts = () => [...document.querySelectorAll('#reportDrafts button')].map((b) => b.textContent.replace(/\s+/g, ' '));
+      const two = async (re, first, second) => {
+        const h = heldReads(re);
+        try {
+          const older = first(); await until(() => h.waiting.length === 1);
+          const newer = second(); await until(() => h.waiting.length === 2);
+          const [a, b] = h.waiting.splice(0);
+          return { h, older, newer, a, b };
+        } catch (e) { h.end(); throw e; }
+      };
+      let h;
+      try {
+        // The inbox count.
+        let r = await two(/^\/v1\/inbox$/, refreshInboxBadge, refreshInboxBadge); h = r.h;
+        r.b.answer({ shares: [], total: 1 }); await r.newer;
+        eq('the newer count', $('v2InboxCount').textContent, '1');
+        r.a.answer({ shares: [], total: 3 }); await r.older;
+        eq('the older count, answered last, is not drawn', $('v2InboxCount').textContent, '1');
+        h.end();
+        // Who is signed in: the same person's account read twice.
+        r = await two(/^\/v1\/account$/, loadMyAccount, loadMyAccount); h = r.h;
+        r.b.answer({ ...was, email: 'newer@example.com' }); await r.newer;
+        r.a.answer({ ...was, email: 'older@example.com' }); await r.older;
+        eq('the account is the newer read', myAccount.email, 'newer@example.com');
+        h.end();
+        // The report's drafts: the list read as it opens, then again.
+        r = await two(/^\/v1\/problem-reports$/, () => openReport(), reportLoadDrafts); h = r.h;
+        r.b.answer([{ id: 'd2', title: 'Newer draft', createdAt: at }]); await r.newer;
+        ok('the newer list: ' + drafts().join(' | '), drafts().some((t) => t.includes('Newer draft')));
+        r.a.answer([{ id: 'd1', title: 'Older draft', createdAt: at }]); await r.older;
+        ok('the older list, answered last, is not drawn: ' + drafts().join(' | '), drafts().some((t) => t.includes('Newer draft')) && !drafts().some((t) => t.includes('Older draft')));
+      } finally {
+        h?.end();
+        if ($('reportDlg').open) $('reportDlg').close();
+        await loadMyAccount(); await refreshInboxBadge();
+      }
+    },
+    baseBuildReadAgainWhileItRuns: async () => {
+      // HB-1624: the Runtime tab's base build line is read again 3 s after a read that says a build runs, while Settings
+      // is open, by one poll however often the tab is drawn. Its 3 s waits are held here and let go one at a time.
+      const K = '/v1/runtime/build', running = { running: true, candidate: true, version: '2026.9.9', startedAt: '2026-11-25T09:30:00.000Z', log: '' };
+      const native = window.setTimeout, waits = [];
+      window.setTimeout = function (f, ms, ...args) { if (Number(ms) === 3000 && f.name === 'run') { waits.push(f); return -1; } return native.call(window, f, ms, ...args); };
+      window.__override[K] = running;
+      const h = heldReads(/^\/v1\/runtime\/build$/);
+      try {
+        if (aiDlg.open) aiDlg.close();
+        void openAiDlg('runtime');
+        await until(() => h.waiting.length === 1);
+        pollBaseBuild(); // drawn again while the first read is out
+        await until(() => h.waiting.length === 2);
+        for (const w of h.waiting.splice(0)) w.answer(running);
+        await sleep(100);
+        eq('one wait, not one for each time it was drawn', waits.length, 1);
+        waits.shift()();
+        await until(() => h.waiting.length === 1);
+        h.waiting.shift().answer(running);
+        await until(() => waits.length === 1);
+        eq('read again while it runs', $('rtBuildLog').textContent.trim(), 'Building an image for OpenClaw 2026.9.9…');
+        aiDlg.close();
+        waits.shift()(); await sleep(100);
+        eq('not once Settings is closed', [h.waiting.length, waits.length], [0, 0]);
+      } finally {
+        window.setTimeout = native;
+        h.end(); rtBuildPoll?.();
+        delete window.__override[K];
+        if (aiDlg.open) aiDlg.close();
       }
     },
     healthStaysWithItsAgent: async () => {
@@ -16838,10 +17386,10 @@ const SCENARIOS = String.raw`(() => {
         ok('one that finished: ' + said, said.startsWith('✓ The last base image build (OpenClaw 2026.9.9, started ') && said.endsWith(') finished.'));
         said = await shown({ running: true, candidate: true, version: '2026.9.9', startedAt: '2026-11-25T09:30:00.000Z', log: '' });
         eq('one running', said, 'Building an image for OpenClaw 2026.9.9…');
-        clearTimeout(rtBuildTimer);
+        rtBuildPoll?.();
         eq('none since the start: nothing', await shown({ running: false, candidate: true, log: '' }), '');
       } finally {
-        clearTimeout(rtBuildTimer);
+        rtBuildPoll?.();
         delete window.__override[K];
         if (aiDlg.open) aiDlg.close();
       }
@@ -16851,7 +17399,7 @@ const SCENARIOS = String.raw`(() => {
       // ages: three days on, with every read failing, the set of yesterday is three days older. Made-up machines.
       // What the clock moved is put back at the end: v2LoadMachine notes its read at the time it ends, and the
       // home screen its last icon try, and noted three days ahead every later read waited for them (HB-1490's kind).
-      const realNow = Date.now, owner = myAccount.hostOwner, was = v2Machine, wasAt = v2MachineAt, wasIcons = v2IconTry;
+      const realNow = Date.now, owner = myAccount.hostOwner, was = v2MachineInfo, wasAt = v2MachineAt, wasIcons = v2IconTry;
       // Yesterday on this machine's own calendar, as the page reads a set's date (local midnight): a UTC date was
       // today's west of UTC in the evening, and the day before east of it in the morning.
       const two = (x) => String(x).padStart(2, '0');
@@ -16866,7 +17414,7 @@ const SCENARIOS = String.raw`(() => {
         await v2LoadMachine(true);
         ok('read: nothing said kept: ' + line(), !line().includes('last good read') && !alert('backup'));
         // A day old, give or take the hour a clock change moves; three days on it is three days older, and late.
-        const first = v2Machine.backup.ageDays, aged = first + 3;
+        const first = v2MachineInfo.backup.ageDays, aged = first + 3;
         ok('read: the set is about a day old: ' + first, first >= 0 && first <= 1);
         Date.now = () => realNow() + 3 * 864e5;
         window.__answer = { 'GET /v1/hosts': [{ status: 500, body: { error: 'Down, for the test.' } }], 'GET /v1/backups': [{ status: 500, body: {} }], 'GET /v1/runtime': [{ reject: 'Failed to fetch' }] };
@@ -16883,7 +17431,7 @@ const SCENARIOS = String.raw`(() => {
         Date.now = realNow;
         window.__answer = {}; myAccount.hostOwner = owner;
         for (const k of ['/v1/hosts', '/v1/backups', '/v1/runtime']) delete window.__override[k];
-        v2Machine = was; v2MachineAt = wasAt; v2IconTry = wasIcons; v2PaintMachine();
+        v2MachineInfo = was; v2MachineAt = wasAt; v2IconTry = wasIcons; v2PaintMachine();
       }
       ok('no read time is left ahead of the clock', v2MachineAt <= Date.now() && v2IconTry <= Date.now());
     },

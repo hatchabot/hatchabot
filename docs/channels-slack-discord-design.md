@@ -144,7 +144,7 @@ The Telegram routes stay as they are. Ledger entries in `coverage.ts`:
 POST is `app: secret`, DELETE maps to a new broker tool `remove_channel`
 (risk: disruptive), PATCH is `app: later`.
 
-### Provisioning (`src/orchestrator/lifecycle/provision.ts`)
+### Provisioning (`src/orchestrator/provisioning/runtimeSpec.ts`)
 
 `buildRuntimeSpec` builds one slice per channel row and puts them on
 `configPatch.slack` and `configPatch.discord` next to `telegram`:

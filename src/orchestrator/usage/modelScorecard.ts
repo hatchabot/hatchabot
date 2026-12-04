@@ -1,7 +1,7 @@
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import type { ModelProfile, WindowModelStats, TurnErrors } from './usage.js';
-import { modelKey, modelOption, priceMix, sourceModels, type TokenMix } from '../sources/modelOptions.js';
+import { modelKey, modelOption, priceMix, sourceModels, type TokenMix } from '../../domain/modelOptions.js';
 import { runningModelOf, type RunningSource } from './tokenHealth.js';
 
 /**

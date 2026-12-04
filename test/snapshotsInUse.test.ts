@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { captureSnapshot, recoverSnapshotRestore, restoreSnapshot, resumeSnapshotRestore } from '../src/orchestrator/files/snapshots.js';
-import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/lifecycle/operations.js';
+import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 
 afterEach(() => setStepHookForTests(undefined));
 

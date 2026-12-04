@@ -25,7 +25,7 @@ import { EmbedderUntouchedError, type RuntimeProvider } from '../providers/provi
 import type { SecretStore } from '../secrets/secretStore.js';
 import type { Store } from '../store/store.js';
 import { processAlive } from '../domain/processAlive.js';
-import { keyedLock } from '../util/queues.js';
+import { keyedLock, revisions } from '../util/queues.js';
 
 /** llama.cpp's server image, by digest (proven 2026-09-18 on arm64 and amd64). */
 export const EMBEDDER_IMAGE = 'ghcr.io/ggml-org/llama.cpp:server@sha256:f26a6403915b6131b903717458aeeadd2527d2a6b8bf64bc9264bc6d16a40474';
@@ -278,7 +278,7 @@ export class EmbedderService {
     for (const t of this.#o.store.listEmbedTokens()) if (!gone.has(t.state) && mine(t.hostId)) keys[t.tokenHash] = t.agentId;
     if (!this.#o.hostId) for (const [name, g] of Object.entries(this.#guests())) keys[g.hash] = `guest:${name}`;
     const body = JSON.stringify(keys);
-    if (body !== this.#written) { this.#written = body; this.#keysGen++; }
+    if (body !== this.#written) { this.#written = body; this.#keyChanges.bump('keys'); }
     const tmp = `${this.keysFile}.tmp`;
     writeFileSync(tmp, body, { mode: 0o600 });
     chmodSync(tmp, 0o600);
@@ -286,9 +286,13 @@ export class EmbedderService {
     if (this.#o.hostId && this.enabled && !this.#removing && body !== this.#pushed) this.#pushLater = this.#pushKeys(body);
   }
 
-  /** What syncKeys last wrote, and a count of its changes: a start tells by it whether keys changed while it copied them. */
+  /**
+   * What syncKeys last wrote, and its changes (one key, `keys`, bumped by
+   * each): a start, one at a time (#serial), tells by its check whether keys
+   * changed while it copied them.
+   */
   #written: string | undefined;
-  #keysGen = 0;
+  readonly #keyChanges = revisions();
   /** A runner's door reads its own copy: what was last copied there, and the copy under way. */
   #pushed: string | undefined;
   #pushLater: Promise<void> = Promise.resolve();
@@ -372,7 +376,7 @@ export class EmbedderService {
       await this.ensureModel();
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       this.syncKeys();
-      const gen = this.#keysGen, body = this.#written;
+      const keyCheck = this.#keyChanges.begin('keys'), body = this.#written;
       const spec = await this.#spec();
       let s: EmbedderStatus;
       try {
@@ -394,8 +398,10 @@ export class EmbedderService {
       // syncKeys does not push) were not taken as copied: the door kept a
       // retired key valid (B067). Which copy landed there last is then
       // unknown, so they are copied again, whatever was pushed since.
+      const unchanged = keyCheck.current();
+      keyCheck.end();
       if (this.#o.hostId) {
-        if (this.#keysGen === gen) this.#pushed = body;
+        if (unchanged) this.#pushed = body;
         else {
           this.#pushed = undefined;
           const next = this.#pushLater.catch(() => {}).then(async () => {

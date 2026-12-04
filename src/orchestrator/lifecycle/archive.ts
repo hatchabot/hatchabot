@@ -1,12 +1,12 @@
-import { stopAndConfirm } from './quiesce.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Store } from '../../store/store.js';
 import type { Agent } from '../../domain/types.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
-import { whileBusy } from './busy.js';
+import { whileBusy } from '../coordination/busy.js';
 import { canTransition } from '../../domain/stateMachine.js';
-import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from './operations.js';
+import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { dropAppPending } from '../apps/appPending.js';
 
 /**

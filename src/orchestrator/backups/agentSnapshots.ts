@@ -1,8 +1,8 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { whileBusy } from '../lifecycle/busy.js';
-import { FILES_REPLACED_BY, filesReplacingCount, operationRefusal } from '../lifecycle/operations.js';
+import { whileBusy } from '../coordination/busy.js';
+import { FILES_REPLACED_BY, filesReplacingCount, operationRefusal } from '../coordination/operations.js';
 import { captureSnapshot, restoreSnapshot, SnapshotError, snapshotsInUse, type SnapshotSummary } from '../files/snapshots.js';
 
 /**

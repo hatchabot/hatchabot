@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
+import { coalescer } from '../../util/queues.js';
 
 const execFileP = promisify(execFile);
 
@@ -58,7 +59,7 @@ const cache = new Map<string, RuntimeCapabilities>();
  * first was out, as several pages loaded after a rebuild (HB-1020). Let go
  * when it ends; a failed one is not kept.
  */
-const probing = new Map<string, Promise<RuntimeCapabilities>>();
+const probing = coalescer<RuntimeCapabilities>();
 
 export async function probeImageCapabilities(
   image: string,
@@ -72,14 +73,7 @@ export async function probeImageCapabilities(
   if (!key) return probe(image, opts);
   const hit = cache.get(key);
   if (hit) return hit;
-  let under = probing.get(key);
-  if (!under) {
-    under = probe(image, opts)
-      .then((caps) => { cache.set(key, caps); return caps; })
-      .finally(() => { probing.delete(key); });
-    probing.set(key, under);
-  }
-  return under;
+  return probing.run(key, () => probe(image, opts).then((caps) => { cache.set(key, caps); return caps; }));
 }
 
 /** One probe container: what the image's tools say they are. */

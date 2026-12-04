@@ -9,7 +9,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { ProviderError } from '../src/providers/provider.js';
 import { SecretNotFoundError, type SecretStore } from '../src/secrets/secretStore.js';
 import { Store } from '../src/store/store.js';
-import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../src/orchestrator/lifecycle/provision.js';
+import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../src/orchestrator/settings/fleetKeys.js';
 import { OWN_BRAVE, SEARCH_CHECKS } from '../src/orchestrator/settings/searchUsage.js';
 import { AGENT_SEARCH_TEST_ARGV } from '../src/orchestrator/settings/webSearch.js';
 import { createMachineSettings, type MachineSettings, type MachineSettingsDeps } from '../src/orchestrator/settings/machineSettings.js';

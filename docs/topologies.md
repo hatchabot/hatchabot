@@ -66,7 +66,7 @@ credential an agent uses**, which is decided per host kind:
   remote daemon can't see, so provision refuses it on a non-local host.
 - **Claude Max — setup-token** (`subscription` + a stored `claude setup-token`)
   runs **anywhere, including a runner** — the token is injected as
-  `CLAUDE_CODE_OAUTH_TOKEN`, no mount (`provision.ts`, `test/provision.test.ts`).
+  `CLAUDE_CODE_OAUTH_TOKEN`, no mount (`provisioning/runtimeSpec.ts`, `test/provision.test.ts`).
 - **API key** (`api_key` profile) runs anywhere, including **cloud** runners.
 
 Both topologies carry both: Max agents on local/desktop hosts, API-key agents on

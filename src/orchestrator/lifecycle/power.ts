@@ -2,10 +2,11 @@ import type { Agent } from '../../domain/types.js';
 import { rebuildPolicy } from '../../domain/rebuildPolicy.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, freedWithin, heldFor, isBusy, whileBusy, type Purpose } from './busy.js';
-import { hibernateAfterMs, hibernateAgent, hibernateBlocker, wakeAgent, type HibernateDeps } from './hibernate.js';
-import { operationRefusal, settleStartsOwedOn } from './operations.js';
-import { renderRefusedRecently } from './provision.js';
+import { AgentBusyError, freedWithin, heldFor, isBusy, whileBusy, type Purpose } from '../coordination/busy.js';
+import { hibernateAgent, hibernateBlocker, wakeAgent, type HibernateDeps } from './hibernate.js';
+import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
+import { operationRefusal, settleStartsOwedOn } from '../coordination/operations.js';
+import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 
 /**

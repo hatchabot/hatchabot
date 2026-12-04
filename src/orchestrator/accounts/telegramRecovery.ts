@@ -37,7 +37,7 @@ import type { Store } from '../../store/store.js';
 export interface TelegramRecovery {
   /** Send a reset link (or, for an owner asked from the internet, a note with none), if anything may be sent. */
   ask(username: string, asker: RecoveryAsker): Promise<void>;
-  /** Forget every count (for tests: `_resetRecoveryLimits`). */
+  /** Forget every count (for tests: `resetRecoveryLimits` in test/helpers/publicWorld.ts). */
   resetLimits(): void;
 }
 

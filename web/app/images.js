@@ -4,7 +4,7 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 
 // ---- Runtime images dialog ---------------------------------------------------
-let rtData = null, rtBuildTimer = null;
+let rtData = null, rtBuildPoll = null;
 async function loadRuntimeImages() {
   try {
     const imgs = await api('/v1/runtime/images');
@@ -15,7 +15,7 @@ async function loadRuntimeImages() {
     $('rtBase').textContent = lag ? `${lag} agent${lag > 1 ? 's' : ''} still need${lag > 1 ? '' : 's'} a Rebuild (each one's Overview says why).` : '';
     $('rtBase').hidden = !lag;
     renderRuntimeList();
-  } catch (e) { $('rtList').innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+  } catch (e) { $('rtList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 function renderRuntimeList() {
   const d = rtData; if (!d) return;
@@ -31,54 +31,57 @@ function renderRuntimeList() {
     const named = /:(\d{4}\.\d+\.\d+[\w.-]*)$/.exec(t.tag)?.[1];
     const isRevision = named && t.openclawVersion && named.startsWith(t.openclawVersion + '-') && /^[a-z]/i.test(named.slice(t.openclawVersion.length + 1));
     const mislabelled = t.exists && named && t.openclawVersion && named !== t.openclawVersion && !isRevision
-      ? `<div style="color:var(--bad)">⚠ This image is named ${esc(named)} but contains OpenClaw ${esc(t.openclawVersion)}. It was not built correctly: end any trial on it and delete it.</div>` : '';
+      ? html`<div style="color:var(--bad)">⚠ This image is named ${named} but contains OpenClaw ${t.openclawVersion}. It was not built correctly: end any trial on it and delete it.</div>` : '';
     const apps = (t.channels ?? []).map(k => ({ slack: 'Slack', discord: 'Discord' })[k]).filter(Boolean);
     const extras = (t.extraPackages ?? []).filter(Boolean);
-    const own = t.derived?.summary ? `<div class="sub" title="${esc(t.derived.summary)}">${esc(t.derived.summary.slice(0, 60))}${t.derived.summary.length > 60 ? '…' : ''}</div>` : '';
-    const contents = !t.exists ? '' : ([apps.length ? `with ${apps.join(' and ')}` : '', extras.length ? `plus ${extras.map(esc).join(', ')}` : '', t.embedEngine === 'none' ? 'shared memory search only' : ''].filter(Boolean).join(' · ') || 'stock') + own;
+    const own = t.derived?.summary ? html`<div class="sub" title="${t.derived.summary}">${t.derived.summary.slice(0, 60)}${t.derived.summary.length > 60 ? '…' : ''}</div>` : '';
+    const contents = !t.exists ? '' : html`${[apps.length ? `with ${apps.join(' and ')}` : '', extras.length ? `plus ${extras.join(', ')}` : '', t.embedEngine === 'none' ? 'shared memory search only' : ''].filter(Boolean).join(' · ') || 'stock'}${own}`;
     const version = !t.exists ? '' : t.openclawVersion
-      ? `<b>${esc(t.openclawVersion)}</b>${defV && t.openclawVersion !== defV && !t.isDefault ? `<div class="sub">default: ${esc(defV)}</div>` : ''}`
-      : '<span class="sub">unknown</span>';
-    const built = !t.exists ? '' : [t.size ? esc(t.size) : '', t.createdAt ? `built ${esc(t.createdAt.slice(0, 10))}` : ''].filter(Boolean).join(' · ');
-    const kind = t.isDefault ? '⭐ <b>fleet default</b>' + (d.defaultInfo?.resolvesTo?.length ? `<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map(x => `<code>${esc(imageTagOf(x))}</code>`).join(', ')}</div>` : '')
-      : t.derived ? `<b>derived</b> · ${esc(t.derived.status.toLowerCase())}<div class="sub">FROM ${esc(imageTagOf(t.derived.base))}</div>`
-      : t.relation === 'same' ? '<b>= fleet default</b><div class="sub">same image, another name</div>'
-      : t.tag.includes(':derived-') ? '<b>leftover</b><div class="sub">a derived image whose record is gone — safe to delete</div>'
-      : t.relation === 'newer' ? '<b>candidate</b><div class="sub">newer than the default</div>'
-      : t.relation === 'older' ? 'older build<div class="sub">a previous default</div>'
-      : t.exists ? 'candidate' : '<b>not built</b><div class="sub">on this machine</div>';
-    const pins = t.pinned.map(a => `<span class="chip" title="${esc(a.state)}">${a.mine ? '' : '👥 '}${a.state === 'REBUILDING' ? '↻ rebuilding · ' : ''}${esc(a.name)}${a.state === 'ARCHIVED' ? ' · archived' : ''}${a.runner ? ` · on ${esc(a.runner)}` : ''}${a.mine && a.state !== 'ARCHIVED' ? ` <a href="#" title="Discard the trial: unpin it and put it back on the fleet default (rebuilt now if running; a stopped one moves when it next starts)" ${onAction('click', 'discardTrial', [`${a.id}`, `${a.name ?? ''}`], 'prevent')}>✕</a>` : ''}</span>`).join(' ');
-    const cls = t.classes.map(c => `<span class="chip">${c.mine === false ? '👥 ' : ''}🏷 ${esc(c.name)}</span>`).join(' ');
+      ? html`<b>${t.openclawVersion}</b>${defV && t.openclawVersion !== defV && !t.isDefault ? html`<div class="sub">default: ${defV}</div>` : ''}`
+      : html`<span class="sub">unknown</span>`;
+    const built = !t.exists ? '' : [t.size || '', t.createdAt ? `built ${t.createdAt.slice(0, 10)}` : ''].filter(Boolean).join(' · ');
+    const kind = t.isDefault ? html`⭐ <b>fleet default</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
+      : t.derived ? html`<b>derived</b> · ${t.derived.status.toLowerCase()}<div class="sub">FROM ${imageTagOf(t.derived.base)}</div>`
+      : t.relation === 'same' ? html`<b>= fleet default</b><div class="sub">same image, another name</div>`
+      : t.tag.includes(':derived-') ? html`<b>leftover</b><div class="sub">a derived image whose record is gone — safe to delete</div>`
+      : t.relation === 'newer' ? html`<b>candidate</b><div class="sub">newer than the default</div>`
+      : t.relation === 'older' ? html`older build<div class="sub">a previous default</div>`
+      : t.exists ? 'candidate' : html`<b>not built</b><div class="sub">on this machine</div>`;
+    const pins = t.pinned.map(a => html`<span class="chip" title="${a.state}">${a.mine ? '' : '👥 '}${a.state === 'REBUILDING' ? '↻ rebuilding · ' : ''}${a.name}${a.state === 'ARCHIVED' ? ' · archived' : ''}${a.runner ? ` · on ${a.runner}` : ''}${a.mine && a.state !== 'ARCHIVED' ? html` <a href="#" title="Discard the trial: unpin it and put it back on the fleet default (rebuilt now if running; a stopped one moves when it next starts)" ${onAction('click', 'discardTrial', [`${a.id}`, `${a.name ?? ''}`], 'prevent')}>✕</a>` : ''}</span>`);
+    const cls = t.classes.map(c => html`<span class="chip">${c.mine === false ? '👥 ' : ''}🏷 ${c.name}</span>`);
     // Pins and classes have their chips above; these are the rest of what blocks a delete.
     const blockers = t.blockers ?? [];
-    const held = blockers.filter(b => b.kind !== 'pin' && b.kind !== 'class').map(b => `<span class="chip" title="${esc(b.fix)}">${b.mine ? '' : '👥 '}${esc(b.name)} · ${esc(b.label)}</span>`).join(' ');
-    const fixes = [...new Set(blockers.map(b => b.fix))].map(f => `<div class="sub">${esc(f)}</div>`).join('');
+    const held = blockers.filter(b => b.kind !== 'pin' && b.kind !== 'class').map(b => html`<span class="chip" title="${b.fix}">${b.mine ? '' : '👥 '}${b.name} · ${b.label}</span>`);
+    const fixes = [...new Set(blockers.map(b => b.fix))].map(f => html`<div class="sub">${f}</div>`);
     // "nothing" promises the delete works, so it needs Docker's answer about containers.
-    const unchecked = d.containersChecked === false && t.exists ? '<div class="sub">Containers could not be checked: Docker did not answer.</div>' : '';
-    const holders = [pins, cls, held].filter(Boolean).join(' ');
-    const who = t.isDefault ? `<b>${d.unpinned.length}</b> agent${d.unpinned.length === 1 ? '' : 's'} <span class="sub">with no pin</span>` : holders ? `${holders}${fixes}${unchecked}` : unchecked || '<span class="sub">nothing</span>';
+    const unchecked = d.containersChecked === false && t.exists ? html`<div class="sub">Containers could not be checked: Docker did not answer.</div>` : '';
+    // Every chip, a space between each.
+    const holders = [...pins, ...cls, ...held].map((chip, i) => html`${i ? ' ' : ''}${chip}`);
+    const who = t.isDefault ? html`<b>${d.unpinned.length}</b> agent${d.unpinned.length === 1 ? '' : 's'} <span class="sub">with no pin</span>` : holders.length ? html`${holders}${fixes}${unchecked}` : unchecked || html`<span class="sub">nothing</span>`;
     const canPromote = t.exists && !t.isDefault && !t.isLatest && !t.derived;
     const canDelete = t.exists && !t.isDefault && !t.derived;
     const key = t.tag.replace(/[^a-z0-9]/gi, '_');
     const acts = [
-      t.exists ? `<button ${onAction('click', 'toggleImageDetails', [`${t.tag ?? ''}`, `${key}`])} title="What is baked into this image (its build steps)">🔎</button>` : '',
-      t.exists && !t.isDefault ? `<button ${onAction('click', 'tryOnAgent', [`${t.tag ?? ''}`])} title="Try it on one agent: pin that agent to this image and rebuild it (memory kept)">🧪</button>` : '',
-      canPromote ? `<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${esc(d.promoteRefused || 'Point the fleet default at this image; agents without a pin pick it up on their next rebuild')}">⬆ Promote</button>` : '',
-      t.derived ? `<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
-      canDelete ? `<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
-    ].join('');
-    const under = mislabelled
-      + (t.exists ? `<pre id="rtHist_${key}" hidden style="margin:6px 0 0;max-height:260px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px"></pre>` : '')
-      + (t.isDefault ? `<details class="rt-caps" id="rtCapsBox"${rtCapsOpen ? ' open' : ''} ${onAction('toggle', 'noteRtCapsOpen', [{ $: 'open' }])}><summary>What agents can do with this image</summary><div id="rtCapsSlot"></div></details>` : '');
-    return `<tr>
-        <td><code title="${esc(t.tag)}">${esc(imageTagOf(t.tag))}</code>${built ? `<div class="sub">${built}</div>` : ''}</td>
+      t.exists ? html`<button ${onAction('click', 'toggleImageDetails', [`${t.tag ?? ''}`, `${key}`])} title="What is baked into this image (its build steps)">🔎</button>` : '',
+      t.exists && !t.isDefault ? html`<button ${onAction('click', 'tryOnAgent', [`${t.tag ?? ''}`])} title="Try it on one agent: pin that agent to this image and rebuild it (memory kept)">🧪</button>` : '',
+      canPromote ? html`<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${d.promoteRefused || 'Point the fleet default at this image; agents without a pin pick it up on their next rebuild'}">⬆ Promote</button>` : '',
+      t.derived ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
+      canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
+    ];
+    const under = [
+      mislabelled,
+      t.exists ? html`<pre id="rtHist_${key}" hidden style="margin:6px 0 0;max-height:260px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px"></pre>` : '',
+      t.isDefault ? html`<details class="rt-caps" id="rtCapsBox"${rtCapsOpen ? html` open` : ''} ${onAction('toggle', 'noteRtCapsOpen', [{ $: 'open' }])}><summary>What agents can do with this image</summary><div id="rtCapsSlot"></div></details>` : '',
+    ].filter(Boolean);
+    return html`<tr>
+        <td><code title="${t.tag}">${imageTagOf(t.tag)}</code>${built ? html`<div class="sub">${built}</div>` : ''}</td>
         <td>${kind}</td>
-        <td>${version}${contents ? `<div class="sub">${contents}</div>` : ''}</td>
+        <td>${version}${contents ? html`<div class="sub">${contents}</div>` : ''}</td>
         <td>${who}</td>
         <td><div class="rt-acts">${acts}</div></td>
-      </tr>${under ? `<tr class="rt-under"><td colspan="5">${under}</td></tr>` : ''}`;
-  }).join('');
-  $('rtList').innerHTML = `<div class="rt-wrap"><table class="rt-tbl">
+      </tr>${under.length ? html`<tr class="rt-under"><td colspan="5">${under}</td></tr>` : ''}`;
+  });
+  $('rtList').innerHTML = html`<div class="rt-wrap"><table class="rt-tbl">
     <thead><tr><th>Tag <span class="sub">of hatchabot-runtime</span></th><th>What it is</th><th>Contents</th><th>Used by</th><th></th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
   // The capability list describes the fleet default, so it lives under that
@@ -119,7 +122,7 @@ function tryOnAgent(tag) {
   $('tryFilter').value = '';
   $('tryErr').textContent = '';
   renderTryList();
-  tryDlg.showModal();
+  $('tryDlg').showModal();
 }
 /** Yours, alive enough to rebuild, and not already on this image. */
 function tryCandidates(tag) {
@@ -133,10 +136,10 @@ function renderTryList() {
   if (!tryState) return;
   const list = tryVisible();
   $('tryList').innerHTML = list.length
-    ? list.map(a => `<label style="display:flex;gap:10px;align-items:baseline;padding:6px 0;border-top:1px solid var(--line);cursor:pointer;font-weight:400">
-        <input type="checkbox" style="width:auto;flex:none" ${tryState.picked.has(a.id) ? 'checked' : ''} ${onAction('change', 'tryPick', [`${a.id ?? ''}`, { $: 'checked' }])}>
-        <span class="grow">${esc(a.name)}<span class="sub"> · ${esc(a.state.toLowerCase())}${a.group ? ' · ' + esc(a.group) : ''}${a.image ? ` · 📌 ${esc(imageTagOf(a.image))}` : ''}</span></span>
-      </label>`).join('')
+    ? html`${list.map(a => html`<label style="display:flex;gap:10px;align-items:baseline;padding:6px 0;border-top:1px solid var(--line);cursor:pointer;font-weight:400">
+        <input type="checkbox" style="width:auto;flex:none" ${tryState.picked.has(a.id) ? html`checked` : ''} ${onAction('change', 'tryPick', [`${a.id ?? ''}`, { $: 'checked' }])}>
+        <span class="grow">${a.name}<span class="sub"> · ${a.state.toLowerCase()}${a.group ? ' · ' + a.group : ''}${a.image ? ` · 📌 ${imageTagOf(a.image)}` : ''}</span></span>
+      </label>`)}`
     : '<div class="sub" style="padding:8px 0">No agent matches that.</div>';
   updateTryBtn();
 }
@@ -194,8 +197,8 @@ async function runTryOnAgents() {
       failed.push(`${name}: pinned, but not rebuilt yet: ${e.message}${a?.state === 'RUNNING' ? '' : ' It moves onto it when it next starts.'}`);
     }
   }
-  if (failed.length) $('tryErr').innerHTML = failed.map(esc).join('<br>');
-  else tryDlg.close();
+  if (failed.length) $('tryErr').innerHTML = html`${failed.map((f, i) => html`${i ? html`<br>` : ''}${f}`)}`;
+  else $('tryDlg').close();
   updateTryBtn();
   const said = [
     rebuilding ? `${rebuilding} agent${rebuilding === 1 ? '' : 's'} rebuilding on ${tag}${rebuilding > 1 ? ' (a few at a time)' : ''}. The spinning ring on the home screen clears when each is back.` : '',
@@ -244,40 +247,44 @@ async function promoteImage(tag) {
     // flag lags behind it (the image check is cached a few seconds), so ticking
     // by that flag selected nobody (Chris, 2026-09-24).
     if (r.followers.length && confirm(`Open Bulk actions with the ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} that follow the fleet default selected?`)) {
-      aiDlg.close();
+      $('aiDlg').close();
       await openFleetActions({ ids: r.followers.filter(f => f.mine !== false).map(f => f.id), label: 'Following the fleet default' });
     }
   } catch (e) { $('rtErr').textContent = e.message; }
 }
 /**
- * The base build's line on the Runtime tab, read again every 3 s while one runs and Settings is open. `first`: the
- * tab's own read as it is drawn, which comes before Settings opens when Settings opens on it (openAiDlg('runtime')
- * with the drawer open): it returned unread there, and the tab said nothing (HB-1510).
+ * The base build's line on the Runtime tab, read again every 3 s while one runs and Settings is open (poll; a read
+ * asked again stops the one before). The first read is the tab's own as it is drawn, which comes before Settings opens
+ * when Settings opens on it (openAiDlg('runtime') with the drawer open): it returned unread there, and the tab said
+ * nothing (HB-1510); only the reads after it wait for Settings to be open.
  */
-async function pollBaseBuild(first = false) {
-  clearTimeout(rtBuildTimer);
-  if (!first && !aiDlg.open) return;
-  try {
-    const b = await api('/v1/runtime/build');
-    // No build log here: the Hatchabot agent runs builds and reads their log.
-    // The tab shows one line while one is running, and how the last one ended
-    // until another starts: its failure, and the words for one a restart cut
-    // off, reached the owner only through Activity and the agent (HB-1510).
-    const line = baseBuildLine(b);
-    $('rtBuildLog').innerHTML = line;
-    $('rtBuildLog').hidden = !line;
-    if (b.running) rtBuildTimer = setTimeout(() => pollBaseBuild(), 3000); else if (b.ok) loadRuntimeImages();
-  } catch { /* not host owner / transient */ }
+function pollBaseBuild() {
+  rtBuildPoll?.();
+  rtBuildPoll = poll(async () => {
+    try {
+      const b = await api('/v1/runtime/build');
+      // No build log here: the Hatchabot agent runs builds and reads their log.
+      // The tab shows one line while one is running, and how the last one ended
+      // until another starts: its failure, and the words for one a restart cut
+      // off, reached the owner only through Activity and the agent (HB-1510).
+      const line = baseBuildLine(b);
+      $('rtBuildLog').innerHTML = html`${line}`;
+      $('rtBuildLog').hidden = !line;
+      if (b.running) return false;
+      if (b.ok) loadRuntimeImages();
+    } catch { /* not host owner / transient */ }
+    return true;
+  }, { every: 3000, until: () => !$('aiDlg').open });
 }
-/** GET /v1/runtime/build in a line: the build running, or how the last one ended; nothing before the first since the start. */
+/** GET /v1/runtime/build in a line (html`…`): the build running, or how the last one ended; '' before the first since the start. */
 function baseBuildLine(b) {
   const what = `OpenClaw ${b.version || '(default version)'}`;
-  if (b.running) return esc(`Building an image for ${what}…`);
+  if (b.running) return html`Building an image for ${what}…`;
   if (b.ok !== true && b.ok !== false) return '';
   const when = b.startedAt ? `, started ${new Date(b.startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : '';
   const head = `The last base image build (${what}${when})`;
-  return b.ok ? `✓ ${esc(head)} finished.`
-    : `<span style="color:var(--bad)">⚠ ${esc(head)} did not go through:</span> ${esc(b.error || 'no reason was given.')}`;
+  return b.ok ? html`✓ ${head} finished.`
+    : html`<span style="color:var(--bad)">⚠ ${head} did not go through:</span> ${b.error || 'no reason was given.'}`;
 }
 
 /** The Runtime tab's capability list: probed tool versions from the image,
@@ -291,52 +298,53 @@ async function loadRuntimeCaps() {
       api('/v1/media-key').catch(() => null),
     ]);
     const t = c.tools || {};
-    const row = (name, detail, version, dot = 'var(--ok)') => `<tr><td><span style="color:${dot}">●</span> <b>${esc(name)}</b></td>
-      <td class="sub">${detail}</td><td class="sub cap-ver">${version ? esc(version) : ''}</td></tr>`;
+    // `detail`: words, or html`…` where it shows a command.
+    const row = (name, detail, version, dot = 'var(--ok)') => html`<tr><td><span style="color:${dot}">●</span> <b>${name}</b></td>
+      <td class="sub">${detail}</td><td class="sub cap-ver">${version || ''}</td></tr>`;
     const rows = [];
     if (t.openclaw) rows.push(row('Agent runtime', 'conversations, memory, Telegram gateway, scheduled tasks', t.openclaw));
     if (t['claude-code']) rows.push(row('Claude Code', 'the Anthropic model runtime agents think with', t['claude-code']));
     rows.push(row('Web search', 'DuckDuckGo, enabled per agent (keyless)'));
     rows.push(row('Memory search', 'semantic recall over MEMORY.md — local embeddings (or the machine\'s shared service, per agent)'));
     rows.push(row('Telegram voice notes', (mk ? mk.set ? 'Shared Gemini key saved, not tested; changes apply on Rebuild.' : 'No shared Gemini key saved; an agent may still hold a previous key until Rebuild.' : 'Shared Gemini key status unavailable.') + ' An agent may use its Gemini AI source\'s own key. Settings → Connections. Browser Talk uses separate voice settings.', '', 'var(--dim)'));
-    if (t.gog) rows.push(row('Google Workspace', 'Gmail / Drive / Calendar / Sheets / Docs via <code>gog</code> — each agent connects its own account in chat', t.gog));
-    if (t.python) rows.push(row('Python', 'agents run scripts; libraries install per agent (<code>pip install --target ~/.openclaw/pylibs</code>)', t.python));
+    if (t.gog) rows.push(row('Google Workspace', html`Gmail / Drive / Calendar / Sheets / Docs via <code>gog</code> — each agent connects its own account in chat`, t.gog));
+    if (t.python) rows.push(row('Python', html`agents run scripts; libraries install per agent (<code>pip install --target ~/.openclaw/pylibs</code>)`, t.python));
     if (t.git) rows.push(row('Git + SSH', 'repo data sources with generated deploy keys', t.git));
     if (t.node) rows.push(row('Node.js', 'the runtime base', t.node));
     const missing = (c.missing || []).length
-      ? `<div class="sub" style="margin-top:8px">Not included (by design, to keep the image lean): ${c.missing.map(esc).join(', ')} — so no local audio/video processing. Agents can still fetch web pages and read PDFs/images via the model; a browser of its own is an option per agent (its page → Advanced → Browser).</div>`
+      ? html`<div class="sub" style="margin-top:8px">Not included (by design, to keep the image lean): ${c.missing.join(', ')} — so no local audio/video processing. Agents can still fetch web pages and read PDFs/images via the model; a browser of its own is an option per agent (its page → Advanced → Browser).</div>`
       : '';
-    el.innerHTML = `<div class="cap-wrap"><table class="cap-table"><thead><tr><th>Capability</th><th>What it's for</th><th>Version</th></tr></thead>
-      <tbody>${rows.join('')}</tbody></table></div>` + missing;
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+    el.innerHTML = html`<div class="cap-wrap"><table class="cap-table"><thead><tr><th>Capability</th><th>What it's for</th><th>Version</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>${missing}`;
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 async function loadRuntime() {
   loadRuntimeCaps();
   loadDerivedImages();
   $('rtPanel').hidden = !myAccount.hostOwner;
-  if (myAccount.hostOwner) { $('rtErr').textContent = ''; loadRuntimeImages(); pollBaseBuild(true); }
+  if (myAccount.hostOwner) { $('rtErr').textContent = ''; loadRuntimeImages(); pollBaseBuild(); }
   const el = $('runtimeStatus');
   try {
     const r = await api('/v1/runtime');
-    const cur = r.imageVersion ? esc(r.imageVersion) : 'unknown (image not built yet?)';
+    const cur = r.imageVersion || 'unknown (image not built yet?)';
     let latestLine;
-    if (!r.npmLatest) latestLine = `<div class="sub">Couldn't reach npm to check the latest stable.</div>`;
+    if (!r.npmLatest) latestLine = html`<div class="sub">Couldn't reach npm to check the latest stable.</div>`;
     else if (r.upgradeAvailable && appConfig?.managed) latestLine = '';
-    else if (r.upgradeAvailable) latestLine = `<div style="color:var(--warn)">⬆ OpenClaw <b>${esc(r.npmLatest)}</b> is the latest stable — you're on ${cur}.</div>`;
-    else latestLine = `<div style="color:var(--ok)">✓ up to date with the latest stable (${esc(r.npmLatest)}).</div>`;
+    else if (r.upgradeAvailable) latestLine = html`<div style="color:var(--warn)">⬆ OpenClaw <b>${r.npmLatest}</b> is the latest stable — you're on ${cur}.</div>`;
+    else latestLine = html`<div style="color:var(--ok)">✓ up to date with the latest stable (${r.npmLatest}).</div>`;
     const lagging = (agents ?? []).filter(a => a.rebuild).length;
     // The machine owner gets buttons below (candidate → try → promote), so
     // the command-line hints and the repeated "newer version" line only
     // confuse there; everyone else still needs them.
     const owner = !!myAccount.hostOwner;
     el.innerHTML =
-      `<div style="font-size:15px"><b>Runtime image:</b> OpenClaw ${cur}</div>
-       ${owner && r.upgradeAvailable ? '' : `<div style="margin-top:4px">${latestLine}</div>`}
-       ${r.npmExtendedStable ? `<div class="sub" style="margin-top:2px">extended-stable track: <code>${esc(r.npmExtendedStable)}</code></div>` : ''}
-       ${lagging ? `<div class="sub" style="margin-top:8px">${lagging} agent${lagging > 1 ? 's need' : ' needs'} a <b>Rebuild</b> (each card says why).</div>` : ''}
-       ${owner ? '' : `<div class="sub" style="margin-top:12px">Upgrading is done by whoever runs this machine.</div>`}`;
-  } catch (e) { el.innerHTML = `<div class="sub">${esc(e.message)}</div>`; }
+      html`<div style="font-size:15px"><b>Runtime image:</b> OpenClaw ${cur}</div>
+       ${owner && r.upgradeAvailable ? '' : html`<div style="margin-top:4px">${latestLine}</div>`}
+       ${r.npmExtendedStable ? html`<div class="sub" style="margin-top:2px">extended-stable track: <code>${r.npmExtendedStable}</code></div>` : ''}
+       ${lagging ? html`<div class="sub" style="margin-top:8px">${lagging} agent${lagging > 1 ? 's need' : ' needs'} a <b>Rebuild</b> (each card says why).</div>` : ''}
+       ${owner ? '' : html`<div class="sub" style="margin-top:12px">Upgrading is done by whoever runs this machine.</div>`}`;
+  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 // --- Derived runtime images (host owner only) ---------------------------------
@@ -349,10 +357,9 @@ let derivedBuilding = new Set(); // names currently polling, so we don't double-
  * picking one typed the tag into the box (2026-09-19). Candidates were missing
  * entirely, since the list only ever held derived images.
  */
-// Each fill numbered: the list asked for the agent opened before, answered
+// Each fill a turn (latest): the list asked for the agent opened before, answered
 // late, put that agent's pin in the next one's picker, and Pin & rebuild then
 // pinned it there (HB-0583). The picker says whose options it holds.
-let imagePickGen = 0;
 async function populateImagePicker(current) {
   const sel = $('editImage');
   if (!sel) return;
@@ -362,30 +369,30 @@ async function populateImagePicker(current) {
   sel.disabled = !mayPin;
   for (const [id, hide] of [['imageBtn', !mayPin], ['imagePinHelp', !mayPin], ['imagePinAsk', mayPin]]) { const el = $(id); if (el) el.hidden = hide; }
   const pin = current ?? sel.value ?? '';
-  const gen = ++imagePickGen, r = sheetRead(() => gen === imagePickGen);
+  const r = sheetRead(latest('imagePicker').ok);
   // While the list loads only the pin is offered, and Pin waits (saveImagePin): not another
   // agent's options, and not this one's old list either, where a choice made would be put back
   // to the pin by the answer (a pin changed elsewhere, refilled on a tab drawn again). The
   // picker is this agent's from then on, loading: back to the one before while it loads, it is
   // drawn again for that one (it held this one's pin, and Pin & rebuild sent it there).
   sheetFill([sel], () => {
-    sel.innerHTML = `<option value="${esc(pin)}">Loading images…</option>`; sel.value = pin;
+    sel.innerHTML = html`<option value="${pin}">Loading images…</option>`; sel.value = pin;
     sel.dataset.agent = String(r.id); sel.dataset.loading = '1';
   });
-  const html = await imageOptionsHtml(pin);
+  const options = await imageOptionsHtml(pin);
   r.fill([sel], () => {
-    sel.innerHTML = html;
+    sel.innerHTML = html`${options}`;
     sel.value = pin;
     sel.dataset.agent = String(r.id); delete sel.dataset.loading;
   });
 }
-/** The <option>s of every runtime image on this machine, the fleet default first; `pin` is pre-selected. */
+/** The <option>s (html`…`) of every runtime image on this machine, the fleet default first; `pin` is pre-selected. */
 async function imageOptionsHtml(pin) {
-  const opt = (value, label) => `<option value="${esc(value)}"${value === pin ? ' selected' : ''}>${esc(label)}</option>`;
-  let html = '';
+  const listed = new Set(), parts = [];
+  const opt = (value, label) => { listed.add(value); return html`<option value="${value}"${value === pin ? html` selected` : ''}>${label}</option>`; };
   try {
     const d = await api('/v1/runtime/images');
-    html += opt('', `Fleet default${d.default ? ` — ${d.default}` : ''}${d.defaultInfo?.openclawVersion ? ` (OpenClaw ${d.defaultInfo.openclawVersion})` : ''}`);
+    parts.push(opt('', `Fleet default${d.default ? ` — ${d.default}` : ''}${d.defaultInfo?.openclawVersion ? ` (OpenClaw ${d.defaultInfo.openclawVersion})` : ''}`));
     const base = (d.tags ?? []).filter(t => t.exists && !t.isDefault && !t.derived);
     const derived = (d.tags ?? []).filter(t => t.exists && t.derived);
     const say = (t) => {
@@ -393,19 +400,19 @@ async function imageOptionsHtml(pin) {
       const extras = [(t.extraPackages ?? []).length ? `plus ${(t.extraPackages ?? []).join(', ')}` : '', t.openclawVersion ? `OpenClaw ${t.openclawVersion}` : ''].filter(Boolean).join(' · ');
       return `${imageTagOf(t.tag)} — ${what}${extras ? ` · ${extras}` : ''}`;
     };
-    if (base.length) html += `<optgroup label="Base images">${base.map(t => opt(t.tag, say(t))).join('')}</optgroup>`;
+    if (base.length) parts.push(html`<optgroup label="Base images">${base.map(t => opt(t.tag, say(t)))}</optgroup>`);
     if (derived.length) {
-      html += `<optgroup label="Derived images">${derived.map(t =>
-        opt(t.tag, `${imageTagOf(t.tag)} — ${t.derived.status.toLowerCase()}${t.derived.summary ? ` · ${t.derived.summary.slice(0, 40)}` : ''}`)).join('')}</optgroup>`;
+      parts.push(html`<optgroup label="Derived images">${derived.map(t =>
+        opt(t.tag, `${imageTagOf(t.tag)} — ${t.derived.status.toLowerCase()}${t.derived.summary ? ` · ${t.derived.summary.slice(0, 40)}` : ''}`))}</optgroup>`);
     }
   } catch {
     // Not the host owner, or the daemon hiccuped: at least offer the default.
-    html += opt('', 'Fleet default');
+    parts.push(opt('', 'Fleet default'));
   }
   // A pin to something no longer listed stays selectable, so opening this
   // panel can never silently move the agent off it.
-  if (pin && !html.includes(`value="${esc(pin)}"`)) html += opt(pin, `${pin} — not on this machine`);
-  return html;
+  if (pin && !listed.has(pin)) parts.push(opt(pin, `${pin} — not on this machine`));
+  return html`${parts}`;
 }
 
 async function loadDerivedImages() {
@@ -424,39 +431,42 @@ async function loadDerivedImages() {
     el.innerHTML = `<div class="sub">None yet — ask the management agent for one, e.g. “build an image with ffmpeg for the media agent”.</div>`;
     return;
   }
-  el.innerHTML = `<div class="rt-wrap"><table class="rt-tbl">
+  // The Dockerfile lines are the Hatchabot agent's words: each goes in as text, after the markup (untrustedTexts).
+  const lines = untrustedTexts('dockerfile');
+  el.innerHTML = html`<div class="rt-wrap"><table class="rt-tbl">
     <thead><tr><th>Image</th><th>State</th><th>Contents</th><th>Used by</th><th></th></tr></thead>
     <tbody>${images.map(img => {
       const busy = img.status === 'BUILDING';
-      const kind = img.status === 'READY' ? '<span style="color:var(--ok)">✓</span> <b>ready</b>'
-        : img.status === 'FAILED' ? '<span style="color:var(--bad)">✗</span> <b>failed</b>'
-        : '<span style="color:var(--dim)">⏳</span> <b>building…</b>';
+      const kind = img.status === 'READY' ? html`<span style="color:var(--ok)">✓</span> <b>ready</b>`
+        : img.status === 'FAILED' ? html`<span style="color:var(--bad)">✗</span> <b>failed</b>`
+        : html`<span style="color:var(--dim)">⏳</span> <b>building…</b>`;
       // The Dockerfile lines, as one readable summary; the full text sits under the row.
       const steps = String(img.dockerfile || '').split('\n').map(s => s.trim()).filter(Boolean);
-      const contents = steps.length ? `${esc(steps[0].slice(0, 54))}${steps[0].length > 54 ? '…' : ''}${steps.length > 1 ? `<div class="sub">+ ${steps.length - 1} more line${steps.length > 2 ? 's' : ''}</div>` : ''}` : '<span class="sub">—</span>';
+      const contents = steps.length ? html`${steps[0].slice(0, 54)}${steps[0].length > 54 ? '…' : ''}${steps.length > 1 ? html`<div class="sub">+ ${steps.length - 1} more line${steps.length > 2 ? 's' : ''}</div>` : ''}` : html`<span class="sub">—</span>`;
       // What an import lays on the base before the lines, as the base it came
       // from had them: every Rebuild lays them on too, so they are named (HB-1327).
       const basePkgs = (Array.isArray(img.basePackages) ? img.basePackages : []).filter(p => typeof p === 'string' && p);
       const under = basePkgs.length
-        ? `<div class="sub" title="Installed on the base before these lines by every build: the image this one was imported from had them in its base, and this machine's base does not">+ base packages: ${esc(basePkgs.join(', '))}</div>` : '';
-      const who = img.pinnedBy ? `<b>${img.pinnedBy}</b> agent${img.pinnedBy > 1 ? 's' : ''} <span class="sub">pinned</span>` : '<span class="sub">nothing</span>';
+        ? html`<div class="sub" title="Installed on the base before these lines by every build: the image this one was imported from had them in its base, and this machine's base does not">+ base packages: ${basePkgs.join(', ')}</div>` : '';
+      const who = img.pinnedBy ? html`<b>${img.pinnedBy}</b> agent${img.pinnedBy > 1 ? 's' : ''} <span class="sub">pinned</span>` : html`<span class="sub">nothing</span>`;
       const err = img.status === 'FAILED' && img.error
-        ? `<div style="color:var(--bad)">${esc(String(img.error).split('\n').filter(Boolean).pop() ?? '')}</div>` : '';
+        ? html`<div style="color:var(--bad)">${String(img.error).split('\n').filter(Boolean).pop() ?? ''}</div>` : '';
       const key = img.name.replace(/[^a-z0-9]/gi, '_');
-      return `<tr>
-        <td><b>${esc(img.name)}</b><div class="sub"><code title="${esc(img.tag)}">${esc(imageTagOf(img.tag))}</code></div></td>
-        <td>${kind}<div class="sub">${img.builtAt ? `built ${esc(img.builtAt.slice(0, 10))}` : 'never built'}</div></td>
-        <td>${contents}${under}<div class="sub">FROM ${esc(imageTagOf(img.base))}</div></td>
+      return html`<tr>
+        <td><b>${img.name}</b><div class="sub"><code title="${img.tag}">${imageTagOf(img.tag)}</code></div></td>
+        <td>${kind}<div class="sub">${img.builtAt ? `built ${img.builtAt.slice(0, 10)}` : 'never built'}</div></td>
+        <td>${contents}${under}<div class="sub">FROM ${imageTagOf(img.base)}</div></td>
         <td>${who}</td>
         <td><div class="rt-acts">
           <button ${onAction('click', 'toggleDerivedLines', [`${img.name ?? ''}`, `${key}`])} title="The Dockerfile lines in this image">🔎</button>
-          <button ${busy ? 'disabled' : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻ Rebuild</button>
-          ${basePkgs.length ? `<button ${busy ? 'disabled' : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`, basePkgs])} title="Build it again from its own lines alone: the base packages it was imported with are let go of">↻ Without base packages</button>` : ''}
+          <button ${busy ? html`disabled` : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻ Rebuild</button>
+          ${basePkgs.length ? html`<button ${busy ? html`disabled` : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`, basePkgs])} title="Build it again from its own lines alone: the base packages it was imported with are let go of">↻ Without base packages</button>` : ''}
           <button ${onAction('click', 'showDerivedLog', [`${img.name ?? ''}`])}>Log</button>
-          <button class="danger" ${busy ? 'disabled' : ''} ${onAction('click', 'deleteDerivedImage', [`${img.name ?? ''}`])} title="Delete this derived image">🗑</button>
+          <button class="danger" ${busy ? html`disabled` : ''} ${onAction('click', 'deleteDerivedImage', [`${img.name ?? ''}`])} title="Delete this derived image">🗑</button>
         </div></td>
-      </tr><tr class="rt-under"><td colspan="5">${err}<pre id="dvLines_${key}" hidden style="margin:6px 0 0;max-height:220px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px">${esc(img.dockerfile || '')}</pre></td></tr>`;
-    }).join('')}</tbody></table></div>`;
+      </tr><tr class="rt-under"><td colspan="5">${err}<pre id="dvLines_${key}" hidden style="margin:6px 0 0;max-height:220px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px" ${lines.slot(img.dockerfile || '')}></pre></td></tr>`;
+    })}</tbody></table></div>`;
+  lines.fill(el);
   // Resume following any build still in progress (e.g. after a page reload).
   for (const img of images) if (img.status === 'BUILDING') pollDerivedBuild(img.name);
 }
@@ -471,7 +481,7 @@ function askMgmtForImage() {
   if (pageSecondFactorBusy()) { toast('Finish signing in or saving your codes before asking for an image.', 8000); return; }
   const ops = (agents ?? []).find(a => a.ops && v2Mine(a) && a.state === 'RUNNING');
   if (!ops) { toast('Set up your Hatchabot agent first — it writes the Dockerfile for you.', 8000); return; }
-  if (aiDlg.open) aiDlg.close(); // leave any other pending form to its own completion path
+  if ($('aiDlg').open) $('aiDlg').close(); // leave any other pending form to its own completion path
   openGateway(ops.id, ops.slug);
   toast('Ask it for the image — e.g. “build a derived image called media-tools with ffmpeg”.', 9000);
 }
@@ -513,7 +523,7 @@ const DERIVED_POLL_MS = 1500, DERIVED_RETRY_MAX_MS = 30_000;
  * drawer unfolded. Folded, its log was read every 1.5 s out of sight, and the
  * Runtime images drawer alone started following a build (HB-1525).
  */
-const derivedPanelShown = () => aiDlg.open && !$(TABS.derived).hidden && !settingsAdvFolded('derived');
+const derivedPanelShown = () => $('aiDlg').open && !$(TABS.derived).hidden && !settingsAdvFolded('derived');
 /**
  * Follow a running build: stream the log into the output box until it ends.
  * A log that will not read is not the build ending: it is read again, each
@@ -532,7 +542,7 @@ async function pollDerivedBuild(name) {
   pre.hidden = false;
   let ended = false;
   try {
-    for (let fails = 0, wait = DERIVED_POLL_MS; ; await new Promise(res => setTimeout(res, wait))) {
+    for (let fails = 0, wait = DERIVED_POLL_MS; ; await sleep(wait)) {
       if (!derivedPanelShown()) break;
       let r;
       try { r = await api(`/v1/images/${encodeURIComponent(name)}/log`); }

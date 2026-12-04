@@ -179,12 +179,12 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof fetch;
     const f = Fastify();
-    await registerRoutes(f, {
+    const routes = await registerRoutes(f, {
       store, secrets, providers: new Map([['mock', provider]]), pushFetch, publicUrl: 'https://box.example.org',
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     } as any);
-    const quick = () => (f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget();
-    return { store, provider, secrets, f, sent, quick };
+    const quick = () => routes.services.schedules.sweeps.quickCronRetarget();
+    return { store, provider, secrets, f, sent, quick, routes };
   }
 
   it.each(['owner', 'runtime', 'host settings', 'stopped', 'rename'])('rechecks %s after a delayed task-store read before sending or consuming notes', async (changed) => {
@@ -263,7 +263,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
   });
 
   it.each(['list', 'config read'])('stops the daily maintenance pass after ownership changes during %s', async (phase) => {
-    const { store, provider, f } = await world();
+    const { store, provider, f, routes } = await world();
     try {
       provider.execResponses.set('cron list', storeRead([]));
       const changed = () => { (store as unknown as { db: Database.Database }).db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('user-new-owner', 'a1'); };
@@ -278,7 +278,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
         if (phase === 'config read' && args[1].includes('ownerAllowFrom')) changed();
         return { ...result, stdout: '[]' };
       };
-      await (f as unknown as { retargetCronSweep: () => Promise<void> }).retargetCronSweep();
+      await routes.services.schedules.sweeps.retargetCronSweep();
       expect(store.getAgent('a1')!.ownerId).toBe('user-new-owner');
       expect(provider.execLog.some((a) => a[0] === 'config' && a[1] === 'set')).toBe(false);
       expect(provider.execLog.some((a) => a[0] === 'cron' && a[1] === 'edit')).toBe(false);
@@ -335,7 +335,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
   });
 
   it('a new task can be asked for with it on; deleting a task, or the agent removing it, forgets the setting', async () => {
-    const { store, provider, f } = await world();
+    const { store, provider, f, routes } = await world();
     provider.execResponses.set('cron add', { code: 0, stdout: '{"id":"menu-1"}', stderr: '' });
     const made = await f.inject({ method: 'POST', url: '/v1/agents/a1/crons', headers: as, payload: { name: 'Market report', cron: '0 8 * * 1-5', message: 'Write it.', notify: true } });
     expect(made.statusCode).toBe(201);
@@ -349,7 +349,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     // Removed by the agent itself: the next pass forgets it — but an empty list forgets nothing.
     store.setCronNote('a1', 'j1', true, Date.now());
     provider.execResponses.set('sh', storeRead([]));
-    const { quick } = { quick: () => (f as unknown as { quickCronRetarget: () => Promise<void> }).quickCronRetarget() };
+    const { quick } = { quick: () => routes.services.schedules.sweeps.quickCronRetarget() };
     await quick();
     expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['j1']);
     provider.execResponses.set('sh', storeRead([stored(undefined, { id: 'j2' })]));

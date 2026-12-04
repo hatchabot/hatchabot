@@ -103,9 +103,9 @@ function v2Marks(a) {
   // One badge per app, overlapping like stacked coins, Telegram nearest the
   // corner. It used to show the first app and "+1", which said there was
   // another one but never which (2026-09-19).
-  return `<span class="v2mks" aria-hidden="true">${kinds
-    .map((k) => `<span class="v2tg v2mk-${k}" title="${V2_CHAN_LABEL[k] ?? k}">${V2_MARK_SVG[k]}</span>`)
-    .join('')}</span>`;
+  // V2_MARK_SVG: the page's own pictures.
+  return html`<span class="v2mks" aria-hidden="true">${kinds
+    .map((k) => html`<span class="v2tg v2mk-${k}" title="${V2_CHAN_LABEL[k] ?? k}">${raw(V2_MARK_SVG[k])}</span>`)}</span>`;
 }
 
 // Never flag the console you are looking at.
@@ -121,24 +121,23 @@ function v2IdleFor(a) {
 }
 /** What the Hatchabot agent's star says (its tooltip, and the tile's label). */
 const V2_OPS_TIP = 'Hatchabot — supervises your agents\u2019 AI use';
-const V2_STAR_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6l2.9 6 6.5.8-4.8 4.5 1.2 6.5L12 17.2l-5.8 3.2 1.2-6.5L2.6 9.4l6.5-.8z" style="fill:var(--accent);stroke:var(--ops-ring)" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+const V2_STAR_SVG = html`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6l2.9 6 6.5.8-4.8 4.5 1.2 6.5L12 17.2l-5.8 3.2 1.2-6.5L2.6 9.4l6.5-.8z" style="fill:var(--accent);stroke:var(--ops-ring)" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 function v2IconHTML(a, st, opts = {}) {
   const color = /^#[0-9a-f]{6}$/i.test(a.iconColor || '') ? a.iconColor : v2ColorFor(a.name);
-  const face = a.icon ? esc(a.icon) : esc((a.name.trim()[0] || '?').toUpperCase());
+  const face = a.icon ? a.icon : (a.name.trim()[0] || '?').toUpperCase();
   const idle = v2IdleFor(a);
-  return `<span class="v2ic${a.icon ? '' : ' mono'}${a.ops ? ' v2ic-ops' : ''}"><span class="v2tint" style="background:${color}"></span><span class="v2em">${face}</span>`
+  return html`<span class="v2ic${a.icon ? '' : ' mono'}${a.ops ? ' v2ic-ops' : ''}"><span class="v2tint" style="background:${color}"></span><span class="v2em">${face}</span>${
     // The Hatchabot agent: a gold star in the middle of the left edge (see .v2star).
-    + (a.ops ? `<span class="v2star" title="${esc(V2_OPS_TIP)}" aria-hidden="true">${V2_STAR_SVG}</span>` : '')
+    a.ops ? html`<span class="v2star" title="${V2_OPS_TIP}" aria-hidden="true">${V2_STAR_SVG}</span>` : ''}${
     // Before the corner marks: they paint over it if a wide one ever meets them.
-    + (opts.cost ? v2CostChip(a, !!st.glyph) : '')
-    + (idle ? `<span class="v2idle" title="Quiet for ${esc(idle)} — last said something ${esc(ago(a.lastActiveAt))}">${esc(idle)}</span>` : '')
-    + (st.glyph ? `<span class="v2badge v2b-${st.cls}" aria-hidden="true">${st.glyph}</span>` : '')
-    + (!v2Mine(a) ? '<span class="v2badge v2b-shared" aria-hidden="true">👥</span>' : '')
-    + (v2Unread(a) ? '<span class="v2unread" title="New messages in its console" aria-hidden="true"></span>' : '')
+    opts.cost ? v2CostChip(a, !!st.glyph) : ''}${
+    idle ? html`<span class="v2idle" title="Quiet for ${idle} — last said something ${ago(a.lastActiveAt)}">${idle}</span>` : ''}${
+    st.glyph ? html`<span class="v2badge v2b-${st.cls}" aria-hidden="true">${st.glyph}</span>` : ''}${
+    !v2Mine(a) ? html`<span class="v2badge v2b-shared" aria-hidden="true">👥</span>` : ''}${
+    v2Unread(a) ? html`<span class="v2unread" title="New messages in its console" aria-hidden="true"></span>` : ''}${
     // A small corner mark: which chat apps reach this agent (the first,
     // then "+N" for the rest). Telegram's paper plane, Slack's hash, Discord's pad.
-    + v2Marks(a)
-    + '</span>';
+    v2Marks(a)}</span>`;
 }
 
 // How the home screen is grouped: by the groups you made, or by where and on
@@ -355,7 +354,7 @@ function v2WeekChipText(usd, suffix = '/wk', min = V2_COST_BADGE_MIN_USD) {
 /** The chip's markup: the figure, then a smaller "/wk". */
 function v2WeekChipHTML(text) {
   const i = text.indexOf('/');
-  return i > 0 ? `${esc(text.slice(0, i))}<small>${esc(text.slice(i))}</small>` : esc(text);
+  return i > 0 ? html`${text.slice(0, i)}<small>${text.slice(i)}</small>` : html`${text}`;
 }
 function v2CostChip(a, crowded = false) {
   const c = v2CostOf(a);
@@ -364,7 +363,7 @@ function v2CostChip(a, crowded = false) {
   const amount = week ? c.weekly : c.cost;
   const gold = week ? V2_COST_GOLD_FROM_USD : (v2Costs.bands || []).slice(-1)[0] ?? Infinity;
   const text = week ? v2WeekChipText(amount) : v2WeekChipText(amount, v2Costs.suffix || '', v2Costs.chipMin ?? 0.01);
-  return text ? `<span class="v2cost${amount >= gold ? ' v2cost-hi' : ''}${crowded ? ' v2cost-l' : ''}" aria-hidden="true">${v2WeekChipHTML(text)}</span>` : '';
+  return text ? html`<span class="v2cost${amount >= gold ? ' v2cost-hi' : ''}${crowded ? ' v2cost-l' : ''}" aria-hidden="true">${v2WeekChipHTML(text)}</span>` : '';
 }
 /** The tooltip's cost line (every view), or ''. */
 function v2CostLine(a) {
@@ -374,8 +373,8 @@ function v2CostLine(a) {
   if (!c.priced) return 'Cost: no price known for its model';
   // Short, like the chips (2026-11-09): "≈ $31/wk at API prices (≈ $134/mo)".
   const period = v2Costs?.period || '1w', per = period === '1w' ? '/wk' : (v2Costs?.suffix || '');
-  return `≈&nbsp;${v2Money(c.cost)}${per} at API prices${period === '1m' ? '' : ` (≈&nbsp;${v2Money(c.monthly)}/mo${period === '1w' ? '' : ' at this pace'})`}`
-    + (c.plan ? `<br>Counts against ${v2Mine(a) ? 'your' : 'its owner\'s'} Claude plan` : '');
+  return html`≈&nbsp;${v2Money(c.cost)}${per} at API prices${period === '1m' ? '' : html` (≈&nbsp;${v2Money(c.monthly)}/mo${period === '1w' ? '' : ' at this pace'})`}${
+    c.plan ? html`<br>Counts against ${v2Mine(a) ? 'your' : 'its owner\'s'} Claude plan` : ''}`;
 }
 /** The tooltip's budget and spending alarm, shown even in a window with no use. */
 function v2SpendLines(a) {
@@ -399,15 +398,15 @@ function v2RuntimeLines(a) {
   const out = [];
   // Two lines where there were three (2026-11-09): "claude-sonnet-5 · up 3 h", then "OpenClaw 2026.9.8 · update ready".
   const up = a.state === 'RUNNING' && a.startedAt ? v2Uptime(a.startedAt) : '';
-  if (a.model) out.push(esc(a.model) + (up ? ` · up ${up}` : '')); else if (up) out.push(`Up ${up}`);
-  const version = [a.openclawVersion ? `OpenClaw ${esc(a.openclawVersion)}` : '', a.updateAvailable ? 'update ready' : ''].filter(Boolean);
+  if (a.model) out.push(a.model + (up ? ` · up ${up}` : '')); else if (up) out.push(`Up ${up}`);
+  const version = [a.openclawVersion ? `OpenClaw ${a.openclawVersion}` : '', a.updateAvailable ? 'update ready' : ''].filter(Boolean);
   if (version.length) out.push(version.join(' · '));
   if (a.restarts) {
     const word = V2_EXIT_WORDS[a.lastExitCode];
     out.push(`Restarted by itself ${a.restarts === 1 ? 'once' : `${a.restarts} times`} since rebuild`
       + (a.lastExitCode !== undefined ? ` (last: ${word || `exit ${a.lastExitCode}`})` : ''));
   }
-  if (a.botUsername) out.push(`On Telegram as @${esc(a.botUsername)}`); // an agent without Telegram says nothing about it (Chris, 2026-10-03)
+  if (a.botUsername) out.push(`On Telegram as @${a.botUsername}`); // an agent without Telegram says nothing about it (Chris, 2026-10-03)
   return out;
 }
 /** View by → Cost: the dearest band first, then no price known, then no use. */
@@ -497,59 +496,59 @@ function renderV2() {
     const sum = s.items.reduce((t, { a }) => { const c = v2CostOf(a); return t + (c && c.priced && !c.local ? (week ? c.weekly : c.cost) : 0); }, 0);
     if (sum > 0 && s.key.startsWith('$:')) s.note = `(${v2Money(sum)} total)`;
   }
-  const sortBar = `<span class="v2binsort" role="group" aria-label="Order within each section">${[...(v2View === 'cost' ? [['cost', 'Cost']] : []), ['age', 'Age'], ['name', 'Name'], ['activity', 'Activity'], ['manual', 'My order']].map(([k, l]) => {
+  const sortBar = html`<span class="v2binsort" role="group" aria-label="Order within each section">${[...(v2View === 'cost' ? [['cost', 'Cost']] : []), ['age', 'Age'], ['name', 'Name'], ['activity', 'Activity'], ['manual', 'My order']].map(([k, l]) => {
     const on = v2SortKey() === k;
     const title = k === 'cost' ? 'Most expensive first; again for cheapest first' : k === 'age' ? 'Newest agent first; again for oldest first' : k === 'name' ? 'A→Z; again for Z→A'
       : k === 'manual' ? 'The order you arranged: drag icons within a group, or use Move earlier / later on an agent\'s Overview' : 'Most recently active first; again for quietest first';
-    return `<button id="v2sort-${k}" class="${on ? 'on' : ''}" aria-pressed="${on}" ${onAction('click', 'v2SetSort', [`${k}`])} title="${esc(title)}">${l}${on && k !== 'manual' ? (v2CurSort().dir > 0 ? ' ▲' : ' ▼') : ''}</button>`;
-  }).join('')}</span>`;
+    return html`<button id="v2sort-${k}" class="${on ? 'on' : ''}" aria-pressed="${String(on)}" ${onAction('click', 'v2SetSort', [`${k}`])} title="${title}">${l}${on && k !== 'manual' ? (v2CurSort().dir > 0 ? ' ▲' : ' ▼') : ''}</button>`;
+  })}</span>`;
   const views = v2CostsOff() ? V2_VIEWS.filter(([k]) => k !== 'cost') : V2_VIEWS;
   // Real tabs: arrow keys move between them, and each controls the sections below (2026-10-09).
-  const viewBar = live.length > 1 ? `<div class="v2viewbar"><div class="v2views" role="tablist" aria-label="Group agents by" ${onAction('keydown', 'v2TabKeys', [{ $: 'event' }, { $: 'el' }])}>${views.map(([k, l]) =>
-    `<button role="tab" id="v2view-${k}" aria-selected="${k === v2View}" aria-controls="v2ViewPanel" tabindex="${k === v2View ? 0 : -1}" class="${k === v2View ? 'on' : ''}" ${onAction('click', 'v2SetView', [`${k}`])}>${esc(l)}</button>`).join('')}</div>${sortBar}</div>` : '';
+  const viewBar = live.length > 1 ? html`<div class="v2viewbar"><div class="v2views" role="tablist" aria-label="Group agents by" ${onAction('keydown', 'v2TabKeys', [{ $: 'event' }, { $: 'el' }])}>${views.map(([k, l]) =>
+    html`<button role="tab" id="v2view-${k}" aria-selected="${String(k === v2View)}" aria-controls="v2ViewPanel" tabindex="${k === v2View ? 0 : -1}" class="${k === v2View ? 'on' : ''}" ${onAction('click', 'v2SetView', [`${k}`])}>${l}</button>`)}</div>${sortBar}</div>` : '';
   // View by → Cost: the window its sections and every icon's chip show.
-  const costBar = v2View === 'cost' && !v2CostsOff() ? `<div class="v2costbar" role="group" aria-label="Cost over">${V2_COST_PERIODS.map(([k, l, w]) =>
-    `<button class="su-period${k === v2CostPeriod ? ' on' : ''}" aria-pressed="${k === v2CostPeriod}" title="What each agent cost in ${w}, at API prices" ${onAction('click', 'v2SetCostPeriod', [`${k}`])}>${esc(l)}</button>`).join('')}</div>` : '';
+  const costBar = v2View === 'cost' && !v2CostsOff() ? html`<div class="v2costbar" role="group" aria-label="Cost over">${V2_COST_PERIODS.map(([k, l, w]) =>
+    html`<button class="su-period${k === v2CostPeriod ? ' on' : ''}" aria-pressed="${String(k === v2CostPeriod)}" title="What each agent cost in ${w}, at API prices" ${onAction('click', 'v2SetCostPeriod', [`${k}`])}>${l}</button>`)}</div>` : '';
   v2SectionsNow = sections;
   // Planned agents (2026-10-09, from the classic legend): ghost tiles in the
   // Groups view, before Shared with me and Archived.
   if (agentTodos === null) { agentTodos = []; void loadTodos(); }
   const planned = v2View === 'group' && (agentTodos.length || live.some(v2Mine)) ? v2PlannedHTML() : '';
-  const parts = sections.map(s => `
+  const parts = sections.map(s => html`
     <section class="v2group${v2IsCollapsed(s.key) ? ' collapsed' : ''}">
-      <div class="v2ghead"><h3${/^\$:\d/.test(s.key) ? ' class="v2h-money"' : ''}${s.key.startsWith('g:') && s.drop ? ` class="group-name" tabindex="0" title="Double-click to rename" ${onAction('dblclick', 'editGroupName', [{ $: 'el' }])} ${onAction('keydown', 'editGroupNameOnEnter', [{ $: 'event' }, { $: 'el' }])}` : ''}>${esc(s.label)}</h3><span class="n">${s.items.length}</span>${s.note ? `<span class="n v2gnote">${esc(s.note)}</span>` : ''}
+      <div class="v2ghead"><h3${/^\$:\d/.test(s.key) ? html` class="v2h-money"` : ''}${s.key.startsWith('g:') && s.drop ? html` class="group-name" tabindex="0" title="Double-click to rename" ${onAction('dblclick', 'editGroupName', [{ $: 'el' }])} ${onAction('keydown', 'editGroupNameOnEnter', [{ $: 'event' }, { $: 'el' }])}` : ''}>${s.label}</h3><span class="n">${s.items.length}</span>${s.note ? html`<span class="n v2gnote">${s.note}</span>` : ''}
         <span class="v2gtools">
-          ${s.key.startsWith('g:') && s.drop ? `<button ${onAction('click', 'editGroupNameOf', [{ $: 'el' }])} title="Rename this group" aria-label="Rename group">✏️</button><button ${onAction('click', 'moveGroup', [`${s.drop ?? ''}`, "up"])} title="Move this group up" aria-label="Move group up">↑</button><button ${onAction('click', 'moveGroup', [`${s.drop ?? ''}`, "down"])} title="Move this group down" aria-label="Move group down">↓</button>` : ''}
-          ${v2View === 'group' && v2Manual() && s.key.startsWith('g:') && s.drop !== null && s.items.filter(({ a }) => v2Mine(a) && !a.ops).length > 1 ? `<button ${onAction('click', 'sortGroup', [`${s.drop ?? ''}`, "name"])} title="Put this group in A→Z order and keep it — press again for Z→A; drag or Move earlier / later still rearrange it" aria-label="Sort this group A to Z and keep that order">A→Z</button>` : ''}
-          ${s.items.some(({ a }) => v2Mine(a) && a.state !== 'ARCHIVED') ? `<button ${onAction('click', 'v2BulkSection', [`${s.key ?? ''}`, `${s.label ?? ''}`])} title="Bulk actions on the agents in this section">⚡</button>` : ''}
-          ${s.items.length ? `<button ${onAction('click', 'v2CopySection', [`${s.key ?? ''}`])} title="Copy the names of the agents in this section" aria-label="Copy agent names">⧉</button>` : ''}
-          ${v2View === 'attention' && ['n:1', 'n:4', 'n:5'].includes(s.key) && s.items.some(({ a }) => v2Mine(a)) ? `<button ${onAction('click', 'clearAttentionSection', [`${s.key ?? ''}`])} title="Clear these from Alerts — each comes back if something new happens to it" aria-label="Clear from Alerts">🔕</button>` : ''}
-          <button ${onAction('click', 'v2Fold', [`${s.key ?? ''}`])} aria-expanded="${!v2IsCollapsed(s.key)}">${v2IsCollapsed(s.key) ? 'Show' : 'Hide'}</button>
+          ${s.key.startsWith('g:') && s.drop ? html`<button ${onAction('click', 'editGroupNameOf', [{ $: 'el' }])} title="Rename this group" aria-label="Rename group">✏️</button><button ${onAction('click', 'moveGroup', [`${s.drop ?? ''}`, "up"])} title="Move this group up" aria-label="Move group up">↑</button><button ${onAction('click', 'moveGroup', [`${s.drop ?? ''}`, "down"])} title="Move this group down" aria-label="Move group down">↓</button>` : ''}
+          ${v2View === 'group' && v2Manual() && s.key.startsWith('g:') && s.drop !== null && s.items.filter(({ a }) => v2Mine(a) && !a.ops).length > 1 ? html`<button ${onAction('click', 'sortGroup', [`${s.drop ?? ''}`, "name"])} title="Put this group in A→Z order and keep it — press again for Z→A; drag or Move earlier / later still rearrange it" aria-label="Sort this group A to Z and keep that order">A→Z</button>` : ''}
+          ${s.items.some(({ a }) => v2Mine(a) && a.state !== 'ARCHIVED') ? html`<button ${onAction('click', 'v2BulkSection', [`${s.key ?? ''}`, `${s.label ?? ''}`])} title="Bulk actions on the agents in this section">⚡</button>` : ''}
+          ${s.items.length ? html`<button ${onAction('click', 'v2CopySection', [`${s.key ?? ''}`])} title="Copy the names of the agents in this section" aria-label="Copy agent names">⧉</button>` : ''}
+          ${v2View === 'attention' && ['n:1', 'n:4', 'n:5'].includes(s.key) && s.items.some(({ a }) => v2Mine(a)) ? html`<button ${onAction('click', 'clearAttentionSection', [`${s.key ?? ''}`])} title="Clear these from Alerts — each comes back if something new happens to it" aria-label="Clear from Alerts">🔕</button>` : ''}
+          <button ${onAction('click', 'v2Fold', [`${s.key ?? ''}`])} aria-expanded="${String(!v2IsCollapsed(s.key))}">${v2IsCollapsed(s.key) ? 'Show' : 'Hide'}</button>
         </span></div>
-      <div class="v2grid"${s.drop !== null ? ` data-v2drop="${esc(s.drop)}"` : ''}>
-        ${s.items.map(({ a, child }) => {
+      <div class="v2grid"${s.drop !== null ? html` data-v2drop="${s.drop}"` : ''}>
+        ${s.items.length ? s.items.map(({ a, child }) => {
           const st = v2Status(a);
           const prev = v2PreviewOf(a);
           const cost = v2CostChip(a) ? (!v2Costs.period || v2Costs.period === '1w' ? `, about ${v2Money(v2CostOf(a).weekly)} a week at API prices` : `, about ${v2Money(v2CostOf(a).cost)} in ${v2CostWindow()} at API prices`) : '';
-          return `<button class="v2agent v2st-${st.cls}${child ? ' v2child' : ''}" data-v2id="${esc(a.id)}"${child || !v2Mine(a) || a.ops ? ' data-v2fixed="1"' : ''}
-            aria-label="${esc(a.name)}${a.ops ? ` (${esc(V2_OPS_TIP)})` : ''} — ${esc(st.label)}${v2Unread(a) ? ', new messages' : ''}${esc(cost)}${prev ? `. ${esc(prev)}` : ''}">${v2IconHTML(a, st, { cost: true })}<span class="v2name">${esc(a.name)}</span></button>`;
-        }).join('') || (s.key === 'archived' ? `<span class="sub" style="grid-column:1/-1">Drag an agent here to archive it — its memory is kept. By keyboard: open the agent, then Archive at the foot of its Overview.</span>` : '')}
+          return html`<button class="v2agent v2st-${st.cls}${child ? ' v2child' : ''}" data-v2id="${a.id}"${child || !v2Mine(a) || a.ops ? html` data-v2fixed="1"` : ''}
+            aria-label="${a.name}${a.ops ? ` (${V2_OPS_TIP})` : ''} — ${st.label}${v2Unread(a) ? ', new messages' : ''}${cost}${prev ? `. ${prev}` : ''}">${v2IconHTML(a, st, { cost: true })}<span class="v2name">${a.name}</span></button>`;
+        }) : s.key === 'archived' ? html`<span class="sub" style="grid-column:1/-1">Drag an agent here to archive it — its memory is kept. By keyboard: open the agent, then Archive at the foot of its Overview.</span>` : ''}
       </div>
     </section>`);
   const tail = sections.findIndex(s => s.key === 'shared' || s.key === 'archived');
   if (planned) parts.splice(tail < 0 ? parts.length : tail, 0, planned);
-  const html = viewBar + `<div id="v2ViewPanel"${viewBar ? ` role="tabpanel" aria-labelledby="v2view-${v2View}"` : ''}>` + costBar + parts.join('') + '</div>';
+  const markup = html`${viewBar}<div id="v2ViewPanel"${viewBar ? html` role="tabpanel" aria-labelledby="v2view-${v2View}"` : ''}>${costBar}${parts}</div>`;
   // The poll calls this every few seconds. Rebuilding identical markup would
   // drop keyboard focus and strand a tooltip over a replaced icon, so only
   // touch the DOM when something changed, and put focus back if it did.
   const root = $('v2groups');
-  if (root.__html === html) return;
+  if (root.__html === String(markup)) return;
   const was = document.activeElement;
   const focused = was?.closest?.('.v2agent')?.dataset.v2id;
   // A control with an id (a view tab, a sort, "Plan an agent…") gets focus back too, and a draft keeps its text.
   const focusId = root.contains(was) && was.id ? was.id : '';
   const draft = $('v2TodoNew')?.value ?? '', caret = focusId === 'v2TodoNew' ? was.selectionStart : null;
-  root.innerHTML = html; root.__html = html;
+  root.innerHTML = html`${markup}`; root.__html = String(markup);
   $('v2Tip').hidden = true;
   if ($('v2TodoNew') && draft) $('v2TodoNew').value = draft;
   if (focused) root.querySelector(`.v2agent[data-v2id="${CSS.escape(focused)}"]`)?.focus();
@@ -559,14 +558,14 @@ function renderV2() {
 function v2PlannedHTML() {
   const todos = agentTodos || [];
   const folded = v2IsCollapsed('planned');
-  return `
+  return html`
     <section class="v2group v2planned${folded ? ' collapsed' : ''}" aria-labelledby="v2PlanTitle">
       <div class="v2ghead"><h3 id="v2PlanTitle" title="Agents you plan to make — not made yet">Planned</h3><span class="n">${todos.length}</span>
-        <span class="v2gtools"><button ${onAction('click', 'v2Fold', ["planned"])} aria-expanded="${!folded}">${folded ? 'Show' : 'Hide'}</button></span></div>
+        <span class="v2gtools"><button ${onAction('click', 'v2Fold', ["planned"])} aria-expanded="${String(!folded)}">${folded ? 'Show' : 'Hide'}</button></span></div>
       <div class="v2grid">
-        ${todos.map(t => `<div class="v2plan">
-          <button type="button" class="v2plantile" ${onAction('click', 'createFromTodo', [`${t.id ?? ''}`])} aria-label="${esc(t.name)} — planned, not made yet. Make it now" title="${esc(`Not made yet — click to make it${t.note ? `: ${t.note}` : ''}`)}"><span class="v2ic" aria-hidden="true">＋</span><span class="v2name">${esc(t.name)}</span></button>
-          <button type="button" class="v2planx" ${onAction('click', 'removeTodo', [`${t.id ?? ''}`, `${t.name ?? ''}`])} aria-label="Remove ${esc(t.name)} from Planned" title="Remove from Planned">×</button></div>`).join('')}
+        ${todos.map(t => html`<div class="v2plan">
+          <button type="button" class="v2plantile" ${onAction('click', 'createFromTodo', [`${t.id ?? ''}`])} aria-label="${t.name} — planned, not made yet. Make it now" title="${`Not made yet — click to make it${t.note ? `: ${t.note}` : ''}`}"><span class="v2ic" aria-hidden="true">＋</span><span class="v2name">${t.name}</span></button>
+          <button type="button" class="v2planx" ${onAction('click', 'removeTodo', [`${t.id ?? ''}`, `${t.name ?? ''}`])} aria-label="Remove ${t.name} from Planned" title="Remove from Planned">×</button></div>`)}
         <form class="v2planadd" ${onAction('submit', 'addTodo', ["v2TodoNew"], 'prevent')}>
           <label for="v2TodoNew" class="v2sr">Plan an agent: its name</label>
           <input id="v2TodoNew" maxlength="64" placeholder="Plan an agent…" autocomplete="off">
@@ -644,18 +643,19 @@ function v2ShowTip(el) {
   // Three parts (Chris, 2026-10-07): what it's doing (status, alerts, last line),
   // what it costs (cost, budget, spending alarm), and its runtime (OpenClaw
   // version, uptime, restarts). The persona left: it's static, and on its page.
-  const sec = (lines, cls) => lines.length ? `<span class="v2tipsec ${cls}">${lines.join('<br>')}</span>` : '';
+  // Lines of text, or html`…` (the cost line), one under another.
+  const sec = (lines, cls) => lines.length ? html`<span class="v2tipsec ${cls}">${lines.map((line, i) => i ? html`<br>${line}` : line)}</span>` : '';
   const cost = v2CostLine(a);
-  tip.innerHTML = `<b>${esc(a.name)} · ${esc(st.label)}</b>${a.ops ? `<span class="v2tipops">★ ${esc(V2_OPS_TIP)}</span>` : ''}${!v2Mine(a) ? 'Shared with you.' : ''}`
-    + (st.why.length ? `<ul>${st.why.slice(0, 3).map(w => `<li>${esc(w)}</li>`).join('')}${st.why.length > 3 ? `<li>+${st.why.length - 3} more on its page</li>` : ''}</ul>` : '')
-    + (() => {
+  tip.innerHTML = html`<b>${a.name} · ${st.label}</b>${a.ops ? html`<span class="v2tipops">★ ${V2_OPS_TIP}</span>` : ''}${!v2Mine(a) ? 'Shared with you.' : ''}${
+    st.why.length ? html`<ul>${st.why.slice(0, 3).map(w => html`<li>${w}</li>`)}${st.why.length > 3 ? html`<li>+${st.why.length - 3} more on its page</li>` : ''}</ul>` : ''}${
+    (() => {
       // A needs-you line is already in the list above: don't say it twice (2026-10-04).
       const prev = v2PreviewOf(a), at = v2Recent?.get(a.id)?.at;
       if (!prev || (prev.startsWith('alert: ') && st.why.some((w) => prev.slice(7) === w))) return '';
-      return `<span class="v2tipprev">${at ? esc(ago(at)) + ' · ' : ''}${esc(prev)}</span>`;
-    })()
-    + sec([cost, ...v2SpendLines(a)].filter(Boolean), 'v2tipcost')
-    + sec(v2RuntimeLines(a), 'v2tiprun');
+      return html`<span class="v2tipprev">${at ? ago(at) + ' · ' : ''}${prev}</span>`;
+    })()}${
+    sec([cost, ...v2SpendLines(a)].filter(Boolean), 'v2tipcost')}${
+    sec(v2RuntimeLines(a), 'v2tiprun')}`;
   tip.hidden = false;
   const r = el.querySelector('.v2ic').getBoundingClientRect();
   const w = tip.offsetWidth;
@@ -879,7 +879,7 @@ async function v2MoveInGroup(id, delta, ev) {
     await refresh(false);
   } catch (e) { toast(e.message); return; }
   // The row, whether or not the sheet was redrawn; the keyboard stays on the button pressed.
-  if (!v2AgentDlg.open || v2AgentId !== id || v2Tab !== 'overview') return;
+  if (!$('v2AgentDlg').open || v2AgentId !== id || v2Tab !== 'overview') return;
   const now = v2PlaceInGroup(v2Find(id));
   if (!now || !$('v2Place')) return;
   $('v2Place').textContent = $('v2Place').textContent.replace(/^\d+ of \d+/, `${now.i + 1} of ${now.order.length}`);
@@ -1004,8 +1004,8 @@ function v2OpenMenu(el, at, byKey) {
   $('v2Tip').hidden = true;
   const m = $('v2Menu'), items = v2MenuItems(a);
   m.setAttribute('aria-label', `${a.name}: what to do`);
-  m.innerHTML = `<div class="v2menuhead" aria-hidden="true">${esc(a.name)}</div>`
-    + items.map(([label, , cls], i) => `<button type="button" role="menuitem" tabindex="-1" data-i="${i}"${cls ? ` class="${cls}"` : ''}>${esc(label)}</button>`).join('');
+  m.innerHTML = html`<div class="v2menuhead" aria-hidden="true">${a.name}</div>${
+    items.map(([label, , cls], i) => html`<button type="button" role="menuitem" tabindex="-1" data-i="${i}"${cls ? html` class="${cls}"` : ''}>${label}</button>`)}`;
   v2MenuFor = { id: a.id, back: el, items };
   m.hidden = false;
   const w = m.offsetWidth, h = m.offsetHeight, r = el.getBoundingClientRect();
@@ -1119,26 +1119,26 @@ function v2RenderHub() {
   // set up an agent that already exists, then replacing it a moment later,
   // reads as a glitch.
   if (!ops && !agentsLoaded) { box.hidden = true; return; }
-  let html;
+  let markup;
   if (ops) {
     // No buttons of its own: it is an agent like the others, only bigger.
     // Click it to talk; if it needs you, the click opens its settings instead.
-    const say = ops.opsDrift ? `<b style="color:var(--bad)">Paused:</b> its safety settings were changed (${esc(ops.opsDrift)}). Click it and Rebuild to restore them.`
-      : ops.state === 'FAILED' ? `It didn't start${ops.stateReason ? ': ' + esc(ops.stateReason) : '.'} Click it to retry.`
+    const say = ops.opsDrift ? html`<b style="color:var(--bad)">Paused:</b> its safety settings were changed (${ops.opsDrift}). Click it and Rebuild to restore them.`
+      : ops.state === 'FAILED' ? `It didn't start${ops.stateReason ? ': ' + ops.stateReason : '.'} Click it to retry.`
       : ops.state === 'PROVISIONING' ? 'Setting up — about a minute.'
       : ops.state === 'STOPPED' ? 'Stopped. Click it to start it again.'
       : ''; // healthy: the icon says it all — no caption
     const thin = (agents ?? []).filter(a => v2Mine(a) && !a.ops && a.state !== 'ARCHIVED').length < 3;
-    html = (say ? `<div class="sub">${say}</div>` : '')
-      + (thin && ops.state === 'RUNNING' && !ops.opsDrift
-        ? `<div class="sub" style="margin-top:4px">Not sure what to add?
+    markup = html`${say ? html`<div class="sub">${say}</div>` : ''}${
+      thin && ops.state === 'RUNNING' && !ops.opsDrift
+        ? html`<div class="sub" style="margin-top:4px">Not sure what to add?
              <a href="#" ${onAction('click', 'askOpsSuggest', [{ $: 'el' }], 'prevent')}>Ask it what you're missing</a>.</div>`
-        : '');
+        : ''}`;
   } else {
-    html = `<div class="v2opsrow"><span class="sub" style="flex:1;min-width:220px"><b>Set up your Hatchabot agent.</b> A manager for your agents that you can talk to: it works with whichever AI source you have, remembers how you like things run, and asks before it changes anything.</span>
-      <button class="primary" id="v2OpsSetup" ${onAction('click', 'v2SetupOps', [{ $: 'el' }])} ${profiles.length ? '' : 'disabled title="Add an AI source first (Settings → AI)"'}>Set it up</button></div>`;
+    markup = html`<div class="v2opsrow"><span class="sub" style="flex:1;min-width:220px"><b>Set up your Hatchabot agent.</b> A manager for your agents that you can talk to: it works with whichever AI source you have, remembers how you like things run, and asks before it changes anything.</span>
+      <button class="primary" id="v2OpsSetup" ${onAction('click', 'v2SetupOps', [{ $: 'el' }])} ${profiles.length ? '' : html`disabled title="Add an AI source first (Settings → AI)"`}>Set it up</button></div>`;
   }
-  if (box.__html !== html) { box.innerHTML = html; box.__html = html; }
+  if (box.__html !== String(markup)) { box.innerHTML = html`${markup}`; box.__html = String(markup); }
   box.hidden = false;
   renderV2Stats();
   // Its icon IS an agent icon: same markup and classes as the grid's, so the
@@ -1146,13 +1146,13 @@ function v2RenderHub() {
   const face = hub.querySelector('.v2face');
   const st = ops && v2Status(ops);
   const faceHtml = ops
-    ? `<button class="v2agent v2hubagent v2st-${st.cls}" data-v2id="${esc(ops.id)}" data-v2fixed="1" ${onAction('click', 'v2Open', [`${ops.id ?? ''}`])}
-         aria-label="${esc(ops.name)} — ${esc(st.label)}${v2Unread(ops) ? ', new messages' : ''}">${v2IconHTML(ops, st)}<span class="v2name">${esc(ops.name)}</span></button>`
+    ? html`<button class="v2agent v2hubagent v2st-${st.cls}" data-v2id="${ops.id}" data-v2fixed="1" ${onAction('click', 'v2Open', [`${ops.id ?? ''}`])}
+         aria-label="${ops.name} — ${st.label}${v2Unread(ops) ? ', new messages' : ''}">${v2IconHTML(ops, st)}<span class="v2name">${ops.name}</span></button>`
     : '🐣';
-  if (face.__html !== faceHtml) {
-    face.__html = faceHtml;
+  if (face.__html !== String(faceHtml)) {
+    face.__html = String(faceHtml);
     face.className = `v2face${ops ? ' live' : ''}`;
-    face.innerHTML = faceHtml;
+    face.innerHTML = html`${faceHtml}`;
     if (ops) face.removeAttribute('aria-hidden'); else face.setAttribute('aria-hidden', 'true');
   }
 }

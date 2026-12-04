@@ -11,7 +11,7 @@ import { Store } from '../src/store/store.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { TelegramUnavailableError } from '../src/channels/telegramManual.js';
-import { clearBusy, isBusy } from '../src/orchestrator/lifecycle/busy.js';
+import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 
 class MemSecrets implements SecretStore {
   map = new Map<string, string>();

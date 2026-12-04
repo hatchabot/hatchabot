@@ -1,7 +1,7 @@
 import type { Agent } from '../../domain/types.js';
-import { whileBusy } from '../lifecycle/busy.js';
+import { whileBusy } from '../coordination/busy.js';
 import { CronSystemOwnedError, addCron, cronTargetFor, deleteCron, editCron, listCronRuns, listCrons, runCronNow, setCronEnabled, type Cron } from './crons.js';
-import { retryPendingSchedules } from '../lifecycle/provision.js';
+import { retryPendingSchedules } from './templateTasks.js';
 import type { ScheduleRefusal, SchedulesDeps } from './schedules.js';
 
 /** An edit's write found the agent on another runtime than the one its task was read from (HB-0906). */

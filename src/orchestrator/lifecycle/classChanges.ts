@@ -2,13 +2,14 @@ import type { AIProfile, Agent, AgentClass } from '../../domain/types.js';
 import { effectiveSwapAllowance } from '../../domain/swap.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock, semaphore, sixAtATime } from '../../util/queues.js';
-import { isBusy } from './busy.js';
+import { isBusy } from '../coordination/busy.js';
 import { snapshotModels } from '../usage/modelLedger.js';
 import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, machineTz, monthKey } from '../usage/budgets.js';
-import { operationRefusal } from './operations.js';
-import { effectiveModel } from './provision.js';
+import { operationRefusal } from '../coordination/operations.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
 import type { Kept, MemoryLimits } from './memoryLimits.js';
-import { machineLoginOnly, modelOverrideProblem, type ModelRuntime } from './modelRuntime.js';
+import type { ModelRuntime } from './modelRuntime.js';
+import { machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 
 /**
  * Class changes (HB-0807): an edit of a class, its deletion, an agent joining
@@ -186,7 +187,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * (`agent_holds`, 'model-waits-image'), in the transaction that writes
    * it, so the list says it waits for its rebuild after a restart too
    * (HB-0809). The next class written to it replaces or removes it, and so
-   * does the rebuild that makes its new container (provision.ts, recordApplied).
+   * does the rebuild that makes its new container (provisioning/runtimeSpec.ts, recordApplied).
    */
   const modelWaitingForImage = (agentId: string): string | undefined => store.agentHold(agentId, 'model-waits-image');
   /**

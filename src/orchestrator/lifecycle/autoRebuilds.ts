@@ -5,8 +5,8 @@ import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { sixAtATime } from '../../util/queues.js';
-import { isBusy } from './busy.js';
-import { renderRefusedRecently } from './provision.js';
+import { isBusy } from '../coordination/busy.js';
+import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import { MAX_REBUILD_CONCURRENCY } from './rebuildQueue.js';
 
 /**

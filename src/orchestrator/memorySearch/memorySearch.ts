@@ -8,8 +8,8 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { sixAtATime } from '../../util/queues.js';
-import { isBusy } from '../lifecycle/busy.js';
-import type { ProvisionDeps } from '../lifecycle/provision.js';
+import { isBusy } from '../coordination/busy.js';
+import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 
 /**
  * The memory search service (HB-0808 step 13): the embedding service of

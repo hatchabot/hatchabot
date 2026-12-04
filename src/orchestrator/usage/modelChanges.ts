@@ -1,6 +1,6 @@
 import type { Store } from '../../store/store.js';
 import { backfillModelLedger, evaluateModelChanges, rightSizeSavings, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ModelFigures } from './modelLedger.js';
-import { modelOptionsFor } from '../sources/modelOptions.js';
+import { modelOptionsFor } from '../../domain/modelOptions.js';
 
 /** A line to the server's log: its detail, then its words. */
 type LogLine = (detail: object, msg: string) => void;

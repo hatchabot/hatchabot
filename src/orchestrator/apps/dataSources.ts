@@ -6,17 +6,19 @@ import type { Agent, DataSource } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy, whileBusy } from '../lifecycle/busy.js';
+import { isBusy, whileBusy } from '../coordination/busy.js';
 import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME, RESERVED_GIT_MOUNT_NAMES } from './dataSourceLimits.js';
 import { generateDeployKey, isPublicGitUrl, normalizeGitUrl, probeGitSource, PUBLIC_REPO_READ_ONLY } from './gitSource.js';
-import { hostPathTargetProblem, scrubRemovedDataSources, sharePathProblem, syncDataSourceDocs, syncGitDataSources } from '../lifecycle/provision.js';
+import { hostPathTargetProblem, sharePathProblem } from '../../domain/sharePaths.js';
+import { scrubRemovedDataSources, syncGitDataSources } from './gitDataSources.js';
+import { syncDataSourceDocs } from '../files/agentsMd.js';
 
 /**
  * An agent's data sources (HB-0808;
  * docs/data-sources.md): git repos cloned onto its own volume, and folders of
  * this machine's disk mounted into it, listed under "## Data sources" in its
- * AGENTS.md. Cloning, scrubbing and the AGENTS.md section are
- * src/orchestrator/lifecycle/provision.ts and gitSource.ts; the limits are
+ * AGENTS.md. Cloning and scrubbing are gitDataSources.ts and gitSource.ts,
+ * the AGENTS.md section src/orchestrator/files/agentsMd.ts; the limits are
  * dataSourceLimits.ts. This is the rules the API put round them: adding one,
  * the Test button, removing one.
  *

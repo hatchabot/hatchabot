@@ -416,8 +416,8 @@ async function world(state = 'RUNNING') {
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: state as any, aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
   const f = Fastify();
-  await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
-  return { provider, f };
+  const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  return { provider, f, routes };
 }
 
 describe('GET /v1/agents/:id/transcript', () => {
@@ -469,8 +469,8 @@ describe('POST /v1/agents/:id/recover-context', () => {
   });
 
   it('keeps the idle sweep from putting the agent to sleep while its recovery turn runs (HB-0887)', async () => {
-    const { provider, f } = await world();
-    const sweep = (f as unknown as { hibernateDeps: { isBusy: (id: string) => boolean } }).hibernateDeps;
+    const { provider, f, routes } = await world();
+    const sweep = routes.services.hibernation.deps;
     expect(sweep.isBusy('a1')).toBe(false);
     provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 57 }) });
     expect((await f.inject({ method: 'POST', url: '/v1/agents/a1/recover-context', headers: H })).statusCode).toBe(202);

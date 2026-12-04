@@ -1,7 +1,7 @@
 import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock } from '../../util/queues.js';
-import { AgentBusyError } from '../lifecycle/busy.js';
+import { AgentBusyError } from '../coordination/busy.js';
 
 /** A change refused once its turn came (withCoreFilesTurn): the answer's status and words. */
 export class TurnRefused extends Error { constructor(readonly status: number, message: string) { super(message); } }

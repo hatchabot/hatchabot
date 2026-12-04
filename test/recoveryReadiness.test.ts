@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { listBackups } from '../src/orchestrator/backups/backupFiles.js';
 import { drillDue, drillEvery, drillRunState, listDrills, resetDrillStateForTests, startDrill, type DrillRunState } from '../src/orchestrator/backups/drills.js';
 import { computeReadiness, usableFor, type ReadinessAgentIn } from '../src/orchestrator/backups/recoveryReadiness.js';
-import { newBootForTests, beginOperation } from '../src/orchestrator/lifecycle/operations.js';
+import { newBootForTests, beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 
 const dirs: string[] = [];
@@ -377,7 +377,7 @@ echo "made-up drill passed"
     delete process.env.HATCHABOT_DRILL_EVERY;
     expect((await w.f.inject({ method: 'PUT', url: '/v1/backups/drill-schedule', headers: as('someone-else'), payload: { every: 'weekly' } })).statusCode).toBe(403);
     expect((await w.f.inject({ method: 'PUT', url: '/v1/backups/drill-schedule', headers: as(), payload: { every: 'hourly' } })).statusCode).toBe(400);
-    const sweep = (w.f as unknown as { drillSweep: (now?: Date) => boolean }).drillSweep;
+    const sweep = w.routes!.services.backups.drills.drillSweep;
     const five = new Date(); five.setHours(5, 30, 0, 0);
     expect(sweep(five)).toBe(false); // off
     const res = await w.f.inject({ method: 'PUT', url: '/v1/backups/drill-schedule', headers: as(), payload: { every: 'weekly' } });

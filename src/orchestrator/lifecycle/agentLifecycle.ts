@@ -1,5 +1,5 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
-import type { Operation } from './operations.js';
+import type { Operation } from '../coordination/operations.js';
 import { createAgentList, type AgentList, type AgentListDeps } from './agentList.js';
 import { createAgentRecords, type AgentRecords, type AgentRecordsDeps } from './agentRecords.js';
 import { createAutoRebuilds, type AutoRebuilds, type AutoRebuildsDeps } from './autoRebuilds.js';

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { AdoptError } from '../../orchestrator/transfer/adopt.js';
-import { AgentBusyError } from '../../orchestrator/lifecycle/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { HOST_PATH_DENIED, type RouteContext } from '../routeContext.js';
 
 /** POST /v1/openclaw/quiesce (HB-0814): the bots to quiet. Any other shape keeps its words. */
