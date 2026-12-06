@@ -6,6 +6,9 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { LOCAL_OWNER } from '../src/api/principal.js';
+import { fresh } from './helpers/oneAgentStore.js';
+import { routeWorld } from './helpers/unjailedRoutes.js';
 
 const OWNER = 'user-o';
 const H = { 'x-hatchabot-owner': OWNER };
@@ -436,5 +439,148 @@ describe('a class edit tried again asks only the machines of members changed sin
     expect(edit.statusCode, edit.body).toBe(200);
     expect(edit.json()).toMatchObject({ applied: 0, skipped: ['Meal Planner', 'Garden Notes', 'Homework Helper'].map(tooOld) });
     for (const id of ['a1', 'a2', 'a3']) expect(w.store.getAgent(id)!.aiProfileId).toBe('p1');
+  });
+});
+
+describe('peer / class store helpers', () => {
+  it('agentsWithPeersPending matches the per-agent computation', () => {
+    const store = fresh();
+    store.insertAgent({ id: 'a2', ownerId: LOCAL_OWNER, name: 'B', slug: 'b', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'docker://y', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
+    expect([...store.agentsWithPeersPending(LOCAL_OWNER)]).toEqual([]);
+    store.setAgentPeers('a1', ['a2']);
+    expect([...store.agentsWithPeersPending(LOCAL_OWNER)]).toEqual(['a1']);
+    store.recordAppliedPeers('a1');
+    expect([...store.agentsWithPeersPending(LOCAL_OWNER)]).toEqual([]);
+    store.setAgentPeers('a1', []); // revoke-to-zero is a change too
+    expect([...store.agentsWithPeersPending(LOCAL_OWNER)]).toEqual(['a1']);
+  });
+  it('agentClassByName is case-insensitive and scrubAgentResidue drops the class tag', () => {
+    const store = fresh();
+    store.upsertAgentClass({ id: 'c1', ownerId: LOCAL_OWNER, name: 'Heavy' });
+    expect(store.agentClassByName(LOCAL_OWNER, 'heavy')?.id).toBe('c1');
+    expect(store.agentClassByName('someone-else', 'Heavy')).toBeUndefined();
+    store.setAgentClassIf('a1', store.getAgent('a1')?.classId ?? null, 'c1');
+    store.scrubAgentResidue('a1');
+    expect(store.getAgent('a1')!.classId).toBeUndefined();
+  });
+});
+
+describe('night review: route refusals', () => {
+  it('a class whose source was deleted can still be renamed, and forgets that source', async () => {
+    const { store, f, as } = await routeWorld();
+    store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
+    const c = await f.inject({ method: 'POST', url: '/v1/agent-classes', headers: as(), payload: { name: 'Helpers', aiProfileId: 'p1' } });
+    expect(c.statusCode).toBeLessThan(300);
+    const id = c.json().class.id;
+    store.deleteAIProfile('p1');
+    const put = await f.inject({ method: 'PUT', url: `/v1/agent-classes/${id}`, headers: as(), payload: { name: 'Helpers 2' } });
+    expect(put.statusCode, put.body).toBe(200);
+    expect(store.getAgentClass(id)!.aiProfileId ?? null).toBeNull();
+  });
+});
+
+/** The seeded agent on a source that offers two models, so a class can move it. */
+async function classWorld(kind: 'api_key' | 'subscription' = 'api_key'): Promise<World & { id: string }> {
+  const w = await makeWorld();
+  w.store.insertAIProfile({ id: 'p2', ownerId: w.owner, name: 'Family plan', vendor: 'anthropic', kind, model: 'claude-sonnet-5', models: ['claude-haiku-4-5', 'claude-opus-5-5'], secretRef: 'ai/p2', createdAt: 'now' });
+  await w.secrets.put('ai/p2', 'made-up-key');
+  const id = await seedRunningAgent(w, { name: 'Homework Helper', slug: 'homework' });
+  w.store.setAgentAIProfile(id, 'p2');
+  w.store.setAgentApplied(id, 'p2', 'claude-sonnet-5');
+  return { ...w, id };
+}
+
+describe('classes: what the runtime did with the model (audit #068)', () => {
+  it('a class edit the runtime refused is reported per agent, not counted as applied', async () => {
+    const w = await classWorld();
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Light', model: 'claude-sonnet-5' });
+    w.store.setAgentClassIf(w.id, w.store.getAgent(w.id)?.classId ?? null, 'k1');
+    w.provider.execResponses.set('models set', { code: 1, stdout: '', stderr: 'gateway not answering' });
+    const res = await w.f.inject({ method: 'PUT', url: '/v1/agent-classes/k1', headers: as(), payload: { model: 'claude-haiku-4-5' } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ applied: 0, needRebuild: 0, skipped: [] });
+    expect(res.json().modelPending).toEqual([expect.stringContaining('Homework Helper: its runtime did not take claude-haiku-4-5')]);
+    // The record has the class's model; the runtime is still on the old one.
+    expect(w.store.getAgent(w.id)).toMatchObject({ model: 'claude-haiku-4-5', appliedModel: 'claude-sonnet-5' });
+  });
+
+  it('joining a class whose model the runtime refused says so', async () => {
+    const w = await classWorld();
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Light', model: 'claude-haiku-4-5' });
+    w.provider.execResponses.set('models set', { code: 1, stdout: '', stderr: 'gateway not answering' });
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/class`, headers: as(), payload: { classId: 'k1' } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ classId: 'k1', rebuild: false });
+    expect(res.json().modelPending).toMatch(/did not take claude-haiku-4-5/);
+  });
+
+  it('a model the runtime took is applied, with nothing pending', async () => {
+    const w = await classWorld();
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Light', model: 'claude-sonnet-5' });
+    w.store.setAgentClassIf(w.id, w.store.getAgent(w.id)?.classId ?? null, 'k1');
+    const res = await w.f.inject({ method: 'PUT', url: '/v1/agent-classes/k1', headers: as(), payload: { model: 'claude-haiku-4-5' } });
+    expect(res.json()).toMatchObject({ applied: 1, needRebuild: 0, skipped: [], modelPending: [] });
+    expect(w.store.getAgent(w.id)!.appliedModel).toBe('claude-haiku-4-5');
+  });
+});
+
+describe('classes: the subscription runtime guard (audit #069)', () => {
+  const tooOld = (w: World & { id: string }) => {
+    w.provider.infoOverride.set(w.store.getAgent(w.id)!.runtimeRef!, { openclawVersion: '2026.9.6' });
+  };
+
+  it('a class cannot give a subscription agent a model its OpenClaw is too old for', async () => {
+    const w = await classWorld('subscription');
+    tooOld(w);
+    const direct = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/model`, headers: as(), payload: { model: 'claude-opus-5-5' } });
+    expect(direct.statusCode).toBe(409);
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Deep', model: 'claude-opus-5-5' });
+    const assigned = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/class`, headers: as(), payload: { classId: 'k1' } });
+    expect(assigned.statusCode).toBe(400);
+    expect(assigned.json().error).toMatch(/needs OpenClaw 2026\.9\.7/);
+    expect(w.provider.execLog).not.toContainEqual(['models', 'set', 'anthropic/claude-opus-5-5']);
+    expect(w.store.getAgent(w.id)).toMatchObject({ model: undefined, appliedModel: 'claude-sonnet-5' });
+  });
+
+  it('a class edit skips the member it would break, naming why', async () => {
+    const w = await classWorld('subscription');
+    tooOld(w);
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Deep', model: 'claude-sonnet-5' });
+    w.store.setAgentClassIf(w.id, w.store.getAgent(w.id)?.classId ?? null, 'k1');
+    const res = await w.f.inject({ method: 'PUT', url: '/v1/agent-classes/k1', headers: as(), payload: { model: 'claude-opus-5-5' } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ applied: 0 });
+    expect(res.json().skipped).toEqual([expect.stringMatching(/^Homework Helper: claude-opus-5-5 needs OpenClaw 2026\.9\.7/)]);
+    expect(w.provider.execLog).not.toContainEqual(['models', 'set', 'anthropic/claude-opus-5-5']);
+  });
+
+  it('a new enough runtime takes it from a class as from the model menu', async () => {
+    const w = await classWorld('subscription');
+    w.provider.infoOverride.set(w.store.getAgent(w.id)!.runtimeRef!, { openclawVersion: '2026.9.8' });
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Deep', model: 'claude-opus-5-5' });
+    const assigned = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/class`, headers: as(), payload: { classId: 'k1' } });
+    expect(assigned.statusCode).toBe(200);
+    expect(w.store.getAgent(w.id)!.appliedModel).toBe('claude-opus-5-5');
+  });
+
+  it('a class that also changes the image is checked against that image', async () => {
+    const w = await classWorld('subscription');
+    w.provider.tags.push({ tag: 'hatchabot-runtime:2026.9.6', imageId: 'old-image', openclawVersion: '2026.9.6' });
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Deep', model: 'claude-opus-5-5', image: 'hatchabot-runtime:2026.9.6' });
+    const assigned = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/class`, headers: as(), payload: { classId: 'k1' } });
+    expect(assigned.statusCode).toBe(400);
+    expect(assigned.json().error).toMatch(/runs 2026\.9\.6/);
+  });
+
+  it('a class that moves a too-old agent to a new enough image gives it the model with that rebuild, not now', async () => {
+    const w = await classWorld('subscription');
+    tooOld(w);
+    w.provider.tags.push({ tag: 'hatchabot-runtime:2026.9.8', imageId: 'new-image', openclawVersion: '2026.9.8' });
+    w.store.upsertAgentClass({ id: 'k1', ownerId: w.owner, name: 'Deep', model: 'claude-opus-5-5', image: 'hatchabot-runtime:2026.9.8' });
+    const assigned = await w.f.inject({ method: 'POST', url: `/v1/agents/${w.id}/class`, headers: as(), payload: { classId: 'k1' } });
+    expect(assigned.statusCode).toBe(200);
+    expect(assigned.json()).toMatchObject({ classId: 'k1', rebuild: true });
+    expect(w.provider.execLog).not.toContainEqual(['models', 'set', 'anthropic/claude-opus-5-5']);
+    expect(w.store.getAgent(w.id)).toMatchObject({ model: 'claude-opus-5-5', appliedModel: 'claude-sonnet-5', image: 'hatchabot-runtime:2026.9.8' });
   });
 });

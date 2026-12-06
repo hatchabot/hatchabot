@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import type { OpsJails } from '../src/providers/provider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { getOpsHandlers } from '../src/ops/opsServer.js';
@@ -21,6 +22,10 @@ async function world(addresses: () => string[]) {
   // docker), and a detached call would throw instead of answering.
   class Probing extends MockProvider {
     readonly marker = 'doorman-probe';
+    // Its ops jails whole (provider.ts): only the doormen are looked at here.
+    override opsJails: OpsJails = this;
+    async ensureOpsJail(): Promise<{ network: string; doorHost: string; doorPort: number }> { throw new Error('not in this test'); }
+    async removeOpsJail(): Promise<void> {}
     async doormanAddresses(id: string): Promise<string[]> {
       if (this?.marker !== 'doorman-probe') throw new TypeError('called without its provider');
       looks.push(id);
@@ -51,12 +56,16 @@ describe('who the door lets in', () => {
   it('follows the doorman to its new address after a rebuild', async () => {
     let current = ['172.17.0.2'];
     const { peerOk } = await world(() => current);
+    // The "look again" gate is a second of Date: a faked one, moved by the test (HB-1631).
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     expect(await peerOk('172.17.0.2')).toBe(true);
     // A rebuild replaces the doorman; docker hands out a different address.
     current = ['172.17.0.7'];
-    await new Promise((r) => setTimeout(r, 1100)); // past the "look again" gate
+    expect(await peerOk('172.17.0.7')).toBe(false); // within the second of the last look: not looked at again
+    vi.advanceTimersByTime(1100); // past the "look again" gate
     expect(await peerOk('172.17.0.7')).toBe(true);
-  }, 10_000);
+  });
 
   it('does not ask docker on every knock', async () => {
     const { peerOk, looks } = await world(() => ['172.17.0.2']);
@@ -64,6 +73,23 @@ describe('who the door lets in', () => {
     const after = looks.length;
     for (let i = 0; i < 20; i++) await peerOk('172.17.0.99'); // a stranger, hammering
     expect(looks.length - after).toBeLessThanOrEqual(2);
+  });
+});
+
+describe('one read of the doormen at a time (HB-1622)', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('a stranger knocking while the re-read of a stale doorman is under way shares that read', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { peerOk, looks } = await world(() => ['172.17.0.2']);
+    expect(await peerOk('172.17.0.2')).toBe(true);
+    expect(looks).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 60_000); // the known address is stale, and the "look again" gate is past
+    expect(await Promise.all([peerOk('172.17.0.2'), peerOk('172.17.0.99')])).toEqual([true, false]);
+    expect(looks).toHaveLength(2);
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(await peerOk('172.17.0.99')).toBe(false);
+    expect(looks).toHaveLength(3); // the read is over: the next one looks again
   });
 });
 

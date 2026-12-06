@@ -4,18 +4,20 @@
  * move receipt is bound to the account that made it (#002), and the
  * peer's rehost-scoped token may read the receipt it announced (#008).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { gzipSync } from 'node:zlib';
-import { destinationHasAgent, moveState, preflight, receiveMove } from '../src/orchestrator/transfer/migrate.js';
+import { destinationHasAgent, moveState, preflight, receiveMove, migrateAgent } from '../src/orchestrator/transfer/migrate.js';
 import { importAgent, importProfile } from '../src/orchestrator/transfer/transfer.js';
 import { registerAuth } from '../src/api/signIn/auth.js';
-import { beginOperation } from '../src/orchestrator/coordination/operations.js';
+import { beginOperation, setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { MemSecrets } from './support/world.js';
+import { MemSecrets, seedRunningAgent } from './support/world.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { rmSync } from 'node:fs';
+import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 
 const OWNER = 'owner-household';
 
@@ -157,5 +159,61 @@ describe('a rehost-scoped token reads its move receipt (audit #008)', () => {
       }, { id: 'peer', name: 'Family box', url: 'https://family-box.example', secretRef: 'unused' }, 'meal-planner', 2, 'move-fixture-0004');
       expect(outcome).toBe('no');
     } finally { await f.close(); }
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('a move to another Hatchabot (audit #090, #091)', () => {
+  const peer = { id: 'peer-cabin', name: 'Cabin server', url: 'http://cabin.invalid', secretRef: 'peer/cabin' };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  it("its preflight sends the version the agent runs, not this machine's newer default image", async () => {
+    const source = await world(), destination = await world();
+    const id = await seedRunningAgent(source);
+    await source.secrets.put(peer.secretRef, 'made-up-peer-credential');
+    source.provider.currentImageInfo = async () => ({ openclawVersion: '2026.10.1' });
+    source.provider.info = async () => ({ openclawVersion: '2026.9.6' });
+    const sent: Array<{ openclawVersion?: string }> = [];
+    const peerFetch = async (url: string, init: { body?: string }) => {
+      if (url.endsWith('/preflight')) {
+        sent.push(JSON.parse(String(init.body)));
+        return json(preflight(destination.store, destination.owner, JSON.parse(String(init.body)), { openclawVersion: '2026.9.6' }));
+      }
+      return json({ error: 'made-up refusal after the preflight' }, 400);
+    };
+    const err = await migrateAgent({ store: source.store, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    expect(sent[0]?.openclawVersion).toBe('2026.9.6');
+    expect(String(err?.message)).not.toMatch(/older than the agent/);
+  });
+
+  it('a slug another agent holds there is not taken for this move while its own receipt says it is under way', async () => {
+    const source = await world(), destination = await world();
+    const id = await seedRunningAgent(source);
+    await source.secrets.put(peer.secretRef, 'made-up-peer-credential');
+    let receipt: ReturnType<typeof receiveMove> | undefined;
+    const peerFetch = async (url: string, init: { body?: string; headers?: Record<string, string> }) => {
+      if (url.endsWith('/preflight')) return json(preflight(destination.store, destination.owner, JSON.parse(String(init.body))));
+      if (url.includes('/restore')) {
+        // Meanwhile somebody made another agent with this slug there; the
+        // import is still on its way when the proxy gives up on it.
+        await seedRunningAgent(destination, { id: 'other-kitchen', slug: 'kitchen', accountId: 'otherkitchenbot', botToken: 'made-up-other-bot' });
+        receipt = receiveMove(destination.store, init.headers?.['x-hatchabot-move'], destination.owner);
+        return json({ error: 'made-up proxy timeout' }, 502);
+      }
+      if (url.includes('/moves/')) return json({ state: moveState(destination.store, url.split('/').at(-1)!, destination.owner) });
+      if (url.endsWith('/agents')) return json(destination.store.listAllActiveAgents());
+      throw new Error(`unexpected route ${url}`);
+    };
+    const err = await migrateAgent({ store: source.store, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    expect(String(err?.message)).toMatch(/couldn't confirm whether the agent arrived/);
+    expect(source.store.getAgent(id)?.migratedTo).toBeUndefined();
+    expect(source.store.listOperations([id])[0]?.status).toBe('held');
+    expect(receipt).toBeDefined();
   });
 });

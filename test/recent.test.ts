@@ -308,6 +308,22 @@ describe('the tracker', () => {
     await t.note({ id: 'a1', slug: 'k' }, s);
     expect(exec).toHaveBeenCalledTimes(1);
   });
+  it('one read per agent at a time: a note while its read is out reads nothing; the next after it reads (HB-1622)', async () => {
+    const db = new Map<string, unknown>();
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    const out = JSON.stringify({ v: 1, s: { 'agent:k:main': { role: 'assistant', text: 'hello' } } });
+    const exec = vi.fn(async () => { await held; return { code: 0, stdout: out }; });
+    const t = new RecentTracker({ get: (id) => db.get(id), set: (id, r) => db.set(id, r), exec, now: () => NOW });
+    const first = t.note({ id: 'a1', slug: 'k' }, { 'agent:k:main': { updatedAt: NOW - MIN } });
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+    await t.note({ id: 'a1', slug: 'k' }, { 'agent:k:main': { updatedAt: NOW - MIN } });
+    expect(exec).toHaveBeenCalledTimes(1);
+    open();
+    await first;
+    await t.note({ id: 'a1', slug: 'k' }, { 'agent:k:main': { updatedAt: NOW } });
+    expect(exec).toHaveBeenCalledTimes(2);
+  });
   it('never rejects: a sessions file holding no object, and a store that throws (HB-0374)', async () => {
     const { t, db } = make(JSON.stringify({ v: 1, s: { 'agent:k:main': { role: 'assistant', text: 'hello' } } }));
     await t.note({ id: 'a1', slug: 'k' }, { 'agent:k:main': { updatedAt: NOW - MIN } });

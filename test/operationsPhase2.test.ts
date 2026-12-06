@@ -27,6 +27,7 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { as, MemSecrets, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 
 const crashAt = (key: string) => setStepHookForTests((_op, k) => { if (k === key) throw new SimulatedCrash(); });
 const reboot = (agentId: string) => { setStepHookForTests(undefined); clearBusy(agentId); newBootForTests(); };
@@ -538,5 +539,89 @@ describe("a machine's operations", () => {
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'failed' });
     expect(w.store.getOperation(op.id)!.outcome).toMatch(/interrupted by a restart/);
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const resumeCtx = (w: World): ResumeContext => ({
+  store: w.store, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: () => w.provider,
+});
+
+/** The agent as a restart found it: still PROVISIONING, whatever its container did. */
+const cutOffInSetup = (w: World, id: string) => (w.store as unknown as { db: { prepare(s: string): { run(...a: unknown[]): void } } })
+  .db.prepare("UPDATE agents SET state = 'PROVISIONING' WHERE id = ?").run(id);
+
+describe('a setup cut off after its runtime came up is finished, not just marked running (audit #082)', () => {
+  it('its git source is cloned and its parked schedules go in, then it is RUNNING and the operation succeeded', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    cutOffInSetup(w, id);
+    w.store.insertDataSource({ id: 'notes-repo', agentId: id, kind: 'git', access: 'ro', mountName: 'family-notes', repoUrl: 'https://example.com/household/family-notes.git', createdAt: 'now' });
+    w.store.setPendingSchedules(id, [{ name: 'Weekly menu', message: 'Plan next week\'s dinners', cron: '0 9 * * 1', tz: 'UTC' }]);
+    const op = beginOperation(w.store, 'provision', id, {});
+    newBootForTests();
+    await resumeOperations(resumeCtx(w));
+    expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded' });
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(w.provider.execLog.some((a) => a[0] === 'sh' && String(a[1] ?? '').includes('clone'))).toBe(true);
+    expect(w.store.listDataSources(id)[0]?.syncedAt).toBeTruthy();
+    expect(w.store.getPendingSchedules(id)).toHaveLength(0);
+  });
+});
+
+describe('a setup or rebuild cut off with a dead container is FAILED, not busy for good (audit #083)', () => {
+  it('setup: the recovery fails the agent with a Retry, and reconcile has nothing left to judge', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    cutOffInSetup(w, id);
+    w.provider.status = async () => ({ phase: 'error', message: 'container state: dead' });
+    const op = beginOperation(w.store, 'provision', id, {});
+    newBootForTests();
+    await resumeOperations(resumeCtx(w));
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: expect.stringMatching(/Setup was interrupted .*dead.* tap Retry/) });
+    expect(w.store.getOperation(op.id)?.status).toBe('failed');
+  });
+
+  it('rebuild: reconcile fails a REBUILDING agent whose container reports an error', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.setAgentState(id, 'REBUILDING');
+    w.provider.status = async () => ({ phase: 'error', message: 'container state: dead' });
+    await reconcileAgents(w.store, w.providers, () => {});
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: expect.stringMatching(/rebuild was interrupted .* tap Retry/) });
+  });
+});
+
+describe('an archive a restart cut off parks its Discord bot too (audit #093)', () => {
+  it('the finish after the restart parks it for the agent and takes the row off', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    await w.secrets.put('chan/discord-kitchen', 'made-up-discord-credential');
+    w.store.insertChannel({ id: 'c-discord', agentId: id, kind: 'discord', accountId: 'kitchen-discord-app', secretRef: 'chan/discord-kitchen', deepLink: 'https://discord.com', createdAt: 'now' });
+    setStepHookForTests((_op, step) => { if (step === 'archived') throw new SimulatedCrash(); });
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/archive`, headers: as() })).statusCode).toBe(502);
+    setStepHookForTests(undefined);
+    newBootForTests();
+    await w.routes!.resumeOperations();
+    expect(w.store.listOperations([id])[0]).toMatchObject({ kind: 'archive', status: 'succeeded' });
+    expect(w.store.getAgent(id)?.state).toBe('ARCHIVED');
+    expect(w.store.getChannelForAgent(id, 'discord')).toBeUndefined();
+    expect(w.store.discordBotArchivedFor(id, 'discord')?.applicationId).toBe('kitchen-discord-app');
+  });
+
+  it('a plain archive still parks it', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    await w.secrets.put('chan/discord-kitchen', 'made-up-discord-credential');
+    w.store.insertChannel({ id: 'c-discord', agentId: id, kind: 'discord', accountId: 'kitchen-discord-app', secretRef: 'chan/discord-kitchen', deepLink: 'https://discord.com', createdAt: 'now' });
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/archive`, headers: as() })).statusCode).toBe(200);
+    expect(w.store.getChannelForAgent(id, 'discord')).toBeUndefined();
+    expect(w.store.discordBotArchivedFor(id, 'discord')?.applicationId).toBe('kitchen-discord-app');
   });
 });

@@ -4,7 +4,7 @@ import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuild
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { sixAtATime } from '../../util/queues.js';
+import { cachedReads, sixAtATime, underWay } from '../../util/queues.js';
 import { isBusy } from '../coordination/busy.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import { MAX_REBUILD_CONCURRENCY } from './rebuildQueue.js';
@@ -66,15 +66,9 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
   /** Why this agent needs a rebuild, if it does. Pinned agents never chase the default image. */
   // The default image is per host, not per agent: one lookup per host per
   // 10 s, not 45 in a burst every list and every sweep (26th audit).
-  const imageInfoCache = new Map<string, { at: number; value: Promise<RuntimeInfo> }>();
-  const currentImageInfoFor = (hostId: string): Promise<RuntimeInfo> => {
-    const hit = imageInfoCache.get(hostId);
-    if (hit && Date.now() - hit.at < 10_000) return hit.value;
-    const value = providerFor(hostId).currentImageInfo();
-    imageInfoCache.set(hostId, { at: Date.now(), value });
-    value.catch(() => imageInfoCache.delete(hostId));
-    return value;
-  };
+  const imageInfoCache = cachedReads<RuntimeInfo>({ keepMs: 10_000 });
+  const currentImageInfoFor = (hostId: string): Promise<RuntimeInfo> =>
+    imageInfoCache.get(hostId, () => providerFor(hostId).currentImageInfo());
 
   const rebuildNeedOf = async (a: Agent) => {
     if (!a.runtimeRef || (a.state !== 'RUNNING' && a.state !== 'STOPPED')) return undefined;
@@ -124,14 +118,14 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
    * was joined by the next interval's, and they looked at every agent twice
    * (HB-1128).
    */
-  let sweeping = false;
+  const sweeping = underWay();
   const rebuildSweep = async (now = new Date()): Promise<string[]> => {
-    if (sweeping) return [];
-    sweeping = true;
+    const pass = sweeping.tryEnter();
+    if (!pass) return [];
     try {
       return await sweepOnce(now);
     } finally {
-      sweeping = false;
+      pass();
     }
   };
   const sweepOnce = async (now: Date): Promise<string[]> => {

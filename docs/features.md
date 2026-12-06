@@ -740,8 +740,9 @@ More about it:
 what went wrong, quoting any error, and it starts with the known problems:
 `check_known_problem` matches the symptom against the playbook
 (docs/troubleshooting.md, shipped with every release) and answers with the
-entries it most likely is, in full: how to check, the cause, the fix, and the
-release that fixed it, said plainly when that release is newer than yours.
+entries it most likely is, in full: how to check, the cause, the fix, the
+release that fixed it, said plainly when that release is newer than yours,
+and the playbook file each is in.
 It returns nothing rather than something wrong. Then it can read further:
 `get_diagnostics`, and `search_source` and `read_source` over the code and
 docs of the release installed here (never `.env`, data, backups or
@@ -2971,11 +2972,13 @@ the same):
 3. **Use the coding assistant you already have.** Every install carries
    `AGENTS.md` at its root (v2.136.1), which Claude Code, Codex, Gemini CLI,
    Cursor and Copilot read on their own. It points them at the **knowledge
-   pack** (v2.136.0): `docs/troubleshooting.md`, one entry per known problem
-   (the symptom as you see it, how to check, the cause, the fix, the release
-   that fixed it, and the code), and `docs/architecture-map.md`, where each
-   feature's code is. Open the assistant in your Hatchabot folder and
-   describe the problem. Measured on ten real problems, the pack took both
+   pack** (v2.136.0): `docs/troubleshooting.md`, the index of the known
+   problems, which lists each area and what it covers, with one entry for
+   each problem in the area files of `docs/troubleshooting/` (the symptom as you see it, how to check, the
+   cause, the fix, the release that fixed it, and the code), and
+   `docs/architecture-map.md`, where each feature's code is, the index of
+   its sections in `docs/architecture-map/`. Open the
+   assistant in your Hatchabot folder and describe the problem. Measured on ten real problems, the pack took both
    Claude Code and Codex from 18 of 20 to 20 of 20, with a half to a third of
    the tokens. A test keeps the pack true: every file and function it names
    must still exist, and every "fixed in" must be a release.

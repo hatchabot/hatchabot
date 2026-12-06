@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: onAction */
 
 /**
  * Event actions (HB-0810). The page's markup holds no code: an element says

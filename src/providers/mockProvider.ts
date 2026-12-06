@@ -1,10 +1,20 @@
 import type {
+  AgentBrowsers,
+  AgentContainers,
+  ContainerResources,
+  EmbedderHost,
   ExecResult,
+  HostAddresses,
+  ImageBuilds,
   ImageTagInfo,
+  OneShots,
+  OpsJails,
+  RunnerMachine,
   RuntimeInfo,
   RuntimeProvider,
   RuntimeSpec,
   RuntimeStatus,
+  VolumeFiles,
 } from './provider.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -37,6 +47,21 @@ export class MockProvider implements RuntimeProvider {
   /** Programmable responses for exec(), keyed by the joined argv prefix. */
   readonly execResponses = new Map<string, ExecResult>();
   readonly execLog: string[][] = [];
+
+  // Its capabilities (provider.ts, HB-1629): its own methods, as the real
+  // provider's are. A test takes one away by setting it undefined, or gives
+  // one it lacks (it has no one-shots, jails, host addresses or container
+  // names) as an object of its own.
+  files: VolumeFiles | undefined = this;
+  images: ImageBuilds | undefined = this;
+  resources: ContainerResources | undefined = this;
+  embedding: EmbedderHost | undefined = this;
+  agentBrowsers: AgentBrowsers | undefined = this;
+  runner: RunnerMachine | undefined = this;
+  oneShots?: OneShots;
+  opsJails?: OpsJails;
+  hostAddresses?: HostAddresses;
+  containers?: AgentContainers;
 
   constructor(
     private readonly opts: {
@@ -436,6 +461,8 @@ export class MockProvider implements RuntimeProvider {
     return true;
   }
   async browserProfileBytes(agentContainer: string) { return this.browsers.get(agentContainer) ? this.profileBytes.get(agentContainer) ?? 31 * 1024 * 1024 : undefined; }
+  /** Its Chromium cannot be asked: as a browser that does not say. */
+  async browserVersion(_agentContainer: string): Promise<string | undefined> { return undefined; }
   /** Each sign-in panel's relay, as tests drive it: what was sent to it, and a way to answer or end it. */
   panelRelays: Array<{ agentContainer: string; sent: Array<{ id: number; method: string; params?: Record<string, unknown> }>; emit: (m: Record<string, unknown>) => void; end: (detail?: string) => void; closed: boolean }> = [];
   openBrowserPanel(agentContainer: string): import('./browserPanelRelay.js').BrowserPanelChannel {
@@ -463,6 +490,8 @@ export class MockProvider implements RuntimeProvider {
   /** Tests: a runner asleep. */
   awake = true;
   async reachable() { return this.awake; }
+  /** Its host removed: it holds nothing for the process. */
+  dispose(): void {}
   /** Tests: a Stop docker refuses (a hung daemon). */
   failStopEmbedder = false;
   async stopEmbedder() {

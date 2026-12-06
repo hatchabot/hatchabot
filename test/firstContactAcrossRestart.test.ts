@@ -30,10 +30,17 @@ const MIN = 60_000;
 
 afterEach(() => { vi.useRealTimers(); });
 
-/** Lets the watch run until `cond` holds (each look is a few promise turns). */
+/**
+ * Lets the watch run until `cond` holds (each look is a few promise turns), and fails naming `cond` after
+ * `rounds` turns of the event loop: a count, not a time, as the watch's clock is the faked one its sleeps
+ * move, so a loaded machine takes longer over each turn but needs no more of them (HB-1631).
+ */
 async function settle(cond: () => boolean, rounds = 5000): Promise<void> {
-  for (let i = 0; i < rounds && !cond(); i++) await new Promise((r) => setImmediate(r));
-  expect(cond()).toBe(true);
+  for (let i = 0; i < rounds; i++) {
+    if (cond()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  if (!cond()) throw new Error(`the watch never came to ${String(cond).replace(/\s+/g, ' ')} in ${rounds} turns`);
 }
 
 /** Who knocks: the pairing requests OpenClaw would list on the agent's volume. */

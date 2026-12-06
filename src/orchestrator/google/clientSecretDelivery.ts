@@ -2,6 +2,7 @@ import type { Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { materializeConnections, offAgainIfDetached, withConnectionLock } from './googleConnections.js';
 import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * A new client secret reaching the agents that hold the old one (HB-0808,
@@ -138,10 +139,10 @@ export function createClientSecretDelivery(deps: GoogleDeps, helpers: GoogleHelp
    * from the records, so a restart loses nothing. Not while the last pass
    * still runs (undefined then); it ends when its imports have.
    */
-  let secretPassRunning = false;
+  const secretPassRunning = underWay();
   const clientSecretSweep = async (): Promise<{ pushing: number; waiting: number } | undefined> => {
-    if (secretPassRunning) return undefined;
-    secretPassRunning = true;
+    const pass = secretPassRunning.tryEnter();
+    if (!pass) return undefined;
     try {
       const c = await getOAuthClient();
       if (!c) return undefined;
@@ -151,7 +152,7 @@ export function createClientSecretDelivery(deps: GoogleDeps, helpers: GoogleHelp
       const { sent, done } = deliverClientSecret(c.clientId, { backoff: true, owed });
       await done;
       return sent;
-    } finally { secretPassRunning = false; }
+    } finally { pass(); }
   };
 
   // What is still owed every 10 minutes: a new Google client secret to a

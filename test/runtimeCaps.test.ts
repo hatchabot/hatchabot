@@ -77,6 +77,23 @@ describe('probeImageCapabilities', () => {
     expect(pair('--security-opt')).toBe('no-new-privileges');
   });
 
+  it('asks docker exactly this, in this order: the id, then the probe, and on a failure its removal (pinned before it moved into src/providers/, HB-1629)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'acl-capsdocker-'));
+    const bin = join(dir, 'docker');
+    // One line per call, each word on its own line within it: the script's newlines are words' own.
+    writeFileSync(bin, `#!/usr/bin/env bash\nprintf '%s\\0' "$@" >> "$(dirname "$0")/calls"; printf '\\n' >> "$(dirname "$0")/calls"\nif [ "$1" = image ]; then echo sha256:5555555555555555; elif [ "$1" = run ]; then exit 3; fi\n`, { mode: 0o755 });
+    await expect(probeImageCapabilities('test-image-g:1', { docker: bin })).rejects.toThrow();
+    const calls = readFileSync(join(dir, 'calls'), 'utf8').split('\0\n').filter(Boolean).map((c) => c.split('\0'));
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual(['image', 'inspect', '--format', '{{.Id}}', 'test-image-g:1']);
+    const name = calls[1]![3]!;
+    expect(name).toMatch(/^hatchabot-caps-[0-9a-f]{12}$/);
+    expect(calls[1]!.slice(0, 18)).toEqual(['run', '--rm', '--name', name, '--network', 'none', '--memory', '256m', '--pids-limit', '64', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--entrypoint', 'bash', 'test-image-g:1', '-c']);
+    expect(calls[1]![18]).toMatch(/^printf '%s=' "openclaw"; \(openclaw --version 2>\/dev\/null \| head -1\) <\/dev\/null \| head -1; echo\n[\s\S]*\ntrue$/);
+    expect(calls[1]).toHaveLength(19);
+    expect(calls[2]).toEqual(['rm', '-f', name]);
+  });
+
   it('callers asking at once for an image not yet probed share one probe container; a failed one is not kept (HB-1020)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'acl-capsdocker-'));
     const bin = join(dir, 'docker');

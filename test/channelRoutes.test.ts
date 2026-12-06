@@ -584,6 +584,36 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     expect(store.getDiscordBot('U0BOT')).toBeUndefined();
     expect(secrets.map.get(`channel/${id}/slack`)).toBe('ok-good');
   });
+
+  // What an archive does with its Discord bot, said on its timeline and to the people on it (HB-1619 pins it before it moves).
+  it('an archive tells the people on its Discord bot, parks it, and says so on the agent', async () => {
+    const told: Array<[string, string]> = [];
+    const { store, add, inject } = await setup({ dm: async (_secret, to, text) => { told.push([to, text]); return true; } });
+    const id = add();
+    await inject('POST', `/v1/agents/${id}/channels/discord`, { token: 'ok-good' });
+    store.bindMemberIdentity(id, OWNER, 'discord', '3000000000000000001');
+    expect((await inject('POST', `/v1/agents/${id}/archive`, {})).statusCode).toBeLessThan(300);
+    expect(told).toEqual([['3000000000000000001', '📥 Tax has been archived by its owner. This bot does not answer for it while it is archived.']]);
+    expect(store.getChannelForAgent(id, 'discord')).toBeUndefined();
+    expect(store.getDiscordBot('1234567890123456789')).toMatchObject({ kind: 'discord', archivedFor: id });
+    const detached = store.listEvents([id], 50).filter((e) => e.event === 'channel.detached').map((e) => e.detail);
+    expect(detached).toEqual([{ kind: 'discord', accountId: '1234567890123456789', parked: true, told: 1, archived: true }]);
+  });
+
+  it('an archive whose Discord bot cannot be parked still removes it: the failure and its token deleted', async () => {
+    const { store, secrets, add, inject } = await setup();
+    const id = add();
+    // A row whose token is gone: the park reads it first, and fails.
+    store.insertChannel({ id: 'd-gone', agentId: id, kind: 'discord', accountId: '1234567890123456789', secretRef: `channel/${id}/discord`, deepLink: 'x', createdAt: 'now', settings: { botName: 'Bot' } });
+    expect((await inject('POST', `/v1/agents/${id}/archive`, {})).statusCode).toBeLessThan(300);
+    expect(store.getChannelForAgent(id, 'discord')).toBeUndefined();
+    expect(store.getDiscordBot('1234567890123456789')).toBeUndefined();
+    expect(secrets.map.has(`channel/${id}/discord`)).toBe(false);
+    const events = store.listEvents([id], 50).filter((e) => e.event === 'channel.park_failed' || e.event === 'channel.detached');
+    expect(events.map((e) => e.event).sort()).toEqual(['channel.detached', 'channel.park_failed']);
+    expect(events.find((e) => e.event === 'channel.park_failed')!.detail).toMatchObject({ kind: 'discord', error: expect.stringContaining('no secret') });
+    expect(events.find((e) => e.event === 'channel.detached')!.detail).toEqual({ kind: 'discord', accountId: '1234567890123456789', parked: true, told: 0, archived: true });
+  });
 });
 
 describe('use-case walk-through: every server it is in (2026-09-27)', () => {

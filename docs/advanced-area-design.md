@@ -10,7 +10,7 @@ from a new place.
 | Control | Where | Code |
 |---|---|---|
 | Other Hatchabot servers: list, add (`POST /v1/peers`), forget (`DELETE /v1/peers/:id`) | Settings → **Hosts**, second section ("Other Hatchabot servers") | `paneServers`; `renderPeers`, `addPeer`, `delPeer` |
-| Move to another Hatchabot (`POST /v1/agents/:id/rehost`) | agent sheet → **Advanced** → *Machine* row, beside **Move…** | `v2Pane` (`case 'advanced'`), `rehostAgent` |
+| Move to another Hatchabot (`POST /v1/agents/:id/rehost`) | agent sheet → **Advanced** → *Machine* row, beside **Move…** | `renderV2Pane` (`case 'advanced'`), `rehostAgent` |
 | A token for moving agents here (rehost-scoped) | Settings → **Security** → Access tokens | `newCliToken('rehost')` |
 | Runtime images: the table, try on an agent, promote, delete a tag, the build line of a candidate | Settings → **Images** (first section) | `paneRuntime`; `loadRuntime`, `loadRuntimeImages`, `tryOnAgent`, `promoteImage`, `pollBaseBuild` |
 | Automatic rebuilds (policy, rebuild at once) | Settings → **Images** | `rbSection`; `loadRebuildPolicy`, `setRebuildPolicy`, `setRebuildAtOnce` |
@@ -62,6 +62,6 @@ fallback, the Hatchabot agent's action cards, the click-through).
 Code: `web/index.html` — `V2_SETTINGS`, `V2_SETTINGS_ALIAS`, `showTab`,
 `loadSettingsPane`, `initSettingsAdvanced`, `settingsAdvToggled`,
 `settingsAdvFolded`, `settingsAdvUnfold`, `loadRebuildSection`; the sheet's
-`v2Pane` (`case 'advanced'`, `#v2BetweenServers`). Tests: `scripts/ui-clickthrough.mjs` —
+`renderV2Pane` (`case 'advanced'`, `#v2BetweenServers`). Tests: `scripts/ui/first-suite.js` —
 `settingsAdvanced`, `advancedOldLinks`, `advancedActions`,
 `sheetBetweenServers`.

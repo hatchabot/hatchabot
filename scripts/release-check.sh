@@ -5,7 +5,7 @@
 # (.github/workflows/release.yml; docs/releasing.md):
 #
 #   scripts/release-check.sh <X.Y.Z> [--commit <sha>] [--repo owner/name] [--notes <file>] [--wait-ci] [--public <remote>]
-#   scripts/release-check.sh <X.Y.Z> --tagged [--repo owner/name] [--notes <file>]
+#   scripts/release-check.sh <X.Y.Z> --tagged [--repo owner/name] [--notes <file>] [--wait-ci]
 #
 # Before tagging, it refuses unless:
 #   - the commit is origin/main's head, or (with --commit) a commit on main;
@@ -22,8 +22,16 @@
 #     (and the image :stable) back.
 # With --tagged (the public repo's release workflow), the tag vX.Y.Z must
 # exist on origin and name a commit on main, and that commit is the one
-# checked; CI is not asked (the dev repo's CI passed before it was tagged,
-# and the publisher's gate checked the tree).
+# checked. CI is asked only with --wait-ci, which then checks and waits: the
+# run for the commit's push to main in --repo (the public repo, where the
+# publisher pushed the release commit to main and ci.yml ran on it; the dev
+# repo is private and another owner's, so the workflow's token cannot read
+# its runs). It fails closed then: no gh, no answer, no run, or a run that
+# did not pass is a refusal. Without --wait-ci, CI is not asked, and that is
+# how the release workflow runs it for now: the public repo's CI test job
+# does not finish on GitHub's runners (HB-1640), so its run never passes.
+# Until it does, a tag pushed by hand past release.sh, which checks the dev
+# repo's CI before tagging, is not CI-checked (HB-1630; docs/releasing.md).
 # On success it prints, for $GITHUB_OUTPUT: version=, tag=, commit=,
 # newest= (true when X.Y.Z is above every release tag and not a
 # pre-release: the `latest` image alias follows it) and prerelease=.
@@ -45,7 +53,7 @@ while [ $# -gt 0 ]; do
     *) [ -z "$VERSION" ] || die "one version only" 2; VERSION="${1#v}"; shift ;;
   esac
 done
-[ -n "$VERSION" ] || die "usage: release-check.sh <X.Y.Z> [--commit <sha>] [--repo owner/name] [--notes <file>] [--wait-ci] [--public <remote>] | <X.Y.Z> --tagged" 2
+[ -n "$VERSION" ] || die "usage: release-check.sh <X.Y.Z> [--commit <sha>] [--repo owner/name] [--notes <file>] [--wait-ci] [--public <remote>] | <X.Y.Z> --tagged [--repo owner/name] [--notes <file>] [--wait-ci]" 2
 [ "$TAGGED" = 0 ] || [ -z "$COMMIT$PUBLIC" ] || die "--tagged checks the tag's own commit: no --commit or --public with it" 2
 echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "\"$VERSION\" is not a version (X.Y.Z, or X.Y.Z-rc.N)." 2
 TAG="v$VERSION"
@@ -79,7 +87,7 @@ HAS="$(sed -nE 's/^  "version": "([^"]+)".*/\1/p' "$AT/package.json" | sed -n 1p
 [ "$HAS" = "$VERSION" ] || die "package.json at ${SHA:0:9} says ${HAS:-nothing}, not $VERSION — commit the version bump and land it first."
 SECTION="$(awk -v v="$VERSION" '
   index($0, "## [" v "]") == 1 { f = 1; next }
-  f && /^## \[/ { exit }
+  f && /^## / { exit }
   f { print }' "$AT/CHANGELOG.md")"
 grep -qF "## [$VERSION]" "$AT/CHANGELOG.md" || die "CHANGELOG.md at ${SHA:0:9} has no \"## [$VERSION]\" section."
 [ -n "$(printf '%s' "$SECTION" | tr -d '[:space:]')" ] || die "The CHANGELOG section for $VERSION is empty."
@@ -104,40 +112,11 @@ if [ "$TAGGED" = 0 ] && git show "$SHA:docker/Dockerfile.browser" > "$AT/Dockerf
   fi
 fi
 
-if [ "$TAGGED" = 1 ]; then
-  say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION"
-else
-  [ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ] || die "The tag $TAG already exists — a version is released once. Make a new patch version."
-  if [ -n "$PUBLIC" ]; then
-    P="$(git ls-remote --tags "$PUBLIC" "refs/tags/$TAG")" || die "Could not read the public repo's tags ($PUBLIC)."
-    [ -z "$P" ] || die "The tag $TAG already exists on the public repo — a version is released once. Make a new patch version."
-    # The release commit is the tag's whole tree, channels.json and all: a
-    # commit from before a promote put the channel back an hour later
-    # (audit, 2026-10-20). Against origin's main too: a promote landed
-    # there may not have reached the public repo yet.
-    git fetch -q --no-tags "$PUBLIC" +refs/heads/main:refs/hatchabot-check/public-main 2>/dev/null \
-      || die "Could not fetch main from the public repo ($PUBLIC)."
-    if git show "$SHA:channels.json" > "$AT/channels.json" 2>/dev/null; then
-      chan() { sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"v([^\"]+)\".*/\1/p" "$2" | sed -n 1p; }
-      for REF in refs/hatchabot-check/public-main "$MAIN"; do
-        git show "$REF:channels.json" > "$AT/there.json" 2>/dev/null || continue
-        WHERE="origin's main"; [ "$REF" = "$MAIN" ] || WHERE="the public repo's main"
-        for CH in stable beta; do
-          A="$(chan "$CH" "$AT/channels.json")"; B="$(chan "$CH" "$AT/there.json")"
-          [ -n "$A" ] && [ -n "$B" ] && [ "$A" != "$B" ] || continue
-          [ "$(printf '%s\n%s\n' "$A" "$B" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')" != "$A" ] || continue
-          # The commit has the promote (a rollback, as origin's main has it):
-          # only the publisher's fast lane has not carried it yet.
-          if [ "$REF" != "$MAIN" ] && git show "$MAIN:channels.json" 2>/dev/null | cmp -s - "$AT/channels.json"; then
-            die "channels.json at ${SHA:0:9} says $CH → v$A, as origin's main does, but the public repo's main still says v$B: that promote is waiting for the publisher's fast lane, and this release would get there first. Release once the public repo says v$A (to go sooner: gh workflow run publish.yml -R cksci/publisher)."
-          fi
-          die "channels.json at ${SHA:0:9} says $CH → v$A, but $WHERE says v$B: publishing it would move $CH back. Release a commit that has the promote in it."
-        done
-      done
-    fi
-    git update-ref -d refs/hatchabot-check/public-main 2>/dev/null || true
-  fi
-
+# ci_passed: the CI run for the push to main of $SHA in $REPO concluded
+# success. Waited for (to appear, then to finish) with --wait-ci; refused
+# otherwise, and whenever GitHub cannot tell. With --tagged it runs only
+# with --wait-ci (above).
+ci_passed() {
   # The run for the push to main, as promote.sh reads it: a pull request's run
   # on the same commit tested it merged onto whatever its base was then.
   command -v gh >/dev/null 2>&1 || die "Can't check CI: the gh command is not installed."
@@ -173,6 +152,48 @@ else
     done
   fi
   [ "$ST" = "completed success" ] || die "CI failed on ${SHA:0:9} (${ST#completed }): https://github.com/$REPO/actions/runs/$ID"
+}
+
+if [ "$TAGGED" = 1 ]; then
+  if [ "$WAIT" = 1 ]; then
+    ci_passed
+    say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION, CI passed on $REPO"
+  else
+    say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION (CI not asked: --wait-ci asks it)"
+  fi
+else
+  [ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ] || die "The tag $TAG already exists — a version is released once. Make a new patch version."
+  if [ -n "$PUBLIC" ]; then
+    P="$(git ls-remote --tags "$PUBLIC" "refs/tags/$TAG")" || die "Could not read the public repo's tags ($PUBLIC)."
+    [ -z "$P" ] || die "The tag $TAG already exists on the public repo — a version is released once. Make a new patch version."
+    # The release commit is the tag's whole tree, channels.json and all: a
+    # commit from before a promote put the channel back an hour later
+    # (audit, 2026-10-20). Against origin's main too: a promote landed
+    # there may not have reached the public repo yet.
+    git fetch -q --no-tags "$PUBLIC" +refs/heads/main:refs/hatchabot-check/public-main 2>/dev/null \
+      || die "Could not fetch main from the public repo ($PUBLIC)."
+    if git show "$SHA:channels.json" > "$AT/channels.json" 2>/dev/null; then
+      chan() { sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"v([^\"]+)\".*/\1/p" "$2" | sed -n 1p; }
+      for REF in refs/hatchabot-check/public-main "$MAIN"; do
+        git show "$REF:channels.json" > "$AT/there.json" 2>/dev/null || continue
+        WHERE="origin's main"; [ "$REF" = "$MAIN" ] || WHERE="the public repo's main"
+        for CH in stable beta; do
+          A="$(chan "$CH" "$AT/channels.json")"; B="$(chan "$CH" "$AT/there.json")"
+          [ -n "$A" ] && [ -n "$B" ] && [ "$A" != "$B" ] || continue
+          [ "$(printf '%s\n%s\n' "$A" "$B" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')" != "$A" ] || continue
+          # The commit has the promote (a rollback, as origin's main has it):
+          # only the publisher's fast lane has not carried it yet.
+          if [ "$REF" != "$MAIN" ] && git show "$MAIN:channels.json" 2>/dev/null | cmp -s - "$AT/channels.json"; then
+            die "channels.json at ${SHA:0:9} says $CH → v$A, as origin's main does, but the public repo's main still says v$B: that promote is waiting for the publisher's fast lane, and this release would get there first. Release once the public repo says v$A (to go sooner: gh workflow run publish.yml -R cksci/publisher)."
+          fi
+          die "channels.json at ${SHA:0:9} says $CH → v$A, but $WHERE says v$B: publishing it would move $CH back. Release a commit that has the promote in it."
+        done
+      done
+    fi
+    git update-ref -d refs/hatchabot-check/public-main 2>/dev/null || true
+  fi
+
+  ci_passed
   say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION, CI passed, the tag is free"
 fi
 

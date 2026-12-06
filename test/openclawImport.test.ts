@@ -14,6 +14,7 @@ import {
 } from '../src/orchestrator/transfer/openclawImport.js';
 import { openclawAgentIdForWorkspace } from '../src/orchestrator/transfer/cronImport.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { until } from './helpers/until.js';
 
 class MemSecrets implements SecretStore {
   private m = new Map<string, string>();
@@ -296,14 +297,23 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     // Bounded as on a Mac: a stuck service stop held the request for good.
     const how = gatewayRestart('linux', { PATH: '' });
     expect(how).toMatchObject({ cmd: 'systemctl', args: ['--user', 'restart', 'openclaw-gateway'], timeoutMs: 3 * 60_000 });
-    // A command that never ends is stopped at its bound, and says so.
+    // A command that never ends is stopped at its bound, and says so: "stopped after" is said only of one
+    // ended by a signal. This one lives past the test (ended in the finally): only the bound ends it. The bound is
+    // spawn's own timeout, a timer of Node's the test cannot move, so its answer is awaited 10 s at most: far past
+    // the 200 ms, and short of a bound floored at 15 s, which a wait as long as the test's let pass (HB-1631 review).
     const box = mkdtempSync(join(root, 'stuck-'));
-    const stuck = join(box, 'systemctl');
-    writeFileSync(stuck, '#!/bin/sh\nexec sleep 30\n');
+    const stuck = join(box, 'systemctl'), pidFile = join(box, 'pid');
+    writeFileSync(stuck, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 600\n`);
     chmodSync(stuck, 0o755);
-    const t0 = Date.now();
-    await expect(restartOpenclawGateway({ cmd: stuck, args: [], name: 'openclaw-gateway', timeoutMs: 200 })).rejects.toThrow(/Couldn't restart openclaw-gateway \(stopped after/);
-    expect(Date.now() - t0).toBeLessThan(10_000);
+    try {
+      let restarted: unknown;
+      void restartOpenclawGateway({ cmd: stuck, args: [], name: 'openclaw-gateway', timeoutMs: 200 }).then(() => { restarted = 'ended by itself'; }, (e: unknown) => { restarted = e; });
+      await until('the restart that does not end to be stopped at its bound', () => restarted, { ms: 10_000 });
+      expect(String(restarted)).toMatch(/Couldn't restart openclaw-gateway \(stopped after/);
+    } finally {
+      // Left running (not stopped at its bound): ended here, by its own pid only.
+      if (existsSync(pidFile)) try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* gone */ }
+    }
     // The config was changed before the restart failed: the answer says so, and what to run.
     const cfg = join(box, 'openclaw.json');
     writeConfig(cfg);

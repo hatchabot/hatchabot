@@ -105,8 +105,7 @@ export function createAgentSettings(deps: AgentSettingsDeps): AgentSettings {
       try {
         const own = (agentId: string): Promise<void> => settled(agentId).catch(() => undefined);
         const limitsOn = classes.limitsAfterRestart(own);
-        const ready = (agentId: string): Promise<void> => limitsOn.get(agentId) ?? own(agentId);
-        await Promise.all([models.applyOwed(ready), limits.tellRunning(ready), ...limitsOn.values()]);
+        await Promise.all([models.applyOwed(limitsOn.before), limits.tellRunning(limitsOn.before), limitsOn.done]);
       } catch (err) {
         deps.warn({ err: String((err as Error)?.message ?? err).slice(0, 300) }, 'settings.resume_failed');
       }

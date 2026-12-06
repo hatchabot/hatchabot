@@ -26,7 +26,8 @@ export const FOLDER_MARK_SUFFIX = '.uses-this-folder';
 /** What the app keeps beside its database, named for the folder: what a database moved to a folder of its own needs copied after it. */
 export const BESIDE_DATABASE = ['embed', 'embed-hosts', 'models', 'derived-builds', 'release-manifests', 'app-sources', 'mgmt-cli-home', 'limits-check.json'] as const;
 
-const SHARED_FOLDER_ENTRY = 'docs/troubleshooting.md, "Two installs share one data folder"';
+/** The playbook entry a refusal sends the owner to: its area file, as the index lists no entry (test/knowledgePack.test.ts holds it there). */
+const SHARED_FOLDER_ENTRY = 'docs/troubleshooting/install-and-upgrade-3.md, "Two installs share one data folder"';
 
 /**
  * The folder a move's copy of an agent goes to while it is under way, beside

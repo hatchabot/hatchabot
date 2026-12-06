@@ -1,11 +1,12 @@
 import type { Agent } from '../../domain/types.js';
 import { accessOverview, verifyAgentAccess, type AgentAccess, type VerifyResult } from './accessOverview.js';
 import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * Verify now (HB-0808, from src/api/routes.ts; docs/access-overview-design.md):
  * look inside the running agent, with no side effects, and record what is
- * there. One verification per agent at a time (`accessVerifies`, a lock):
+ * there. One verification per agent at a time (`accessVerifies`, an `underWay`):
  * each runs commands in the agent's container. Which agents the caller may
  * look at is the route's.
  */
@@ -18,17 +19,17 @@ export function createAccessChecks(deps: GoogleDeps, helpers: GoogleHelpers): Ac
   const { store, trace } = deps;
   const { connSyncDeps } = helpers;
   /** Verify now: look inside the running agent (no side effects) and record what is there. */
-  const accessVerifies = new Set<string>();
+  const accessVerifies = underWay();
   const verify: AccessChecks['verify'] = async (agent) => {
     // One verification per agent at a time: each runs commands in the agent's container,
     // and nothing else bounded how often (CodeQL js/missing-rate-limiting #78, 2026-10-24).
-    if (accessVerifies.has(agent.id)) return 'busy';
-    accessVerifies.add(agent.id);
+    const verifying = accessVerifies.tryEnter(agent.id);
+    if (!verifying) return 'busy';
     try {
       const result = await verifyAgentAccess(connSyncDeps(agent.hostId), agent.id);
       trace(agent.id)('access.verified', result.status === 'checked' ? { checked: result.checked } : { notCheckable: result.reason });
       return { result, access: accessOverview(store, store.getAgent(agent.id) ?? agent) };
-    } finally { accessVerifies.delete(agent.id); }
+    } finally { verifying(); }
   };
   return { verify };
 }

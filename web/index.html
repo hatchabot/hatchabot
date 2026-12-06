@@ -1283,7 +1283,7 @@
 <dialog id="consoleDlg" class="console-dlg" aria-label="Agent console">
   <div class="console-bar">
     <button id="consoleTitle" type="button" data-on-click="openConsoleSwitcher" title="Switch to another agent (⌘K / Ctrl+K)">Agent</button>
-    <div id="consoleTabs" class="ctabs" role="tablist" aria-label="Open consoles" hidden></div>
+    <div id="consoleTabBar" class="ctabs" role="tablist" aria-label="Open consoles" hidden></div>
     <button id="consoleAddTab" class="cbtn ctabadd" type="button" data-on-click="openConsoleSwitcher" title="Open another agent (⌘K / Ctrl+K)" aria-label="Open another agent">＋</button>
     <button id="consoleGearBtn" class="cbtn" hidden title="This agent's settings" aria-label="This agent's settings"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
     <button id="consoleApproveBtn" class="cbtn primary" hidden data-on-click="approveConsoleBrowser" data-on-click-args="[{&quot;$&quot;:&quot;el&quot;}]"
@@ -2995,9 +2995,10 @@
   <div id="choiceText" class="sub" style="margin-bottom:10px;white-space:pre-line"></div>
   <div id="choiceBtns" class="actions" style="justify-content:flex-end;gap:8px;flex-wrap:wrap"></div>
 </dialog>
-<!-- The page's own confirm(): askConfirm in web/app/core.js (HB-1626), one question at a time. -->
+<!-- The page's own confirm() and prompt(): askConfirm and askText in web/app/core.js (HB-1626), one question at a time. -->
 <dialog id="confirmDlg" role="alertdialog" aria-labelledby="confirmText" style="width:min(480px,94vw)">
   <div id="confirmText" style="margin-bottom:14px;white-space:pre-line"></div>
+  <input id="confirmField" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-labelledby="confirmText" style="margin-bottom:14px" hidden>
   <div class="actions" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
     <button id="confirmNo" data-on-click="confirmPick" data-on-click-args="[false]">Cancel</button>
     <button id="confirmYes" class="primary" data-on-click="confirmPick" data-on-click-args="[true]">OK</button>
@@ -3086,16 +3087,24 @@
   </div>
 </dialog>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toastBox"></div>
 
 <script src="app/core.js"></script>
 <script src="app/signin.js"></script>
 <script src="app/setup.js"></script>
 <script src="app/settings.js"></script>
-<script src="app/usage.js"></script>
+<script src="app/security.js"></script>
+<script src="app/keys.js"></script>
+<script src="app/messaging.js"></script>
+<script src="app/hosts.js"></script>
+<script src="app/backups.js"></script>
+<script src="app/sources.js"></script>
+<script src="app/classes.js"></script>
+<script src="app/bulk.js"></script>
 <script src="app/images.js"></script>
 <script src="app/moves.js"></script>
 <script src="app/create.js"></script>
+<script src="app/sheetstate.js"></script>
 <script src="app/connections.js"></script>
 <script src="app/values.js"></script>
 <script src="app/spend.js"></script>

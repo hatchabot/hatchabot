@@ -6,6 +6,7 @@ import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { guestConsoleSessionKey } from '../src/openclaw/consoleIdentity.js';
 import { publicClassFor, guestMay } from '../src/api/publicRoutes.js';
+import { until } from './helpers/until.js';
 
 /** GET /v1/recent: who sees which agents, which lines, and that sleepers stay asleep. */
 
@@ -164,6 +165,28 @@ describe('GET /v1/recent', () => {
   });
 });
 
+/**
+ * The list's answer with its timers faked (HB-1631): they move on 50 ms at a time, the request's in-memory work
+ * running between, until it answers, or throws once `withinMs` of them have gone by. A few seconds on the wall
+ * clock was the measure before, and a machine at load 40 to 130 stretches that; the list's own waits for a machine
+ * (3 s each) are what these tests are about, and faked time counts only them.
+ */
+async function answeredWithin<T>(withinMs: number, send: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    let answer: { r: T } | undefined;
+    void send().then((r) => { answer = { r }; }, () => { answer = undefined; });
+    for (let t = 0; t <= withinMs && !answer; t += 50) {
+      await vi.advanceTimersByTimeAsync(50);
+      await new Promise((r) => setImmediate(r));
+    }
+    if (!answer) throw new Error(`the list did not answer within ${withinMs} ms of its timers`);
+    return answer.r;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe('a machine that does not answer (2026-10-04)', () => {
   it('the agent list does not wait for it: it answers in a few seconds and fills that agent in later', async () => {
     const w = await world();
@@ -177,17 +200,14 @@ describe('a machine that does not answer (2026-10-04)', () => {
       }
       return real(ref, script);
     });
-    const t0 = Date.now();
-    const r = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) });
-    const took = Date.now() - t0;
+    const r = await answeredWithin(10_000, () => w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) }));
     expect(r.statusCode).toBe(200);
-    expect(took).toBeLessThan(10_000);
+    expect(release, 'the read it did not wait for is still held').toBeDefined();
     const tax = (r.json() as Array<{ id: string; lastActiveAt?: string }>).find((a) => a.id === 'r-ledger')!;
     expect(tax.lastActiveAt).toBeUndefined();
     release!();
-    await new Promise((res) => setTimeout(res, 30));
-    const again = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) })).json() as Array<{ id: string; lastActiveAt?: string }>;
-    expect(again.find((a) => a.id === 'r-ledger')!.lastActiveAt).toBeTruthy();
+    await until('the late read to fill that agent in', async () =>
+      ((await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) })).json() as Array<{ id: string; lastActiveAt?: string }>).find((a) => a.id === 'r-ledger')!.lastActiveAt);
   }, 20_000);
 });
 
@@ -200,15 +220,12 @@ describe('a machine whose agent check hangs (2026-10-04)', () => {
       if (ref === 'mock://r-ledger') { calls++; return new Promise(() => {}) as never; } // a laptop that never answers
       return realInfo(ref);
     });
-    const t0 = Date.now();
-    const r = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) });
+    const r = await answeredWithin(10_000, () => w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) }));
     expect(r.statusCode).toBe(200);
-    expect(Date.now() - t0).toBeLessThan(10_000);
     expect((r.json() as Array<{ id: string }>).map((a) => a.id)).toContain('r-ledger');
     const before = calls;
-    const t1 = Date.now();
-    await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) });
-    expect(Date.now() - t1).toBeLessThan(1_000); // skipped, not waited for again
+    // Skipped, not waited for again: it answers before 50 ms go by on its timers, and never asks that machine.
+    await answeredWithin(0, () => w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) }));
     expect(calls).toBe(before);
     // Every agent on that machine says its machine isn't answering (here the test world has one machine).
     const list = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) })).json() as Array<{ id: string; hostUnreachable?: boolean; state: string }>;

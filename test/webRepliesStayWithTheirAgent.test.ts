@@ -9,11 +9,12 @@
  * beside it) drives the same paths in a real browser. Names are the invented
  * household's (docs/deck/shot-data.mjs).
  */
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { webcrypto } from 'node:crypto';
 import { readPage } from '../scripts/page-source.mjs';
+import { until } from './helpers/until.js';
 
 const html = readPage(new URL('../web/index.html', import.meta.url).pathname); // with its scripts (web/app/, HB-0811)
 const js = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join('\n');
@@ -81,9 +82,11 @@ function page(names: string[], extra: Record<string, unknown> = {}, consts: stri
   const c = vm.createContext({
     $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON, Map, Set, Number, Array, Object, crypto: webcrypto, Uint8Array,
     agents: AGENTS.map((a) => ({ ...a })), profiles: [], agentClasses: [], appConfig: {},
-    sharingEpoch: 0, sharingView: 0, sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
+    sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
     api: async (url: string, init?: Init) => { calls.push({ url, ...init }); return {}; },
-    confirm: () => true, toast: (t: string) => { toasts.push(t); }, refresh: async () => {},
+    confirm: () => true, prompt: () => '', toast: (t: string) => { toasts.push(t); }, refresh: async () => {},
+    // The page's own dialog (askConfirm, askText: HB-1626), answered as the browser's box was, by this page's confirm and prompt.
+    askConfirm: async (text: string) => c.confirm(text), askText: async (text: string, o?: { value?: string }) => c.prompt(text, o?.value ?? ''),
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, fmtBytes: String,
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), onRepoPublic: noop, onParamTypeChange: noop,
     v2CtlDrawn: (el: { defaultValue?: string }) => el.defaultValue ?? '', editAgentId: 'a1', v2AgentId: null, editParamsFills: 0,
@@ -95,7 +98,7 @@ function page(names: string[], extra: Record<string, unknown> = {}, consts: stri
   // One "Its name: " helper for every answer about an agent (HB-0584, HB-0587, HB-0590), and one
   // for where an edit form's answer goes (forAgent), with the saves, reads and fills built on it (HB-0644),
   // and the forms' shared buttons, held by a press and given back to its own agent's forms (HB-1484), as shipped.
-  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved']) if (!(n in extra)) vm.runInContext(source(n), c);
+  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'withBusy']) if (!(n in extra)) vm.runInContext(source(n), c);
   if (!('sharingRead' in extra)) vm.runInContext(source('sharingRead'), c);
   for (const n of ['v2Find', 'v2Mine', 'sheetPresses', 'sheetListSaves', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS']) if (!(n in extra)) vm.runInContext(constant(n), c);
   for (const n of names) vm.runInContext(source(n), c);
@@ -213,14 +216,13 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
   const saves = () => {
     const sent: Array<{ title: string; body: string }> = [], gates: Array<ReturnType<typeof gate>> = [];
     const api = (_url: string, init: Init) => { sent.push(init.body as { title: string; body: string }); const g = gate(); gates.push(g); return g.p; };
-    const answer = async (i: number) => { await until(() => gates[i]); const b = sent[i]!; gates[i]!.open(draft('r-a', b.title.replaceAll('home-server', '{name}'), b.body.replaceAll('home-server', '{name}'))); };
+    const answer = async (i: number) => { await until(`save ${i + 1} sent`, () => gates[i]); const b = sent[i]!; gates[i]!.open(draft('r-a', b.title.replaceAll('home-server', '{name}'), b.body.replaceAll('home-server', '{name}'))); };
     return { sent, api, answer };
   };
-  const until = async (f: () => unknown) => { for (let i = 0; i < 50 && !f(); i++) await new Promise((r) => setTimeout(r, 1)); };
 
   it('words typed while it saved are kept, and saved too before it goes on (HB-0585)', async () => {
     const s = saves();
-    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), reportGen: 1, api: s.api });
+    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), api: s.api });
     $('reportRTitle').value = 'Backups stopped'; $('reportBody').value = 'It stopped.\nAt night.';
     const pending = c.reportSaveEdits();
     $('reportBody').value = 'It stopped.\nAt night. And on Sunday.';
@@ -235,7 +237,7 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
 
   it('masked in either save: the field shows what will be sent, and that is said once', async () => {
     const s = saves();
-    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), reportGen: 1, api: s.api });
+    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), api: s.api });
     $('reportRTitle').value = 'Backups stopped on home-server'; $('reportBody').value = 'It stopped.';
     const pending = c.reportSaveEdits();
     $('reportBody').value = 'It stopped. Typed while it saved.';
@@ -248,12 +250,12 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
 
   it('typed through the second save as well: nothing goes out, and it says why', async () => {
     const s = saves();
-    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), reportGen: 1, api: s.api });
+    const { c, $, toasts } = page(['reportSaveEdits'], { reportCur: draft('r-a', 'Backups stopped', 'It stopped.'), api: s.api });
     $('reportRTitle').value = 'Backups stopped'; $('reportBody').value = 'One.';
     const pending = c.reportSaveEdits();
     $('reportBody').value = 'One. Two.';
     await s.answer(0);
-    await until(() => s.sent.length === 2);
+    await until('the second save sent', () => s.sent.length === 2);
     $('reportBody').value = 'One. Two. Three.';
     await s.answer(1);
     expect(await pending).toBe(null);
@@ -264,9 +266,9 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
 
   it('discarding A leaves B, opened while A was deleted; with nothing opened since, A closes', async () => {
     const deleted = gate();
-    const { c, $ } = page(['reportDiscard'], { reportCur: draft('r-a', 'A', ''), reportGen: 1, reportLoading: null, api: () => deleted.p, reportLoadDrafts: async () => {} });
+    const { c, $ } = page(['reportDiscard'], { reportCur: draft('r-a', 'A', ''), reportLoading: null, api: () => deleted.p, reportLoadDrafts: async () => {} });
     const pending = c.reportDiscard();
-    c.reportCur = draft('r-b', 'B', 'B, being typed'); c.reportGen++; $('reportReview').hidden = false;
+    c.reportCur = draft('r-b', 'B', 'B, being typed'); c.latest('report'); $('reportReview').hidden = false;
     deleted.open({}); await pending;
     expect(c.reportCur.id).toBe('r-b');
     expect($('reportReview').hidden).toBe(false);
@@ -279,9 +281,9 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
 
   it('A opened again while it was deleted closes once the delete succeeds; a load of B begun meanwhile still paints', async () => {
     const deleted = gate();
-    const { c, $ } = page(['reportDiscard'], { reportCur: draft('r-a', 'A', ''), reportGen: 1, reportLoading: null, api: () => deleted.p, reportLoadDrafts: async () => {} });
+    const { c, $ } = page(['reportDiscard'], { reportCur: draft('r-a', 'A', ''), reportLoading: null, api: () => deleted.p, reportLoadDrafts: async () => {} });
     const pending = c.reportDiscard();
-    c.reportGen++; c.reportCur = draft('r-a', 'A', 'A, read again'); $('reportReview').hidden = false; // reportShow('r-a') answered
+    c.latest('report'); c.reportCur = draft('r-a', 'A', 'A, read again'); $('reportReview').hidden = false; // reportShow('r-a') answered
     deleted.open({}); await pending;
     expect(c.reportCur).toBe(null);
     expect([$('reportReview').hidden, $('reportForm').hidden]).toEqual([true, false]);
@@ -290,16 +292,16 @@ describe('Report a problem: a save or a discard leaves what came after it (HB-05
     c.api = () => second.p;
     c.reportCur = draft('r-a', 'A', ''); $('reportReview').hidden = false;
     const p2 = c.reportDiscard();
-    const loadingB = ++c.reportGen; c.reportLoading = 'r-b'; // reportShow('r-b') began
+    const loadingB = c.latest('report'); c.reportLoading = 'r-b'; // reportShow('r-b') began
     second.open({}); await p2;
-    expect([c.reportCur, $('reportReview').hidden, c.reportGen]).toEqual([null, true, loadingB]);
+    expect([c.reportCur, $('reportReview').hidden, loadingB.ok()]).toEqual([null, true, true]); // B's load is still the newest
   });
 
   it('A clicked again while it was deleted, its load still under way: that load does not paint the deleted draft', async () => {
     const deleted = gate(), loaded = gate();
     const painted: unknown[] = [];
     const { c, $ } = page(['reportDiscard', 'reportShow'], {
-      reportCur: draft('r-a', 'A', ''), reportGen: 1, reportLoading: null, reportLoadDrafts: async () => {}, reportPaint: (r: unknown) => painted.push(r),
+      reportCur: draft('r-a', 'A', ''), reportLoading: null, reportLoadDrafts: async () => {}, reportPaint: (r: unknown) => painted.push(r),
       api: (_url: string, init?: Init) => (init?.method === 'DELETE' ? deleted.p : loaded.p),
     });
     $('reportReview').hidden = false;
@@ -951,8 +953,8 @@ describe('the Telegram tab: people who use another agent, and a search test, are
     const reading = gate();
     const { c, $ } = page(['loadAccessMap'], { api: () => reading.p, accessRowsHTML: () => '' });
     const pending = c.loadAccessMap();
-    if (change === 'unrelated sheet closes') c.sharingView++;
-    else if (change === 'session ends') c.sharingEpoch++;
+    if (change === 'unrelated sheet closes') c.latest('sharingView');
+    else if (change === 'session ends') c.latest('sharing');
     else c.pagePerson = 'other-synthetic-owner';
     reading.open({ agents: [{ agentId: 'a1', name: 'Current account access', summary: { mismatches: 0, missing: 0, pending: 0 }, groups: [] }] });
     await pending;
@@ -966,8 +968,8 @@ describe('the Telegram tab: people who use another agent, and a search test, are
     if (change === 'newer read') {
       c.api = async () => [{ userId: 'current-person', name: 'Current person' }];
       await c.renderKnownPeople();
-    } else if (change === 'reopened sheet') c.sharingView++;
-    else if (change === 'ended session') c.sharingEpoch++;
+    } else if (change === 'reopened sheet') c.latest('sharingView');
+    else if (change === 'ended session') c.latest('sharing');
     else if (change === 'different person') c.pagePerson = 'other-synthetic-owner';
     else c.agents[0].role = 'user';
     listed.open([{ userId: 'old-person', name: 'Old person' }]); await pending;
@@ -1062,7 +1064,7 @@ describe('the AI sources: the poll reads the Costs charts again (HB-0474)', () =
       };
     };
     const { c } = page(['loadSpendChart'], {
-      spendRange: 'week', spendAgents: [], spendChartSeq: 0, spendChartHTML: () => '<svg>new</svg>',
+      spendRange: 'week', spendAgents: [], spendChartHTML: () => '<svg>new</svg>',
       // A first read that fails lets its chart go (unwatched), as the phone's fitted charts do.
       spendChartFit: null, spendChartsSeen: new Set(),
       api: async () => { throw new Error('The usage could not be read.'); },
@@ -1194,13 +1196,17 @@ describe('web chat: only what was said after the log was read is counted (HB-049
   const at = (minute: number) => new Date(Date.UTC(2026, 10, 8, 9, minute)).toISOString();
   const said = (n: number, from: number) => Array.from({ length: n }, (_, i) => [
     { role: 'user', text: 'ok', at: at(from + i) }, { role: 'assistant', text: 'Noted.', at: at(from + i) }]).flat();
-  /** n sends of "ok" after one read; `unsure` those with no answer. */
+  // Each open of the chat is a turn (latest('webChat'), HB-1624), one page's for every chat in a test: OPEN[0] an
+  // earlier open, OPEN[1] this one; latest('webChat') opens it again.
+  let latest = pageLatest(), OPEN = [latest('webChat'), latest('webChat')];
+  beforeEach(() => { latest = pageLatest(); OPEN = [latest('webChat'), latest('webChat')]; });
+  /** n sends of "ok" after one read; `unsure` those with no answer; `open`, the open each was sent in (OPEN). */
   const sends = (n: number, read: Record<string, unknown>, unsure = false, open = 0) =>
-    Array.from({ length: n }, () => ({ text: 'ok', logged: 10, untimed: 0, ...read, open, unsure }));
+    Array.from({ length: n }, () => ({ text: 'ok', logged: 10, untimed: 0, ...read, open: OPEN[open], unsure }));
   const READ = { after: at(9) }; // read at 9:09, with ten "ok" in it
   const chat = (sent: Record<string, unknown>[], extra: Record<string, unknown> = {}) => {
     const offered: string[] = [];
-    const p = page(['webChatOfferUnsure', 'webChatAnswered'], { webChatUnsure: new Map([['a1', sent]]), webChatOpens: 1, serverAheadMs: null, webChatGiveBack: (_id: string, text: string) => offered.push(text), ...extra }, ['webChatKey', 'WEBCHAT_CLOCKS_MS', 'WEBCHAT_DATE_MS', 'webChatSameWords']);
+    const p = page(['webChatOfferUnsure', 'webChatAnswered'], { webChatUnsure: new Map([['a1', sent]]), latest, serverAheadMs: null, webChatGiveBack: (_id: string, text: string) => offered.push(text), ...extra }, ['webChatKey', 'WEBCHAT_CLOCKS_MS', 'WEBCHAT_DATE_MS', 'webChatSameWords']);
     return { ...p, offered };
   };
   it('the same words said before the read do not stand in for a message that never arrived', () => {
@@ -1261,7 +1267,7 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     expect(offered).toEqual([]);
     expect(c.webChatUnsure.get('a1')).toEqual([answered, waiting]);
     // Its answer: a 504. The next reopen counts it with the first: one copy for two sends.
-    Object.assign(waiting, { waiting: false, unsure: true }); c.webChatOpens = 2;
+    Object.assign(waiting, { waiting: false, unsure: true }); latest('webChat');
     c.webChatOfferUnsure('a1', reread);
     expect(offered).toEqual(['ok']);
     expect(c.webChatUnsure.has('a1')).toBe(false);
@@ -1274,13 +1280,13 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     expect(c.webChatUnsure.get('a1')).toEqual([other]);
     c.webChatAnswered('a1', other);
     expect(c.webChatUnsure.has('a1')).toBe(false);
-    for (const before of [now({ unsure: true }), now({ waiting: true }), now({ open: 0 })]) {
+    for (const before of [now({ unsure: true }), now({ waiting: true }), now({ open: OPEN[0] })]) {
       const answered = now(), kept = chat([before, answered]);
       kept.c.webChatAnswered('a1', answered);
       expect(kept.c.webChatUnsure.get('a1')).toEqual([before, answered]);
     }
     // Answered after the chat was opened again: kept, for that open's read (its bubble is not on this log).
-    const late = now({ open: 0 }), reopened = chat([late]);
+    const late = now({ open: OPEN[0] }), reopened = chat([late]);
     reopened.c.webChatAnswered('a1', late);
     expect(reopened.c.webChatUnsure.get('a1')).toEqual([late]);
   });
@@ -1319,7 +1325,7 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     const two = chat([...sends(1, unread, true), answered]);
     two.c.webChatOfferUnsure('a1', { messages: [...said(3, 0), { role: 'user', text: 'ok', at: at(31) }] });
     expect(two.offered).toEqual(['ok']);
-    const now = { ...answered, open: 1 }, kept = chat([now]); // answered in this open, its read failed: not dropped
+    const now = { ...answered, open: OPEN[1] }, kept = chat([now]); // answered in this open, its read failed: not dropped
     kept.c.webChatAnswered('a1', now);
     expect(kept.c.webChatUnsure.get('a1')).toEqual([now]);
   });
@@ -1369,7 +1375,7 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     const log = [{ textContent: 'ok ', dataset: { at: at(5) } }];
     const { c, $ } = page(['webChatSend', 'webChatMessageId'], {
       webChatAgentId: 'a1', webChatDrafts: new Map(), webChatUnsure: new Map(), webChatSending: new Set(), pagePersonAway: false,
-      webChatOpens: 1, webChatReadOpen: 1, webChatUnread: false, v2Find: () => ({ name: 'Homework Helper' }),
+      latest, webChatReadOpen: OPEN[1], webChatUnread: false, v2Find: () => ({ name: 'Homework Helper' }),
       webChatWait: () => null, webChatGiveBack() {}, webChatAnswered() {},
       api: async () => { throw Object.assign(new Error('No answer within 280 s.'), { status: 504 }); },
     }, ['webChatCanSend', 'webChatSameWords', 'webChatBubble', 'webChatScroll']);
@@ -1385,12 +1391,12 @@ describe('web chat: only what was said after the log was read is counted (HB-049
   });
   it('"ok" sent while the log loaded and answered, then "ok" after the read with a 504: counted together by time, not twice', async () => {
     // The first's copy is in the read (9:10), and its bubble is answered: counted against the read, it was counted in both.
-    const early = { text: 'ok', after: undefined, logged: 0, untimed: 0, before: 0, open: 1, unsure: false, waiting: false, sentAt: at(10) };
+    const early = { text: 'ok', after: undefined, logged: 0, untimed: 0, before: 0, open: OPEN[1], unsure: false, waiting: false, sentAt: at(10) };
     const unsure = new Map([['a1', [early]]]);
     const log = [{ textContent: 'ok', dataset: { at: at(10) } }], answeredBubbles = [{ textContent: 'ok', dataset: {} }];
     const { c, $ } = page(['webChatSend', 'webChatMessageId'], {
       webChatAgentId: 'a1', webChatDrafts: new Map(), webChatUnsure: unsure, webChatSending: new Set(), pagePersonAway: false,
-      webChatOpens: 1, webChatReadOpen: 1, webChatUnread: false, v2Find: () => ({ name: 'Homework Helper' }),
+      latest, webChatReadOpen: OPEN[1], webChatUnread: false, v2Find: () => ({ name: 'Homework Helper' }),
       webChatWait: () => null, webChatGiveBack() {}, webChatAnswered() {},
       api: async () => { throw Object.assign(new Error('No answer within 280 s.'), { status: 504 }); },
     }, ['webChatCanSend', 'webChatSameWords', 'webChatBubble', 'webChatScroll', 'webChatKey']);
@@ -1405,10 +1411,11 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     expect([second.before, !!second.sentAt, c.webChatKey(second) === c.webChatKey(early)]).toEqual([0, true, true]);
     // The next open: the second arrived (9:11): nothing comes back. It did not: it does.
     const copy = (m: number) => ({ role: 'user', text: 'ok', at: at(m) });
-    const arrived = chat([...unsure.get('a1')!], { webChatOpens: 2 });
+    latest('webChat');
+    const arrived = chat([...unsure.get('a1')!]);
     arrived.c.webChatOfferUnsure('a1', { messages: [...said(9, 0), copy(10), copy(11)] });
     expect(arrived.offered).toEqual([]);
-    const lost = chat([...unsure.get('a1')!], { webChatOpens: 2 });
+    const lost = chat([...unsure.get('a1')!]);
     lost.c.webChatOfferUnsure('a1', { messages: [...said(9, 0), copy(10)] });
     expect(lost.offered).toEqual(['ok']);
   });

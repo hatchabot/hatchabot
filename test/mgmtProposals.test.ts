@@ -5,7 +5,8 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
-import { interruptedConfirmsNote, markInterruptedConfirms } from '../src/api/ops/mgmtChat.js';
+import { interruptedConfirmsNote } from '../src/api/ops/mgmtChat.js';
+import { markInterruptedConfirms } from '../src/orchestrator/ops/mgmtCards.js';
 import { makeWorld, seedRunningAgent } from './support/world.js';
 import { readFileSync } from 'node:fs';
 
@@ -232,10 +233,14 @@ describe('File it again: a card a restart cut off, as a new card for its owner t
   });
 
   it('a card confirmed long before the restart (the machine was off) is shown from the restart, its hour counted from then', async () => {
+    // From the restart: on or after the clock read before it, three days after the confirm (an order, not a
+    // wall-clock budget a loaded machine could outrun, HB-1631).
+    const before = Date.now();
     const t = await cutOff(3 * 24 * 3600_000);
     const cut = (await t.list()).recent.find((x) => x.confirmId === 'c_cut');
     expect(cut).toMatchObject({ interrupted: true, refiled: false });
-    expect(Date.now() - (cut!.resolvedAtMs as number)).toBeLessThan(60_000);
+    expect(cut!.resolvedAtMs as number).toBeGreaterThanOrEqual(before);
+    expect(cut!.resolvedAtMs as number).toBeLessThanOrEqual(Date.now());
   });
 
   it('is held to the limit of waiting cards, as the management agent is', async () => {

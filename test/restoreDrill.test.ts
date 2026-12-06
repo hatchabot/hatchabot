@@ -17,6 +17,7 @@ import Database from 'better-sqlite3';
 import { listDrills } from '../src/orchestrator/backups/drills.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { systemPathWithout } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 
 // These run the restore drill on real sets: 1-2 s alone, past vitest's 5 s
 // when the self-hosted runner shares the machine (PR #76, 2026-11-05).
@@ -31,7 +32,7 @@ function drillWorld() {
   const root = tmp('hb-drillrec-');
   const install = join(root, 'install');
   mkdirSync(join(install, 'scripts'), { recursive: true });
-  for (const f of ['restore-drill.sh', 'backup-owner.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join(repo, 'scripts', f)), { mode: 0o755 });
+  for (const f of ['restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join(repo, 'scripts', f)), { mode: 0o755 });
   symlinkSync(join(repo, 'node_modules'), join(install, 'node_modules'));
   symlinkSync(join(repo, 'src'), join(install, 'src'));
   const home = join(root, 'home'); mkdirSync(home);
@@ -46,7 +47,8 @@ function drillWorld() {
 // with (a + for each space in <started>); a label filter lists those it
 // matches, by key alone or key=value, with those times when the format asks
 // for its labels. Once the file DRILL_RM_HANG names is there, removing a
-// container or a volume never answers (30 s).
+// container or a volume never answers (90 s, past any test's own time: a run
+// that ends at all did not wait for it; exec'd, so a time limit's TERM ends it).
   writeFileSync(join(bin, 'docker'), `#!/usr/bin/env bash
 echo "$*" >> "${log}"
 labelled() {
@@ -63,10 +65,10 @@ case "$1" in
   volume)
     case "$2" in
       ls) case "$*" in *label=*) LIST="\${DRILL_VOLS:-}" labelled "$@" ;; *) echo "hatchabot-kitchen-1-vol"; echo "acl-restore-drill-123" ;; esac ;;
-      rm) [ ! -e "\${DRILL_RM_HANG:-/nonexistent}" ] || sleep 30 ;;
+      rm) [ ! -e "\${DRILL_RM_HANG:-/nonexistent}" ] || exec sleep 90 ;;
     esac
     exit 0 ;;
-  rm) [ ! -e "\${DRILL_RM_HANG:-/nonexistent}" ] || sleep 30; exit 0 ;;
+  rm) [ ! -e "\${DRILL_RM_HANG:-/nonexistent}" ] || exec sleep 90; exit 0 ;;
   run)
     # Once the file DRILL_RUN_HANG names is made, the restore never answers. Its
     # client passes a TERM on to the container (where the restore's shell, PID 1,
@@ -200,9 +202,7 @@ describe('the drill writes a record of every run', () => {
       env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started },
       stdio: 'ignore',
     });
-    const t0 = Date.now();
-    while (!existsSync(started) && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 20));
-    expect(existsSync(started)).toBe(true);
+    await until('the drill to begin its restore', () => existsSync(started));
     c.kill('SIGTERM');
     const code = await new Promise<number | null>((r) => c.on('exit', (n) => r(n)));
     expect(code).toBe(143);
@@ -225,13 +225,12 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
       env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started, DRILL_RM_HANG: started },
       stdio: 'ignore',
     });
-    const t0 = Date.now();
-    while (!existsSync(started) && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 20));
-    expect(existsSync(started)).toBe(true);
+    await until('the drill to begin its restore', () => existsSync(started));
     c.kill('SIGTERM');
     const code = await new Promise<number | null>((r) => c.on('exit', (n) => r(n)));
+    // Ended at all, inside the test's 60 s: its clean-up did not wait for a removal that never answers (90 s),
+    // and each went through the clean-up's limit (bounded.log), however long a loaded machine took (HB-1631).
     expect(code).toBe(143);
-    expect(Date.now() - t0).toBeLessThan(20_000);
     expect(w.lastRecord().result).toBe('failed');
     expect(readFileSync(join(w.root, 'bounded.log'), 'utf8')).toMatch(/^docker rm -f hatchabot-restore-drill-\d+-1\ndocker volume rm -f hatchabot-restore-drill-\d+-1\n$/);
   }, 60_000);
@@ -246,9 +245,7 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
       env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_RUN_HANG: started },
       stdio: 'ignore', detached: true,
     });
-    const t0 = Date.now();
-    while (!existsSync(started) && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 20));
-    expect(existsSync(started)).toBe(true);
+    await until('the drill to begin its restore', () => existsSync(started));
     let stopped = false;
     const closed = new Promise<number | null>((r) => c.on('close', (code) => r(code)));
     const callOff = scriptDeadline(c, 0, 25_000, { term: () => {}, stopped: () => { stopped = true; } });
@@ -740,9 +737,11 @@ describe('every docker call the drill makes has a time limit (HB-1374)', () => {
   /**
    * timeout as a shim, logging each call ("<seconds> <command>"): the short
    * calls' minute, and a volume list's two, made one second. docker as a
-   * shim in front of the world's, that never answers (30 s) to the call
-   * DRILL_HANG names; with DRILL_STUBBORN, deaf to the TERM too, so the
-   * time limit has to kill it (137).
+   * shim in front of the world's, that never answers (120 s, past the 60 s a
+   * run is given) to the call DRILL_HANG names; with DRILL_STUBBORN, deaf to
+   * the TERM too, so the time limit has to kill it (137). A run that ends by
+   * itself (a status, no signal) did not wait for that answer: the time
+   * limit ended the call, however long a loaded machine took (HB-1631).
    */
   function bounded() {
     const w = drillWorld();
@@ -754,20 +753,19 @@ d="$1"; shift; echo "$d $*" >> "${w.root}/timeout.log"; case "$d" in 60|120) d=1
 exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     writeFileSync(join(front, 'docker'), `#!/usr/bin/env bash
-case " $* " in *" \${DRILL_HANG:-no call} "*) [ -z "\${DRILL_STUBBORN:-}" ] || trap '' TERM; exec sleep 30 ;; esac
+case " $* " in *" \${DRILL_HANG:-no call} "*) [ -z "\${DRILL_STUBBORN:-}" ] || trap '' TERM; exec sleep 120 ;; esac
 exec "${join(w.root, 'bin', 'docker')}" "$@"
 `, { mode: 0o755 });
     const run = (hang?: string, stubborn = false) => {
-      const t0 = Date.now();
       const r = spawnSync('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
-        encoding: 'utf8', timeout: 25_000,
+        encoding: 'utf8', timeout: 60_000,
         env: {
           HOME: join(w.root, 'home'), PATH: `${front}:${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups,
           GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
           ...(hang ? { DRILL_HANG: hang } : {}), ...(stubborn ? { DRILL_STUBBORN: '1' } : {}),
         },
       });
-      return { ...r, took: Date.now() - t0 };
+      return r;
     };
     // Its docker calls (the first, "5 true", asks whether it takes --foreground).
     const limited = () => (existsSync(join(w.root, 'timeout.log')) ? readFileSync(join(w.root, 'timeout.log'), 'utf8').split('\n').filter((l) => / docker /.test(l)) : []);
@@ -791,8 +789,8 @@ exec "${join(w.root, 'bin', 'docker')}" "$@"
     for (const hang of ['version', 'inspect', 'ps', 'ls', 'create', 'rm']) {
       const { w, run } = bounded();
       const r = run(hang);
+      expect(r.signal, `${hang}: still running when the test gave up: ${r.stdout}${r.stderr}`).toBeNull();
       expect(r.status, `${hang}: ${r.stdout}${r.stderr}`).not.toBeNull();
-      expect(r.took, hang).toBeLessThan(20_000);
       const rec = w.lastRecord();
       if (hang === 'version') {
         expect(r.stderr).toContain('docker is not answering');
@@ -817,7 +815,7 @@ exec "${join(w.root, 'bin', 'docker')}" "$@"
     for (const hang of ['create', 'inspect']) {
       const { w, run } = bounded();
       const r = run(hang, true);
-      expect(r.took, hang).toBeLessThan(20_000);
+      expect(r.signal, `${hang}: still running when the test gave up: ${r.stdout}${r.stderr}`).toBeNull();
       expect(r.stderr, `${hang}: ${r.stdout}${r.stderr}`).not.toContain('failed to extract');
       const rec = w.lastRecord();
       if (hang === 'create') {

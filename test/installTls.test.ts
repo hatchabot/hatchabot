@@ -143,9 +143,9 @@ describe.skipIf(!haveOpenssl)('the CLI reaches its own https listener (HB-1375)'
 
   it('a request cut off by its signal ends, with the signal\'s reason as fetch gives it', async () => {
     const tls = ownTls(namedUrl, { cert: named.cert })!;
-    const started = Date.now();
+    // /slow never answers, and the request's own bound for its headers is 300 s: ended inside the test's
+    // 30 s, with the signal's TimeoutError, it was the signal that ended it, however long that took (HB-1631).
     await expect(pinnedFetch(`${namedUrl}/slow`, { signal: AbortSignal.timeout(200) }, tls)).rejects.toMatchObject({ name: 'TimeoutError' });
-    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   it('has fetch\'s own bounds: a connection, the answer\'s headers, and its body, each in time; an abort while the body streams ends it with the signal\'s reason; a redirect is not followed (review of HB-1375)', async () => {

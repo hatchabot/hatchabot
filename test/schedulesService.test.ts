@@ -210,6 +210,21 @@ describe('the passes', () => {
   const storeRead = (jobs: Array<Record<string, unknown>>) => ({ code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
   const madeInChat = { id: 'j1', name: 'Market summary', enabled: true, sessionTarget: 'isolated', delivery: { mode: 'announce' }, payload: { kind: 'agentTurn', message: 'Summarise.' }, updatedAtMs: 1000 };
 
+  it('one quick pass at a time: one asked while a pass runs does nothing; the next after it runs (HB-1622)', async () => {
+    const w = await world({ openclaw: '2026.9.8' });
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    const schedules = createSchedules({ ...w.deps, finishDeferredAdopts: async () => { w.adoptsFinished++; await held; } });
+    const first = schedules.sweeps.quickCronRetarget();
+    expect(w.adoptsFinished).toBe(1);
+    await schedules.sweeps.quickCronRetarget();
+    expect(w.adoptsFinished).toBe(1);
+    open();
+    await first;
+    await schedules.sweeps.quickCronRetarget();
+    expect(w.adoptsFinished).toBe(2);
+  });
+
   it('the quick pass gives waiting adopts their turn, re-points a task made in chat once, and not again until it changes', async () => {
     const w = await world({ openclaw: '2026.9.8' });
     w.provider.execResponses.set('sh', storeRead([madeInChat]));

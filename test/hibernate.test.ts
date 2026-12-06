@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { hibernateAgent, hibernateBlocker, hibernateSweep, NoLongerSleepy, resetHibernateState, wakeAgent, wakeSweep, WAKE_GIVE_UP, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
+import { hibernateAgent, hibernateBlocker, hibernateSweep, NoLongerSleepy, resetHibernateState, telegramHasMail, wakeAgent, wakeSweep, WAKE_GIVE_UP, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { worlds, world } from './helpers/trackedWorlds.js';
 
 /**
  * Hibernation: idle agents sleep (stopped, volume kept) and wake when wanted.
@@ -120,6 +121,57 @@ describe('put to sleep as it stops of its own accord (HB-1175)', () => {
     expect(slept.hibernatedAt).toBeTruthy();
     // One sleep, not two.
     expect([...first.events, ...deps.events].filter(([, e]) => e === 'agent.hibernated')).toHaveLength(1);
+  });
+});
+
+describe('one sweep of each kind at a time (HB-1622)', () => {
+  it('an idle sweep or a wake sweep started while one runs does nothing; the next after it runs', async () => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w, { id: 'a1', slug: 'quiet', accountId: 'quietbot', botToken: 'fake-token-Q' });
+    const gate = () => { let open!: () => void; const held = new Promise<void>((r) => { open = r; }); return { held, open }; };
+    let active = gate(), mail = gate();
+    active.open(); mail.open();
+    const deps = depsFor(w, {
+      lastActiveFor: async () => { await active.held; return new Date(Date.now() - 10 * HOUR).toISOString(); },
+      fetchImpl: (async () => { await mail.held; return new Response(JSON.stringify({ ok: true, result: [] })); }) as typeof fetch,
+    });
+    const listed = vi.spyOn(w.store, 'listAllActiveAgents');
+    active = gate();
+    const idle = hibernateSweep(deps, Date.now(), 6 * HOUR);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await hibernateSweep(deps, Date.now(), 6 * HOUR)).toEqual([]);
+    expect(listed).toHaveBeenCalledTimes(1);
+    active.open();
+    await idle;
+    if (w.store.getAgent(id)!.state !== 'STOPPED') await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
+    mail = gate();
+    const wake = wakeSweep(deps);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await wakeSweep(deps)).toEqual([]);
+    expect(listed).toHaveBeenCalledTimes(2);
+    mail.open();
+    expect(await wake).toEqual([]);
+    expect(await wakeSweep(deps)).toEqual([]);
+    expect(listed).toHaveBeenCalledTimes(3);
+    await hibernateSweep(deps, Date.now(), 6 * HOUR);
+    expect(listed).toHaveBeenCalledTimes(4);
+  });
+
+  it('while its bedtime mark is read, a wake poll finds no mail; once read, it asks Telegram again', async () => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w, { id: 'a1', slug: 'quiet', accountId: 'quietbot', botToken: 'fake-token-Q' });
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    let asked = 0;
+    const deps = depsFor(w, { fetchImpl: (async () => { asked++; await held; return new Response(JSON.stringify({ ok: true, result: [] })); }) as typeof fetch });
+    const sleeping = hibernateAgent(deps, w.store.getAgent(id)!, 'test');
+    await vi.waitFor(() => expect(asked).toBe(1));
+    expect(await telegramHasMail(deps, w.store.getAgent(id)!)).toBe(false);
+    expect(asked).toBe(1);
+    open();
+    await sleeping;
+    await telegramHasMail(deps, w.store.getAgent(id)!);
+    expect(asked).toBe(2);
   });
 });
 
@@ -539,5 +591,68 @@ describe('the 30th audit: by hand', () => {
     expect(w.store.getAgent(id)!.state).toBe('RUNNING');
     answer();
     expect((await ask).statusCode).not.toBe(500);
+  });
+});
+
+afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
+
+describe('sleep and a new scheduled task are judged under the same lock (audit #055)', () => {
+  afterEach(() => resetHibernateState());
+
+  it('by hand: a task added while the tasks are read is refused, not put to sleep with the agent', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const original = w.provider.exec.bind(w.provider);
+    let began!: () => void, finish!: () => void;
+    const reading = new Promise<void>((r) => { began = r; });
+    const hold = new Promise<void>((r) => { finish = r; });
+    const jobs: Array<{ id: string; enabled: boolean }> = [];
+    let first = true;
+    w.provider.exec = async (runtime, argv, opts) => {
+      if (argv[0] === 'cron' && argv[1] === 'list' && first) {
+        first = false;
+        const seen = [...jobs]; began(); await hold;
+        return { code: 0, stdout: JSON.stringify({ jobs: seen }), stderr: '' };
+      }
+      if (argv[0] === 'cron' && argv[1] === 'list') return { code: 0, stdout: JSON.stringify({ jobs }), stderr: '' };
+      if (argv[0] === 'cron' && argv[1] === 'add') { jobs.push({ id: 'fixture-task', enabled: true }); return { code: 0, stdout: '{"id":"fixture-task"}', stderr: '' }; }
+      return original(runtime, argv, opts);
+    };
+    const sleeping = w.f.inject({ method: 'POST', url: `/v1/agents/${id}/hibernate`, headers: as() });
+    await reading;
+    const task = { name: 'Fixture reminder', message: 'Read the fixtures', everyMinutes: 15, announce: false };
+    const refused = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/crons`, headers: as(), payload: task });
+    expect(refused.statusCode).toBe(409);
+    finish();
+    expect((await sleeping).statusCode).toBe(200);
+    expect(jobs).toEqual([]);
+    expect(w.store.getAgent(id)!.state).toBe('STOPPED');
+    // Awake again with a task: by hand is refused, saying why.
+    w.store.setHibernated(id, null);
+    w.store.setAgentState(id, 'RUNNING');
+    await w.provider.start(w.store.getAgent(id)!.runtimeRef!);
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/crons`, headers: as(), payload: task })).statusCode).toBe(201);
+    const again = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/hibernate`, headers: as() });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error).toMatch(/scheduled tasks of its own/);
+    expect(w.store.getAgent(id)!.state).toBe('RUNNING');
+  });
+
+  it('the idle sweep reads the tasks again under the lock: one added after its first read keeps the agent up', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    let reads = 0;
+    const quiet = new Date(Date.now() - 10 * 3_600_000).toISOString();
+    const deps: HibernateDeps = {
+      store: w.store, secrets: w.secrets, providerFor: () => w.provider,
+      lastActiveFor: async () => quiet,
+      // The first read (the sweep's) finds none; a task is added before the stop.
+      ownCrons: async () => (++reads === 1 ? [] : [{ enabled: true }]),
+      isBusy: () => false, log: () => () => {},
+    };
+    expect(await hibernateSweep(deps, Date.now(), 3_600_000)).toEqual([]);
+    expect(reads).toBe(2);
+    expect(w.store.getAgent(id)!.state).toBe('RUNNING');
+    expect(w.store.getAgent(id)!.hibernatedAt).toBeFalsy();
   });
 });

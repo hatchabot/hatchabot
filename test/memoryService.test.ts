@@ -291,11 +291,12 @@ describe('Recover context', () => {
   it('is not started while an ask, a checkpoint or a consult is answering (HB-0887)', async () => {
     const w = world();
     const a = w.agent('a');
-    expect(w.consults.turns.take('a')).toBe(true); // an ask, say
+    const ask = w.consults.turns.take('a'); // an ask, say
+    expect(ask).toBeTypeOf('function');
     expect(await w.m.history.recover(a, true)).toEqual({ ok: false, status: 429, error: 'It is already answering something — try again when that finishes.' });
     expect(w.shells).not.toContain('stage');
     expect(w.m.history.recovering('a')).toBe(false); // no slot left taken
-    w.consults.turns.release('a');
+    ask!();
     expect(await w.m.history.recover(a, true)).toMatchObject({ ok: true, body: { started: true } });
     w.m.stop();
   });
@@ -308,7 +309,7 @@ describe('Recover context', () => {
     expect(await w.m.history.recover(a, true)).toEqual({ ok: true, body: { started: true, conversations: 2, messages: 12, file: expect.any(String) } });
     expect(w.m.history.recovering('a')).toBe(true);
     // An ask, a checkpoint or a consult would go into the same conversation: they wait.
-    expect(w.consults.turns.take('a')).toBe(false);
+    expect(w.consults.turns.take('a')).toBeUndefined();
     expect(w.consults.turns.inFlight('a')).toBe(true);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(w.shells.filter((s) => s === 'look at the turn')).toHaveLength(1);
@@ -320,8 +321,9 @@ describe('Recover context', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(w.m.history.recovering('a')).toBe(false); // ninety seconds in, not fifteen minutes
     expect(w.m.history.answering('a')).toBe(false);
-    expect(w.consults.turns.take('a')).toBe(true);
-    w.consults.turns.release('a');
+    const turn = w.consults.turns.take('a');
+    expect(turn).toBeTypeOf('function');
+    turn!();
     expect(vi.getTimerCount()).toBe(0); // its ceiling and its looks went with it
     expect(await w.m.history.recover(a, true)).toMatchObject({ ok: true, body: { started: true } });
     w.m.stop();
@@ -357,12 +359,13 @@ describe('Recover context', () => {
     w.rebuilding.set('a', new Promise<void>((r) => { rebuilt = r; }));
     w.m.history.afterRebuild('a');
     w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
-    expect(w.consults.turns.take('a')).toBe(true); // an ask to the rebuilt agent
+    const ask = w.consults.turns.take('a'); // an ask to the rebuilt agent
+    expect(ask).toBeTypeOf('function');
     rebuilt();
     await vi.waitFor(() => expect(w.m.history.recovering('a')).toBe(false));
     expect(w.shells).not.toContain('stage');
     expect(w.shells).not.toContain('recovery turn');
-    w.consults.turns.release('a');
+    ask!();
     w.m.stop();
   });
 
@@ -376,12 +379,13 @@ describe('Recover context', () => {
       const asked = Date.now();
       w.m.history.afterRebuild(id);
       w.store.setAgentApplied(id, 'p1', 'claude-opus-4-8');
-      expect(w.consults.turns.take(id)).toBe(true); // an ask to the rebuilt agent
+      const ask = w.consults.turns.take(id); // an ask to the rebuilt agent
+      expect(ask).toBeTypeOf('function');
       rebuilt();
       await vi.waitFor(() => expect(w.m.history.recovering(id)).toBe(false));
       await vi.waitFor(() => expect(w.shells).toContain('stats'));
       await new Promise((r) => setImmediate(r));
-      w.consults.turns.release(id);
+      ask!();
       expect(w.shells).not.toContain('recovery turn');
       return asked;
     };
@@ -631,6 +635,21 @@ describe('the token steward', () => {
     expect(await next.m.steward.compact(next.store.getAgent('a')!, 'lines', 200, META)).toMatchObject({ ok: true, body: { action: { outcome: 'ok' } } });
   });
 
+  it('one compaction per agent at a time: one asked for while it runs is refused, and one after it starts (HB-1622)', async () => {
+    const w = world();
+    const a = w.agent('a');
+    let answer!: (r: ExecResult) => void;
+    w.answer = () => new Promise<ExecResult>((r) => { answer = r; });
+    const started = await w.m.steward.compact(a, 'summarise', undefined, META);
+    expect(started.ok && started.body).toMatchObject({ background: true });
+    expect(compactingNow.has('a')).toBe(true);
+    expect(await w.m.steward.compact(a, 'lines', 200, META)).toEqual({ ok: false, status: 409, error: 'A compaction of "Agent a" is already running.' });
+    answer({ code: 0, stdout: JSON.stringify({ ok: true, compacted: true, kept: 200 }), stderr: '' });
+    await vi.waitFor(() => expect(compactingNow.has('a')).toBe(false));
+    w.answer = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, compacted: true, kept: 200 }), stderr: '' });
+    expect(await w.m.steward.compact(w.store.getAgent('a')!, 'lines', 200, META)).toMatchObject({ ok: true, body: { action: { outcome: 'ok' } } });
+  });
+
   it('while a switch of source waits for its rebuild, the cap is judged and recorded for the source still running (HB-1170)', async () => {
     const w = world();
     // Saved onto the local source, still running the cloud one: the cap still matters until the rebuild.
@@ -711,9 +730,10 @@ describe('a child\'s distillation and its merge', () => {
     expect(w.m.proposals.cannotDistill(c)).toBeUndefined();
     for (const n of [1, 2, 3]) w.store.insertProposal({ id: `p${n}`, masterAgentId: 'm', childAgentId: 'c', childName: 'Agent c', text: 'x' });
     expect(w.m.proposals.cannotDistill(c)).toMatchObject({ status: 409 });
-    expect(w.consults.turns.take('c')).toBe(true);
+    const turn = w.consults.turns.take('c');
+    expect(turn).toBeTypeOf('function');
     expect(await w.m.proposals.distill(c, '')).toMatchObject({ status: 429 });
-    w.consults.turns.release('c');
+    turn!();
   });
 
   it('a master deleted, or a child taken off it, while the child writes gets no proposal, and says so (HB-1015)', async () => {
@@ -735,7 +755,9 @@ describe('a child\'s distillation and its merge', () => {
       expect(await distilling).toEqual({ ok: false, status: 409, error: 'Its master was deleted, or it was taken off it, while it wrote this: nothing was proposed.' });
       expect(w.store.listProposals('m')).toEqual([]);
       // Its turn is free again.
-      expect(w.consults.turns.take('c')).toBe(true);
+      const free = w.consults.turns.take('c');
+      expect(free).toBeTypeOf('function');
+      free!();
     }
   });
 

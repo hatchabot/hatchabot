@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { createTelegramRecovery, type TelegramRecoveryDeps } from '../src/orches
 import { createCliTokens } from '../src/orchestrator/accounts/cliTokens.js';
 import { createPeople } from '../src/orchestrator/accounts/people.js';
 import { DISCORD_ID } from './support/fixtures.js';
+import { until } from './helpers/until.js';
 
 /**
  * The accounts service with no HTTP server (HB-0808 step 15 part B): the
@@ -80,12 +81,13 @@ describe('switching to an account per person', () => {
     expect(w.env()).not.toContain('HATCHABOT_AUTH');
   });
 
-  it('a credentials problem is a 400 in its words, and nothing is made or written', async () => {
+  it('a credentials problem is a 400 in its words, and nothing is made or written; the next switch runs', async () => {
     const w = family();
     expect(await w.svc.switchOn(OWNER, () => ({ problem: 'Username must be 3–64 characters.' })))
       .toEqual({ ok: false, why: 'refused', status: 400, error: 'Username must be 3–64 characters.' });
     expect(w.store.countLocalAccounts()).toBe(0);
     expect(w.env()).not.toContain('HATCHABOT_AUTH');
+    expect(await w.svc.switchOn(OWNER, chosen())).toMatchObject({ ok: true });
   });
 
   it('one at a time: a second switch while the first runs is told to wait', async () => {
@@ -101,10 +103,11 @@ describe('switching to an account per person', () => {
     expect(await w.svc.switchOn(OWNER, chosen('other'))).toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_SWITCH_WAITING });
   });
 
-  it('an account made another way stays: the switch is refused', async () => {
+  it('an account made another way stays: the switch is refused, each time for that reason', async () => {
     const w = family();
     const made: LocalAccount = { id: 'acct-cli', username: 'made-by-cli', pwHash: '', pwSalt: '', hostOwner: true, disabled: false, createdAt: new Date().toISOString() };
     w.store.insertLocalAccount(made);
+    expect(await w.svc.switchOn(OWNER, chosen())).toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_ACCOUNT_EXISTS });
     expect(await w.svc.switchOn(OWNER, chosen())).toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_ACCOUNT_EXISTS });
     expect(w.store.localAccount('acct-cli')).toBeTruthy();
   });
@@ -127,6 +130,15 @@ describe('switching to an account per person', () => {
     const done = await w.svc.switchOn(OWNER, chosen());
     expect(done).toMatchObject({ ok: false, why: 'refused', status: 409 });
     expect(w.store.countLocalAccounts()).toBe(0);
+  });
+
+  it('a switch that failed lets the next one run: it is not told to wait (HB-1622)', async () => {
+    let envPath = '/nonexistent-dir-for-this-test/.env';
+    const w = family({ envPath: () => envPath });
+    expect(await w.svc.switchOn(OWNER, chosen())).toMatchObject({ ok: false, why: 'refused', status: 409, error: expect.not.stringMatching(/restart to finish/) });
+    envPath = w.envPath;
+    expect(await w.svc.switchOn(OWNER, chosen())).toMatchObject({ ok: true });
+    expect(w.env()).toMatch(/^HATCHABOT_AUTH=accounts$/m);
   });
 
   it('restarts 1.2 s after the answer only when supervised and allowed; stop() ends that timer', async () => {
@@ -390,6 +402,16 @@ describe('"Forgot password?" by Telegram', () => {
   });
 
   it('every send of an ask shares one time limit: three bots that hang take no longer than one (HB-0950 review)', async () => {
+    // The ask's one time limit is a signal the test fires (HB-1631): each AbortSignal.timeout the ask makes is
+    // recorded with its length and handed this controller's signal. Timed on the wall clock instead, a loaded
+    // machine's wait for a core was read as the ask's.
+    const timeUp = () => {
+      const made: number[] = [];
+      const limit = new AbortController();
+      const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => { made.push(ms); return limit.signal; });
+      onTestFinished(() => { spy.mockRestore(); });
+      return { made, fire: () => limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')) };
+    };
     const tokens = ['fake:a', 'fake:b', 'fake:c'];
     const tried: string[] = [];
     // Each bot hangs until the send's signal ends it.
@@ -401,10 +423,19 @@ describe('"Forgot password?" by Telegram', () => {
       listAllActiveAgents: () => tokens.map((_t, i) => ({ id: `a${i}`, ownerId: 'acct-owner', state: 'RUNNING' })),
       getChannelForAgent: (id: string, kind: string) => (kind === 'telegram' ? { secretRef: `tg/${id}`, accountId: `bot-${id}` } : undefined),
     });
-    const started = Date.now();
-    await r.svc.ask('member', PRIVATE);
-    const took = Date.now() - started;
-    expect(took, `${took} ms`).toBeLessThan(2000);
+    let time = timeUp();
+    let ended = false;
+    const asked = r.svc.ask('member', PRIVATE).finally(() => { ended = true; });
+    await until('the first bot to be sent the link', () => tried.length === 1);
+    // It hangs, and only the limit ends it: the ask waits on it, and no other bot is tried meanwhile.
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(ended).toBe(false);
+    expect(tried).toHaveLength(1);
+    time.fire();
+    await until('the ask to end once its time is up', () => ended);
+    await asked;
+    // One limit for the whole ask, the one it was given: the bots after the first are never tried.
+    expect(time.made).toEqual([300]);
     expect(tried).toHaveLength(1);
     // The one that hung may have delivered it: the link stays, and the log says time ran out.
     expect(r.accounts[1]!.claimCode).toBeTruthy();
@@ -412,18 +443,26 @@ describe('"Forgot password?" by Telegram', () => {
     expect(r.warned.at(-1)![0]).toMatchObject({ unconfirmed: [{ via: 'bot-a0' }], outOfTime: true });
 
     // A Discord DM takes no signal: its answer is waited for until the limit, and one that never comes may have arrived.
-    const dc = recovery({ sendWithinMs: 300, connectorFor: () => ({ dm: () => new Promise<boolean>(() => {}) }) as never }, {
+    let dmSent = false;
+    const dc = recovery({ sendWithinMs: 300, connectorFor: () => ({ dm: () => { dmSent = true; return new Promise<boolean>(() => {}); } }) as never }, {
       knownChannelUserId: () => undefined,
       identityOfUserAnywhere: (id: string) => (id === 'acct-member' ? DISCORD_ID : undefined),
       listAllowedChannelUserIds: () => [DISCORD_ID],
       getChannelForAgent: (_id: string, kind: string) => (kind === 'discord' ? { secretRef: 'dc/a1', accountId: 'house' } : undefined),
     });
-    const t0 = Date.now();
-    await dc.svc.ask('member', PRIVATE);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    time = timeUp();
+    ended = false;
+    const dcAsked = dc.svc.ask('member', PRIVATE).finally(() => { ended = true; });
+    await until('the Discord DM to be sent', () => dmSent);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(ended).toBe(false);
+    time.fire();
+    await until('the ask to stop waiting on the DM once its time is up', () => ended);
+    await dcAsked;
+    expect(time.made).toEqual([300]);
     expect(dc.accounts[1]!.claimCode).toBeTruthy();
     expect(dc.warned.at(-1)).toEqual([{ account: 'acct-member', unconfirmed: [{ via: 'discord:house', error: 'Discord did not answer in time' }] }, 'account.recovery_link_unconfirmed']);
-  }, 40_000);
+  });
 
   it('a bot that refuses hands the same link to the next, then to Discord; a link they had stays when none takes it (HB-0950)', async () => {
     const ok = async () => new Response('{"ok":true}');

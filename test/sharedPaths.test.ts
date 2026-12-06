@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { homedir } from 'node:os';
+import { describe, expect, it, afterEach } from 'vitest';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sharePathProblem } from '../src/domain/sharePaths.js';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { dirs, closers, tempDir, world } from './helpers/agentRoutesWorld.js';
 
 /**
  * Sharing a folder with an agent is deliberately powerful, so the list of
@@ -40,5 +42,87 @@ describe('sharePathProblem', () => {
 
   it('uses the real home by default', () => {
     expect(sharePathProblem(join(homedir(), '.ssh'))).toBeTruthy();
+  });
+});
+
+describe('sharePathProblem (audit 2026-09-13)', () => {
+  const home = '/home/alice';
+  it('refuses ancestors of forbidden paths, not just descendants', () => {
+    expect(sharePathProblem('/var', { home })).toMatch(/Refusing/); // ancestor of /var/lib/docker and docker.sock
+    expect(sharePathProblem('/var/run', { home })).toMatch(/Refusing/); // symlink on some hosts, ancestor of docker.sock on others
+    expect(sharePathProblem('/home', { home })).toBeDefined();
+    expect(sharePathProblem(home, { home })).toMatch(/whole home/);
+  });
+  it('refuses the installation, data, backups and credential dirs', () => {
+    for (const p of ['hatchabot-prod', 'agentclaw-prod', 'hatchabot-backups', '.docker', '.aws', '.gnupg', '.kube', '.config'])
+      expect(sharePathProblem(join(home, p), { home }), p).toBeDefined();
+    expect(sharePathProblem('/var/run/docker.sock', { home })).toMatch(/root/);
+  });
+  it('still allows an ordinary folder', () => {
+    expect(sharePathProblem(join(home, 'Documents/tax'), { home })).toBeUndefined();
+    expect(sharePathProblem(join(home, '.config/rclone'), { home })).toBeDefined(); // inside .config
+    expect(sharePathProblem('/srv/media', { home })).toBeUndefined();
+  });
+  it('refuses a custom backup folder, inside it and above it (review, 2026-10-22)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'share-nas-'));
+    mkdirSync(join(root, 'family', 'hatchabot'), { recursive: true });
+    mkdirSync(join(root, 'photos'));
+    symlinkSync(join(root, 'family'), join(root, 'nas-link'));
+    const was = process.env.HATCHABOT_BACKUP_DIR;
+    try {
+      process.env.HATCHABOT_BACKUP_DIR = join(root, 'family', 'hatchabot');
+      expect(sharePathProblem(join(root, 'family'), { home })).toMatch(/every backup/);
+      expect(sharePathProblem(join(root, 'family', 'hatchabot', '2026-10-01'), { home })).toMatch(/every backup/);
+      expect(sharePathProblem(join(root, 'photos'), { home })).toBeUndefined();
+      // Named through a link: the real folder is protected too.
+      process.env.HATCHABOT_BACKUP_DIR = join(root, 'nas-link', 'hatchabot');
+      expect(sharePathProblem(join(root, 'family'), { home })).toMatch(/every backup/);
+    } finally {
+      if (was === undefined) delete process.env.HATCHABOT_BACKUP_DIR; else process.env.HATCHABOT_BACKUP_DIR = was;
+    }
+  });
+  it('refuses a symlink and judges the real path', () => {
+    const root = mkdtempSync(join(tmpdir(), 'share-'));
+    mkdirSync(join(root, '.ssh'));
+    symlinkSync(join(root, '.ssh'), join(root, 'keys'));
+    expect(sharePathProblem(join(root, 'keys'), { home: root })).toMatch(/symlink/);
+    mkdirSync(join(root, 'docs'));
+    expect(sharePathProblem(join(root, 'docs'), { home: root })).toBeUndefined();
+  });
+});
+
+const OWNER = 'user-owner';
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+afterEach(async () => {
+  for (const c of closers.splice(0)) await c();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('folders (HB-0284, HB-0361)', () => {
+  it('a legacy folder is refused for an agent on a runner, which could not mount it', async () => {
+    const w = await world();
+    await w.agent('far', { hostId: 'h2' });
+    const p = tempDir('hb-folder-');
+    const r = await w.f.inject({ method: 'PATCH', url: '/v1/agents/far', headers: H, payload: { sharedPaths: [p] } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/runs on another machine/);
+    expect(w.store.getAgent('far')?.sharedPaths ?? []).toEqual([]);
+    // Taking folders away still works there.
+    expect((await w.f.inject({ method: 'PATCH', url: '/v1/agents/far', headers: H, payload: { sharedPaths: [] } })).statusCode).toBe(200);
+  });
+
+  it('a folder source must be a folder, not a file', async () => {
+    const w = await world();
+    await w.agent('folder');
+    const d = tempDir('hb-file-source-');
+    const file = join(d, 'report.txt');
+    writeFileSync(file, 'made-up notes');
+    const r = await w.f.inject({ method: 'POST', url: '/v1/agents/folder/data-sources', headers: H, payload: { kind: 'folder', access: 'ro', path: file } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/is a file, not a folder/);
+    expect(w.store.listDataSources('folder')).toEqual([]);
+    expect((await w.f.inject({ method: 'POST', url: '/v1/agents/folder/data-sources', headers: H, payload: { kind: 'folder', access: 'ro', path: d } })).statusCode).toBe(200);
   });
 });

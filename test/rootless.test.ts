@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
+import type { HostAddresses } from '../src/providers/provider.js';
 import { doctorReport, type DoctorFacts } from '../src/doctor.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 
@@ -123,7 +124,7 @@ describe('what depends on the host address', () => {
   it('an agent with peers is told this instance\'s address and port, not the root bridge on 8080', async () => {
     process.env.PORT = '8102';
     const w = await makeWorld();
-    (w.provider as unknown as { hostAddressForAgents: () => Promise<string> }).hostAddressForAgents = async () => '10.0.2.2';
+    (w.provider as unknown as { hostAddresses: HostAddresses }).hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, hostAddressForAgents: async () => '10.0.2.2', agentProxySource: async () => undefined };
     const a = await seedRunningAgent(w, { id: 'a1', slug: 'one', accountId: 'onebot' });
     const b = await seedRunningAgent(w, { id: 'a2', slug: 'two', accountId: 'twobot' });
     expect((await w.f.inject({ method: 'POST', url: '/v1/agent-peers/mesh', headers: as(), payload: { agentIds: [a, b], connect: true } })).statusCode).toBe(200);

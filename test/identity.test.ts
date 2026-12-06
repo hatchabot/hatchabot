@@ -3,9 +3,12 @@ import { generateKeyPairSync, createSign } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { IdentityVerifier, IdentityError, IdentityUnavailableError, principalFor } from '../src/api/signIn/identity.js';
 import { installErrorHandler } from '../src/api/errorHandler.js';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { _resetLoginThrottle, registerAuth, sessionTtlMs } from '../src/api/signIn/auth.js';
 import { publicApp } from './helpers/publicApp.js';
 import { principalOf } from '../src/api/principal.js';
+import { Store } from '../src/store/store.js';
+import Database from 'better-sqlite3';
+import { computePosture } from '../src/orchestrator/health/posture.js';
 
 const PROJECT = 'hatchabot-504222';
 const NOW = 1_800_000_000_000; // fixed clock
@@ -498,4 +501,77 @@ describe('a Google outage is not a failed sign-in (HB-0424)', () => {
       expect(back.status, JSON.stringify(back.json)).toBe(200);
     } finally { h.app.server.closeAllConnections(); await h.close(); }
   }, 60_000);
+});
+
+// Review, 2026-09-29: Google sign-in, and the posture check of its allow list.
+
+const SECRET = Buffer.alloc(32, 7);
+
+const cookieOf = (res: { cookies: Array<{ name: string; value: string }> }) => {
+  const c = res.cookies.find((x) => x.name === 'hatchabot_session');
+  return c ? `hatchabot_session=${c.value}` : '';
+};
+
+async function identityApp(token: Record<string, unknown>) {
+  const store = new Store(new Database(':memory:'));
+  const verifier = { verify: async () => ({ sub: 'g-someone', email: 'someone@example.com', expMs: Date.now() + 3_600_000, ...token }) };
+  const f = Fastify();
+  await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+  f.get('/v1/whoami', async (req) => principalOf(req));
+  return f;
+}
+
+beforeEach(() => _resetLoginThrottle());
+
+afterEach(() => { delete process.env.HATCHABOT_ALLOWED_EMAILS; delete process.env.HATCHABOT_SESSION_DAYS; });
+
+describe('Google sign-in', () => {
+  it('an unverified email gets its 401 and no session cookie', async () => {
+    process.env.HATCHABOT_ALLOWED_EMAILS = 'someone@example.com';
+    const f = await identityApp({ emailVerified: false });
+    const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
+    expect(s.statusCode).toBe(401);
+    expect(s.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('a session cookie carries the signed-in email to the principal', async () => {
+    const f = await identityApp({ emailVerified: true });
+    const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
+    expect(s.statusCode).toBe(200);
+    const cookie = cookieOf(s);
+    const me = await f.inject({ method: 'GET', url: '/v1/whoami', headers: { cookie } });
+    expect(me.json()).toMatchObject({ ownerId: 'user-g-someone', email: 'someone@example.com' });
+    expect((f as any).principalFromCookieHeader(cookie)?.email).toBe('someone@example.com');
+  });
+
+  it('an empty or mistyped HATCHABOT_SESSION_DAYS still gives a 14-day session', async () => {
+    const day = 24 * 3600 * 1000;
+    expect(sessionTtlMs(undefined)).toBe(14 * day);
+    expect(sessionTtlMs('')).toBe(14 * day);
+    expect(sessionTtlMs('two weeks')).toBe(14 * day);
+    expect(sessionTtlMs('0')).toBe(14 * day);
+    expect(sessionTtlMs('3')).toBe(3 * day);
+    process.env.HATCHABOT_SESSION_DAYS = '';
+    const f = await identityApp({ emailVerified: true });
+    const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
+    const maxAge = Number(/Max-Age=(\d+)/i.exec(String(s.headers['set-cookie']))?.[1]);
+    expect(maxAge).toBeGreaterThan(13 * 24 * 3600);
+    expect((await f.inject({ method: 'GET', url: '/v1/whoami', headers: { cookie: cookieOf(s) } })).statusCode).toBe(200);
+  });
+});
+
+describe('security posture: identity mode with no allowlist', () => {
+  const store = () => {
+    const s = new Store(new Database(':memory:'));
+    s.insertHost({ id: 'h1', ownerId: 'user-a', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    return s;
+  };
+  it('is critical when anyone can sign in, ok once a list is set, absent in other modes', () => {
+    const check = (mode: 'identity' | 'accounts') =>
+      computePosture(store(), { ownerId: 'user-a', isHostOwner: true, authMode: mode }).install.find((c) => c.key === 'allowed-emails');
+    expect(check('identity')?.level).toBe('critical');
+    process.env.HATCHABOT_ALLOWED_EMAILS = 'a@example.com, b@example.com';
+    expect(check('identity')).toMatchObject({ level: 'ok', title: 'Google sign-in limited to 2 addresses' });
+    expect(check('accounts')).toBeUndefined();
+  });
 });

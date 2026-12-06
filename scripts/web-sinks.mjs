@@ -25,9 +25,35 @@
 //
 // 6. An answer that comes after a later one of the same thing draws nothing: latest(key) in
 //    web/app/core.js (HB-1624). staleCounters lists the counters written by hand for it instead: each
-//    `++` of a name ending in Gen, Seq or Epoch (`++chanOpenGen`, `bp.gen++`), and each `++` whose number
-//    is kept to compare after an await (`const mine = ++n`, `gen = ++n`), whatever n is called.
-import { parseAst } from 'vite';
+//    increment (`++`, `+= 1`, `n = n + 1`) of a name ending in Gen, Seq, Epoch or Turn (`++chanOpenGen`,
+//    `bp.gen++`), and each one whose number is kept, or copied, to compare after an await (`const mine = ++n`
+//    and `mine === n`, `el.dataset.read = String(Number(el.dataset.read || 0) + 1)`, `const epoch = n` and
+//    `epoch === n`), whatever n is called; not a plain id (`const id = ++nextId`), never compared with it.
+//
+// 7. A button kept busy while a request is out: withBusy(button, fn) in web/app/core.js (HB-1626). busyPairs lists
+//    the pairs made by hand instead: in one function, `X.disabled = true` and, after an await, `X.disabled = false`
+//    of the same X (as written), whether or not it is turned on again as withBusy would (its options turn it on again
+//    only on a failure, only while the view is still theirs, with its words): a ceiling keeps the rest in sight.
+//
+// 8. What a file offers the page's other files (HB-1625). The page's scripts are classic, not modules: each top-level
+//    name of one is every other's to use, with nothing to say which are meant to be. A file names those it offers in
+//    a comment, `/* offers: a, b, c */` (offersOf; a file that offers nothing needs none), and crossFileUses lists each
+//    name a file takes from another file of its page, once, at its first use. The action table (the object given to
+//    ACTIONS in web/app/actions.js) is left out: the page's markup reaches those names through actionFor, and
+//    check-web holds the table to the markup and to the definitions (checkHandlers).
+import { parseAst as parseScript } from 'vite';
+
+/**
+ * Each script parsed once for every count below: check-web asks them all of every file, and parsing the same
+ * code again for each was half its time (HB-1640). The counts only read the tree; walk() marks a function with
+ * the name it is assigned to (__name), the same name each time.
+ */
+const trees = new Map();
+function parseAst(code) {
+  let tree = trees.get(code);
+  if (!tree) trees.set(code, tree = parseScript(code));
+  return tree;
+}
 
 const MARKUP_PROPS = new Set(['innerHTML', 'outerHTML', 'srcdoc']);
 /** A call whose first argument is markup the browser parses. */
@@ -351,29 +377,165 @@ export function idNames(code, ids) {
   return topNames(code).filter((t) => ids.has(t.name));
 }
 
-/** A name for a generation, a sequence or an epoch: what a counter of turns is called. */
-const COUNTER = /(Gen|Seq|Epoch)$|^(gen|seq|epoch)$/;
+/** A name for a generation, a sequence, an epoch or a turn: what a counter of turns is called. */
+const COUNTER = /(Gen|Seq|Epoch|Turn)$|^(gen|seq|epoch|turn)$/;
+const COMPARE = new Set(['===', '!==', '==', '!=', '<', '<=', '>', '>=']);
+/** The name a counter goes by: an identifier's, or a property's (`bp.gen`, `el.dataset.read`). */
+const counterName = (n) => (n?.type === 'Identifier' ? n.name : propName(n));
+/** `x` itself, out of `Number(x)`, `x || 0` and `x ?? 0`: what a `+ 1` adds one to. */
+function unwrapNumber(n) {
+  if (n?.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'Number' && n.arguments.length === 1) return unwrapNumber(n.arguments[0]);
+  if (n?.type === 'LogicalExpression' && (n.operator === '||' || n.operator === '??') && n.right.type === 'Literal' && n.right.value === 0) return unwrapNumber(n.left);
+  return n;
+}
+const isOne = (n) => n?.type === 'Literal' && n.value === 1;
 /**
  * @param {string} code one of the page's scripts
- * @returns {{ line: number, counter: string }[]} its stale-answer counters written by hand: a `++` of a
- *   …Gen, …Seq or …Epoch, or a `++` whose number is kept (`const mine = ++n`, `gen = ++n`)
+ * @param {string} [file] its name in web/app/: latest itself, in core.js, is the one meant
+ * @returns {{ line: number, counter: string }[]} its stale-answer counters written by hand, each place one goes up:
+ *   - an increment (`++`, `+= 1`, `n = n + 1`) of a name ending in Gen, Seq, Epoch or Turn;
+ *   - an increment whose new number is kept (`const mine = ++n`, `gen = n += 1`, `const read = String(Number(el.dataset.read || 0) + 1)`)
+ *     and compared after with the counter (`mine === n`, `el.dataset.read === read`), or with what it is written to (a mark of
+ *     the newest answered: `answered = turn` and `turn < answered`), whatever the counter is called;
+ *   - an increment of a name whose number is copied (`const epoch = n`, `{ epoch: n }`) and compared after with it.
+ *   A plain id (`const id = ++nextId`), never compared with its counter, is not one.
  */
-export function staleCounters(code) {
-  const out = [], lineAt = linesOf(code);
-  const visit = (node, parent) => {
-    if (!node || typeof node.type !== 'string') return;
-    if (node.type === 'UpdateExpression' && node.operator === '++') {
-      const counter = node.argument.type === 'Identifier' ? node.argument.name : propName(node.argument);
-      const kept = (parent?.type === 'VariableDeclarator' && parent.init === node) || (parent?.type === 'AssignmentExpression' && parent.right === node);
-      if (COUNTER.test(counter) || kept) out.push({ line: lineAt(node.start), counter: counter || '(computed)' });
-    }
+export function staleCounters(code, file = '') {
+  const out = [], lineAt = linesOf(code), ast = parseAst(code);
+  const own = file === 'core.js' ? ast.body.find((s) => s.type === 'FunctionDeclaration' && s.id?.name === 'latest') : null;
+  const each = (node, visit, parent = null) => {
+    if (!node || typeof node.type !== 'string' || node === own) return;
+    visit(node, parent);
     for (const k of Object.keys(node)) {
       if (k === 'type' || k === 'start' || k === 'end') continue;
       const v = node[k];
-      if (Array.isArray(v)) v.forEach((c) => visit(c, node));
-      else if (v && typeof v.type === 'string') visit(v, node);
+      if (Array.isArray(v)) v.forEach((c) => each(c, visit, node));
+      else if (v && typeof v.type === 'string') each(v, visit, node);
     }
   };
-  visit(parseAst(code), null);
+  // What is compared with what, and what each name is written from, by name.
+  const compared = new Set(), writtenFrom = new Map(), parents = new Map();
+  const names = (n) => { const found = []; each(n, (m) => { if (m.type === 'Identifier') found.push(m.name); }); return found; };
+  each(ast, (n, parent) => {
+    parents.set(n, parent);
+    if (n.type === 'BinaryExpression' && COMPARE.has(n.operator)) {
+      const a = counterName(n.left), b = counterName(n.right);
+      if (a && b) { compared.add(`${a} ${b}`); compared.add(`${b} ${a}`); }
+    }
+    const to = n.type === 'AssignmentExpression' && n.operator === '=' ? counterName(n.left) : n.type === 'VariableDeclarator' && n.id.type === 'Identifier' ? n.id.name : '';
+    const from = n.type === 'AssignmentExpression' ? n.right : n.type === 'VariableDeclarator' ? n.init : null;
+    if (to && from) for (const v of names(from)) writtenFrom.set(v, new Set([...(writtenFrom.get(v) ?? []), to]));
+  });
+  // Where its new number goes: past String(…) and Number(…), the name it is kept in.
+  const keptIn = (n) => {
+    let at = n, up = parents.get(at);
+    while (up?.type === 'CallExpression' && up.callee.type === 'Identifier' && (up.callee.name === 'String' || up.callee.name === 'Number') && up.arguments[0] === at) { at = up; up = parents.get(at); }
+    if (up?.type === 'VariableDeclarator' && up.init === at && up.id.type === 'Identifier') return up.id.name;
+    if (up?.type === 'AssignmentExpression' && up.operator === '=' && up.right === at) return counterName(up.left);
+    return '';
+  };
+  // Each increment: the node, the counter's name, and whether it is a `+ 1` that writes nothing back.
+  const ups = [], written = new Set();
+  const text = (n) => code.slice(n.start, n.end);
+  each(ast, (n) => {
+    if (n.type === 'UpdateExpression' && n.operator === '++') ups.push({ n, counter: counterName(n.argument) || '(computed)', sum: false });
+    else if (n.type === 'AssignmentExpression' && n.operator === '+=' && isOne(n.right)) ups.push({ n, counter: counterName(n.left) || '(computed)', sum: false });
+    else if (n.type === 'AssignmentExpression' && n.operator === '=' && n.right.type === 'BinaryExpression' && n.right.operator === '+'
+      && ((isOne(n.right.right) && text(n.right.left) === text(n.left)) || (isOne(n.right.left) && text(n.right.right) === text(n.left)))) {
+      written.add(n.right); // its `n + 1` is this increment, not another
+      ups.push({ n, counter: counterName(n.left) || '(computed)', sum: false });
+    } else if (n.type === 'BinaryExpression' && n.operator === '+' && (isOne(n.right) || isOne(n.left)) && !written.has(n)) {
+      const counter = counterName(unwrapNumber(isOne(n.right) ? n.left : n.right));
+      if (counter) ups.push({ n, counter, sum: true });
+    }
+  });
+  // Names whose number is copied as it is: `const epoch = n`, `epoch = n`, `{ epoch: n }`.
+  const copies = new Map();
+  const copy = (to, from) => { const c = counterName(from); if (to && c && (from.type === 'Identifier' || from.type === 'MemberExpression')) copies.set(c, new Set([...(copies.get(c) ?? []), to])); };
+  each(ast, (n) => {
+    if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.init) copy(n.id.name, n.init);
+    if (n.type === 'AssignmentExpression' && n.operator === '=') copy(counterName(n.left), n.right);
+    if (n.type === 'Property' && !n.computed && n.key.type === 'Identifier') copy(n.key.name, n.value);
+  });
+  const inc = new Set(ups.filter((u) => !u.sum).map((u) => u.counter));
+  for (const { n, counter, sum } of ups) {
+    const kept = keptIn(n);
+    const comparedKept = kept && (compared.has(`${kept} ${counter}`) || [...(writtenFrom.get(kept) ?? [])].some((to) => to !== kept && compared.has(`${kept} ${to}`)));
+    const copied = !sum && inc.has(counter) && [...(copies.get(counter) ?? [])].some((v) => compared.has(`${v} ${counter}`));
+    if ((!sum && COUNTER.test(counter)) || comparedKept || copied) out.push({ line: lineAt(n.start), counter });
+  }
+  return out.sort((a, b) => a.line - b.line);
+}
+
+const FUNCTION_NODE = /^(FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/;
+/**
+ * @param {string} code one of the page's scripts
+ * @param {string} [file] its name in web/app/: withBusy's own pair, in core.js, is the one meant
+ * @returns {{ line: number, button: string, within: string }[]} its buttons kept busy by hand: in one function (not one
+ *   inside it), `X.disabled = true`, and later `X.disabled = false` of the same X with an await between them
+ */
+export function busyPairs(code, file = '') {
+  const out = [], lineAt = linesOf(code);
+  const own = (fn, name) => {
+    const offs = [], ons = [], awaits = [];
+    const visit = (n) => {
+      if (!n || typeof n.type !== 'string' || (n !== fn.body && FUNCTION_NODE.test(n.type))) return;
+      if (n.type === 'AwaitExpression') awaits.push(n.start);
+      if (n.type === 'AssignmentExpression' && n.operator === '=' && propName(n.left) === 'disabled' && n.right.type === 'Literal' && typeof n.right.value === 'boolean') {
+        (n.right.value ? offs : ons).push({ button: code.slice(n.left.object.start, n.left.object.end).replace(/\s+/g, ''), at: n.start });
+      }
+      for (const k of Object.keys(n)) {
+        if (k === 'type' || k === 'start' || k === 'end') continue;
+        const v = n[k];
+        if (Array.isArray(v)) v.forEach(visit);
+        else if (v && typeof v.type === 'string') visit(v);
+      }
+    };
+    visit(fn.body);
+    for (const off of offs) {
+      if (ons.some((on) => on.button === off.button && on.at > off.at && awaits.some((w) => w > off.at && w < on.at))) out.push({ line: lineAt(off.at), button: off.button, within: name });
+    }
+  };
+  walk(parseAst(code), (n, fns) => {
+    if (FUNCTION_NODE.test(n.type) && !(file === 'core.js' && n.id?.name === 'withBusy')) own(n, fns.filter(Boolean).at(-1) ?? '(anonymous)');
+  });
+  return out;
+}
+
+/**
+ * The names a script offers the page's other scripts: those its `/* offers: a, b, c *\/` comment lists (HB-1625).
+ * @param {string} code
+ * @returns {{ names: string[], line: number } | null} the names and the comment's line, or null with no such comment
+ */
+export function offersOf(code) {
+  const m = /\/\*\s*offers:([^*]*)\*\//.exec(code);
+  return m ? { names: m[1].split(/[\s,]+/).filter(Boolean), line: lineOf(code, m.index) } : null;
+}
+
+/** The lines of the action table (`ACTIONS ??= { … }`, web/app/actions.js) in a script, or null with none. */
+function actionTableLines(code) {
+  let lines = null;
+  walk(parseAst(code), (n) => {
+    if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier' && n.left.name === 'ACTIONS' && n.right.type === 'ObjectExpression') lines = [lineOf(code, n.right.start), lineOf(code, n.right.end)];
+  });
+  return lines;
+}
+
+/**
+ * Each top-level name of another script of its page that a script uses (HB-1625): once, at its first use, and not
+ * the action table's, which the page's markup reaches through actionFor.
+ * @param {string} code
+ * @param {string} file its name in web/app/
+ * @param {Map<string, string>} owner each top-level name of the page's scripts, and the file that declares it
+ * @returns {{ line: number, name: string, from: string }[]}
+ */
+export function crossFileUses(code, file, owner) {
+  const table = actionTableLines(code), seen = new Set(), out = [];
+  for (const { name, line } of freeNames(code)) {
+    const from = owner.get(name);
+    if (!from || from === file || seen.has(name) || (table && line >= table[0] && line <= table[1])) continue;
+    seen.add(name);
+    out.push({ line, name, from });
+  }
   return out;
 }

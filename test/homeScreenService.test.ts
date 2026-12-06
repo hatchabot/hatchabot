@@ -263,7 +263,8 @@ describe('the model steward\'s reads', () => {
   it('lists the owner\'s changes and token actions with the notes, and seeds the ledger at start-up without throwing', () => {
     const store = new Store(new Database(':memory:'));
     const logged: string[] = [];
-    const m = createModelChanges({ store, log: { info: (_d, msg) => logged.push(msg), warn: (_d, msg) => logged.push(msg) } });
+    const unused = () => { throw new Error('not asked by the reads'); };
+    const m = createModelChanges({ store, log: { info: (_d, msg) => logged.push(msg), warn: (_d, msg) => logged.push(msg) }, providerFor: unused, trace: unused, syncContextCap: unused });
     m.atStart();
     expect(logged).not.toContain('model.ledger_backfill_failed');
     const r = m.changes(OWNER, 30, undefined);

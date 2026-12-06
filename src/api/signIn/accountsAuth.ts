@@ -1,10 +1,11 @@
-import { createHmac, randomBytes, randomUUID, scrypt as scryptCb } from 'node:crypto';
+import { createHmac, randomBytes, scrypt as scryptCb } from 'node:crypto';
 import { promisify } from 'node:util';
 import { loopbackIsRemote, type SharedBucket } from './auth.js';
 import { isPublic, viaProxy } from '../trust.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
 import type { LocalAccount } from '../../domain/types.js';
+import type { LocalAccounts } from '../../orchestrator/accounts/localAccounts.js';
 import type { Principal } from '../principal.js';
 import type { LinkSignIn } from './signinLink.js';
 import { setSessionCookie as setSessionCookieAs } from './sessionCookie.js';
@@ -23,6 +24,10 @@ import { safeEqual } from '../../util/safeEqual.js';
  * Each account's id IS its owner id, so the per-owner scoping every route
  * already does gives real separation: your agents, sources and invites are
  * yours. Account #1 is the host owner and manages the rest.
+ *
+ * The routes ask who may, check the passwords and codes they are given, and
+ * word the answer. Each change of an account is the accounts service's
+ * (src/orchestrator/accounts/localAccounts.ts, HB-1621).
  */
 
 const scrypt = promisify(scryptCb) as (p: string | Buffer, s: string | Buffer, k: number) => Promise<Buffer>;
@@ -79,7 +84,10 @@ export function passwordProblem(password: string): string | undefined {
 }
 
 export interface AccountsAuthDeps {
+  /** For what the routes read: an account, the agents and sources it still holds. */
   store: Store;
+  /** Every change of an account (the accounts service's `localAccounts`). */
+  accounts: LocalAccounts;
   secret: Buffer;
   /** Called with the account's owner id after a successful sign-in. */
   onAuthenticated?: (principal: Principal) => void;
@@ -87,8 +95,6 @@ export interface AccountsAuthDeps {
 }
 
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
-/** How long an unclaimed invitation stays good. */
-const CLAIM_TTL_MS = 48 * 60 * 60 * 1000;
 
 /**
  * Creating account #1 is the one action with no credential behind it, and the
@@ -200,27 +206,23 @@ function setSessionCookie(reply: FastifyReply, req: FastifyRequest, value: strin
   setSessionCookieAs(reply, req, value, TTL_MS / 1000);
 }
 
-/** How long the password chooser a sign-in link opens stays good. */
-const LINK_CLAIM_TTL_MS = 15 * 60_000;
-
 /**
  * A one-time sign-in link (signinLink.ts) for a local account. An account
  * that has a password gets an ordinary session. One that has never chosen a
  * password — above all the owner a provisioner made with `hatchabot accounts
  * create --host-owner` — is CLAIMED: its pending claim code (the link the
  * provisioner printed, good 48 hours) is replaced by a fresh one good 15
- * minutes, and the person is sent to choose their password with it. So the
- * printed link stops working the moment the signed one is used, and the owner
- * leaves with a password and a recovery code that work without the provider.
+ * minutes (`accounts.linkClaim`), and the person is sent to choose their
+ * password with it. So the printed link stops working the moment the signed
+ * one is used, and the owner leaves with a password and a recovery code that
+ * work without the provider.
  */
-export function signInLocalByLink(store: Store, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined): LinkSignIn {
+export function signInLocalByLink(store: Store, accounts: Pick<LocalAccounts, 'linkClaim'>, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined): LinkSignIn {
   if (!account) return { kind: 'refused', why: 'no-account' };
   if (account.disabled) return { kind: 'refused', why: 'disabled' };
   if (account.pwHash === '') {
     if (ownerFirstClaimFromPublic(req, account)) return { kind: 'refused', why: 'no-account' };
-    const code = randomBytes(16).toString('base64url');
-    store.setLocalAccountClaim(account.id, code, new Date(Date.now() + LINK_CLAIM_TTL_MS).toISOString());
-    return { kind: 'claim', ownerId: account.id, code };
+    return { kind: 'claim', ownerId: account.id, code: accounts.linkClaim(account.id) };
   }
   setSessionCookie(reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
   return { kind: 'session', ownerId: account.id };
@@ -249,7 +251,7 @@ export function registerAccountRoutes(
   },
   opts: { bootstrap?: boolean } = {},
 ): void {
-  const { store, secret } = deps;
+  const { store, accounts, secret } = deps;
   const allowBootstrap = opts.bootstrap !== false;
   /**
    * Before a secret is checked off the event loop (scrypt): take a place in
@@ -270,26 +272,9 @@ export function registerAccountRoutes(
    */
   const issueRecoveryCode = async (id: string, ifPwHash?: string): Promise<string | undefined> => {
     const { code, hash, salt } = await prepareRecoveryCode();
-    return store.setLocalAccountRecovery(id, hash, salt, ifPwHash) ? code : undefined;
+    return accounts.setRecoveryCode(id, hash, salt, ifPwHash) ? code : undefined;
   };
   const PASSWORD_CHANGED_MEANWHILE = 'Your password was changed while this was being checked (a reset?). Sign in again with the new one.';
-
-  /**
-   * A password changed or recovered takes the account's command-line tokens
-   * with it: a 90-day token minted from a borrowed session outlived every
-   * reset (night review, 2026-09-27). Agent call tokens are infrastructure
-   * and stay; a peer's rehost-scoped token opens only the move routes and
-   * stays too (re-pairing every peer after a password change is not wanted).
-   */
-  const revokeCliTokensOf = (id: string): number => {
-    let n = 0;
-    for (const t of store.listCliTokens(id)) {
-      if (t.scope === 'rehost') continue;
-      if (store.revokeCliToken(id, t.id)) n++;
-    }
-    if (n) app.log.warn({ account: id, revoked: n }, 'account.cli_tokens_revoked');
-    return n;
-  };
   /**
    * Who may manage accounts: the host owner's local account or, with Google
    * sign-in plus local accounts, the Google account that owns this machine
@@ -342,31 +327,13 @@ export function registerAccountRoutes(
       // them their way back in now, while they are here to write it down.
       // Hashed here, before the step below, which must not await.
       const recovery = await prepareRecoveryCode();
-      const id = `acct-${randomUUID()}`;
       // "No accounts yet" was checked before the hashing; two requests at once
       // both passed it and both became host owners (#7). So it is checked
       // again, and account #1 made, in one synchronous transaction: the
       // second request finds the first one's account and is refused.
-      const adopted = store.transact((): number | undefined => {
-        if (store.countLocalAccounts() > 0) return undefined;
-        store.insertLocalAccount({
-          id,
-          username,
-          displayName: req.body?.displayName?.trim() || undefined,
-          pwHash: hash,
-          pwSalt: salt,
-          hostOwner: true,
-          disabled: false,
-          createdAt: new Date().toISOString(),
-        });
-        // An install that ran in password mode has rows under the local owner;
-        // account #1 adopts them, exactly as the first identity sign-in does.
-        const rows = store.adoptLocalOwnerData(id);
-        store.recordAccount(id, username.includes('@') ? username : undefined);
-        store.setLocalAccountRecovery(id, recovery.hash, recovery.salt);
-        return rows;
-      });
-      if (adopted === undefined) return reply.code(403).send({ error: HAS_ACCOUNTS });
+      const made = accounts.createFirst({ username, displayName: req.body?.displayName?.trim() || undefined, pwHash: hash, pwSalt: salt }, recovery);
+      if (!made) return reply.code(403).send({ error: HAS_ACCOUNTS });
+      const { id, adopted } = made;
       if (adopted > 0) app.log.warn({ ownerId: id, rows: adopted }, 'first account adopted this installation\'s data');
       const recoveryCode = recovery.code;
       setSessionCookie(reply, req, mintSession(secret, id, hash, Date.now() + TTL_MS, store.sessionEpoch(id)));
@@ -398,8 +365,8 @@ export function registerAccountRoutes(
     if (store.localAccountByClaim(code)?.id !== account.id) {
       return reply.code(404).send({ error: 'That invitation has been used already, or it has expired. Ask for a new one.' });
     }
-    store.claimLocalAccount(account.id, hash, salt);
-    if (account.pwHash !== '') revokeCliTokensOf(account.id); // a reset, not a first claim
+    // A reset (not a first claim) takes the account's command-line tokens with it.
+    accounts.claim(account, hash, salt);
     // An owner made from the command line (`hatchabot accounts create`) meets the app here, for the first
     // time: the one person nobody can send a reset link gets a recovery code
     // now, as account #1 does at bootstrap.
@@ -447,9 +414,7 @@ export function registerAccountRoutes(
     if (target.id === me.id) {
       return reply.code(400).send({ error: 'Change your own password under "Your account" — you know the current one.' });
     }
-    const code = randomBytes(16).toString('base64url');
-    const expiresAt = new Date(Date.now() + CLAIM_TTL_MS).toISOString();
-    store.setLocalAccountClaim(target.id, code, expiresAt);
+    const { code, expiresAt } = accounts.resetLink(target.id);
     return { username: target.username, claimPath: `/?claim=${code}`, expiresAt };
   });
 
@@ -559,12 +524,12 @@ export function registerAccountRoutes(
     // the password (#8). The one that loses is answered as a used code is.
     const pw = await hashPassword(password);
     const recovery = await prepareRecoveryCode();
-    if (!store.recoverLocalAccount(account.id, account.recoveryHash!, pw, recovery)) {
+    // …and the account's command-line tokens revoked.
+    if (!accounts.recover(account.id, account.recoveryHash!, pw, recovery)) {
       guard.noteFailure(req);
       return noMatch();
     }
     const recoveryCode = recovery.code;
-    revokeCliTokensOf(account.id);
     // Recovered: the lock-out someone may have run up on this account ends.
     guard.clearFailures?.(account.username, account.id);
     app.log.warn({ account: account.id }, 'account.recovered_with_code');
@@ -618,22 +583,7 @@ export function registerAccountRoutes(
       if (store.localAccountByUsername(username)) {
         return reply.code(409).send({ error: 'That username is taken.' });
       }
-      const id = `acct-${randomUUID()}`;
-      const claimCode = password ? undefined : randomBytes(16).toString('base64url');
-      const { hash, salt } = password ? await hashPassword(password) : { hash: '', salt: '' };
-      store.insertLocalAccount({
-        id,
-        username,
-        displayName: req.body?.displayName?.trim() || undefined,
-        pwHash: hash,
-        pwSalt: salt,
-        hostOwner: false,
-        disabled: false,
-        createdAt: new Date().toISOString(),
-        claimCode,
-        claimExpires: claimCode ? new Date(Date.now() + CLAIM_TTL_MS).toISOString() : undefined,
-      });
-      store.recordAccount(id, username.includes('@') ? username : undefined);
+      const { id, claimCode } = accounts.add({ username, displayName: req.body?.displayName?.trim() || undefined, password: password ? await hashPassword(password) : undefined });
       return reply.code(201).send({ id, username, hostOwner: false, claimCode, claimPath: claimCode ? `/?claim=${claimCode}` : undefined });
     },
   );
@@ -668,10 +618,10 @@ export function registerAccountRoutes(
       // the account's, in one compare-and-swap: a reset made during the checks
       // (by the owner, or the command line) was overwritten, so the holder of
       // the old password kept the account the reset was meant to take back (#199).
-      if (!store.setLocalAccountPassword(target.id, hash, salt, self ? target.pwHash : undefined)) {
+      // Stored, it takes the account's command-line tokens with it.
+      if (!accounts.setPassword(target.id, hash, salt, self ? target.pwHash : undefined)) {
         return reply.code(409).send({ error: PASSWORD_CHANGED_MEANWHILE });
       }
-      revokeCliTokensOf(target.id);
       // Every session of that account dies with the old hash. Re-issue one for
       // the caller when it's their own, so changing it doesn't log them out.
       if (self) setSessionCookie(reply, req, mintSession(secret, target.id, hash, Date.now() + TTL_MS, store.sessionEpoch(target.id)));
@@ -711,7 +661,7 @@ export function registerAccountRoutes(
     if (what.length) {
       return reply.code(409).send({ error: `${target.username} still has ${what.join(', ')}. Remove ${what.length === 1 ? 'that' : 'those'} first.` });
     }
-    store.deleteLocalAccount(target.id); // also revokes their CLI tokens
+    accounts.remove(target.id); // also revokes their CLI tokens
     return { ok: true };
   });
 }

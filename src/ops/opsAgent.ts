@@ -124,9 +124,12 @@ Hatchabot's own source and docs, exactly as installed here, are open to you:
 search_source and read_source. docs/ and README.md explain every setting.
 Two files are written for you, for this release: docs/troubleshooting.md
 (known problems: symptom, how to check, cause, fix, the release that fixed
-it) and docs/architecture-map.md (where each feature's code is). Search the
-playbook for the symptom FIRST, and confirm with its Check before you trust
-it; use the map to go straight to the right code. "Fixed in" newer than the
+it; it is the index, listing each area's file in docs/troubleshooting/ and
+what the area covers) and docs/architecture-map.md (where each feature's
+code is; it is the index, each feature's section is in its file in
+docs/architecture-map/). Search the playbook for the symptom FIRST
+(search_source reads its area files), and confirm with its Check before you
+trust it; use the map to go straight to the right code. "Fixed in" newer than the
 installed version means the fix is an upgrade.
 1. "How do I…?" / "why does it do that?": look it up (search_source in docs/
    first, then the code) and answer from what it says, naming the place in

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { inlineScripts, pageScripts, pageWithScripts } from '../scripts/inline-scripts.mjs';
+import { cpuMs } from './helpers/cpuTime.js';
 
 describe('inlineScripts: the page code check-web and the web tests read (HB-0620)', () => {
   it('reads each bare <script> to the first </script>; text in a body is not markup', () => {
@@ -73,13 +74,12 @@ describe('inlineScripts: the page code check-web and the web tests read (HB-0620
   it('stays quick on hostile text', () => {
     // Big enough that time in the square of the length shows whatever the machine: a page of
     // 160,000 scripts took 4 s in each function when every script's line was counted from the
-    // top (HB-0850), and takes about 50 ms now. Each function is timed on its own.
+    // top (HB-0850), and takes about 50 ms now. Each function is timed on its own, in CPU time: the
+    // wall clock of a machine at load 40 to 130 is the test's wait for a core, not the code's cost (HB-1631).
     const hostile = ['<'.repeat(1_600_000), '<script>' + '<'.repeat(1_600_000), '<p>' + '</scrip'.repeat(240_000), '<script>a()</script>'.repeat(160_000)];
     for (const h of hostile) {
       for (const [name, read] of [['inlineScripts', () => inlineScripts(h)], ['pageScripts', () => pageScripts(h, () => '')]] as const) {
-        const t0 = performance.now();
-        try { read(); } catch { /* refused */ }
-        expect(performance.now() - t0, `${name}: ${h.slice(0, 20)}`).toBeLessThan(1000);
+        expect(cpuMs(() => { try { read(); } catch { /* refused */ } }, 1000), `${name}: ${h.slice(0, 20)}`).toBeLessThan(1000);
       }
     }
   });

@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: handOverBot */
 
 // ---- agent creation ---------------------------------------------------------
 
@@ -98,22 +99,22 @@ async function createAgent() {
   try { hostId = pickedHostId(); } catch (e) { $('createErr').textContent = e.message; return; }
   if (!profiles[0]) { $('createErr').textContent = 'Add an AI source first: ⚙ Settings → AI sources.'; return; }
   if (!hostId) { $('createErr').textContent = 'No host is configured on this server.'; return; }
-  $('createBtn').disabled = true;
-  try {
-    await api('/v1/agents', { method: 'POST', body: {
-      name, persona: $('agentPersona').value.trim() || undefined,
-      aiProfileId: (profiles.length > 1 && $('agentProfile').value) || profiles[0].id,
-      hostId,
-      // Only meaningful when the pool row was offered and declined.
-      skipPool: ($('agentPoolRow').style.display !== 'none' && !$('agentUsePool').checked) || undefined,
-      // Said either way: the API's own default (a bot) is for the CLI and scripts.
-      telegram: $('agentTelegram').checked,
-    }});
-    $('createDlg').close(); $('agentName').value = ''; $('agentPersona').value = '';
-    $('agentTelegram').checked = false; agentTelegramChanged();
-    await refresh(false);
-  } catch (e) { $('createErr').textContent = e.message; }
-  finally { $('createBtn').disabled = false; }
+  await withBusy($('createBtn'), async () => {
+    try {
+      await api('/v1/agents', { method: 'POST', body: {
+        name, persona: $('agentPersona').value.trim() || undefined,
+        aiProfileId: (profiles.length > 1 && $('agentProfile').value) || profiles[0].id,
+        hostId,
+        // Only meaningful when the pool row was offered and declined.
+        skipPool: ($('agentPoolRow').style.display !== 'none' && !$('agentUsePool').checked) || undefined,
+        // Said either way: the API's own default (a bot) is for the CLI and scripts.
+        telegram: $('agentTelegram').checked,
+      }});
+      $('createDlg').close(); $('agentName').value = ''; $('agentPersona').value = '';
+      $('agentTelegram').checked = false; agentTelegramChanged();
+      await refresh(false);
+    } catch (e) { $('createErr').textContent = e.message; }
+  });
 }
 
 // ---- adopt an existing OpenClaw agent --------------------------------------
@@ -185,96 +186,97 @@ function updateSelCount() {
 async function bringInSelected() {
   const picks = [...document.querySelectorAll('#adoptDiscover input[data-oc]:checked')].map(el => ocAgents[+el.dataset.oc]);
   if (!picks.length) { toast('Tick at least one agent to bring in.'); return; }
-  $('adoptBatchBtn').disabled = true;
-  $('adoptErr').textContent = '';
-  const rowSay = (i, m, color) => {
-    if (ocAgents[i]) ocRowNotes[ocAgents[i].workspace] = { text: m, color: color || 'var(--dim)' };
-    const el = $(`ocrow-${i}`); if (el) { el.textContent = m; el.style.color = color || 'var(--dim)'; }
-  };
-  const idxOf = a => ocAgents.indexOf(a);
+  await withBusy($('adoptBatchBtn'), async () => {
+    $('adoptErr').textContent = '';
+    const rowSay = (i, m, color) => {
+      if (ocAgents[i]) ocRowNotes[ocAgents[i].workspace] = { text: m, color: color || 'var(--dim)' };
+      const el = $(`ocrow-${i}`); if (el) { el.textContent = m; el.style.color = color || 'var(--dim)'; }
+    };
+    const idxOf = a => ocAgents.indexOf(a);
 
-  // 1. Hand over EVERY selected bot — disable each and restart the gateway ONCE,
-  // then verify each went quiet. We quiesce even bots already marked disabled in
-  // the config: "disabled but the gateway was never restarted" still polls, and
-  // discovery can't see that, so the restart is what actually stops the poller.
-  const toQuiesce = picks.filter(a => a.bot).map(a => a.bot.accountId);
-  let stillBusy = [], unconfirmed = [];
-  if (toQuiesce.length) {
-    for (const a of picks) if (a.bot) rowSay(idxOf(a), 'waiting for OpenClaw hand-over…');
-    try {
-      const r = await api('/v1/openclaw/quiesce', { method: 'POST', body: { accountIds: toQuiesce } });
-      stillBusy = r.stillBusy || [];
-      // Telegram did not answer for these, so OpenClaw's poller is not known
-      // to have stopped: taking the bot over could leave two pollers on it.
-      unconfirmed = r.unconfirmed || [];
-    } catch (e) {
-      $('adoptErr').style.color = ''; $('adoptErr').textContent = `Bot hand-over failed: ${e.message}`;
-      $('adoptBatchBtn').disabled = false; return;
+    // 1. Hand over EVERY selected bot — disable each and restart the gateway ONCE,
+    // then verify each went quiet. We quiesce even bots already marked disabled in
+    // the config: "disabled but the gateway was never restarted" still polls, and
+    // discovery can't see that, so the restart is what actually stops the poller.
+    const toQuiesce = picks.filter(a => a.bot).map(a => a.bot.accountId);
+    let stillBusy = [], unconfirmed = [];
+    if (toQuiesce.length) {
+      for (const a of picks) if (a.bot) rowSay(idxOf(a), 'waiting for OpenClaw hand-over…');
+      try {
+        const r = await api('/v1/openclaw/quiesce', { method: 'POST', body: { accountIds: toQuiesce } });
+        stillBusy = r.stillBusy || [];
+        // Telegram did not answer for these, so OpenClaw's poller is not known
+        // to have stopped: taking the bot over could leave two pollers on it.
+        unconfirmed = r.unconfirmed || [];
+      } catch (e) {
+        $('adoptErr').style.color = ''; $('adoptErr').textContent = `Bot hand-over failed: ${e.message}`;
+        return;
+      }
     }
-  }
 
-  // 2. Bring each in, one at a time (each takes over its own bot + copies files).
-  let ok = 0;
-  let crons = 0;
-  const adopted = [];
-  for (const a of picks) {
-    const i = idxOf(a);
-    if (a.bot && stillBusy.includes(a.bot.accountId)) { rowSay(i, '✗ bot still polled by OpenClaw — try again', 'var(--warn)'); continue; }
-    if (a.bot && unconfirmed.includes(a.bot.accountId)) { rowSay(i, "✗ couldn't confirm OpenClaw stopped using this bot (Telegram didn't answer) — try again", 'var(--warn)'); continue; }
-    try {
-      const { res, agentId } = await doAdopt({ path: a.workspace, name: a.name, reuse: !!a.bot, web: !a.bot, token: '', bot: a.bot, onStatus: m => rowSay(i, m) });
-      const c = adoptTasksCarried(res.crons);
-      crons += c;
-      const later = adoptTasksLater(res.crons), changed = adoptTasksChanged(res.crons);
-      rowSay(i, `✓ brought in${c ? ` · ${c} task${c > 1 ? 's' : ''} carried (disabled)` : ''}${later ? ` · ${later}` : ''}${changed ? ` · ${changed}` : ''}${adoptTasksMissed(res.crons)}`, 'var(--ok)'); ok++;
-      adopted.push({ agentId, name: a.name, workspace: a.workspace });
-    } catch (e) { rowSay(i, `✗ ${e.message}`, 'var(--warn)'); }
-  }
-  await refresh(true);
-  toast(`Brought in ${ok} of ${picks.length} agent(s)${crons ? ` · ${crons} scheduled task(s) carried, disabled for review` : ''}.`, 15000);
-  await offerFolders(adopted); // one prompt covering every agent's external data
-  await loadOpenclawAgents(); // adopted ones now show as already-in-Hatchabot
-  $('adoptBatchBtn').disabled = false;
+    // 2. Bring each in, one at a time (each takes over its own bot + copies files).
+    let ok = 0;
+    let crons = 0;
+    const adopted = [];
+    for (const a of picks) {
+      const i = idxOf(a);
+      if (a.bot && stillBusy.includes(a.bot.accountId)) { rowSay(i, '✗ bot still polled by OpenClaw — try again', 'var(--warn)'); continue; }
+      if (a.bot && unconfirmed.includes(a.bot.accountId)) { rowSay(i, "✗ couldn't confirm OpenClaw stopped using this bot (Telegram didn't answer) — try again", 'var(--warn)'); continue; }
+      try {
+        const { res, agentId } = await doAdopt({ path: a.workspace, name: a.name, reuse: !!a.bot, web: !a.bot, token: '', bot: a.bot, onStatus: m => rowSay(i, m) });
+        const c = adoptTasksCarried(res.crons);
+        crons += c;
+        const later = adoptTasksLater(res.crons), changed = adoptTasksChanged(res.crons);
+        rowSay(i, `✓ brought in${c ? ` · ${c} task${c > 1 ? 's' : ''} carried (disabled)` : ''}${later ? ` · ${later}` : ''}${changed ? ` · ${changed}` : ''}${adoptTasksMissed(res.crons)}`, 'var(--ok)'); ok++;
+        adopted.push({ agentId, name: a.name, workspace: a.workspace });
+      } catch (e) { rowSay(i, `✗ ${e.message}`, 'var(--warn)'); }
+    }
+    await refresh(true);
+    toast(`Brought in ${ok} of ${picks.length} agent(s)${crons ? ` · ${crons} scheduled task(s) carried, disabled for review` : ''}.`, 15000);
+    await offerFolders(adopted); // one prompt covering every agent's external data
+    await loadOpenclawAgents(); // adopted ones now show as already-in-Hatchabot
+  });
 }
 
 async function adoptInspect() {
   const path = $('adoptPath').value.trim();
   if (!path) { $('adoptErr').textContent = 'Enter the workspace folder path.'; return; }
   $('adoptErr').textContent = '';
-  $('adoptInspectBtn').disabled = true;
-  try {
-    const p = await api('/v1/workspaces/inspect', { method: 'POST', body: { path } });
-    adoptInspected = { path: p.path, existingBot: p.existingBot };
-    const md = p.markdownFiles || [];
-    const shown = md.slice(0, 8).join(', ') + (md.length > 8 ? `, +${md.length - 8} more` : '');
-    const skip = p.skipped?.length
-      ? html`<div class="sub" style="margin-top:4px">Skipping ${p.skipped.join(', ')} — built for this machine; the agent rebuilds them.</div>` : '';
-    // Links are not copied (a link means something else inside the agent):
-    // named here, so the copy is what this preview shows.
-    const links = p.links || [];
-    const linkLine = links.length
-      ? html`<div class="sub" style="margin-top:4px">Not copied — ${links.length === 1 ? 'a link' : `${links.length} links`}: ${links.slice(0, 6).join(', ')}${links.length > 6 ? `, +${links.length - 6} more` : ''}. Copy what it points at into the folder if the agent needs it.</div>` : '';
-    $('adoptPreview').innerHTML =
-      html`<div style="border:1px solid var(--line);border-radius:8px;padding:10px">
+  await withBusy($('adoptInspectBtn'), async () => {
+    try {
+      const p = await api('/v1/workspaces/inspect', { method: 'POST', body: { path } });
+      adoptInspected = { path: p.path, existingBot: p.existingBot };
+      const md = p.markdownFiles || [];
+      const shown = md.slice(0, 8).join(', ') + (md.length > 8 ? `, +${md.length - 8} more` : '');
+      const skip = p.skipped?.length
+        ? html`<div class="sub" style="margin-top:4px">Skipping ${p.skipped.join(', ')} — built for this machine; the agent rebuilds them.</div>` : '';
+      // Links are not copied (a link means something else inside the agent):
+      // named here, so the copy is what this preview shows.
+      const links = p.links || [];
+      const linkLine = links.length
+        ? html`<div class="sub" style="margin-top:4px">Not copied — ${links.length === 1 ? 'a link' : `${links.length} links`}: ${links.slice(0, 6).join(', ')}${links.length > 6 ? `, +${links.length - 6} more` : ''}. Copy what it points at into the folder if the agent needs it.</div>` : '';
+      $('adoptPreview').innerHTML =
+        html`<div style="border:1px solid var(--line);border-radius:8px;padding:10px">
         <div><b>${p.path}</b></div>
         <div class="sub" style="margin-top:2px">${p.files.length} files · ${(p.bytes / 1e6).toFixed(1)} MB · ${md.length} markdown${md.length ? `: ${shown}` : ''}</div>
         ${skip}${linkLine}
       </div>`;
-    // Suggest a name from the folder: "…/workspace-garden-advisor" → "Garden Advisor".
-    if (!$('adoptName').value) {
-      const base = (p.path.split('/').pop() || '').replace(/^workspace-/, '').replace(/[-_]+/g, ' ').trim();
-      if (base) $('adoptName').value = base.replace(/\b\w/g, c => c.toUpperCase());
+      // Suggest a name from the folder: "…/workspace-garden-advisor" → "Garden Advisor".
+      if (!$('adoptName').value) {
+        const base = (p.path.split('/').pop() || '').replace(/^workspace-/, '').replace(/[-_]+/g, ' ').trim();
+        if (base) $('adoptName').value = base.replace(/\b\w/g, c => c.toUpperCase());
+      }
+      renderAdoptBot(p.existingBot);
+      $('adoptForm').hidden = false;
+      $('adoptBtn').disabled = false;
+    } catch (e) {
+      adoptInspected = null;
+      $('adoptPreview').innerHTML = '';
+      $('adoptForm').hidden = true;
+      $('adoptBtn').disabled = true;
+      $('adoptErr').textContent = e.message;
     }
-    renderAdoptBot(p.existingBot);
-    $('adoptForm').hidden = false;
-    $('adoptBtn').disabled = false;
-  } catch (e) {
-    adoptInspected = null;
-    $('adoptPreview').innerHTML = '';
-    $('adoptForm').hidden = true;
-    $('adoptBtn').disabled = true;
-    $('adoptErr').textContent = e.message;
-  } finally { $('adoptInspectBtn').disabled = false; }
+  });
 }
 
 /**
@@ -661,7 +663,7 @@ async function offerFolders(items) {
   }
   if (!finds.length) return;
   const lines = finds.map(f => `  • ${f.path}  →  ${f.name}`).join('\n');
-  if (!confirm(`These agents read folders outside their workspace:\n\n${lines}\n\nShare them read-only (mounted at their original path) so the agents can still reach them — each is rebuilt now, which stops whatever it is doing? You can change this in ⚙ Configuration later.`)) return;
+  if (!await askConfirm(`These agents read folders outside their workspace:\n\n${lines}\n\nShare them read-only (mounted at their original path) so the agents can still reach them — each is rebuilt now, which stops whatever it is doing? You can change this in ⚙ Configuration later.`)) return;
   const toRebuild = new Set();
   for (const f of finds) {
     try {
@@ -680,29 +682,30 @@ async function runAdopt() {
   const name = $('adoptName').value.trim();
   if (!name) { $('adoptErr').textContent = 'Give the agent a name.'; return; }
   $('adoptErr').textContent = '';
-  $('adoptBtn').disabled = true;
   const set = m => { $('adoptErr').style.color = 'var(--dim)'; $('adoptErr').textContent = m; };
-  try {
-    const web = !!$('adoptWeb')?.checked;
-    const { res, agentId, workspace } = await doAdopt({
-      path: adoptInspected.path,
-      name,
-      web,
-      reuse: !web && !!$('adoptReuse')?.checked,
-      token: web ? '' : ($('adoptToken')?.value.trim() || ''),
-      bot: adoptInspected.existingBot,
-      onStatus: set,
-    });
-    $('adoptDlg').close();
-    const later = adoptTasksLater(res.crons), changed = adoptTasksChanged(res.crons), carried = adoptTasksCarried(res.crons);
-    const cronNote = (carried ? ` Carried ${carried} scheduled task${carried > 1 ? 's' : ''} (disabled — review and enable in its Tasks).` : '')
-      + (later ? ` ${later}.` : '') + (changed ? ` ${changed}.` : '') + adoptTasksMissed(res.crons);
-    toast(`Adopted ${res.files} files (${(res.bytes / 1e6).toFixed(1)} MB) into “${name}”.${cronNote}${web ? ' No Telegram: talk to it in the web console (click its icon).' : ''} The original is untouched — retire it when you're happy.`, 45000);
-    await refresh(true);
-    await offerFolders([{ agentId, name, workspace }]);
-  } catch (e) {
-    await refresh(false);
-    $('adoptErr').style.color = '';
-    $('adoptErr').textContent = e.message;
-  } finally { $('adoptBtn').disabled = false; }
+  await withBusy($('adoptBtn'), async () => {
+    try {
+      const web = !!$('adoptWeb')?.checked;
+      const { res, agentId, workspace } = await doAdopt({
+        path: adoptInspected.path,
+        name,
+        web,
+        reuse: !web && !!$('adoptReuse')?.checked,
+        token: web ? '' : ($('adoptToken')?.value.trim() || ''),
+        bot: adoptInspected.existingBot,
+        onStatus: set,
+      });
+      $('adoptDlg').close();
+      const later = adoptTasksLater(res.crons), changed = adoptTasksChanged(res.crons), carried = adoptTasksCarried(res.crons);
+      const cronNote = (carried ? ` Carried ${carried} scheduled task${carried > 1 ? 's' : ''} (disabled — review and enable in its Tasks).` : '')
+        + (later ? ` ${later}.` : '') + (changed ? ` ${changed}.` : '') + adoptTasksMissed(res.crons);
+      toast(`Adopted ${res.files} files (${(res.bytes / 1e6).toFixed(1)} MB) into “${name}”.${cronNote}${web ? ' No Telegram: talk to it in the web console (click its icon).' : ''} The original is untouched — retire it when you're happy.`, 45000);
+      await refresh(true);
+      await offerFolders([{ agentId, name, workspace }]);
+    } catch (e) {
+      await refresh(false);
+      $('adoptErr').style.color = '';
+      $('adoptErr').textContent = e.message;
+    }
+  });
 }

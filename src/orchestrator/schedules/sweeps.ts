@@ -6,6 +6,7 @@ import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
 import type { SchedulesDeps } from './schedules.js';
 import { dueTaskNotes, taskNoteText } from './taskNotes.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * The passes over every running agent's tasks (HB-0808): the full pass after
@@ -187,10 +188,10 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
    * the adopts still waiting for their agent their turn (finishDeferredAdopts).
    */
   const quickTried = new Map<string, string>();
-  let quickRunning = false;
+  const quickRunning = underWay();
   const quickCronRetarget = async () => {
-    if (quickRunning) return;
-    quickRunning = true;
+    const pass = quickRunning.tryEnter();
+    if (!pass) return;
     try {
       try { await finishDeferredAdopts(); } catch { /* next time */ }
       let agents: Agent[];
@@ -217,7 +218,7 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
         } catch { /* its gateway is not answering: next time */ }
       }
     } finally {
-      quickRunning = false;
+      pass();
     }
   };
 

@@ -3,6 +3,7 @@ import type { AIProfile } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { claudePlanAllowed } from '../../config/claudePlan.js';
+import type { IconCompleter } from '../../orchestrator/homeScreen/agentIcons.js';
 
 /**
  * The management chat's LLM rides one of the owner's AI sources, proxied
@@ -104,6 +105,33 @@ export async function runMgmtCompletion(
   const { completeViaCli } = await import('./cliChatModel.js');
   const oauthToken = profile.secretRef ? await deps.secrets.get(profile.secretRef) : undefined;
   return (deps.cliComplete ?? completeViaCli)({ model: profile.model, oauthToken }, req);
+}
+
+/**
+ * The home screen's icon picks (ui v2) through the owner's management AI:
+ * one call covers a batch (orchestrator/homeScreen/agentIcons.ts), or
+ * undefined when the owner has none, and then a keyword table picks; either
+ * way the result is validated to one emoji and a palette colour. The reply
+ * is its text blocks, joined. registerRoutes declared it until HB-1619.
+ */
+export function iconCompleterFor(store: Store, deps: RunCompletionDeps): (ownerId: string, maxTokens: number) => IconCompleter | undefined {
+  return (ownerId, maxTokens) => {
+    const profile = pickMgmtProfile(store, ownerId);
+    return profile
+      ? async (system, user) => {
+          const r = await runMgmtCompletion(
+            deps,
+            profile,
+            { system, tools: [], messages: [{ role: 'user', content: user }], maxTokens },
+          );
+          const text = (r.content as Array<{ type?: string; text?: string }>)
+            .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+            .map((c) => c.text)
+            .join('\n');
+          return { text, stopReason: r.stopReason };
+        }
+      : undefined;
+  };
 }
 
 export async function completeWithProfile(

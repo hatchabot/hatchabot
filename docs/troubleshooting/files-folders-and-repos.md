@@ -1,0 +1,162 @@
+# Troubleshooting: Files, folders and repos
+
+Covers: an agent's files and core files (SOUL.md, AGENTS.md), uploads and downloads, shared folders, setup values, snapshots, and repos as data sources.
+
+Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how to read an entry and lists every area's file.
+
+## Files, folders and repos
+
+### Saving a core file reports success but leaves a directory at the file path
+- **Check:** the intended core file path is a directory or a symlink to a directory, and saving leaves a temporary file inside it instead of replacing the requested file.
+- **Cause:** ordinary move semantics treated the target directory as a container for the temporary file.
+- **Fix:** atomic replacements explicitly treat the destination as a file. Actual directories are refused; a destination symlink is replaced rather than followed into its directory.
+- **Fixed in:** `v2.188.1`
+- **Code:** `src/orchestrator/files/snapshots.ts` — `writeFileInAgent`
+
+### A folder download passes its size check despite a failed measurement
+- **Check:** the requested folder is a regular file, or measuring it fails after printing a partial total. The preflight must fail instead of accepting that total.
+- **Cause:** the shell pipeline returned the output formatter's success, hiding the measurement failure, and did not check that the target was a directory.
+- **Fix:** require a directory and a successful complete measurement before returning a size.
+- **Fixed in:** `v2.188.1`
+- **Code:** `src/orchestrator/files/agentFiles.ts` — `duShell`
+
+### Saving one core file changes a different file through a leftover temporary link
+- **Check:** an old temporary path beside the destination is a symlink or hardlink to another core file. A save must leave that other file and the old link untouched.
+- **Cause:** unconditional saves reused a fixed temporary suffix or a container PID, and shell redirection followed an existing link before the final rename.
+- **Fix:** reserve an unpredictable staging path exclusively, then clean up only that owned path on failure. Small and streamed writes both preserve the destination until the replacement is ready.
+- **Fixed in:** `v2.188.1`
+- **Code:** `src/orchestrator/files/snapshots.ts` — `writeFileInAgent`
+
+### A filename ending in a newline opens or overwrites its differently named sibling
+- **Check:** Files contains distinct entries whose names differ only by trailing newlines. Reading, uploading or archiving the selected entry must use that exact path.
+- **Cause:** shell command substitution stripped trailing newlines from resolved paths and archive path components; a folder-size formatter could also misread newline-containing output.
+- **Fix:** preserve resolved path bytes with a sentinel, split archive paths without command substitution, and return only the size field from a successful folder measurement.
+- **Fixed in:** `v2.188.1`
+- **Code:** `src/orchestrator/files/agentFiles.ts` — `guard`, `duShell`, `tarArgv`
+
+### An agent on a runner says it has a folder it cannot see
+- **Check:** the agent runs on a runner (its tile says so); Settings → Data lists a folder; Test on it answers "runs on another machine … not mounted there"; the agent answers from nothing when asked about the folder.
+- **Cause:** a folder is a bind mount of this machine's disk, which a runner's docker cannot see. The mount was skipped there in silence while the agent's AGENTS.md said it had the data.
+- **Fix:** remove the folder from its Data tab (or move the agent to this machine). Since the fix a folder cannot be added to an agent on a runner, and an agent with folders cannot be moved to one (the move says which folders). The older shared-folders setting (`sharedPaths`, set through the API or CLI) still took one until v2.171.0.
+- **Fixed in:** `v2.165.0`; `v2.171.0` for `sharedPaths`
+- **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`; `src/orchestrator/apps/dataSources.ts` — `runs on another machine`; `src/orchestrator/transfer/moves.ts` — `folders_stay_here`; `src/orchestrator/lifecycle/agentEdits.ts` — `folder-runner`; `src/api/agents/lifecycleRoutes.ts` — the `'/v1/agents/:id'` patch route; `src/providers/localDockerProvider.ts` — the `hostMounts` skip for a remote daemon
+
+### After Revert on a snapshot, the editor still shows the old text, and Save puts it back
+- **Check:** an agent's Personality tab; Revert on a snapshot; the file shown is unchanged, and after Save the revert is gone (the snapshot list has a new "pre-edit" entry holding the reverted text).
+- **Cause:** since `v2.156.0` the revert runs in the background and answers before it has written anything; the page read the file straight away and never read it again, so Save wrote the old text back.
+- **Fix:** upgrade. Until then, close and reopen the agent after a revert before editing; to undo an accidental Save, revert to the newest "pre-edit" snapshot.
+- **Fixed in:** `v2.164.2`
+- **Code:** `web/app/connections.js` — `revertSnapshot`; `web/app/operations.js` — `v2FollowOp`, `v2OpEnded`
+
+### Sharing a folder that holds a custom backup folder was allowed
+- **Check:** `HATCHABOT_BACKUP_DIR` is set (to a NAS, for example), and an agent's Data or Shared folders list that folder or one above it.
+- **Cause:** the share check refused only the default backup folder. A backup set holds the database and `secret-key.env`, which together unlock every credential in the install.
+- **Fix:** upgrade. Such a share is now refused, and an existing one fails at the agent's next rebuild with "A shared folder is no longer safe to mount". Remove it from the agent's Data, then rebuild.
+- **Fixed in:** `v2.164.2`
+- **Code:** `src/domain/sharePaths.ts` — `sharePathProblem`
+
+### A file whose name ends in ".constructor" (or another of JavaScript's own names) fails to open in Files
+- **Check:** opening the file in the browser from Files gives an error; other files open.
+- **Cause:** the table of file types was looked up with inherited names too, so `.constructor` gave a function instead of a type.
+- **Fix:** upgrade, or download the file instead of opening it.
+- **Fixed in:** `v2.164.2`
+- **Code:** `src/orchestrator/files/agentFiles.ts` — `inlineType`
+
+### An upload with a very long file name fails, or leaves a `.part` file in the folder
+- **Check:** the file's name is longer than about 230 bytes (a non-Latin name reaches that sooner; each character can be 2–4 bytes), and the upload failed with a "File name too long" error. Or the folder in Files holds a `<name>.part-…` file after an upload that failed partway (a full disk, the agent stopped meanwhile).
+- **Cause:** the file was written beside its target as the target's name plus a `.part-…` suffix, which made a 255-byte name too long to write. A write that failed left that file behind.
+- **Fix:** upgrade, then upload again. Delete a leftover `.part-…` file in Files. Since the fix, the file is written under a short name of its own (`.hatchabot-upload-….part`, hidden), which is removed when the write fails.
+- **Fixed in:** `v2.164.2`
+- **Code:** `src/orchestrator/files/agentFiles.ts` — `putArgv`
+
+### An upload replaced a file that appeared while it was being sent, though "overwrite" was not asked for
+- **Check:** the agent (or another upload) wrote a file under the same name in the seconds the upload was streaming; the file now holds the upload, and no "already exists" message came.
+- **Cause:** the name was checked before the bytes streamed and the finished file was moved into place with `mv -f`, which replaced whatever had appeared meanwhile.
+- **Fix:** restore the file from a backup or a snapshot if it mattered. Since the fix, an upload without overwrite goes into place with `ln -T`, which refuses a name that appeared meanwhile and answers "already exists".
+- **Fixed in:** `v2.164.2`
+- **Code:** `src/orchestrator/files/agentFiles.ts` — `putArgv`
+
+### A restore was interrupted and now says "That snapshot no longer exists"
+- **Check:** the agent had 20 automatic snapshots (Files → Snapshots); a restore of the oldest one was interrupted (a restart part-way), and Alerts offers to finish it, but finishing fails because the snapshot is gone.
+- **Cause:** the restore first takes a safety snapshot of the current files. At the 20-snapshot limit, taking it pruned the oldest automatic one, which was the snapshot being restored.
+- **Fix:** choose "revert" in Alerts: the safety snapshot ("before restoring …") still holds the files as they were. Since the fix, pruning never removes a snapshot the agent's unfinished operation names.
+- **Fixed in:** `v2.164.2`
+- **Code:** `src/orchestrator/files/snapshots.ts` — `captureSnapshot`, `restoreSnapshot`; `src/store/store.ts` — `pruneAutoSnapshots`
+
+### The file editor closed by itself, and what you were typing was lost
+- **Check:** you saved a file, then opened another agent's (or another) file in the editor before the save finished; the editor closed while you typed.
+- **Cause:** the first save's answer closed whatever the editor showed when it came back.
+- **Fix:** open the file again and redo the edit. Since the fix, a save closes the editor only if it is still showing the file it saved. If the editor has moved on, the save is reported in a toast.
+- **Fixed in:** `v2.164.2`
+- **Code:** `web/app/connections.js` — `saveEditFile`, `loadEditFile`
+
+### An uploaded core file reverts on Apply values or produces an inconsistent snapshot
+- **Check:** upload SOUL.md or AGENTS.md through Files, then apply setup values. The uploaded text disappears, or a snapshot taken during the upload combines old and new files.
+- **Cause:** raw uploads bypassed the core-file queue and the saved template layer. Budget and documentation writers also used a separate queue.
+- **Fix:** use a build with this fix. Uploads, core edits, snapshots and AGENTS.md commits share one queue. A successful upload into the resolved workspace updates its template layer, including through a folder alias. Failed writes leave that layer unchanged; core uploads enforce the text and size limits.
+- **Fixed in:** `v2.185.1` (HB-0631).
+- **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withCoreFilesTurn`, `withAgentsMdTurn`; `src/api/data/fileRoutes.ts` — `'/v1/agents/:id/fs/file'`; `src/orchestrator/files/agentHome.ts` — `upload`; `src/orchestrator/files/agentFiles.ts` — `putArgv`
+
+### An old deploy key stays on an agent after a repo is removed and added again
+- **Symptom:** no error; after removing a private repo and adding it again under the same name, the old deploy key is still in the agent's `~/.openclaw/.ssh/<name>_deploy` until the new one first syncs.
+- **Check:** the key file there is not the new source's key.
+- **Cause:** the new row marked the old key's removal done before the new source's sync had run.
+- **Fix:** Sync the new source; upgrading prevents it.
+- **Fixed in:** `v2.191.0` (HB-0963).
+- **Code:** `src/orchestrator/apps/gitDataSources.ts` — `scrubRemovedNow`; `src/orchestrator/apps/gitSource.ts` — `buildGitRemovalScript`
+
+### A repo Test spins far past its time limit
+- **Symptom:** Settings → Data → Test on a repo spins far past 25 seconds, and a second Test says one is already running.
+- **Check:** `ps` shows an ssh started by `git ls-remote` still running after the limit.
+- **Cause:** only git was killed at the limit; the ssh it started kept the output open.
+- **Fix:** upgrade. Before, kill that ssh by its PID.
+- **Fixed in:** `v2.191.0` (HB-0930).
+- **Code:** `src/orchestrator/apps/gitSource.ts` — `defaultRunner`, `probeGitSource`
+
+### Setup values: "Write failed. Nothing was changed." but AGENTS.md has the new values
+- **Symptom:** applying setup values says `Write failed. Nothing was changed.` while AGENTS.md has the new values and Setup values shows the old ones.
+- **Check:** read AGENTS.md in Files: it has the values you just applied.
+- **Cause:** a write that timed out after landing was taken as not landed, so it was not put back.
+- **Fix:** upgrade. Before, restore the snapshot taken before the values were applied.
+- **Fixed in:** `v2.191.0` (HB-1083).
+- **Code:** `src/orchestrator/definition/setupValues.ts` — `prepare`
+
+### After applying setup values, AGENTS.md lists an old mailbox, repo or peer
+- **Symptom:** after Apply on Setup values, AGENTS.md lists a mailbox, repo or peer you removed, or lacks one you added, until the next rebuild. A new refusal reads `AGENTS.md has a code fence that doesn't close above "<section>"; fix it, then apply the values again.`
+- **Check:** compare AGENTS.md's `## Google accounts` or `## Data sources` with the agent's settings.
+- **Cause:** the stored setup layer was rendered whole over the file, with the sections Hatchabot keeps as they were when the layer was written.
+- **Fix:** upgrade. Before, Rebuild the agent after applying values. For the refusal, close the code fence in AGENTS.md.
+- **Fixed in:** `v2.191.0` (HB-0959).
+- **Code:** `src/orchestrator/definition/setupValues.ts` — `withLiveSections`
+
+### After a snapshot restore, Setup values asks for different fields than the files use
+- **Symptom:** after restoring a snapshot, Setup values asks for different fields than the files use, and Apply leaves `{{town}}`-style text in them.
+- **Check:** the restored files name a `{{field}}` that Setup values doesn't list.
+- **Cause:** the setup fields were not restored with the layer.
+- **Fix:** upgrade, then restore again. Snapshots taken before the upgrade don't carry their fields.
+- **Fixed in:** `v2.191.0` (HB-0966).
+- **Code:** `src/orchestrator/files/snapshots.ts` — `captureSnapshot`, `restoreParamLayer`
+
+### Choosing another core file throws away what you typed
+- **Symptom:** in an agent's core file editor, choosing another file replaces what you typed, without a word.
+- **Check:** the edit was not saved before the switch.
+- **Cause:** the picker loaded the other file straight away.
+- **Fix:** before upgrading, save before switching; after upgrading, answer the question it asks.
+- **Fixed in:** `v2.191.0` (HB-0936).
+- **Code:** `web/app/connections.js` — `pickEditFile`, `loadEditFile`
+
+### The app stops answering while an agent's AGENTS.md is saved or read
+- **Symptom:** the whole app stops answering for many seconds while an agent's AGENTS.md (or another managed file) is saved or read.
+- **Check:** the file has thousands of lines of four or more spaces then three backticks that never close.
+- **Cause:** such fences were read in quadratic time.
+- **Fix:** upgrade; before, close or remove those fences.
+- **Fixed in:** `v2.191.0` (HB-0921).
+- **Code:** `src/openclaw/workspace.ts` — `fenceMask`, `closersAfter`
+
+### A folder removed from an agent comes back, or the Data tab shows an older list
+- **Symptom:** two quick × presses on an agent's older shared folders (ones with no Make writable button), and the folder the first one removed is back; or after two quick changes on the Data or Advanced tab, the list shows one of them undone, until the sheet is opened again.
+- **Check:** open the agent's sheet again: the list as the machine has it is drawn then.
+- **Cause:** each change answers with the agent's whole list, and the answers were drawn as they came, an older one over a newer; and a legacy folder's × sends the whole list of those left, worked out from the list drawn, which the first press had not yet redrawn.
+- **Fix:** press × again on the folder that came back, once nothing is being saved. After upgrading, the newest answer is the one drawn, and a legacy folder's × pressed while another change to its folders is out says `Wait for the last change to its folders to be saved, then press × again.`
+- **Fixed in:** `v2.193.0` (HB-1485).
+- **Code:** `web/app/connections.js` — `removeDataSource`; `web/app/sheetstate.js` — `sheetSave`

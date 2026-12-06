@@ -10,6 +10,7 @@ import type { RuntimeProvider } from '../src/providers/provider.js';
 import { parseSshEndpoint } from '../src/orchestrator/machines/runnerSetup.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { Store } from '../src/store/store.js';
+import { until } from './helpers/until.js';
 
 describe("a runner agent's console, through the runner's SSH (2026-09-23)", () => {
   it('no ssh on the service PATH: the console is unavailable, and the service lives (review R21)', async () => {
@@ -111,7 +112,7 @@ describe('a runner console tunnel ends with its agent and with its runner (HB-10
       return { pid: Number(pid), remote: Number(spec!.split(':')[3]) };
     });
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    const ended = async (pid: number) => { for (let i = 0; i < 100 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
+    const ended = (pid: number) => until(`the ssh tunnel ${pid} to end`, () => !alive(pid));
     const KITCHEN = 'docker://hatchabot-kitchen-a1b2c3d4', GARDEN = 'docker://hatchabot-garden-e5f6a7b8';
     try {
       const provider = new LocalDockerProvider({ host: 'ssh://runner@fixture-host', docker: join(bin, 'docker'), reachProbe: async () => true });

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { coalescer } from '../src/util/queues.js';
 import Database from 'better-sqlite3';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -93,12 +94,19 @@ describe('a legacy agent (docker://<uuid>) gets its browser beside its real cont
     const browsers = new Map<string, boolean>();
     const started: string[] = [];
     const p = {
-      containerName: (ref: string) => naming.containerName(ref),
-      listBrowsers: async () => [...browsers.keys()].map((c) => ({ name: `${c}-browser`, agentContainer: c, running: true })),
-      stopBrowser: async (c: string) => { browsers.delete(c); },
-      ensureBrowser: async (spec: { agentContainer: string }) => { started.push(spec.agentContainer); browsers.set(spec.agentContainer, true); return 'started' as const; },
+      containers: naming.containers,
+      agentBrowsers: {
+        listBrowsers: async () => [...browsers.keys()].map((c) => ({ name: `${c}-browser`, agentContainer: c, running: true })),
+        stopBrowser: async (c: string) => { browsers.delete(c); },
+        ensureBrowser: async (spec: { agentContainer: string }) => { started.push(spec.agentContainer); browsers.set(spec.agentContainer, true); return 'started' as const; },
+        listBrowserLogins: async () => [],
+        removeBrowserLogins: async () => false,
+        browserProfileBytes: async () => undefined,
+        browserVersion: async () => undefined,
+        openBrowserPanel: () => { throw new Error('no panel in this test'); },
+      },
     };
-    const deps = { store, hostIds: () => ['h1'], providerFor: () => p as never, state: { sweeping: new Map(), buildFailed: new Map() } };
+    const deps = { store, hostIds: () => ['h1'], providerFor: () => p as never, state: { sweeping: coalescer<void>(), buildFailed: new Map() } };
     expect((await browserSweep(deps)).started).toEqual(['agentclaw-12345678-abc']);
     const again = await browserSweep(deps);
     expect(again.removed).toEqual([]);
@@ -126,7 +134,7 @@ describe('a failed machine does not prevent other browser sweeps (HB-1474)', () 
       }
       const first = new MockProvider(), second = new MockProvider();
       second.browsers.set('hatchabot-gone', true);
-      const state = { sweeping: new Map(), buildFailed: new Map() };
+      const state = { sweeping: coalescer<void>(), buildFailed: new Map() };
       let fail = true;
       const cause = new Error('machine lookup unavailable');
       const getHost = store.getHost.bind(store);
@@ -164,7 +172,7 @@ describe('sweeps do not pile up (2026-10-09)', () => {
       store.setAgentBrowser(id, true);
     }
     const p = new MockProvider();
-    const state = { sweeping: new Map(), buildFailed: new Map() };
+    const state = { sweeping: coalescer<void>(), buildFailed: new Map() };
     let t = 1_000_000;
     const logs: string[] = [];
     const deps = { store, hostIds: () => ['h1'], providerFor: () => p, state, now: () => t, log: (_a: string | undefined, e: string) => { logs.push(e); } };
@@ -183,6 +191,26 @@ describe('sweeps do not pile up (2026-10-09)', () => {
     release();
     await first;
     expect(calls).toBe(2);
+  });
+  it('a sweep that waits its turn follows the one under way and is the machine\'s sweep until it ends: one more is left out (HB-1622)', async () => {
+    const w = world();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let calls = 0;
+    w.p.ensureBrowser = async () => { calls++; if (calls === 1) await gate; return 'started' as const; };
+    const first = browserSweep(w.deps);
+    await new Promise((r) => setTimeout(r, 10));
+    const own = browserSweep(w.deps, 'one'); // its agent just started: it waits its turn
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls).toBe(1);
+    // A third, not waiting: the machine's sweep is the one that waits now, and it is left be.
+    expect(await browserSweep(w.deps)).toEqual({ started: [], removed: [], failed: [] });
+    expect(w.deps.state.sweeping.size).toBe(1);
+    release();
+    await first;
+    await own;
+    expect(calls).toBeGreaterThan(1);
+    expect(w.deps.state.sweeping.size).toBe(0);
   });
   it('an agent just started waits its turn instead of racing the sweep under way', async () => {
     const w = world();
@@ -250,7 +278,7 @@ describe('the minute\'s sweep reads the fleet once per step, not once per browse
     const stop = p.stopBrowser.bind(p);
     p.stopBrowser = async (c) => { if (c === 'hatchabot-a01') store.setAgentState('a20', 'STOPPED'); return stop(c); };
     const reads = vi.spyOn(store, 'listAllActiveAgents');
-    const r = await browserSweep({ store, hostIds: () => ['h1'], providerFor: () => p, state: { sweeping: new Map(), buildFailed: new Map() } });
+    const r = await browserSweep({ store, hostIds: () => ['h1'], providerFor: () => p, state: { sweeping: coalescer<void>(), buildFailed: new Map() } });
     expect(r.removed.sort()).toEqual(['hatchabot-a01-browser', 'hatchabot-a20-browser', 'hatchabot-gone-browser'].sort());
     expect(r.started).toEqual([]);
     expect(p.browsers.size).toBe(28);
@@ -272,7 +300,7 @@ describe('an agent just started is swept on its own machine first (HB-0949)', ()
     const gate = new Promise<void>((r) => { release = r; });
     const build = slow.ensureBrowser.bind(slow);
     slow.ensureBrowser = async (spec) => { await gate; return build(spec); }; // a browser image build, minutes long
-    const state = { sweeping: new Map(), buildFailed: new Map() };
+    const state = { sweeping: coalescer<void>(), buildFailed: new Map() };
     const deps = { store, hostIds: () => ['h1', 'h2'], providerFor: (h: string) => (h === 'h1' ? slow : ready), state };
     const minute = browserSweep(deps); // the minute's sweep, held on h1
     await new Promise((r) => setTimeout(r, 10));

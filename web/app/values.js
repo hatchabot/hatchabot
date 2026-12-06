@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: editParams, editParamsFills, editParamsSaved, onParamTypeChange, renderParamList, renderSetupValues */
 
 // ---- setup fields (template parameters) — author side ----------------------
 // The fields a shared copy's importer is asked to fill in. Edited as a local
@@ -164,7 +165,7 @@ async function resetSetupValues() {
   const f = sheetSave();
   const a = agents.find(x => x.id === f.id);
   if (!a) return;
-  if (!confirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.')) return;
+  if (!await askConfirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.')) return;
   try {
     const r = await api(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { reset: true } });
     f.say(r?.warning ? `Reset to defaults, but ⚠ ${r.warning}` : 'Reset to defaults.', r?.warning ? 12000 : undefined);

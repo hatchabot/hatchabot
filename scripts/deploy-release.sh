@@ -57,27 +57,34 @@ CDPATH= cd -- "$PROD"
 # deps_holder_gone, deps_take, deps_lock, deps_unlock, restore_deps;
 # kept_tries, kept_record; checkout_recorded; git_running_here,
 # clear_own_index_lock, save_other_edits, repair_tree (a run cut off
-# part-way); older_release,
-# mark_rolled_back, systemd_major, env_named, rolled_back_note, left_ran,
-# unmark_rolled_back (the rollback's note); service_port (the listener's
-# port).
-HELPERS_BLOB=9d164eaedd24f2f19485c1ade1813db80b790f95
+# part-way); repair_failed (a repair that stopped, 7); older_release,
+# left_ran, unmark_rolled_back (the rollback's note).
+# Then scripts/service-env.sh, read the same way (SERVICE_ENV_BLOB), whose
+# one copy restart.sh and the other scripts that read .env read too
+# (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
+# systemd_major, env_named (.env as the service reads it), service_port
+# (the listener's port), schema_work_wait (a start busy with the database).
+HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
+SERVICE_ENV_BLOB=5a7faf67c5ed2ca2ff3ca2dc8ce2b9e590378d99
 # Read once, to the byte (the x keeps the newlines a $(…) drops at its end),
 # and those bytes judged by their id before they are run.
-HELPERS=""
-if git --no-replace-objects cat-file -e "$HELPERS_BLOB" 2>/dev/null; then HELPERS="$(git --no-replace-objects cat-file blob "$HELPERS_BLOB" 2>/dev/null && printf x)" || HELPERS=""
-elif [ -n "$HERE" ] && [ -f "$HERE/upgrade-helpers.sh" ]; then HELPERS="$(cat "$HERE/upgrade-helpers.sh" 2>/dev/null && printf x)" || HELPERS=""
-fi
-case "$HELPERS" in
-  *x) HELPERS="${HELPERS%x}" ;;
-  *) HELPERS="" ;;
-esac
-[ -z "$HELPERS" ] || [ "$(printf '%s' "$HELPERS" | git hash-object --stdin 2>/dev/null)" = "$HELPERS_BLOB" ] || HELPERS=""
-if [ -z "$HELPERS" ] || ! eval "$HELPERS" || ! declare -F upgrade_helpers_end >/dev/null; then
-  echo "This deploy-release.sh needs scripts/upgrade-helpers.sh as its own release has it, and found it neither in $PWD's git nor beside it, so nothing was changed. Fetch the release into $PWD (git -C \"$PWD\" fetch --tags origin), or run scripts/deploy-release.sh from a whole checkout, then try again."
-  exit 2
-fi
-unset HELPERS
+for lib in "upgrade-helpers.sh $HELPERS_BLOB upgrade_helpers_end" "service-env.sh $SERVICE_ENV_BLOB service_env_end"; do
+  lib_name="${lib%% *}"; lib_blob="${lib#* }"; lib_end="${lib_blob#* }"; lib_blob="${lib_blob%% *}"
+  HELPERS=""
+  if git --no-replace-objects cat-file -e "$lib_blob" 2>/dev/null; then HELPERS="$(git --no-replace-objects cat-file blob "$lib_blob" 2>/dev/null && printf x)" || HELPERS=""
+  elif [ -n "$HERE" ] && [ -f "$HERE/$lib_name" ]; then HELPERS="$(cat "$HERE/$lib_name" 2>/dev/null && printf x)" || HELPERS=""
+  fi
+  case "$HELPERS" in
+    *x) HELPERS="${HELPERS%x}" ;;
+    *) HELPERS="" ;;
+  esac
+  [ -z "$HELPERS" ] || [ "$(printf '%s' "$HELPERS" | git hash-object --stdin 2>/dev/null)" = "$lib_blob" ] || HELPERS=""
+  if [ -z "$HELPERS" ] || ! eval "$HELPERS" || ! declare -F "$lib_end" >/dev/null; then
+    echo "This deploy-release.sh needs scripts/$lib_name as its own release has it, and found it neither in $PWD's git nor beside it, so nothing was changed. Fetch the release into $PWD (git -C \"$PWD\" fetch --tags origin), or run scripts/deploy-release.sh from a whole checkout, then try again."
+    exit 2
+  fi
+done
+unset HELPERS lib lib_name lib_blob lib_end
 # The names the helpers use: the tree, the release going in, what to run
 # when putting the old one back did not work, and this run's own name.
 # Absolute: a relative HATCHABOT_PROD_DIR named, after the cd, a folder that
@@ -199,7 +206,14 @@ FROM_FILE="${LOCK_PATH%.lock.d}.from"
 NOTED=0   # 1 once this run wrote the rollback's note for an older tag (mark_rolled_back)
 # serving_wait [once]: 0 once the service serves the release checked out
 # (WANT, its package.json's version), 1 when it has not in 90 seconds; with
-# `once`, asked once (kept_check). The deploy's own wait, and the restart
+# `once`, asked once (kept_check). While the start says it is busy with the
+# database (copying it before a change to its form, then the change:
+# schema_work_wait in scripts/service-env.sh, HB-1634), the 90 s count again
+# from now after each probe; still busy at HATCHABOT_RESTART_COPY_WAIT_SECS
+# (30 minutes) from the start of the wait, it waits no longer than the 90 s
+# from its start, and never past that bound; a start restarted while it
+# changes the database (a crash loop) is not waited for: the wait goes on
+# from where it was, no longer. The deploy's own wait, and the restart
 # back's of a rollback or a repair: not waited for, one that did not come up
 # had its record removed all the same, and nothing tried again (HB-1456). An
 # empty WANT (no node, or a package.json it cannot read) is never served: it
@@ -213,7 +227,7 @@ NOTED=0   # 1 once this run wrote the rollback's note for an older tag (mark_rol
 # (service_port). Read by sed, a listener set under the AGENTCLAW_ names was
 # asked over plain http on 127.0.0.1 (HB-1529). No .env is "not set".
 serving_wait() {
-  local p scheme bind PROBE_HOST url got DEADLINE i n=45
+  local p scheme bind PROBE_HOST url got DEADLINE BASE_END CAP i=0 n=45 work
   [ "${1:-}" != once ] || n=1
   WANT="$(node -e 'console.log(require("./package.json").version)' 2>/dev/null || true)"
   WANT_SAID="$WANT"
@@ -236,10 +250,21 @@ serving_wait() {
   # Each request has its own deadline, and the wait a total one: a listener that
   # took the connection and never answered held one curl with no end, the
   # rollback never came, and the upgrade lock stayed held (HB-0553).
-  DEADLINE=$((SECONDS + 90))
-  for i in $(seq 1 "$n"); do
+  DEADLINE=$((SECONDS + 90)); BASE_END=$DEADLINE
+  WORK_START=$SECONDS; WORK_END=""
+  while :; do
+    i=$((i + 1))
     got="$(curl -sk --connect-timeout 3 --max-time 10 "$url" 2>/dev/null | grep -oE 'HATCHABOT_VERSION="[^"]+"' | sed -n 1p | cut -d'"' -f2 || true)"
     [ -z "$WANT" ] || [ "$got" != "$WANT" ] || return 0
+    [ "$n" -gt 1 ] || break
+    work=0; schema_work_wait "$PWD" || work=$?
+    if [ "$work" = 0 ]; then
+      DEADLINE=$((SECONDS + 90)); i=0
+    elif [ "$work" -ge 2 ]; then
+      CAP=$BASE_END; [ "$WORK_END" -le "$CAP" ] || CAP=$WORK_END
+      [ "$DEADLINE" -le "$CAP" ] || DEADLINE=$CAP
+      [ "$work" != 2 ] || [ "$SECONDS" -lt "$BASE_END" ] || i=$n
+    fi
     [ "$i" -lt "$n" ] && [ "$SECONDS" -lt "$DEADLINE" ] || break
     sleep 2
   done
@@ -302,10 +327,8 @@ restarted_back() {
   back_down "$1" "$1 is back in $PROD, but it is not serving $WANT_SAID — check: journalctl --user -u $SVC -n 50."
   return 1
 }
-# repair_failed: the repair below stopped before the tag was touched: 7 (to a
-# timer that knows it, finish), which is no try of the tag. Counted as one
-# (3), a repair that kept failing set a good tag aside for good (HB-1431).
-repair_failed() { REPAIR_FAILED=1; exit 7; }
+# repair_failed (scripts/upgrade-helpers.sh): a repair below stopped before
+# the release was touched, 7, no try of it (HB-1431).
 if [ -f "$FROM_FILE" ]; then
   FROM="$(sed -n 's/^from //p' "$FROM_FILE" | sed -n 1p)"; TO="$(sed -n 's/^to //p' "$FROM_FILE" | sed -n 1p)"
   if kept_record "$FROM_FILE"; then echo "${FROM:-The previous release} was put back in $PROD by an earlier run, whose restart of it did not come up or was cut off."

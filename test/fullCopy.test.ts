@@ -4,16 +4,19 @@
  * layer (#005), the installed app's record (#006) and the runtime switches
  * provisioning writes into its config (#007).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { parseManifest } from '../src/orchestrator/apps/apps.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { MemSecrets } from './support/world.js';
+import { MemSecrets, type World, seedRunningAgent, as } from './support/world.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { ranOnAnEarlierSource } from '../src/orchestrator/usage/usageReadings.js';
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
+import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
+import { worlds, world } from './helpers/trackedWorlds.js';
 
 async function installation(owner: string, sourceId = 'p1') {
   const store = new Store(new Database(':memory:'));
@@ -115,5 +118,71 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
     const old = await installation('owner-dst', 'p-dst');
     const unmarked = await importAgent(old.deps, gzipSync(JSON.stringify(m)), { ownerId: 'owner-dst' });
     expect(ranOnAnEarlierSource(old.store.getAgent(unmarked.id)!)).toBe(false);
+  });
+});
+
+afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
+
+describe('a downloaded copy keeps its bot when the stopped original is deleted or archived (audit #099)', () => {
+  const deps = (w: World) => ({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+  /** The real pool behind the world's channel; every call to Telegram is recorded, none is made. */
+  function realPool(w: World) {
+    const calls: string[] = [];
+    const pool = new TelegramPoolProvisioner((w.store as unknown as { db: Database.Database }).db, w.secrets, {
+      fetchImpl: (async (url: string) => { calls.push(String(url).split('/').at(-1)!); return new Response('{"ok":true,"result":true}', { headers: { 'content-type': 'application/json' } }); }) as unknown as typeof fetch,
+      renameBackoffMs: [],
+    });
+    w.channel.pool = pool;
+    w.channel.release = (name: string, opts: unknown) => pool.release(name, opts as never);
+    w.channel.provision = (req: unknown) => pool.provision(req as never);
+    return { pool, calls };
+  }
+  async function movedByFile(kind: 'pool' | 'pasted') {
+    const source = await world(), target = await world();
+    const id = await seedRunningAgent(source, { accountId: 'kitchenfixturebot' });
+    const { pool, calls } = realPool(source);
+    if (kind === 'pool') {
+      await pool.addToPool('kitchenpoolbot', 'fixture-pool-bot-value', source.owner);
+      const chan = await pool.provision({ agentId: id, agentName: 'Kitchen', slug: 'kitchen', ownerId: source.owner });
+      source.store.deleteChannelForAgent(id);
+      source.store.insertChannel({ id: 'pooled', agentId: id, kind: 'telegram', accountId: chan.accountId, secretRef: chan.secretRef, deepLink: chan.deepLink, createdAt: 'now' });
+    }
+    const copy = await exportAgent(deps(source), id);
+    const remote = await importAgent(deps(target), copy.data, { ownerId: target.owner });
+    expect(remote.state).toBe('RUNNING');
+    expect(source.store.getAgent(id)).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
+    calls.length = 0;
+    return { source, id, pool, calls, bot: kind === 'pool' ? 'kitchenpoolbot' : 'kitchenfixturebot' };
+  }
+  const nextLease = (w: World, pool: TelegramPoolProvisioner) => pool.provision({ agentId: 'next', agentName: 'Next', slug: 'next', ownerId: w.owner });
+
+  it('delete: a pool bot leaves the pool quietly instead of going to the next agent', async () => {
+    const { source, id, pool, calls, bot } = await movedByFile('pool');
+    const del = await source.f.inject({ method: 'DELETE', url: `/v1/agents/${id}`, headers: as() });
+    expect(del.statusCode, del.body).toBe(200);
+    expect(pool.availableCount(source.owner)).toBe(0);
+    expect(pool.list().some((e) => e.username === bot)).toBe(false);
+    await expect(nextLease(source, pool)).rejects.toThrow(/exhausted/);
+    // No goodbye through a bot the copy is answering on.
+    expect(calls).not.toContain('sendMessage');
+  });
+
+  it('delete with ?recycleBot=1: the owner asked, so it is parked for the next agent as before', async () => {
+    const { source, id, pool, bot } = await movedByFile('pool');
+    expect((await source.f.inject({ method: 'DELETE', url: `/v1/agents/${id}?recycleBot=1`, headers: as() })).statusCode).toBe(200);
+    expect(pool.availableCount(source.owner)).toBe(1);
+    expect((await nextLease(source, pool)).accountId).toBe(bot);
+  });
+
+  it('archive: neither a pasted bot nor a pool bot is parked or freed', async () => {
+    for (const kind of ['pasted', 'pool'] as const) {
+      const { source, id, pool, calls, bot } = await movedByFile(kind);
+      await archiveAgent({ ...deps(source), log: () => {} }, id);
+      expect(source.store.getAgent(id)!.state).toBe('ARCHIVED');
+      expect(pool.availableCount(source.owner), kind).toBe(0);
+      expect(pool.list().some((e) => e.username === bot), kind).toBe(false);
+      await expect(nextLease(source, pool)).rejects.toThrow(/exhausted/);
+      expect(calls, kind).not.toContain('sendMessage');
+    }
   });
 });

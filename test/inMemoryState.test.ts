@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { regexpEscape } from '../src/domain/regexpEscape.js';
 
 /**
  * The table of in-memory state is held to the code (HB-0809,
@@ -13,8 +14,10 @@ import { join } from 'node:path';
  * outlives a request and is not in the table fails here, with what to do.
  *
  * What it finds: an empty `new Map()` or `new Set()` (Weak ones too), or a
- * `keyedLock()`, a `coalescer()` or a `revisions()` (src/util/queues.ts:
- * each a Map of its own, of turns, of runs under way, of newest requests), kept
+ * `keyedLock()`, a `coalescer()`, a `revisions()`, an `underWay()`, a
+ * `rounds()` or a `cachedReads()` (src/util/queues.ts: each a Map of its
+ * own, of turns, of runs under way, of newest requests, of holds, of runs
+ * asked again, of reads kept), kept
  *   - at the top of a module,
  *   - as a field of a class,
  *   - at the top of a function that builds something long-lived
@@ -46,7 +49,7 @@ const NOT_STATE: Record<string, string[]> = {
 
 interface Found { file: string; line: number; name: string }
 
-const EMPTY = String.raw`(?:new (?:Map|Set|WeakMap|WeakSet)(?:<.*>)?\(\)|keyedLock\(|coalescer(?:<.*>)?\(|revisions\()`;
+const EMPTY = String.raw`(?:new (?:Map|Set|WeakMap|WeakSet)(?:<.*>)?\(\)|keyedLock\(|coalescer(?:<.*>)?\(|revisions\(|underWay\(|rounds\(|cachedReads(?:<.*>)?\()`;
 const MODULE = new RegExp(String.raw`^(?:export )?(?:const|let) ([A-Za-z_$][\w$]*)(?:: [^=]+)? = ${EMPTY}`);
 const FIELD = new RegExp(String.raw`^  (?:(?:readonly|private|protected|public|static) )*(#?[A-Za-z_$][\w$]*)(?:: [^=]+)? = ${EMPTY}`);
 const IN_FACTORY = new RegExp(String.raw`^  (?:const|let) ([A-Za-z_$][\w$]*)(?:: [^=]+)? = (?:[\w.]+ \?\? )?${EMPTY}`);
@@ -109,6 +112,9 @@ describe('in-memory state is sorted (HB-0809)', () => {
       'const rowTurns = keyedLock();',
       'const probing = coalescer<Caps>();',
       'const saves = revisions();',
+      'const deletes = underWay();',
+      'const syncs = rounds();',
+      'const stats = cachedReads<Stats>({ keepMs: 3_000 });',
       'export function registerThings(app: App) {',
       '  const turns = new Map<string, Promise<unknown>>();',
       '  const providers = deps.providers ?? new Map<string, Provider>();',
@@ -130,7 +136,7 @@ describe('in-memory state is sorted (HB-0809)', () => {
       '  }',
       '}',
     ].join('\n')).map((f) => f.name);
-    expect(found).toEqual(['cache', 'busy', 'seen', 'rowTurns', 'probing', 'saves', 'turns', 'providers', 'applies', '#last', 'open', '#nameTurns', '#stepTurns']);
+    expect(found).toEqual(['cache', 'busy', 'seen', 'rowTurns', 'probing', 'saves', 'deletes', 'syncs', 'stats', 'turns', 'providers', 'applies', '#last', 'open', '#nameTurns', '#stepTurns']);
   });
 
   it('every Map and Set that outlives a request has a row in the table', () => {
@@ -155,7 +161,7 @@ describe('in-memory state is sorted (HB-0809)', () => {
     const { rows } = sorted();
     expect(rows.length).toBeGreaterThan(50);
     const all = sourceFiles('src').map(read).join('\n');
-    const gone = rows.flatMap((r) => names(r.state)).filter((n) => !new RegExp(`(?<![\\w$#])${n.replace(/[$#]/g, '\\$&')}\\b`).test(all));
+    const gone = rows.flatMap((r) => names(r.state)).filter((n) => !new RegExp(`(?<![\\w$#])${regexpEscape(n)}\\b`).test(all));
     expect(gone, `Rows of ${SPEC} ("In-memory state, sorted") for state that is gone or renamed: take the row out, or name it as it is now.`).toEqual([]);
   });
 

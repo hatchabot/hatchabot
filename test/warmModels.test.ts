@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createWarmLocalModels, WARM_FOR_MS } from '../src/orchestrator/sources/warmModels.js';
 import { as, makeWorld, OWNER } from './support/world.js';
 
@@ -63,11 +63,13 @@ describe("the agent list's warm-model check (HB-1102)", () => {
   });
 
   it('keeps an answer 15 seconds from when it came, per server, and a server that does not answer has nothing warm', async () => {
-    let t = 1_000_000;
+    // The clock the cache reads, moved by the test.
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
     const answers = new Map<string, () => void>();
     const asked: string[] = [];
     const warm = createWarmLocalModels({
-      now: () => t,
       fetch: async (url) => {
         asked.push(url);
         if (url.includes('down.invalid')) throw new Error('connect refused');
@@ -79,13 +81,13 @@ describe("the agent list's warm-model check (HB-1102)", () => {
     const second = warm(`${BASE}`);
     const other = warm('http://other.invalid:11434');
     expect(asked).toEqual(['http://models.invalid:11434/api/ps', 'http://other.invalid:11434/api/ps']);
-    t += WARM_FOR_MS * 2; // a slow answer: its 15 seconds start when it comes
+    later(WARM_FOR_MS * 2); // a slow answer: its 15 seconds start when it comes
     answers.get('http://models.invalid:11434/api/ps')!();
     expect(await first).toEqual(['small']);
     expect(await second).toEqual(['small']);
     expect(await warm(BASE)).toEqual(['small']);
     expect(asked).toHaveLength(2);
-    t += WARM_FOR_MS;
+    later(WARM_FOR_MS);
     const again = warm(BASE);
     expect(asked).toHaveLength(3);
     answers.get('http://models.invalid:11434/api/ps')!();

@@ -17,6 +17,19 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import type { Agent, Channel } from '../src/domain/types.js';
 import { DISCORD_ID } from './support/fixtures.js';
 import { MemSecrets } from './support/world.js';
+import { until } from './helpers/until.js';
+
+// Each door write asked for from outside members.ts (a window's watch, claim.ts), with its app and policy: a
+// test waits until the write has been asked for, not for a time (HB-1631). members.ts's own calls are its own
+// binding, not this one.
+const doorAsks = vi.hoisted(() => [] as Array<{ kind: string; policy: string }>);
+vi.mock('../src/orchestrator/members/members.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/orchestrator/members/members.js')>();
+  return {
+    ...real,
+    setDmPolicy: (...args: Parameters<typeof real.setDmPolicy>) => { doorAsks.push({ kind: args[1].kind, policy: args[1].policy }); return real.setDmPolicy(...args); },
+  };
+});
 
 /**
  * The members, invites and web chat service (HB-0808), driven as the routes
@@ -344,7 +357,6 @@ describe('the members', () => {
     const approvals = () => provider.execLog.map((x) => x.join(' ')).filter((x) => x.startsWith('pairing approve'));
     return { w, provider, a: w.store.getAgent(a.id)!, runtimeRef, scrubs, release, knocking, approvals };
   };
-  const settle = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 5)); };
 
   it('removing someone closes their windows before the scrub: a knock on another app while it runs is not let in for good (HB-1522 review)', async () => {
     const { w, provider, a, runtimeRef, scrubs, release, knocking, approvals } = await removalRace();
@@ -355,7 +367,7 @@ describe('the members', () => {
       { store: w.store, provider, sleep: () => new Promise<void>((r) => { wake = r; }) },
       { agentId: a.id, runtimeRef, accountId: 'hatchabot', forUserId: SAM, kind: 'discord', timeoutMs: 30 * 60_000 },
     );
-    await settle(() => !!wake);
+    await until("Sam's Discord window's watch to reach its first wait", () => !!wake);
     // An invite Sam joined by, copied again: its window waits for their @handle on Telegram.
     const inv = createInvite(w.store, a.id, OWNER, '@sam_made_up');
     w.store.markInviteRedeemed(inv.code, SAM);
@@ -363,7 +375,7 @@ describe('the members', () => {
     await holdDoorForKnocks({ store: w.store, provider, log: () => {} }, { agentId: a.id, runtimeRef, accountId: 'kitchen_bot', key: invId, expect: 'sam_made_up', noTimer: true });
     // The owner removes Sam: the scrub of their Telegram is under way, their seat still active.
     const removing = w.members.roster.remove(a, SAM);
-    await settle(() => scrubs.length === 1);
+    await until("the removal's scrub to be on the volume, held", () => scrubs.length === 1);
     expect(w.store.getMembership(a.id, SAM)?.status).toBe('active');
     // Sam writes on Discord meanwhile, and the watch looks.
     knocking(DISCORD_ID, 'DSCCODE1');
@@ -385,7 +397,7 @@ describe('the members', () => {
   it('an id bound to someone while their removal scrubs is scrubbed too before they are removed; an approval after it is taken back (HB-1522 review)', async () => {
     const { w, a, scrubs, release } = await removalRace();
     const removing = w.members.roster.remove(a, SAM);
-    await settle(() => scrubs.length === 1);
+    await until("the removal's scrub to be on the volume, held", () => scrubs.length === 1);
     // A window that opened for them during the scrub (a Reopen pressed then) let them in on Discord: their seat was still active.
     expect(w.store.bindMemberIdentity(a.id, SAM, 'discord', DISCORD_ID)).toBe(true);
     release();
@@ -405,16 +417,19 @@ describe('the members', () => {
   it('a window opened for them while their removal scrubs waits for the scrub: their message is never let in (HB-1554)', async () => {
     const { w, provider, a, runtimeRef, scrubs, release, knocking, approvals } = await removalRace();
     const removing = w.members.roster.remove(a, SAM);
-    await settle(() => scrubs.length === 1);
+    await until("the removal's scrub to be on the volume, held", () => scrubs.length === 1);
     // A window that opens for them during the scrub; their message on Discord is already waiting.
     knocking(DISCORD_ID, 'DSCCODE1');
+    const asked = doorAsks.length;
     const watch = claimFirstContact(
       { store: w.store, provider, sleep: async () => {} },
       { agentId: a.id, runtimeRef, accountId: 'hatchabot', forUserId: SAM, kind: 'discord', timeoutMs: 30 * 60_000 },
     );
     // Its door is opened in the agent's turn, after the scrub's: nothing is read or approved meanwhile.
     // Was: approved and bound while the scrub ran, their seat still active (HB-1522 review's third round).
-    await new Promise((r) => setTimeout(r, 50));
+    // Once its door write is asked for, what it does without a turn (the mock's writes and reads answer at
+    // once) has been done before the next look.
+    await until("the window's door write to be asked for", () => doorAsks.slice(asked).some((d) => d.kind === 'discord' && d.policy === 'pairing'));
     expect(approvals()).toEqual([]);
     expect(Object.keys(w.store.memberIdentities(a.id, SAM))).toEqual(['telegram']);
     release();
@@ -450,7 +465,7 @@ describe('the members', () => {
       { store: w.store, provider, sleep: async () => {} },
       { agentId: a.id, runtimeRef, accountId: 'hatchabot', forUserId: SAM, kind: 'discord', timeoutMs: 30 * 60_000 },
     );
-    await settle(() => resting);
+    await until("the watch's door back to rest, held", () => resting);
     expect(Object.keys(w.store.memberIdentities(a.id, SAM)).sort()).toEqual(['discord', 'telegram']);
     // Removed while that write is on its way: the scrub waits for it, and the room grant for the scrub (HB-1554).
     const removing = w.members.roster.remove(a, SAM);

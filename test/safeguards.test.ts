@@ -4,6 +4,7 @@ import { Store } from '../src/store/store.js';
 import { adminAccounts, evaluateSafeguards, failingSafeguards, publicConfig, SIGNIN_COUNTS_KEPT, type SafeguardFacts } from '../src/api/safeguards.js';
 import { autoUpgradeStatus, realProbes, type AutoUpgradeProbes } from '../src/ops/autoUpgrade.js';
 import { doctorReport, publicAccessLines, type DoctorFacts } from '../src/doctor.js';
+import { parseFunnelStatus, targetsPort } from '../src/ops/tailnet.js';
 
 const good = (): SafeguardFacts => ({
   authMode: 'accounts', managed: false,
@@ -228,5 +229,35 @@ describe('hatchabot doctor', () => {
   it('left-overs are warned about: Funnel on with the switch off, the switch on with no Funnel', () => {
     expect(publicAccessLines(pa(good(), false, { toPublicPort: true, toPrivatePort: false })).some((l) => l.level === 'warn')).toBe(true);
     expect(publicAccessLines(pa(good(), true, { toPublicPort: false, toPrivatePort: false })).some((l) => l.level === 'warn' && l.fix === 'hatchabot reach on')).toBe(true);
+  });
+});
+
+describe('Funnel started by hand without --bg is seen', () => {
+  const foreground = JSON.stringify({
+    Foreground: { 'sess-1': {
+      TCP: { 443: { HTTPS: true } },
+      Web: { 'box.example.com:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } } },
+      AllowFunnel: { 'box.example.com:443': true },
+    } },
+  });
+  it('`tailscale funnel 8080` (a foreground session) pointed at the private port fails safeguard d', () => {
+    const st = parseFunnelStatus(foreground);
+    expect(st.readable).toBe(true);
+    expect(st.entries.some((e) => targetsPort(e, 8080))).toBe(true);
+    const checks = evaluateSafeguards({
+      authMode: 'accounts', managed: false, admins: [{ id: 'a', name: 'owner', totp: 1, passkeyRpIds: [] }], invitedOnly: true, ownerHeader: false,
+      ports: { main: 8080, public: 8092, ops: 8091, embed: 8093 }, autoUpgrade: { ok: true }, publicOn: true, loginFailLimit: 10,
+      funnelOnPrivatePort: st.entries.some((e) => targetsPort(e, 8080)),
+    });
+    expect(failingSafeguards(checks).map((c) => c.id)).toEqual(['separate-listener']);
+  });
+  it('a background entry and a foreground one are both read; junk is unreadable, not empty', () => {
+    const both = parseFunnelStatus(JSON.stringify({
+      AllowFunnel: { 'box.example.com:8443': true }, Web: { 'box.example.com:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8092' } } } },
+      Foreground: { s: { AllowFunnel: { 'box.example.com:10000': true }, TCP: { 10000: { TCPForward: '127.0.0.1:8080' } } }, t: null },
+    }));
+    expect(both.entries.map((e) => e.port).sort((a, b) => a - b)).toEqual([8443, 10000]);
+    expect(both.entries.some((e) => targetsPort(e, 8080))).toBe(true);
+    expect(parseFunnelStatus('[1]').readable).toBe(false);
   });
 });

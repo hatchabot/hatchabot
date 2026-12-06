@@ -6,6 +6,7 @@ import { cronStoreReadShell } from '../schedules/crons.js';
 import { RecentTracker, RECENT_CAP, orderRecent, previewFor, previewLine, type RecentPeople, type RecentViewer } from './recent.js';
 import { consoleActivity, cronRunsSignature, markQuietTasks, quietTaskIds, type SessionEntry, sessionsReadShell } from './unread.js';
 import { webChatStoreKey } from './webChat.js';
+import { lastActivityOf } from './lastActivity.js';
 
 /**
  * An agent's conversations as Hatchabot reads them (HB-0808 step 13,
@@ -35,6 +36,8 @@ export interface Conversations {
   newestActivity(sessions: Record<string, SessionEntry> | undefined): string | undefined;
   /** "Last active" = the newest session update in that file. */
   lastActiveFor(a: Agent): Promise<string | undefined>;
+  /** What the home screen's Activity order goes by: a conversation, a line on its timeline, or its creation (lastActivity.ts). */
+  lastActivityFor(a: Agent): Promise<string | undefined>;
   /** Its last activity for a decision that interrupts it: `read` only when its conversations were actually read. */
   activityEvidence(a: Agent): Promise<{ read: boolean; lastActiveAt?: string }>;
   /** Has this agent said something in its console since this person last had it open? */
@@ -274,6 +277,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
 
   return {
     readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor, unreadNow,
+    lastActivityFor: lastActivityOf(store, lastActiveFor),
     forget: (agentId) => { sessionsCache.delete(agentId); },
     forgetAgent: (agentId) => { sessionsCache.delete(agentId); quietTasksCache.delete(agentId); },
     /**

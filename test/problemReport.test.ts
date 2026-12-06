@@ -1,13 +1,18 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
+import { cpuMs } from './helpers/cpuTime.js';
+import { until } from './helpers/until.js';
 import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, matchKnownProblems, newerRelease, readSource, redactForPublic, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
+import { playbookText } from '../src/orchestrator/diagnostics/playbook.js';
+import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
 
 /**
  * "Report a problem" (docs/field-reports.md): a public GitHub issue made from
@@ -550,9 +555,7 @@ describe('the last read before the release (HB-0405)', () => {
   });
   it('a run of backslashes or quotes does not stall the server', () => {
     for (const hostile of ['\\'.repeat(60_000), '\\"'.repeat(30_000), '\\\\"'.repeat(20_000), '"\\'.repeat(30_000), `${'\\'.repeat(59_990)}"pass":"x"`, '\\"pass\\":\\"'.repeat(5_000), `'pass'=>'`.repeat(6_000)]) {
-      const t = Date.now();
-      redactForPublic(hostile, {});
-      expect(Date.now() - t, hostile.slice(0, 12)).toBeLessThan(2_000);
+      expect(cpuMs(() => redactForPublic(hostile, {}), 2_000), hostile.slice(0, 12)).toBeLessThan(2_000);
     }
   });
   it('a whole name, when a username is one of its parts', () => {
@@ -900,10 +903,8 @@ describe('how long masking takes (HB-0405)', () => {
   for (const [what, unit] of [['a.', 'a.'], ['a@', 'a@'], ['/a', '/a'], ['a-', 'a-'], ['a-.', 'a-.'], ['a:', 'a:'], ['~/a ', '~/a '], ['a+', 'a+'], ['--token a ', '--token a '], ['password a1 ', 'password a1 '], ['pass=a ', 'pass=a '], ['-u a:b ', '-u a:b '], ['mysql ', 'mysql '], ['/a/b c ', '/a/b c '], ['/a b/ ', '/a b/ '], ['/a/b A ', '/a/b A '], ['/a\\', '/a\\'], ['/a…', '/a…'], ['😀', '😀'], ['/😀', '/😀'], ['/tmp/a b/', '/tmp/a b/'], ['/a)', '/a)'], [')', ')'], ['+1 ', '+1 '], ['1.', '1.'], ['1-', '1-'], ['token ', 'token '], ['"/a', '"/a'], ["'", "'"], ['%40', '%40'], ['C:\\a ', 'C:\\a '], ['a', 'a'], ['aB1 ', 'aB1 '], ['aB1+', 'aB1+'], ['aB1/', 'aB1/'], ['-----BEGIN ', '-----BEGIN '], ['-----BEGIN a-----\n', '-----BEGIN a-----\n'], ['-----END a-----', '-----END a-----'], ['-----BEGIN a-----\naB1\n', '-----BEGIN a-----\naB1\n'], ['/usr/share/A ', '/usr/share/A '], ['/etc/ssl/certs/a ', '/etc/ssl/certs/a '], ['/proc/1/root/a/', '/proc/1/root/a/'], ['~/hatchabot/A ', '~/hatchabot/A '], ['/app/A/', '/app/A/'], ['%20a', '%20a'], ['%2', '%2'], ['$A/b ', '$A/b '], ['%A%\\a ', '%A%\\a '], ['-v/a/b ', '-v/a/b '], ['\\\\?\\a ', '\\\\?\\a '], ['{host}:1/a/b ', '{host}:1/a/b '], ['/a/b Word ', '/a/b Word '], ['/a/b and ', '/a/b and '], ['/a/b Word: ', '/a/b Word: '], ["O'Brien ", "O'Brien "], ['512 256 ', '512 256 ']] as const) {
     it(`60,000 characters of "${what}" take well under a second`, () => {
       const text = unit.repeat(Math.ceil(60_000 / unit.length)).slice(0, 60_000);
-      const t0 = performance.now();
-      redactForPublic(text, big);
-      // Generous: a busy machine. The bug it guards against took 9 to 17 s.
-      expect(performance.now() - t0).toBeLessThan(3000);
+      // CPU time, which a busy machine does not stretch. The bug it guards against took 9 to 17 s.
+      expect(cpuMs(() => redactForPublic(text, big), 3000)).toBeLessThan(3000);
     });
   }
 });
@@ -913,9 +914,7 @@ describe('how long masking takes on what the third review added (HB-0405)', () =
   for (const unit of ['-', '---BEGIN ', '---BEGIN A---\n', '---BEGIN A---\nabcDEF12\n', '---BEGIN A---\\n', 'a@', 'a@/', '/a a@a@', '{host}.a', '{host}.a/', '/a?b=', '/v1/a?b=c ', '?a=b/c&', 'home-', 'home-a.service', 'x\\x20', 'a\\x20.mount ', 'for will ', 'user will ', 'chown ', 'su -a ', '-rw-r--r-- 1 a b ', 'usermod a ', '$HOME\\', '~\\a ', '-v$A/', '%2Fa', 'a%5C', '/a/b c ', '/a/b. c ', '/a/b: c ', '/usr/lib/a b ', 'Aa1/']) {
     it(`60,000 characters of ${JSON.stringify(unit)} take well under a second`, () => {
       const text = unit.repeat(Math.ceil(60_000 / unit.length)).slice(0, 60_000);
-      const t0 = performance.now();
-      redactForPublic(text, c);
-      expect(performance.now() - t0).toBeLessThan(3000);
+      expect(cpuMs(() => redactForPublic(text, c), 3000)).toBeLessThan(3000);
     });
   }
 });
@@ -924,9 +923,8 @@ describe('how long masking takes with many names (HB-0405)', () => {
   it('2,000 names, all of them in 60,000 characters of text, take well under a second', () => {
     const names = Array.from({ length: 2000 }, (_, i) => `Word${i} Other${i}`);
     const text = names.join(' ').repeat(2).slice(0, 60_000);
-    const t0 = performance.now();
-    const out = redactForPublic(text, { names });
-    expect(performance.now() - t0).toBeLessThan(3000);
+    let out = '';
+    expect(cpuMs(() => { out = redactForPublic(text, { names }); }, 3000)).toBeLessThan(3000);
     expect(out.startsWith('{name} {name}')).toBe(true);
   });
 });
@@ -1118,33 +1116,25 @@ describe('how long masking takes on what the final review of HB-0501 added', () 
   for (const k of [8, 10, 20, 90, 100]) {
     it(`a PuTTY key line after ${k} numbers, then a line of digits, is fast`, () => {
       const text = `${Array(k).fill('1').join(' ')} x PuTTY-User-Key-File-3: ssh-ed25519\n${'1'.repeat(40)}y\n`;
-      const t0 = performance.now();
-      redactForPublic(text, {});
-      expect(performance.now() - t0).toBeLessThan(250);
+      expect(cpuMs(() => redactForPublic(text, {}), 250)).toBeLessThan(250);
     });
   }
   it('journal-prefixed PuTTY key lines, each then a line of digits after the date, are fast', () => {
     // Each line is read up to 8,192 characters, so the old cost was about 80 ms a line: 50 of them took 4 s.
     const text = `Nov 06 10:22:33 box app[12]: PuTTY-User-Key-File-3: ssh-ed25519\n${`Nov 06${'1'.repeat(8000)}\n`}`.repeat(50);
-    const t0 = performance.now();
-    redactForPublic(text, {});
-    expect(performance.now() - t0).toBeLessThan(250);
+    expect(cpuMs(() => redactForPublic(text, {}), 250)).toBeLessThan(250);
   });
   const units = ['password="', 'password="a"b', "password='a'b", 'password=‘a’b', '"password": ‘', '"password": ‘a’b', 'token=«a»b', '’', 'password="x" ', 'pw="a"x ', 'KEY="a"b',
     'token => `', 'token => `${', 'token => ({', 'token => JSON.parse('];
   for (const u of units) {
     const text = u.repeat(Math.ceil(60_000 / u.length)).slice(0, 60_000);
     it(`60,000 characters of ${JSON.stringify(u)} take well under a second`, () => {
-      const t0 = performance.now();
-      redactForPublic(text, {});
-      expect(performance.now() - t0).toBeLessThan(3000);
+      expect(cpuMs(() => redactForPublic(text, {}), 3000)).toBeLessThan(3000);
     });
   }
   it('lines of an opening quote then 4,100 characters with no end are fast', () => {
     const text = `password=“${'x'.repeat(4100)}\n"password": ‘${'x'.repeat(4100)}\n`.repeat(30);
-    const t0 = performance.now();
-    redactForPublic(text, {});
-    expect(performance.now() - t0).toBeLessThan(3000);
+    expect(cpuMs(() => redactForPublic(text, {}), 3000)).toBeLessThan(3000);
   });
 });
 
@@ -1161,9 +1151,7 @@ describe('how long masking takes on what the second review of HB-0501 added', ()
   ];
   for (const [what, text] of [...units.map((u) => [JSON.stringify(u), u.repeat(Math.ceil(60_000 / u.length)).slice(0, 60_000)] as [string, string]), ...singles]) {
     it(`60,000 characters of ${what} take well under a second`, () => {
-      const t0 = performance.now();
-      redactForPublic(text, {});
-      expect(performance.now() - t0).toBeLessThan(3000);
+      expect(cpuMs(() => redactForPublic(text, {}), 3000)).toBeLessThan(3000);
     });
   }
 });
@@ -1186,10 +1174,8 @@ describe('how long masking takes on what the review of HB-0501 added', () => {
   ];
   for (const [what, text] of [...units.map((u) => [JSON.stringify(u), u.repeat(Math.ceil(60_000 / u.length)).slice(0, 60_000)] as [string, string]), ...singles]) {
     it(`60,000 characters of ${what} take well under a second`, () => {
-      const t0 = performance.now();
-      redactForPublic(text, {});
-      // Generous: a busy machine. Each takes under 0.1 s here.
-      expect(performance.now() - t0).toBeLessThan(3000);
+      // CPU time, which a busy machine does not stretch. Each takes under 0.1 s here.
+      expect(cpuMs(() => redactForPublic(text, {}), 3000)).toBeLessThan(3000);
     });
   }
 });
@@ -1212,10 +1198,8 @@ describe('how long masking takes on what HB-0501 added', () => {
   ];
   for (const [what, text] of [...units.map((u) => [JSON.stringify(u), u.repeat(Math.ceil(60_000 / u.length)).slice(0, 60_000)] as [string, string]), ...singles]) {
     it(`60,000 characters of ${what} take well under a second`, () => {
-      const t0 = performance.now();
-      redactForPublic(text, {});
-      // Generous: a busy machine. Each takes under 0.1 s here.
-      expect(performance.now() - t0).toBeLessThan(3000);
+      // CPU time, which a busy machine does not stretch. Each takes under 0.1 s here.
+      expect(cpuMs(() => redactForPublic(text, {}), 3000)).toBeLessThan(3000);
     });
   }
 });
@@ -1271,6 +1255,13 @@ describe('issueUrl', () => {
   });
 });
 
+/**
+ * A search's time limit in the tests that are not about it. The product's (SEARCH_LIMITS.ms, 3 s) stops a search
+ * that runs away, and fired on a loaded CI runner on a search of this repository whose worker was still starting
+ * (HB-1631): these check what a search finds, not how fast. The limit's own tests give theirs, and move a faked clock.
+ */
+const ROOMY = { ms: 25_000 };
+
 describe('the installed source, read-only', () => {
   it('refuses the install\'s own state and anything outside', () => {
     for (const p of ['.env', 'data/hatchabot.sqlite', 'node_modules/x/index.js', '.git/config', '../etc/passwd', '/etc/passwd', 'src/../.env', '']) {
@@ -1288,11 +1279,15 @@ describe('the installed source, read-only', () => {
   });
 
   it('the knowledge pack comes first and is never crowded out by code (a broad "400" missed the playbook, 2026-10-07)', async () => {
-    const hit = await searchSource(process.cwd(), '400');
-    expect(hit.matches[0]!.path).toBe('docs/troubleshooting.md');
-    const entry = hit.matches.find((m) => m.path === 'docs/troubleshooting.md' && /request format rejected/.test(m.text));
-    expect(entry?.entry).toMatch(/^Every message fails with "LLM request failed/);
-    expect(hit.matches.filter((m) => !m.path.startsWith('docs/troubleshooting.md') && !m.path.startsWith('docs/architecture-map.md')).length).toBeLessThanOrEqual(40);
+    // The playbook: its index, docs/troubleshooting.md, and the area files it names (HB-1632).
+    const inPlaybook = (path: string) => path === 'docs/troubleshooting.md' || path.startsWith('docs/troubleshooting/');
+    const hit = await searchSource(process.cwd(), '400', undefined, 40, 15, ROOMY);
+    expect(inPlaybook(hit.matches[0]!.path)).toBe(true);
+    // The entries whose title has "400" come first (HB-1632): which file holds them, and where, decides nothing.
+    const entries = hit.matches.filter((m) => inPlaybook(m.path)).map((m) => m.entry ?? '');
+    expect(entries.some((e) => /^Every message fails with "LLM request failed/.test(e))).toBe(true);
+    expect(entries.slice(0, 6).every((e) => e.includes('400'))).toBe(true);
+    expect(hit.matches.filter((m) => !inPlaybook(m.path) && !m.path.startsWith('docs/architecture-map')).length).toBeLessThanOrEqual(40);
   });
 
   it('a draft that quotes a known error names the playbook entry (the real draft, 2026-10-07)', () => {
@@ -1302,21 +1297,27 @@ describe('the installed source, read-only', () => {
   });
 
   it('searches the code and docs, capped', async () => {
-    const hit = await searchSource(process.cwd(), 'export function redactForPublic');
+    const hit = await searchSource(process.cwd(), 'export function redactForPublic', undefined, 40, 15, ROOMY);
     expect(hit.matches.some((m) => m.path === 'src/orchestrator/diagnostics/problemReport.ts')).toBe(true);
-    const many = await searchSource(process.cwd(), 'import', 'src', 5);
+    const many = await searchSource(process.cwd(), 'import', 'src', 5, 15, ROOMY);
     expect(many.matches).toHaveLength(5);
     expect(many.more).toBe(true);
-    expect((await searchSource(process.cwd(), 'HATCHABOT_SECRET_KEY', 'docs')).matches.every((m) => m.path.startsWith('docs/'))).toBe(true);
+    expect((await searchSource(process.cwd(), 'HATCHABOT_SECRET_KEY', 'docs', 40, 15, ROOMY)).matches.every((m) => m.path.startsWith('docs/'))).toBe(true);
   });
 });
 
 describe('check_known_problem (matchKnownProblems)', () => {
-  const titles = readFileSync('docs/troubleshooting.md', 'utf8').split(/^### /m).slice(1).map((b) => b.split('\n')[0]!.trim());
+  // Every entry, wherever the index puts it (docs/troubleshooting/, HB-1632).
+  const titles = entryChunks(playbookText(process.cwd())!).map((b) => b.slice(4).split('\n')[0]!.trim());
+  // Each entry's line against every entry: entries² comparisons, so it grows with the playbook faster than the playbook does
+  // (703 entries took 19–33 s before the index, HB-1099; 1,518 take about 1.3 s of CPU with it). Its allowance is worked out
+  // from its own size the same way, 20 µs a comparison, 35 times what it takes, so a loaded machine has room (HB-1226).
   it('every playbook entry is found first from its own symptom line', () => {
+    // The entries, not the index's head: read wrong, this would pass on none.
+    expect(titles.length).toBeGreaterThan(1000);
     const missed = titles.filter((t) => matchKnownProblems(process.cwd(), t, 'v2.138.0').matches[0]?.title !== t);
     expect(missed).toEqual([]);
-  }, 30_000); // each entry against all of them: grows with the playbook (703 entries: 3 s with it parsed once, 19–33 s before)
+  }, Math.max(30_000, Math.ceil(titles.length ** 2 / 50)));
   it('the incident the Hatchabot agent got wrong is found from how it was described (2026-10-07), with the whole entry', () => {
     const r = matchKnownProblems(process.cwd(), "taxkit QA: every message failed with 'LLM request failed (request format rejected, HTTP 400)' when the chat was switched to Claude Opus 5.5", 'v2.138.0');
     expect(r.matches[0]!.title).toMatch(/request format rejected, HTTP 400/);
@@ -1370,7 +1371,7 @@ describe('check_known_problem (matchKnownProblems)', () => {
       writeFileSync(file, entry('steam valve stuck open'));
       const at = 1_790_000_000; // whole seconds: a time the file can be given back exactly
       utimesSync(file, at, at);
-      expect(knownProblems(dir, 'it said "steam valve stuck open" this morning')).toEqual([{ title: 'The kettle timer says "steam valve stuck open"', fixedIn: 'v2.150.0' }]);
+      expect(knownProblems(dir, 'it said "steam valve stuck open" this morning')).toEqual([{ title: 'The kettle timer says "steam valve stuck open"', fixedIn: 'v2.150.0', file: 'docs/troubleshooting.md' }]);
       // The same size and time: the same version of the file, as far as the cache can tell.
       writeFileSync(file, entry('steam valve stuck shut'));
       utimesSync(file, at, at);
@@ -1522,7 +1523,9 @@ describe('the installed source: links and bounds', () => {
     writeFileSync(join(app, 'docs', 'troubleshooting.md'), '# Playbook\n\n### The garden sync stops\n- **Check:** the sprinkler log\n');
     writeFileSync(join(app, 'docs', 'guide.md'), 'How to plant tulips in the garden.\n');
     writeFileSync(join(app, 'src', 'ok.ts'), 'export const sprinkler = "on"; // foo(bar | baz\n');
-    writeFileSync(join(app, 'src', 'slow.ts'), `${'a'.repeat(30)}!\n`);
+    // Against `^(a+)+$`, a line that never ends: 2^60 ways to try. Only terminate() ends its worker (HB-1631 review:
+    // 30 a's ended by themselves in about 5 s, inside the wait for the slot, so a stop that ended nothing passed).
+    writeFileSync(join(app, 'src', 'slow.ts'), `${'a'.repeat(60)}!\n`);
     writeFileSync(join(app, '.env'), 'GARDEN_SECRET=compost\n');
     writeFileSync(join(root, 'elsewhere', 'notes.md'), 'marigold outside the source\n');
     symlinkSync(join(root, 'elsewhere', 'notes.md'), join(app, 'src', 'out.md'));     // a file outside
@@ -1533,6 +1536,24 @@ describe('the installed source: links and bounds', () => {
     symlinkSync(join(app, 'src', 'self'), join(app, 'src', 'self'));                  // a link to itself
   });
   afterAll(() => rmSync(root, { recursive: true, force: true }));
+  /**
+   * The workers a test's searches started (searchSource listens on each with once()), and those terminate() was
+   * called on: a runaway search is stopped only if its worker is, and one left running by a test that failed is
+   * ended when the test ends, not left burning a core (HB-1631 review).
+   */
+  let listened: MockInstance, terminated: MockInstance;
+  const started = () => [...new Set(listened.mock.contexts as Worker[])];
+  const stopped = (w: Worker) => (terminated.mock.contexts as Worker[]).includes(w);
+  beforeEach(() => {
+    listened = vi.spyOn(Worker.prototype, 'once');
+    terminated = vi.spyOn(Worker.prototype, 'terminate');
+  });
+  afterEach(async () => {
+    const left = started();
+    listened.mockRestore();
+    terminated.mockRestore();
+    await Promise.all(left.map((w) => w.terminate()));
+  });
 
   it('reads a regular file, and refuses a link whose target is outside the readable set', () => {
     expect(readSource(app, 'src/ok.ts').text).toContain('sprinkler');
@@ -1546,51 +1567,87 @@ describe('the installed source: links and bounds', () => {
   });
 
   it('a search never reads past a link out, reads each folder once, and ends on a cycle', async () => {
-    expect((await searchSource(app, 'marigold')).matches).toEqual([]);
-    const tulips = await searchSource(app, 'tulips');
+    expect((await searchSource(app, 'marigold', undefined, 40, 15, ROOMY)).matches).toEqual([]);
+    const tulips = await searchSource(app, 'tulips', undefined, 40, 15, ROOMY);
     expect(tulips.matches).toHaveLength(1);
     expect(tulips.matches[0]!.path).toBe('docs/guide.md');
-    expect((await searchSource(app, 'compost')).matches).toEqual([]);
-    await expect(searchSource(app, 'x', 'src/ext')).rejects.toThrow(/Outside the source/);
+    expect((await searchSource(app, 'compost', undefined, 40, 15, ROOMY)).matches).toEqual([]);
+    await expect(searchSource(app, 'x', 'src/ext', 40, 15, ROOMY)).rejects.toThrow(/Outside the source/);
   });
 
   it('looks for plain text by default; a regular expression only when asked', async () => {
-    expect((await searchSource(app, 'FOO(BAR | baz')).matches.map((m) => m.path)).toEqual(['src/ok.ts']);
-    expect((await searchSource(app, 'tulips|sprinkler')).matches).toEqual([]);
-    const both = await searchSource(app, 'tulips|sprinkler', undefined, 40, 15, { regex: true });
+    expect((await searchSource(app, 'FOO(BAR | baz', undefined, 40, 15, ROOMY)).matches.map((m) => m.path)).toEqual(['src/ok.ts']);
+    expect((await searchSource(app, 'tulips|sprinkler', undefined, 40, 15, ROOMY)).matches).toEqual([]);
+    const both = await searchSource(app, 'tulips|sprinkler', undefined, 40, 15, { ...ROOMY, regex: true });
     expect(both.matches.map((m) => m.path).sort()).toEqual(['docs/guide.md', 'docs/troubleshooting.md', 'src/ok.ts']);
     expect(both.matches.find((m) => m.path === 'docs/troubleshooting.md')?.entry).toBe('The garden sync stops');
     await expect(searchSource(app, 'x'.repeat(301))).rejects.toThrow(/At most 300/);
   });
 
   it('a runaway expression is stopped at the time limit, and other searches answer meanwhile', async () => {
-    const t0 = Date.now();
-    const bad = searchSource(app, '^(a+)+$', 'src', 40, 15, { regex: true, ms: 1500, caller: 'one' });
-    const settled = bad.then(() => 'answered', (e: Error) => e.message);
-    // The server's thread is free: a plain search from someone else answers while the bad one runs.
-    const good = await searchSource(app, 'tulips', undefined, 40, 15, { caller: 'two' });
-    expect(good.matches).toHaveLength(1);
-    expect(Date.now() - t0).toBeLessThan(1500);
-    expect(await settled).toMatch(/stopped/);
-    expect(Date.now() - t0).toBeLessThan(4000);
-    // Stopped, not left running.
-    await vi.waitFor(() => expect(searchesRunning()).toBe(0), { timeout: 2000 });
+    // The limit's timer on a faked clock, moved by the test: the stop is at the limit, whatever the machine's load, and
+    // the other search answers while the runaway one still runs, however long its worker takes to start (HB-1631).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let over = false;
+      const before = process.threadCpuUsage();
+      const settled = searchSource(app, '^(a+)+$', 'src', 40, 15, { regex: true, ms: 1500, caller: 'one' })
+        .then(() => 'answered', (e: Error) => e.message).finally(() => { over = true; });
+      // Its matching is not on this thread: starting it costs the server's thread a few milliseconds of CPU time.
+      const spent = process.threadCpuUsage(before);
+      expect((spent.user + spent.system) / 1000, 'the runaway search ran on the server\'s thread').toBeLessThan(250);
+      // The server's thread is free: a plain search from someone else answers while the bad one runs.
+      const good = await searchSource(app, 'tulips', undefined, 40, 15, { caller: 'two' });
+      expect(good.matches).toHaveLength(1);
+      expect(over, 'the runaway search had ended before the other answered').toBe(false);
+      expect(searchesRunning()).toBe(1);
+      const [runaway] = started();
+      expect(started()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(over, 'the runaway search ended before its time limit').toBe(false);
+      expect(stopped(runaway!), 'the runaway search\'s worker was ended before its time limit').toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(over).toBe(true);
+      expect(await settled).toMatch(/stopped/);
+      // Its worker ended with it: its match never ends by itself.
+      expect(stopped(runaway!), 'the runaway search\'s worker was ended at its time limit').toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+    // Stopped, not left running: its slot is given back when its thread has exited.
+    await until('the stopped search\'s worker to exit and give its slot back', () => searchesRunning() === 0);
   });
 
   it('a search that has answered gives its slot back then, not when its worker has gone (HB-0851)', async () => {
-    expect((await searchSource(app, 'tulips', undefined, 40, 15, { caller: 'one' })).matches).toHaveLength(1);
+    expect((await searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'one' })).matches).toHaveLength(1);
     expect(searchesRunning()).toBe(0); // its worker is still exiting: it was 1 here
     // So one caller can search again and again, one after another, however slowly the workers go.
-    for (let i = 0; i < 4; i++) expect((await searchSource(app, 'tulips', undefined, 40, 15, { caller: 'one' })).matches).toHaveLength(1);
-    await vi.waitFor(() => expect(searchesRunning()).toBe(0), { timeout: 2000 });
+    for (let i = 0; i < 4; i++) expect((await searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'one' })).matches).toHaveLength(1);
+    await until('every search\'s worker to exit and give its slot back', () => searchesRunning() === 0);
   });
 
   it('one caller cannot take every search slot', async () => {
     const slow = [1, 2].map(() => searchSource(app, '^(a+)+$', 'src', 40, 15, { regex: true, ms: 800, caller: 'one' }).catch((e: Error) => e.message));
-    await expect(searchSource(app, 'tulips', undefined, 40, 15, { caller: 'one' })).rejects.toThrow(/Other searches are running/);
-    expect((await searchSource(app, 'tulips', undefined, 40, 15, { caller: 'two' })).matches).toHaveLength(1);
-    await Promise.all(slow);
-    await vi.waitFor(() => expect(searchesRunning()).toBe(0), { timeout: 2000 });
+    const runaways = started();
+    await expect(searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'one' })).rejects.toThrow(/Other searches are running/);
+    expect((await searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'two' })).matches).toHaveLength(1);
+    expect(await Promise.all(slow)).toEqual([expect.stringMatching(/stopped/), expect.stringMatching(/stopped/)]);
+    // Stopped at their limit, not left to run: their match never ends by itself.
+    expect(runaways.filter((w) => !stopped(w))).toEqual([]);
+    await until('every search\'s worker to exit and give its slot back', () => searchesRunning() === 0);
+  });
+
+  it('the callers together have a limit of their own: each within theirs, a seventh search waits (HB-1622 review)', async () => {
+    const slow = ['one', 'two', 'three'].flatMap((caller) => [1, 2].map(() => searchSource(app, '^(a+)+$', 'src', 40, 15, { regex: true, ms: 800, caller }).catch((e: Error) => e.message)));
+    const runaways = started();
+    expect(runaways).toHaveLength(6);
+    expect(searchesRunning()).toBe(6);
+    await expect(searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'four' })).rejects.toThrow(/Other searches are running/);
+    expect((await Promise.all(slow)).filter((m) => typeof m !== 'string' || !/stopped/.test(m))).toEqual([]);
+    // Stopped at their limit, not left to run: their match never ends by itself.
+    expect(runaways.filter((w) => !stopped(w))).toEqual([]);
+    await until('every search\'s worker to exit and give its slot back', () => searchesRunning() === 0);
+    expect((await searchSource(app, 'tulips', undefined, 40, 15, { ...ROOMY, caller: 'four' })).matches).toHaveLength(1);
   });
 });
 

@@ -22,6 +22,8 @@ vi.setConfig({ testTimeout: 60_000 });
 const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
 const BASH = spawnSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout.trim();
 const LIB = readFileSync('scripts/upgrade-helpers.sh', 'utf8');
+/** scripts/service-env.sh, read with it by its own id (HB-1634). */
+const SVC = readFileSync('scripts/service-env.sh', 'utf8');
 const UPGRADE = readFileSync('scripts/upgrade.sh', 'utf8');
 const DEPLOY = readFileSync('scripts/deploy-release.sh', 'utf8');
 const dirs: string[] = [];
@@ -35,10 +37,10 @@ const PLANTED = 'echo "PLANTED helpers read"\nupgrade_helpers_end() { :; }\ntake
 
 /** deploy-release.sh as a release before the file ships it: the helpers written into it, and no loader. */
 function selfContainedDeploy(): string {
-  const from = DEPLOY.indexOf('\nHELPERS_BLOB=') + 1, end = '\nunset HELPERS\n', to = DEPLOY.indexOf(end) + end.length;
+  const from = DEPLOY.indexOf('\nHELPERS_BLOB=') + 1, end = '\nunset HELPERS lib lib_name lib_blob lib_end\n', to = DEPLOY.indexOf(end) + end.length;
   expect(from).toBeGreaterThan(0); expect(to).toBeGreaterThan(from);
-  const s = DEPLOY.slice(0, from) + LIB + DEPLOY.slice(to);
-  expect(s).not.toMatch(/^HELPERS_BLOB=/m);
+  const s = DEPLOY.slice(0, from) + LIB + SVC + DEPLOY.slice(to);
+  expect(s).not.toMatch(/^(HELPERS|SERVICE_ENV)_BLOB=/m);
   return s;
 }
 
@@ -50,8 +52,8 @@ function selfContainedUpgrade(): string {
     + '  tmp="$(mktemp)" && cp "$0" "$tmp" || { echo "Could not make a temporary copy of this script (a full disk?): nothing was changed. Free some space, then try again."; exit 5; }\n'
     + '  HATCHABOT_UPGRADE_COPY="$tmp" HATCHABOT_UPGRADE_DIR="$DIR" exec bash "$tmp" "$@"\n'
     + 'fi\nDIR="$HATCHABOT_UPGRADE_DIR"; cd "$DIR"\n';
-  const s = UPGRADE.slice(0, from) + LIB + oldCopy + UPGRADE.slice(to);
-  expect(s).not.toMatch(/^HELPERS_BLOB=/m);
+  const s = UPGRADE.slice(0, from) + LIB + SVC + oldCopy + UPGRADE.slice(to);
+  expect(s).not.toMatch(/^(HELPERS|SERVICE_ENV)_BLOB=/m);
   return s;
 }
 
@@ -114,24 +116,29 @@ const followLatest = (w: World) => {
   for (const f of ['follow-latest.sh', 'follow-tries.sh']) writeFileSync(join(w.root, f), readFileSync(join('scripts', f)), { mode: 0o755 });
   return spawnSync('bash', [join(w.root, 'follow-latest.sh')], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod } });
 };
-const NEW_DEPLOY: Files = { 'scripts/deploy-release.sh': DEPLOY, 'scripts/upgrade-helpers.sh': LIB };
-const OLD_DEPLOY: Files = { 'scripts/deploy-release.sh': selfContainedDeploy(), 'scripts/upgrade-helpers.sh': null };
-const NEW_UPGRADE: Files = { 'scripts/upgrade.sh': UPGRADE, 'scripts/upgrade-helpers.sh': LIB };
-const OLD_UPGRADE: Files = { 'scripts/upgrade.sh': selfContainedUpgrade(), 'scripts/upgrade-helpers.sh': null };
+const NEW_DEPLOY: Files = { 'scripts/deploy-release.sh': DEPLOY, 'scripts/upgrade-helpers.sh': LIB, 'scripts/service-env.sh': SVC };
+const OLD_DEPLOY: Files = { 'scripts/deploy-release.sh': selfContainedDeploy(), 'scripts/upgrade-helpers.sh': null, 'scripts/service-env.sh': null };
+const NEW_UPGRADE: Files = { 'scripts/upgrade.sh': UPGRADE, 'scripts/upgrade-helpers.sh': LIB, 'scripts/service-env.sh': SVC };
+const OLD_UPGRADE: Files = { 'scripts/upgrade.sh': selfContainedUpgrade(), 'scripts/upgrade-helpers.sh': null, 'scripts/service-env.sh': null };
 const NO_HELPERS_LINE = 'needs scripts/upgrade-helpers.sh as its own release has it';
+const NO_SVC_LINE = 'needs scripts/service-env.sh as its own release has it';
 
 describe('scripts/upgrade-helpers.sh, the helpers upgrade.sh and deploy-release.sh share (HB-0636)', () => {
   it('each script names the file by its git blob id, so each reads only the one it was made with', () => {
-    const want = `HELPERS_BLOB=${blobOf(LIB)}`;
-    for (const f of ['scripts/upgrade.sh', 'scripts/deploy-release.sh']) {
-      const got = readFileSync(f, 'utf8').match(/^HELPERS_BLOB=.*$/gm) ?? [];
-      expect(got, `scripts/upgrade-helpers.sh changed: set this line in ${f}: ${want}`).toEqual([want]);
+    for (const [name, file, text] of [['HELPERS_BLOB', 'scripts/upgrade-helpers.sh', LIB], ['SERVICE_ENV_BLOB', 'scripts/service-env.sh', SVC]] as const) {
+      const want = `${name}=${blobOf(text)}`;
+      for (const f of ['scripts/upgrade.sh', 'scripts/deploy-release.sh']) {
+        const got = readFileSync(f, 'utf8').match(new RegExp(`^${name}=.*$`, 'gm')) ?? [];
+        expect(got, `${file} changed: set this line in ${f}: ${want}`).toEqual([want]);
+      }
     }
   });
 
-  it('is definitions only: read by a bash with no command to run, it says nothing, ends with upgrade_helpers_end, and lets no SYSTEMD_MAJOR in', () => {
+  it('is definitions only, and so is scripts/service-env.sh: read by a bash with no command to run, they say nothing, each ends with its end marker, and no SYSTEMD_MAJOR gets in', () => {
     expect(LIB.startsWith('#!')).toBe(false);
-    const r = spawnSync(BASH, ['--norc', '--noprofile', '-c', 'set -euo pipefail; . "$1"; declare -F; echo "major=${SYSTEMD_MAJOR-unset}"', '_', join(process.cwd(), 'scripts', 'upgrade-helpers.sh')], {
+    expect(SVC.startsWith('#!')).toBe(false);
+    const r = spawnSync(BASH, ['--norc', '--noprofile', '-c', 'set -euo pipefail; . "$1"; . "$2"; declare -F; echo "major=${SYSTEMD_MAJOR-unset}"', '_',
+      join(process.cwd(), 'scripts', 'upgrade-helpers.sh'), join(process.cwd(), 'scripts', 'service-env.sh')], {
       encoding: 'utf8', env: { PATH: '/nonexistent', SYSTEMD_MAJOR: '252' },
     });
     expect(r.stderr).toBe('');
@@ -139,8 +146,12 @@ describe('scripts/upgrade-helpers.sh, the helpers upgrade.sh and deploy-release.
     const defined = r.stdout.trim().split('\n').map((l) => l.replace(/^declare -f /, ''));
     expect(defined.pop()).toBe('major=unset');
     const named = [...LIB.matchAll(/^([a-z_][a-z0-9_]*)\(\) \{/gm)].map((m) => m[1]!);
+    const svc = [...SVC.matchAll(/^([a-z_][a-z0-9_]*)\(\) \{/gm)].map((m) => m[1]!);
     expect(named.at(-1)).toBe('upgrade_helpers_end');
-    expect([...defined].sort()).toEqual([...named].sort());
+    expect(svc.at(-1)).toBe('service_env_end');
+    // No name in both: the one read second would win in silence.
+    expect(named.filter((n) => svc.includes(n))).toEqual([]);
+    expect([...defined].sort()).toEqual([...named, ...svc].sort());
   });
 });
 
@@ -183,6 +194,15 @@ describe('deploy-release.sh reads its helpers as every release\'s timer runs it 
     expect(edited.stdout + edited.stderr).not.toContain('PLANTED');
     expect(w.at()).toBe('v1.0.0');
     writeFileSync(join(dev, 'upgrade-helpers.sh'), LIB);
+    // And service-env.sh, the same way: edited, refused; as made, read.
+    writeFileSync(join(dev, 'service-env.sh'), SVC + PLANTED);
+    const svcEdited = deploy();
+    expect(svcEdited.status, svcEdited.stdout + svcEdited.stderr).toBe(2);
+    expect(svcEdited.stdout).toContain(`This deploy-release.sh ${NO_SVC_LINE}`);
+    expect(svcEdited.stdout + svcEdited.stderr).not.toContain('PLANTED');
+    expect(w.at()).toBe('v1.0.0');
+    expect(w.calls()).toEqual([]);
+    writeFileSync(join(dev, 'service-env.sh'), SVC);
     // By a relative path, with an exported CDPATH (cd then says the folder it found).
     const r = spawnSync('bash', ['dev/scripts/deploy-release.sh', 'v1.1.0'], { cwd: w.root, encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, CDPATH: `.:${join(w.root, 'no-such')}` } });
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -190,7 +210,7 @@ describe('deploy-release.sh reads its helpers as every release\'s timer runs it 
   });
 
   it('a deploy of an older tag whose helpers differ from its own (hbt deploy of a rollback) runs its own, by their id, never the tag\'s', () => {
-    const w = world([['v1.0.0', { 'scripts/deploy-release.sh': DEPLOY, 'scripts/upgrade-helpers.sh': LIB + PLANTED }], ['v1.1.0', { 'scripts/upgrade-helpers.sh': LIB }]]);
+    const w = world([['v1.0.0', { 'scripts/deploy-release.sh': DEPLOY, 'scripts/upgrade-helpers.sh': LIB + PLANTED, 'scripts/service-env.sh': SVC }], ['v1.1.0', { 'scripts/upgrade-helpers.sh': LIB }]]);
     w.git(w.prod, 'checkout', '-q', 'v1.1.0');
     const dev = join(w.root, 'dev', 'scripts'); mkdirSync(dev, { recursive: true });
     writeFileSync(join(dev, 'deploy-release.sh'), DEPLOY, { mode: 0o755 });
@@ -312,11 +332,11 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
   });
 
   it('found neither in git nor beside it, or not the one it was made with: it stops before it takes the lock or changes anything, and says so (2)', () => {
-    for (const lib of [null, LIB + '# edited\n']) {
-      const w = world([['v1.0.0', { 'scripts/upgrade.sh': UPGRADE, 'scripts/upgrade-helpers.sh': lib }], ['v1.1.0', {}]]);
+    for (const [lib, svc, line] of [[null, SVC, NO_HELPERS_LINE], [LIB + '# edited\n', SVC, NO_HELPERS_LINE], [LIB, null, NO_SVC_LINE], [LIB, SVC + '# edited\n', NO_SVC_LINE]] as const) {
+      const w = world([['v1.0.0', { 'scripts/upgrade.sh': UPGRADE, 'scripts/upgrade-helpers.sh': lib, 'scripts/service-env.sh': svc }], ['v1.1.0', {}]]);
       const r = w.upgrade();
       expect(r.status, r.stdout + r.stderr).toBe(2);
-      expect(r.stdout).toContain(`This upgrade.sh ${NO_HELPERS_LINE}, and found it neither in ${w.prod}'s git nor beside it, so nothing was changed.`);
+      expect(r.stdout).toContain(`This upgrade.sh ${line}, and found it neither in ${w.prod}'s git nor beside it, so nothing was changed.`);
       expect(w.at()).toBe('v1.0.0');
       expect(existsSync(w.state), 'no lock, no record').toBe(false);
       expect(readdirSync(w.tmp)).toEqual([]);
@@ -344,6 +364,12 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
     // exported CDPATH (cd then says the folder it found): found, and on to
     // the release (no network here: 3).
     writeFileSync(join(app, 'scripts', 'upgrade-helpers.sh'), LIB, { mode: 0o644 });
+    // The one without the other: still refused, naming the one it has not got.
+    const noSvc = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env });
+    expect(noSvc.status, noSvc.stdout + noSvc.stderr).toBe(2);
+    expect(noSvc.stdout).toContain(`This upgrade.sh ${NO_SVC_LINE}, and found it neither in ${app}'s git nor beside it, so nothing was changed.`);
+    expect(readdirSync(tmp)).toEqual([]);
+    writeFileSync(join(app, 'scripts', 'service-env.sh'), SVC, { mode: 0o644 });
     for (const [script, extra] of [['./scripts/upgrade.sh', {}], ['scripts/upgrade.sh', { CDPATH: `.:${join(root, 'no-such')}` }]] as const) {
       const found = spawnSync('bash', [script, 'stable'], { encoding: 'utf8', env: { ...env, ...extra }, cwd: app });
       expect(found.stdout + found.stderr, script).not.toContain(NO_HELPERS_LINE);
@@ -352,7 +378,7 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
       expect(readdirSync(tmp)).toEqual([]);
     }
     // A copy it could not finish writing (the file, or itself after it): 5, the disk's, and no copy left.
-    for (const what of ['upgrade-helpers.sh', 'upgrade.sh']) {
+    for (const what of ['upgrade-helpers.sh', 'service-env.sh', 'upgrade.sh']) {
       const shims = join(root, `full-${what}`); mkdirSync(shims);
       writeFileSync(join(shims, 'cat'), `#!/usr/bin/env bash\ncase "$1" in */${what}) echo "cat: write error: No space left on device" >&2; exit 1 ;; esac\nexec /bin/cat "$@"\n`, { mode: 0o755 });
       const full = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env: { ...env, PATH: `${shims}:${env.PATH}` } });
@@ -361,11 +387,11 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
       expect(readdirSync(tmp), what).toEqual([]);
     }
     // What those runs made (their records) goes, for the run below.
-    for (const p of [join(app, 'scripts', 'upgrade-helpers.sh'), join(app, 'data'), join(home, '.local')]) rmSync(p, { recursive: true, force: true });
+    for (const p of [join(app, 'scripts', 'upgrade-helpers.sh'), join(app, 'scripts', 'service-env.sh'), join(app, 'data'), join(home, '.local')]) rmSync(p, { recursive: true, force: true });
     // As its copy, but not made by it (HATCHABOT_UPGRADE_COPY set): no helpers, so it stops.
     const copy = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env: { ...env, HATCHABOT_UPGRADE_COPY: join(tmp, 'not-a-copy'), HATCHABOT_UPGRADE_DIR: app } });
     expect(copy.status, copy.stdout + copy.stderr).toBe(2);
-    expect(copy.stdout).toContain('This run of upgrade.sh has not got the helpers it needs (scripts/upgrade-helpers.sh), so nothing was changed.');
+    expect(copy.stdout).toContain('This run of upgrade.sh has not got the helpers it needs (scripts/upgrade-helpers.sh and scripts/service-env.sh), so nothing was changed.');
     expect(readdirSync(app).sort()).toEqual(before);
     expect(existsSync(join(home, '.local'))).toBe(false);
   });

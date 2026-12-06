@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, buildWorkspaceSeed, dataSourcePath, dataSourcesSection, extractSection, fenceDisagreement, fenceScansForTests, memoryPolicySection, readFences, removeSectionEverywhere, replaceSection, unsureSections, DATA_SOURCES_HEADING, installConventionsSection, INSTALL_HEADING, toolsMdWithoutInstallSection, withInstallSection, removeSection, peerToolsSection, peerOneLine, PEERS_HEADING } from '../src/openclaw/workspace.js';
 import { GOG_SKILL_MD } from '../src/openclaw/skills.js';
+import { cpuMs } from './helpers/cpuTime.js';
 
 // The memory policy is a managed section like the others (files/agentsMd.ts):
 // replaceMemoryPolicy, used only here, went with HB-0271.
@@ -465,9 +466,8 @@ describe('fences that do not balance never cost the agent text (HB-0520)', () =>
       () => withInstallSection(doc),
       () => removeSectionEverywhere(doc, DATA_SOURCES_HEADING), // tens of thousands of copies, one pass
     ]) {
-      const t = performance.now();
-      run();
-      expect(performance.now() - t).toBeLessThan(3000);
+      // CPU time, not the wall clock: at load 40 to 130 the wall clock is the test's wait for a core (HB-1631).
+      expect(cpuMs(run, 3000)).toBeLessThan(3000);
     }
   });
 
@@ -475,9 +475,8 @@ describe('fences that do not balance never cost the agent text (HB-0520)', () =>
     // Legal Markdown well inside a file's size limit: each line an indented
     // fence with an info string, so none closes another.
     const doc = '    ```example\n'.repeat(25_000);
-    const t = performance.now();
-    const read = readFences(doc);
-    expect(performance.now() - t).toBeLessThan(2000);
+    let read!: ReturnType<typeof readFences>;
+    expect(cpuMs(() => { read = readFences(doc); }, 2000)).toBeLessThan(2000);
     expect(read.indented.every((x) => !x)).toBe(true);
     expect(replaceSection(doc, DATA_SOURCES_HEADING, SEC)).toContain(DATA_SOURCES_HEADING);
   });
@@ -608,5 +607,24 @@ describe('which sections a file leaves alone, so a sync can say so (HB-0520 revi
     expect(extractSection(doc, '## Memory policy')).toBe('## Memory policy\n- keep');
     expect(extractSection(doc, '## Memory policy')).toBe('## Memory policy\n- keep');
     expect(fenceScansForTests() - at).toBe(6);
+  });
+});
+
+describe('extractSection', () => {
+  const DOC = '# Top\nintro\n\n## Data sources\n- repo at /x\n- folder at /y\n\n## Next\nafter\n';
+  it('lifts a section with the same boundaries replaceSection uses', () => {
+    const s = extractSection(DOC, '## Data sources');
+    expect(s).toBe('## Data sources\n- repo at /x\n- folder at /y');
+    // round-trips through replaceSection
+    const other = '# Other\n\n## Data sources\n- their stuff\n\n## Tail\nz\n';
+    const spliced = replaceSection(other, '## Data sources', s);
+    expect(spliced).toContain('- repo at /x');
+    expect(spliced).not.toContain('their stuff');
+    expect(spliced).toContain('## Tail');
+  });
+  it('ignores fenced copies and returns empty when absent', () => {
+    const fenced = '```\n## Data sources\nfake\n```\nreal text\n';
+    expect(extractSection(fenced, '## Data sources')).toBe('');
+    expect(extractSection('no sections here', '## Data sources')).toBe('');
   });
 });

@@ -12,12 +12,13 @@
  * ones waiting for a message it never finished. Fake sockets and Unix
  * sockets, no gateway.
  */
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Duplex } from 'node:stream';
 import net from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { until } from './helpers/until.js';
 import { encodeFrame, FrameReader, GUEST_DRAIN_MS, GUEST_HELD_LIMIT, GuestActivity, GUEST_KEEP_LIMIT, MESSAGE_DEADLINE_MS, WsFrame, GUEST_QUEUE_SLACK, GUEST_REFUSAL_BUDGET, GUEST_REPLY_WAIT_MS, GUEST_STALL_MS, MAX_GUEST_PENDING, MAX_GUEST_ID_LENGTH, MAX_MESSAGE_FRAMES, spliceGuest } from '../src/api/console/consoleProxy.js';
 
 /**
@@ -602,12 +603,19 @@ describe('a slow reader on a real socket (HB-0593)', () => {
     gatewayPeer.write(history);
     const got: Buffer[] = [];
     let size = 0;
-    // Three stall limits, 40 KB every 100 ms.
+    // Three stall limits, 40 KB every 100 ms of the proxy's clock: faked, so a
+    // slow machine's late turns are not a stall (HB-1631). Each 100 ms starts
+    // once the proxy has given the browser something to take.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     for (let i = 0; i < 45; i++) {
-      await new Promise((r) => setTimeout(r, 100));
+      // (read(0) lets an end that came be seen: the proxy closed it, and the checks below fail.)
+      await until('the proxy to have sent the browser more, or closed it', () => browser.readableLength > 0 || (browser.read(0), browser.readableEnded || browser.destroyed));
+      await vi.advanceTimersByTimeAsync(100);
       const chunk = browser.read(Math.min(40_000, browser.readableLength)) as Buffer | null;
       if (chunk) { got.push(chunk); size += chunk.length; }
     }
+    vi.useRealTimers();
     expect(size).toBeGreaterThan(1_000_000);
     expect(size).toBeLessThan(history.length);
     // The rest at full speed: it is all there, and nothing after it (a close frame).

@@ -1,0 +1,131 @@
+# Troubleshooting: Releases, CI and live tests
+
+Covers: for whoever works on Hatchabot: releasing, CI and the gates, and the live tests.
+
+Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how to read an entry and lists every area's file.
+
+## Releases, CI and live tests
+
+### Typecheck reports TS7006 in the live-test register assertion
+- **Check:** the errors name the filter and map callbacks in the parallel-test assertion.
+- **Cause:** the assertion used the untyped JavaScript register rather than its typed view.
+- **Fix:** upgrade the checkout; the assertion now uses the typed register.
+- **Fixed in:** `v2.158.2` (#25)
+- **Code:** `test/liveTests.test.ts`
+
+### The use-case checker calls a named UI scenario a stale test reference
+- **Check:** the documented UI script and scenario both exist, but the checker treats a comma-separated scenario name as a file.
+- **Cause:** parsing dropped the script context after the first scenario.
+- **Fix:** upgrade the checkout. Named references are now checked against their script, including each scenario.
+- **Fixed in:** `v2.158.2` (#35)
+- **Code:** `scripts/use-case-coverage.mjs`
+
+### The daily privacy sync fails with "HTTP 403: Resource not accessible by personal access token"
+- **Check:** `journalctl --user -u hatchabot-privacy-sync.service` shows `✗ privacy fingerprints: not sent to actions — gh secret set failed (… 403 …)`. The message ends with the token it used. `with gh's own login: there is no …/secrets.token` means the secrets-only token is missing, or was saved somewhere else.
+- **Cause:** gh's everyday token cannot write the public repos' secrets. `--sync-ci` uses `~/.config/hatchabot/secrets.token` (or `HATCHABOT_SECRETS_TOKEN_FILE`) and, when that file is not there, falls back to gh's login. A token saved under any other name or folder is not used.
+- **Fix:** save the fine-grained token (owner `hatchabot`, only `hatchabot/hatchabot` and `hatchabot/hatchabot.com`, Secrets and Dependabot secrets read and write) as `~/.config/hatchabot/secrets.token`, mode 600. Then run `systemctl --user start hatchabot-privacy-sync.service` and look for two `✓ PRIVACY_FINGERPRINTS set` lines. Until it is fixed, GitHub's privacy checks use the last fingerprints sent, so a value added since then is not covered there.
+- **Fixed in:** the release after `v2.164.1` (the failure names the token it used).
+- **Code:** `scripts/privacy-check.mjs` (`secretsTokenEnv`, `syncCi`)
+
+### The `stable` channel (and the image `:stable`) went back to an older release after a promote
+- **Check:** `gh api 'repos/hatchabot/hatchabot/commits?path=channels.json' --jq '.[0:3][] | .commit.message'` shows a `Release vX.Y.Z` commit after the `Update channels` one, and `channels.json` on the public main names the older release; the Promote images run for that push says "(a rollback)".
+- **Cause:** a release tagged before the promote went out after it, with its own tree and so its own older `channels.json`; promote-images.yml took the change for a rollback and moved `:stable` back.
+- **Fix:** upgrade the checkout, then run `scripts/promote.sh <tag> stable` again: it sees the public repo lost the file and asks the publisher once more. Since the fix, promote.sh refuses while such a release is waiting to publish, release.sh refuses to tag a commit whose `channels.json` is behind, and promote-images.yml refuses a backwards move that is not a fast-lane commit. The publisher itself still carries the tag's `channels.json` in a release (a publish-kit bug, reported to the kit).
+- **Fixed in:** `v2.164.2`
+- **Code:** `scripts/promote.sh` — `pending_gate`, `fast_lane`; `scripts/release-check.sh`; `.github/workflows/promote-images.yml` — `plan`
+
+### `scripts/land.sh` says "Still waiting" though every check passed, and the waiting list names "unreadable"
+- **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `land.sh` uses (403, or no network).
+- **Cause:** since this fix, a failed read of the Actions runs or the commit statuses counts as a pending check. Before, `land.sh` took it as "nothing there", so a green result from the other source alone could merge the pull request. The dev repo has no branch rules, so `land.sh` is its only gate.
+- **Fix:** give the token read access to Actions and Commit statuses (or wait out the GitHub outage), then run `scripts/land.sh` again. A pull request left open merges with `gh pr merge <url> --rebase --delete-branch` once its CI run has passed.
+- **Fixed in:** `v2.164.2`
+- **Code:** `scripts/land.sh` — `checks`
+
+### The `core-features` live test or the candidate gate says "it searched with gemini, not brave", or names a plugin that "is not installed on the agent" or "is no longer part of this OpenClaw"
+- **Check:** the line names the plugin. For a search: the agent's **Test web search** (Advanced tab) says who answered. For a plugin: `openclaw plugins list --json` in the agent lists what it has, and the image's `org.hatchabot.plugins` and `org.hatchabot.channels` labels say what it carries.
+- **Cause:** something the agent's working depends on is not on it, though its settings ask for it. "Searched with another provider" and "brave … is not installed on the agent" are an agent built with a Brave key and no Brave plugin (on a Hatchabot before `v2.197.0`, every agent created on OpenClaw 2026.9). "No longer part of this OpenClaw" is a plugin a new OpenClaw moved out of its bundle: Hatchabot configures it and installs nothing, so the feature would stop without an error.
+- **Fix:** for Brave, upgrade to `v2.197.0` or later and Rebuild the agent. For a plugin a new OpenClaw dropped, do not move agents to that image: the runtime image has to bake the plugin and the config writer install it, as it does for DuckDuckGo, Brave, Slack and Discord. DuckDuckGo not answering is only a warning in the gate and fails C1 in the live test: it turns machines away at times, so run it again.
+- **Fixed in:** `v2.197.0` (the Brave install); the checks came after it
+- **Code:** `scripts/core-scenarios.mjs`; `scripts/core-live-helpers.mjs` — `judgeSearch`, `judgePlugins`; `scripts/gateway-tool.cjs`; `scripts/candidate-gate.sh`; `src/openclaw/configWriter.ts` — `RELIED_PLUGINS`, `buildConfigCommands`
+
+### CI times out in importKeepsOpenSetup, then importAnswersInBody
+- **Check:** The UI job reports both import scenarios timing out while the remaining scenarios finish; the first waits for the later import's peek, and the second finds a leftover setup dialog.
+- **Cause:** Chrome advanced the test's virtual deadline before real Blob/gzip I/O completed. Cleanup did not join the later import, which opened its form during the next scenario.
+- **Fix:** The overlap test now awaits the actual import or an observable form replacement, preserves its overlap assertions, and drains both pending operations before continuing.
+- **Fixed in:** `v2.186.0` (HB-0737).
+- **Code:** `scripts/ui/pages-chat-skills-console.js` `importKeepsOpenSetup` `importAnswersInBody`
+
+### CI times out waiting for the second-factor dialog during file or media tests
+- **Check:** The UI job fails in rawFetchSecondFactor waiting for the dialog to open, although the same test passes locally. Delaying a cloned response-body read reproduces the timeout before the upload prompt opens.
+- **Cause:** The test's virtual-clock deadline could expire before native response/file I/O or a media event completed. Merely closing the dialog also left a pending prompt alive.
+- **Fix:** The tests await observable dialog/media changes and operation completion, preserve retry and cancellation assertions, and cancel pending prompts while settling tracked operations during cleanup.
+- **Fixed in:** `v2.186.0` (HB-0738).
+- **Code:** `scripts/ui/pages-chat-skills-console.js` `rawFetchSecondFactor`; `scripts/ui/agent-files.js` `mediaAtThePublicAddressAsksWhenItFails`
+
+### CI times out while checking every knowledge-pack entry
+- **Check:** The knowledge-pack test exceeds its five-second limit in the troubleshooting-entry check, without reporting a missing path, symbol or release. A focused run passes but spends time repeatedly reading the same large source files.
+- **Cause:** Each documentation reference independently read and inspected its source file, even when hundreds of earlier references named that file.
+- **Fix:** The checker reuses file contents and metadata within the run. All documentation assertions remain in place; the test deadline is unchanged.
+- **Fixed in:** `v2.186.0` (HB-0739).
+- **Code:** `test/knowledgePack.test.ts` `checkRefs`
+
+### Legacy-container or release-checksum integration tests exceed five seconds
+- **Check:** A full test run reports a five-second timeout in the uninstall naming or legacy release-checksum case, while the same case passes unchanged in isolation and reports no behavioral assertion failure.
+- **Cause:** These fixtures run complete sandboxed shell workflows with multiple real subprocesses, but inherited the default unit-test deadline. Machine scheduling and startup time could exceed it.
+- **Fix:** The affected subprocess integration groups now have a bounded 30-second allowance. Pure unit tests, behavior assertions and child-process limits retain their previous settings.
+- **Fixed in:** `v2.186.0` (HB-0741).
+- **Code:** `test/dockerNames.test.ts`; `test/releaseManifestInstall.test.ts`
+
+### The browser CI gate intermittently times out in accessPromises
+- **Check:** the failure waits for the invitation knock-window POST after clicking Copy Telegram invite, while the same commit passes other runs. The native clipboard promise precedes that request.
+- **Cause:** Chrome can advance the test's eight-second virtual deadline before native clipboard work finishes in real time. This does not establish a product invitation failure.
+- **Fix:** the scenario supplies a controlled clipboard response and restores the browser property afterward. It still clicks the real button, exercises the real copy helper and invitation guards, and checks the exact message and single request.
+- **Fixed in:** `v2.189.0` (HB-0480).
+- **Code:** `scripts/ui/pages-chat-skills-console.js` — `accessPromises`; `web/app/core.js` — `copyText`; `web/app/panels.js` — `copyInviteTg`, `openInviteKnockWindow`
+
+### The runner backup integration case exceeds five seconds in CI
+- **Check:** the backup-completeness suite reports only a five-second timeout in the runner archive/sleeping-runner case; the same case passes unchanged alone without a behavior assertion failure.
+- **Cause:** the run-status group executes complete sandboxed shell, SQLite and compression workflows, whose process startup and scheduling can exceed a unit-test deadline.
+- **Fix:** that integration group has a bounded 30-second allowance, matching related shell suites. Pure unit groups, backup assertions and child-process limits are unchanged.
+- **Fixed in:** `v2.189.0` (HB-0800); `v2.190.0` gives the whole file, and `test/privacyCheck.test.ts`, the same allowance after two more cases timed out (HB-0801).
+- **Code:** `test/backupCompleteness.test.ts` — `scriptWorld`
+
+### The candidate gate warns on its practice turn
+- **Symptom:** the gate's results say ", 1 warned", with "⚠ one practice turn: its transcript is where Practice reads it, and it is counted once — Practice stays on OpenClaw 2026.9.8: …", and the closing line starts "Practice stays on OpenClaw".
+- **Check:** the words name the case: "counted twice" or "not in its state folder" means the release is wrong for Practice; "could not check" means nothing was learned.
+- **Cause:** the candidate's OpenClaw keeps a practice run's transcript somewhere other than its state folder, or also in the agent's own; or, for "could not check", the usage reader sees none of the agent's turns, another turn ran meanwhile, the run did not finish, the agent's own usage changed (rose or fell) in the seconds after the run ended, the agent has more calls than the usage reader lists by id (100000: a check run by hand on an old agent), the source runs under a CLI harness, `npm ci` was not run, or the practice check itself stopped. Before 2.193.0, a check that crashed gave Node's last line ("Node.js v22…") as the closing line, an id the agent's own calls already had read as "counted twice", and a container whose `date` prints seconds alone let a missed ask pass.
+- **Fix:** nothing for the image, which still passes; Practice stays on PRACTICE_OPENCLAW and refuses itself on the candidate's release. For "could not check", do what the words say (`npm ci`, `--profile <a source OpenClaw runs itself>`, read the error the check stopped on, run it on a new agent as the gate does, or run the gate again); a reader that sees none of the agent's turns on a new release means the usage sampler may not read that release's transcripts: look at that before promoting.
+- **Fixed in:** `v2.192.0` (HB-1418); its edges, `v2.193.0` (HB-1453).
+- **Code:** `scripts/practice-check.ts`; `scripts/candidate-gate.sh`; `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `stateSpent`, `PRACTICE_OPENCLAW`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`
+
+### The skills live test fails S3b with "in the agent's usage as …, twice or more"
+- **Symptom:** `node scripts/live.mjs run skills` fails S3b with `The practice's <n> tokens are in the agent's usage as <m>, twice or more` (or `… twice`), though the practice was counted once; or it passed while the agent's own transcripts held a copy of the run that counted fewer tokens than Practice's record.
+- **Check:** the disposable agent made a turn of its own while the practice ran, or the failure goes away on a second run.
+- **Cause:** the check held the rise of the agent's whole usage total to under twice the practice's tokens, so a call of its own meanwhile pushed it over, and a copy counting fewer tokens than the record stayed under.
+- **Fix:** before upgrading, run the test again. After upgrading it reads each part of the agent's usage apart and names a copy by its calls: `The practice's 2 calls on <model> are in the agent's own usage too: … unless another turn of the agent's ran on <model> meanwhile (run the test again)`. A call of the agent's own on another model, or fewer calls on the practice's model than it made there, passes; as many there (a heartbeat beside a one-call practice) still reads as a copy, so run it again. `The practice was recorded 2 times in the agent's usage, not once` and `The practice's record in the agent's usage holds no calls: Practice took what the run reported, not its transcript in its own state folder …` are real failures of Practice's record: see "A skill practice task is unsupported, times out, or cannot verify instruction use".
+- **Fixed in:** `v2.193.0` (HB-1249).
+- **Code:** `scripts/skills-scenarios.mjs` — `S3b`
+
+### The browser live test says Chromium runs as root or the sign-in panel refuses its token
+- **Symptom:** B2c reports user 0, or B2d/B3b receive a sign-in-required response before exercising the browser panel.
+- **Check:** determine whether the test used Docker exec's default user rather than Chromium process identities, and whether panel requests used a CLI token rather than a browser session.
+- **Cause:** the test had not followed the root-to-unprivileged browser startup change or the panel's browser-session requirement (HB-1586, HB-1587).
+- **Fix:** use the updated test, which checks Chromium processes and signs in using the configured one-time-link key. A missing default key reports SKIP for panel-dependent scenarios; an explicitly supplied invalid key fails. Setup and cleanup exceptions also fail the run. Run it from the installation session as described in the live-test guide.
+- **Fixed in:** `v2.195.0` (HB-1586, HB-1587): the test; its live run on that release is still to pass.
+- **Code:** `scripts/browser-scenarios.mjs` — `panelSignIn`, `panelStream`; `scripts/browser-live-helpers.mjs` — `chromiumProcessCheck`, `browserSession`, `runBrowserScenarios`; `test/browserLiveHelpers.test.ts`
+
+### The skills live test stops with only Agent command failed
+- **Symptom:** S3 fails and later practice checks do not run, with only an exit code to explain it.
+- **Check:** a report without the command label and redacted output tail came from the older harness. The failure alone does not identify a product defect.
+- **Cause:** the test discarded the command's output when its exit code was nonzero; cleanup then removed the disposable agent (HB-1588). The original runtime cause remains unconfirmed.
+- **Fix:** run the updated skills test through the live-test runner in an installation session. It reports the phase and command, bounded redacted failing output, and recent command results before cleanup. Use that evidence to identify the remaining failure; the diagnostic change alone does not establish that S3 passes.
+- **Fixed in:** `v2.195.0` (HB-1588): the test says what failed; the failure itself is still to be found from that.
+- **Code:** `scripts/skills-scenarios.mjs` — `runSkillsScenarios`, `skillsDiagnosticTail`; `test/skillsScenarios.test.ts`
+
+### The mutation runner's worker-cap test fails on a busy machine
+- **Symptom:** the full test suite fails the four-worker case in the mutation runner's own fixture tests, although it passes alone.
+- **Check:** the failed assertion compares observed peak concurrency with four, and the fixture releases each child after a fixed 120 ms.
+- **Cause:** process startup can take longer than that delay; an early child exits before a later one records its start (HB-1590).
+- **Fix:** use the updated fixture, which waits at a bounded startup barrier until every worker has recorded its start. The exact concurrency and isolation assertions remain in place.
+- **Fixed in:** `v2.196.0` (HB-1590).
+- **Code:** `test/publicAccessMutants.test.ts` — `execute`

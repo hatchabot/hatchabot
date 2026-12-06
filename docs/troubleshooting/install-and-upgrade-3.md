@@ -1,0 +1,149 @@
+# Troubleshooting: Install and upgrade (part 3 of 3)
+
+Covers: installing, upgrading and rolling back Hatchabot, `hatchabot doctor`, the service and its `.env`, the setup guide, and uninstalling.
+
+Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how to read an entry and lists every area's file. This area is in 3 parts: [part 1](install-and-upgrade-1.md), [part 2](install-and-upgrade-2.md), part 3.
+
+### Two installs share one data folder
+- **Symptom:** the service log at start says "data.folder_shared: Another Hatchabot install's database is in this install's data folder <folder>: <database>, which its install marked at its start with <database>.uses-this-folder. …", or `hatchabot doctor` fails with the same words; since `v2.193.0` they go on "Memory search's keys are among them: they flip between the two installs as each starts or builds an agent, so memory search fails for one install's agents or the other's until one of the databases is moved out". Before that, an agent's memory search may stop working after the other install starts, because its key was overwritten.
+- **Check:** list the folder: there are two or more `<name>.uses-this-folder` files, each beside its database `<name>`. A database that is there only as a copy (copied in, not moved) counts too, until it or its mark is deleted. Only an install of v2.192.0 or later leaves a mark, once it has started.
+- **Cause:** an install keeps its other files beside its database, named for the folder, not for the database: `embed/` and `embed-hosts/` (the memory search service's keys), `models/`, `derived-builds/`, `release-manifests/`, `app-sources/`, `mgmt-cli-home/` and `limits-check.json`. Two installs whose `HATCHABOT_DB` is in one folder write the same files, and each overwrites the other's. Memory search is where it shows: each install writes its own server key and its own agents' keys into the one `embed/` at each start and build, and the engine and its door read whichever was written last, so one install's agents or the other's are refused. With the same `HATCHABOT_PREFIX` on one Docker (`.env.example`: change it to run two installs on one machine) they also share the engine's containers (`<prefix>-embedder`, `<prefix>-embed-door`), and each start replaces the engine with one on its own key. Moving a database out does not end that: give one install a prefix of its own too. The doctor does not check for it.
+- **Fix:** (1) stop the install the message came from (its start log and its `hatchabot doctor` name its own database); (2) move that database, keeping its name, to a folder of its own, with the files named after it (`<name>-wal`, `<name>-shm`, `<name>-journal`, `<name>.lock`, `<name>.rolled-back`, `<name>.rolled-back.prev` and `<name>.uses-this-folder`, whichever are there) and its folder `move-copies-<hash>` if there is one (the message gives its exact name; a move that was cut off left it, with an agent's tokens in it), and set `HATCHABOT_DB` in its `.env` to the new path; (3) copy into the new folder whichever of these the old one holds: `embed`, `embed-hosts`, `models`, `derived-builds`, `release-manifests`, `app-sources`, `mgmt-cli-home` and `limits-check.json`; (4) start it, and restart each install left in the old folder (each install's memory search keys are rebuilt from its own database at its next start); (5) Rebuild any agent whose memory search still fails. If no install uses the other database any more (a copy left behind, say), delete that database, or its `.uses-this-folder` mark, instead, and the warning stops.
+- **Fixed in:** `v2.192.0` (HB-1151): the start and the doctor say so; `v2.193.0` (HB-1471): they say memory search fails for one install or the other. Nothing is moved for you, the start is not refused, and the memory search files are not kept apart per database.
+- **Code:** `src/store/folderMark.ts` — `markFolder`, `otherInstallsHere`, `sharedFolderWords`, `sharedFolderFix`, `moveCopyFolder`, `BESIDE_DATABASE`; `src/index.ts`; `src/doctor.ts` — `dbSharedWith`; `scripts/uninstall.sh` — `rm_db`
+
+### An upgrade or a deploy stops at once with "needs scripts/upgrade-helpers.sh as its own release has it"
+- **Symptom:** `hatchabot upgrade`, the follow timers, or a deploy by hand ends at once (exit 2) with "This upgrade.sh needs scripts/upgrade-helpers.sh as its own release has it, and found it neither in … git nor beside it, so nothing was changed.", or the same words for `This deploy-release.sh`.
+- **Check:** `git -C <install> cat-file -e $(grep -m1 '^HELPERS_BLOB=' <install>/scripts/upgrade.sh | cut -d= -f2)` fails (for a deploy, in the production checkout), and `scripts/upgrade-helpers.sh` beside the script is missing or was edited.
+- **Cause:** since 2.192.0 the two scripts' common steps are in that one file, named by its git id, and a script reads it from git or from beside it only when the bytes are that file; the scripts folder is incomplete or edited by hand, or the production checkout has not fetched the release.
+- **Fix:** put the release's scripts folder back whole (`git -C <install> checkout <tag> -- scripts/`, or install the bundle again); for a deploy, `git -C <prod> fetch --tags origin`. Then run it again.
+- **Fixed in:** `v2.192.0` (HB-0636): the message is new, and nothing is changed when it shows.
+- **Code:** `scripts/upgrade.sh` — `HELPERS_BLOB`, `no_helpers`; `scripts/deploy-release.sh` — `HELPERS_BLOB`; `scripts/upgrade-helpers.sh` — `upgrade_helpers_end`
+
+### Running scripts/upgrade.sh from its own folder says "Could not make a temporary copy of this script (a full disk?)"
+- **Symptom:** `bash upgrade.sh` in the install's scripts folder (or any relative path from outside the install) ends at once (exit 5) with "Could not make a temporary copy of this script (a full disk?): nothing was changed.", though the disk has room.
+- **Check:** `df -h /tmp` shows free space, and the script was started by a relative path from a folder other than the install.
+- **Cause:** before 2.192.0 the script moved to the install folder before it copied itself by the path it was started with, which from there named nothing.
+- **Fix:** before upgrading, run it from the install folder (`cd <install> && scripts/upgrade.sh`) or by its full path, or use `hatchabot upgrade`. After upgrading, any path works.
+- **Fixed in:** `v2.192.0` (HB-0636 review)
+- **Code:** `scripts/upgrade.sh` — `HERE`, `COPY_SHORT`
+
+### The hatchabot command cannot reach Hatchabot after it was set to serve HTTPS or to listen on one address
+- **Symptom:** you added HATCHABOT_TLS_CERT (or HATCHABOT_BIND) to .env and ran setup again. The web app works, but the hatchabot command's calls to the service fail to connect, or get a plain-HTTP error from an HTTPS listener, unless you pass --url.
+- **Check:** `grep HATCHABOT_URL ~/.config/hatchabot/env` shows the address an older setup saved, such as http://127.0.0.1:8443, on the port the install still uses but with the old scheme or address.
+- **Cause:** setup saves the command the address the service listens at, but only when no address is saved yet. One an older setup saved stayed, even though it named this install's listener as it no longer is.
+- **Fix:** before upgrading, set HATCHABOT_URL in ~/.config/hatchabot/env to the listener: https://localhost:PORT with TLS, or http://BIND-ADDRESS:PORT. After upgrading, setup corrects such an address and says so: one on loopback (any of its names) or the bind address, on this install's port. An address on another host, port or path is kept: another install's, or one you set by hand.
+- **Fixed in:** `v2.193.0` (HB-1430).
+- **Code:** `scripts/setup-host.sh` — `own_listener`, `CLI_URL`
+
+### An upgrade fetches the default runtime image on an install whose .env still uses the AGENTCLAW_ names
+- **Symptom:** on an install from before the rename, whose .env sets AGENTCLAW_IMAGE (or AGENTCLAW_IMAGE_REGISTRY), hatchabot upgrade and setup check and fetch hatchabot-runtime:latest, while the agents run on the image AGENTCLAW_IMAGE names, which never gets updated. With AGENTCLAW_TLS_CERT or AGENTCLAW_BIND, setup saves the hatchabot command an address the service does not listen at.
+- **Check:** `grep -E '^(HATCHABOT|AGENTCLAW)_' .env` shows the AGENTCLAW_ line, with no HATCHABOT_ line of the same name.
+- **Cause:** the service uses an AGENTCLAW_ setting when its HATCHABOT_ one is not set. The way the upgrade and setup read .env took only the new names.
+- **Fix:** rename each AGENTCLAW_ line that has no HATCHABOT_ line of its own to the HATCHABOT_ name, then ./scripts/restart.sh. After upgrading, the upgrade reads the old names of the image and mirror settings as the service does, and setup reads them for the image, the mirror, the TLS certificate and the bind address. So do the restart's and the deploy's health checks and the installer's first-run link (AGENTCLAW_TLS_CERT, AGENTCLAW_BIND), which before read only the new names and asked plain http on this machine.
+- **Fixed in:** `v2.193.0` (HB-1379, HB-1529).
+- **Code:** `scripts/upgrade-helpers.sh` — `env_named`, `service_port`; `scripts/setup-host.sh` — `env_named`; `scripts/upgrade.sh` — `HATCHABOT_IMAGE_REGISTRY`; `scripts/restart.sh` — `LISTENER`; `scripts/deploy-release.sh` — `serving_wait`; `scripts/first-run-link.sh` — `env_named`; `src/envCompat.ts` — `applyLegacyEnv`
+
+### hatchabot doctor says .env has no HATCHABOT_SECRET_KEY though it has one, because the file was saved with Windows line endings
+- **Symptom:** hatchabot doctor fails with ".env has no HATCHABOT_SECRET_KEY", or reports default settings, though .env has those lines. On a Mac, the service may not start, or listens somewhere other than you set. The file was edited on Windows, or copied with a tool that wrote Windows line endings.
+- **Check:** `grep -c $'\r' .env` prints more than 0 (or `file .env` says "with CRLF line terminators").
+- **Cause:** each reader of .env treats a carriage return its own way. systemd (the service on Linux) ends the value there. A shell (the Mac's launchd job) keeps it as part of the value. Hatchabot's own reading of the file, doctor's included, skipped the line.
+- **Fix:** `perl -pi -e 's/\r//g' .env`, then ./scripts/restart.sh. After upgrading, doctor and the app's own checks read such a file as systemd does, and doctor warns about it and gives that command (the Mac's service still keeps the carriage return in the value).
+- **Fixed in:** `v2.193.0` (HB-1379, HB-1530).
+- **Code:** `src/doctor.ts` — `carriageReturnLines`, `doctorReport`; `src/config/envFile.ts` — `activeValues`, `assignedIn`
+
+### On a Mac, an upgrade, setup or a backup run by hand uses other settings than the service, for a .env line that names a variable
+- **Symptom:** on a Mac, .env has a line that uses a variable set in your shell's profile (HATCHABOT_IMAGE=$MY_IMAGE, or a path under a variable of your own). Run from your shell, hatchabot upgrade or setup checks or fetches another runtime image than the agents use. A backup run by hand saves a key the service does not have, so its credentials do not decrypt after a restore, or looks in another backups folder. All the while, the launchd service reads that variable as empty.
+- **Check:** the variable the line uses is set in your shell's profile (~/.zprofile, ~/.zshrc, ~/.bash_profile) and not in .env itself.
+- **Cause:** these scripts source .env, as the launchd job does, but in a subshell of the shell that ran them, with its whole environment and its input. The launchd job has only HOME, PATH, USER, LOGNAME, SHELL and TMPDIR.
+- **Fix:** before upgrading, set the variable in .env itself, above the line that uses it, or write the value out in full. After upgrading, they source .env with launchd's few settings, with this shell's PATH, and nothing on their input, as the job does. A .env line that uses PATH still reads this shell's PATH, not the one the job is given.
+- **Fixed in:** `v2.193.0` (HB-1233, HB-1381).
+- **Code:** `scripts/backup-volumes.sh` — `LAUNCHD_ENV`; `scripts/upgrade-helpers.sh` — `env_named`; `scripts/setup-host.sh` — `env_named`; `scripts/restart.sh` — `env_named`; `scripts/launchd-plist.sh`
+
+### uninstall --purge takes minutes before it removes anything
+- **Symptom:** ./scripts/uninstall.sh --purge sits for minutes before removing anything, on an install whose data folder holds many files (an import, photos kept there).
+- **Check:** during the wait, `ps -ef` shows many short-lived head and tr processes under uninstall.sh.
+- **Cause:** before removing the data folder, the purge looks there for another install's database. It read the first bytes of each file with two processes of their own.
+- **Fix:** before upgrading, wait: it finishes, and decides the same either way. After upgrading, the shell itself reads each header, with no extra process per file.
+- **Fixed in:** `v2.193.0` (HB-1153).
+- **Code:** `scripts/uninstall.sh` — `is_database`, `other_databases`
+
+### uninstall --purge says it will delete agent volumes and the database on an install that has no database
+- **Symptom:** ./scripts/uninstall.sh --purge, on an install with no database (one never started, or a database moved elsewhere), says "MODE: --purge — agent volumes, the database … will be DELETED". It then finds no agent and removes no agent's volume. A purge refused because the database is named only in your shell did not say what it would still remove.
+- **Check:** there is no database at the path the uninstall names.
+- **Cause:** the warning was the same whether a database was found or not.
+- **Fix:** nothing to do. After upgrading, the warning says there is no database, so no agent's volumes will be removed. It says the runtime images and the docker network are kept while containers of another install are on the machine (with no database, this install's own agents count as another's), and deleted when there are none; a purge with a database says the same of them. The refusal names what a purge would still remove: the data folder unless a database is in it, the hatchabot command's sign-in and the channel pin.
+- **Fixed in:** `v2.193.0` (HB-1383).
+- **Code:** `scripts/uninstall.sh` — `DB_FOUND`, `OTHERS_N`, `other_installs`, `GOES`
+
+### An upgrade ends with "Then run hatchabot upgrade" right after "Rolling back to …", with nothing saying the rollback failed
+- **Symptom:** hatchabot upgrade (or a deploy) prints "Rolling back to vX…", then an error, then "Then run hatchabot upgrade: it puts vX back first, from its record.", and exits 1, as if the rollback had worked.
+- **Check:** the lines above name the step that failed: the checkout back, the dependencies' lock held by another install for half an hour, or, in a deploy, systemctl restarting the old release.
+- **Cause:** when the rollback itself failed, the upgrade said only what to run next.
+- **Fix:** run what it says, hatchabot upgrade: it puts the previous release back first, from its record. After upgrading, it first says that the rollback did not finish, and a deploy whose systemctl did not restart the old release says so.
+- **Fixed in:** `v2.193.0` (HB-1383).
+- **Code:** `scripts/upgrade.sh` — `rollback_or_redo`; `scripts/deploy-release.sh` — `rollback_or_redo`, `rollback()`
+
+### After a host migration stopped part-way, ~/agentclaw-backups is gone and running it again does not put the link back
+- **Symptom:** the migration to the new name stopped (Ctrl-C, a failure) while it moved the backups. ~/hatchabot-backups holds them, there is no ~/agentclaw-backups, and running the migration again does not make the link. AgentClaw, started again to roll back, makes an empty backups folder there.
+- **Check:** `ls -ld ~/agentclaw-backups ~/hatchabot-backups` shows only the second.
+- **Cause:** that step moved the folder, then made a link at the old path. Run again, it looked only for the old folder, which was gone.
+- **Fix:** before upgrading, `ln -s ~/hatchabot-backups ~/agentclaw-backups`. After upgrading, the link is made first, beside the old path, and renamed into place once the backups have moved. A run again finishes it, and a run that stops in between says how to finish by hand.
+- **Fixed in:** `v2.193.0` (HB-1350).
+- **Code:** `scripts/migrate-rename-host.sh` — `BACKUPS_LINK`, `on_exit`
+
+### Right after install, Docker refuses Hatchabot though you are in the docker group
+- **Symptom:** on Linux, right after the installer added you to the docker group (before you logged out and back in), the service starts but every call to Docker fails with `permission denied while trying to connect to the Docker daemon socket`, and agents cannot be made or started.
+- **Check:** `getent group docker | cut -d: -f4 | wc -c` prints a few thousand or more (a docker group with many members), and `id -nG` in a new shell does not list `docker` yet.
+- **Cause:** the service's start (scripts/with-docker.sh) looks for you in the group's member list to start through `sg docker`. It piped the list to `grep -q`, which stops at its match. With a list over a few KB, the command still writing it died, and the check read as "not a member", so the service started without the group.
+- **Fix:** before upgrading, log out and back in (or reboot), then `./scripts/restart.sh`. After upgrading, the start finds you in the list however long it is.
+- **Fixed in:** `v2.193.0` (HB-1216).
+- **Code:** `scripts/with-docker.sh` — `MEMBERS`
+
+### A restart waits ten minutes "for another install of the dependencies" that names no pid, or two installs ran at once through a linked folder
+- **Symptom:** `./scripts/restart.sh` (or the service's start) prints `Waiting for another install of the dependencies in <folder> to finish…` with no `(pid N)`, and goes on only after about ten minutes. Or, with the install folder reached through a symlink, an upgrade and a restart ran npm at once and the service then crashed with `Cannot find module …`.
+- **Check:** for the wait, `ls ~/.local/state/hatchabot/deps-*.lock.d/` shows a lock folder with no `owner` file in it. For the link, `readlink -f` on the folder the service runs from differs from the path the upgrade or the timer was given.
+- **Cause:** a run killed between making the lock and writing its holder left a lock with no holder, which others waited on for ten minutes. And the lock was keyed on the folder's path as given, so two paths to one folder took two locks.
+- **Fix:** before upgrading, when no npm runs in the folder, remove the lock folder (`rm -r ~/.local/state/hatchabot/deps-<n>.lock.d`), then `./scripts/ensure-deps.sh` and `./scripts/restart.sh`. After upgrading, a lock with no holder counts as left over after a minute, and the lock is the folder's however it is reached (a folder with no link keeps the same lock). A run reached through a link also waits for, and takes, the lock a release before `v2.193.0` keys on the path as given, so an upgrade from such a release, or its timer, and a run of this one never install at once. A wait for that lock that runs out names it, and the command that removes it when no npm runs there.
+- **Fixed in:** `v2.193.0` (HB-1377).
+- **Code:** `scripts/ensure-deps.sh` — `DEPS_LOCK`, `DEPS_LOCK_OLD`, `holder_gone`, `take_deps_lock`; `scripts/upgrade-helpers.sh` — `deps_holder_gone`, `deps_take`, `deps_lock`; `scripts/upgrade.sh` — `DEPS_LOCK`, `DEPS_LOCK_OLD`; `scripts/deploy-release.sh` — `DEPS_LOCK`, `DEPS_LOCK_OLD`
+
+### The hatchabot command fails with "Invalid URL" when Hatchabot listens on a link-local IPv6 address
+- **Symptom:** with HATCHABOT_BIND set to a link-local IPv6 address and its zone (such as `fe80::1%eth0`), every `hatchabot` command fails with `Invalid URL`, and `hatchabot doctor` cannot check the listener.
+- **Check:** `grep HATCHABOT_URL ~/.config/hatchabot/env` shows an address with a `%` in its brackets, such as `http://[fe80::1%eth0]:8080`.
+- **Cause:** setup saved the bind address in the URL as it is. A URL writes a zone's `%` as `%25` (RFC 6874). Node's URL parser takes a zone in neither form, so the command cannot reach a listener that has one.
+- **Fix:** listen on an address the command can reach as well: leave HATCHABOT_BIND unset, or set it to an address with no zone, then `./scripts/restart.sh`. Set `HATCHABOT_URL` in ~/.config/hatchabot/env to `http://127.0.0.1:<port>` (https with TLS), or remove the line and run setup again. After upgrading, the restart's, the deploy's and the installer's checks reach such a listener (they write the zone as `%25`, which curl takes), and doctor checks it by its address and port, which Node can ask though its URLs cannot carry a zone. The `hatchabot` command reaches such a listener too, by its address and port (its own certificate there with TLS), when `HATCHABOT_URL` names it with its zone, written `%25` or `%`: setup saves it so (`http://[fe80::1%25eth0]:8080`), keeps one saved that names the bind address (a bare `%` there written `%25`: after a bare one, a zone that starts with 25 is misread) or another port, and points one on this install's port at the listener once HATCHABOT_BIND has no zone. Doctor takes a saved one with this machine's address for this install, as any other, and asks the listener the .env describes, on its port now (HB-1539).
+- **Fixed in:** `v2.193.0` (HB-1378, and the command's own requests HB-1539).
+- **Code:** `scripts/setup-host.sh` — `CLI_ZONED`, `CLI_URL`, `zoned_url`, `own_listener`, `spelt_bare`; `scripts/restart.sh` — `PROBE_HOST`; `scripts/deploy-release.sh` — `serving_wait`; `scripts/first-run-link.sh` — `PROBE_HOST`; `src/doctor.ts` — `serviceUrl`, `probeControlPlane`, `doctorTarget`; `src/config/installTls.ts` — `zonedTarget`, `pinnedFetch`, `installFetch`; `src/cli.ts` — `installRequest`
+
+### An upgrade or deploy went ahead while another was running in another time zone
+- **Symptom:** two upgrades or deploys of one install ran at once (the timer's and one run by hand), and the second said it took the upgrade lock as left over; the install was then left part-way.
+- **Check:** one of the two runs was of a release before `v2.191.0` (an install still on one, or the timer's repair of a cut-off deploy, which runs the deploy script of the release it puts back), and the two were started with different time zones (a shell with `TZ` set, the timer with none).
+- **Cause:** a release before `v2.191.0` compares a run's start time as its own time zone writes it, so a holder started in another zone reads as one that is gone. `v2.191.0` and later also write the holder's start in UTC and read it so, but an older release's check cannot be changed.
+- **Fix:** run the upgrade by hand with the timer's time zone (`env -u TZ`), or wait for the timer's run to end first. Once both sides run `v2.191.0` or later, nothing is needed. If the install was left part-way, run `hatchabot upgrade` (or `scripts/deploy-release.sh <tag>`) again: it puts the previous release back first, from its record.
+- **Fixed in:** `v2.191.0` when both runs are that release or later (HB-1067). A run of an earlier release is not fixed (HB-1217).
+- **Code:** `scripts/upgrade-helpers.sh` — `lock_left_over`, `proc_start_utc`, `started_as`
+
+### Hatchabot listens on a port at random, or does not start, when PORT in .env is empty, 0 or has a note after it
+- **Symptom:** on Linux, after editing .env, the web app is not at its port (`http://<this machine>:8080` by default), and `hatchabot doctor` asks port 8080 and finds nothing there. Or the service does not start, and `journalctl --user -u hatchabot` shows `ERR_SOCKET_BAD_PORT` and `Received type number (NaN)`.
+- **Check:** `grep -n '^[[:space:]]*PORT[[:space:]]*=' .env` shows the last such line as `PORT=`, `PORT=0`, or a port with a note after it (`PORT=9137 # moved`), which systemd keeps as part of the value. For the port at random, `journalctl --user -u hatchabot | grep -i 'listening'` names a port other than 8080.
+- **Cause:** the service read PORT as a number with 8080 only when the line was missing: an empty PORT or 0 asked the system for any free port, and a value with a note in it was no number, which the server refused. doctor takes 8080 for all three (and this release's scripts do too), so it asked another port than the one in use. Agents were also given 0, or the value with its note, as the port in the address they reach Hatchabot at, and `hatchabot accounts create` (with no public address set) gave a claim link of `http://localhost:/?claim=…`, or one with the note in it.
+- **Fix:** before upgrading, write the port alone (`PORT=9137`), with any note on a line of its own above it, or remove the line for 8080, then `./scripts/restart.sh`. After upgrading, the service listens on 8080 for a PORT that is empty, 0 or no number, as doctor and the scripts ask, and agents are given 8080 too (rebuild an agent to give it the new address), as is the claim link.
+- **Fixed in:** `v2.193.0` (HB-1529).
+- **Code:** `src/index.ts` — `PORT`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
+
+### The follow-latest or channel timer set a good release aside after a cut-off deploy's repair kept failing
+- **Symptom:** the follow-latest timer's log says `Deploying vX.Y.Z did not complete 8 times in a row. It will not be retried; the next tag will be.` (the channel timer: `Upgrading to vX.Y.Z did not complete 8 times in a row.`), and each of those tries stopped at the repair of a deploy or upgrade cut off before, never at the release itself; once the repair went through, the release stayed aside.
+- **Check:** the same ticks show `A deploy of … was cut off part-way — putting vA.B.C back first.` (or `An upgrade of … was cut off part-way`), then `index.lock is in the way`, `Could not check out …` or `Another install of the dependencies … has held … for half an hour`; `cat ~/.local/state/hatchabot/follow-latest-failed` (or `follow-channel-failed-<n>`) names the release.
+- **Cause:** a deploy or upgrade whose repair of one cut off failed before the release was touched exited 3, which the timers count as a failed try of the release.
+- **Fix:** before upgrading, clear what the repair stops at (the lock the message names, once no git or npm runs there), then deploy the release by hand (`scripts/deploy-release.sh vX.Y.Z`, or `hatchabot upgrade <channel>`) or remove the set-aside file above. After upgrading, such a repair says `The repair did not go through (above), and vX.Y.Z was not touched: it is tried again later, less and less often (an hour apart at most). This does not count against vX.Y.Z.` The repair waits on a clock of its own (5, 15, 35, then 55 minutes) and never sets the release aside; the release is deployed on the first tick the repair goes through.
+- **Fixed in:** `v2.193.0` (HB-1431).
+- **Code:** `scripts/upgrade-helpers.sh` — `repair_failed`; `scripts/deploy-release.sh` — `finish`; `scripts/upgrade.sh` — `finish`; `scripts/follow-tries.sh` — `repair_open`, `repair_waiting`, `note_repair`, `forget_repair`; `scripts/follow-latest.sh` — `repair_ended`, `repair_cut`; `scripts/follow-channel.sh` — `repair_clock`, `repair_ended`
+
+### `uninstall.sh --purge` said it removed the database, but it is still there
+- **Symptom:** after `./scripts/uninstall.sh --purge`, which said "removed the database in <folder>" (or, when the folder is Hatchabot's own and went whole, "removed <folder>") and "Its agents, volumes and database are gone." (or, with a volume it could not remove or an agent left on a runner, "Its agents and database are gone, but…" or "…their volumes and the database are gone."), the database file is still on disk, with its `-wal`, `-shm` and `.lock` beside it. Since v2.193.0 the purge says "removed the link to the database in <folder>" (or "removed <folder>"), "kept <file>, the database <path> was a link to, and whichever of its -wal, -shm and .lock are beside it: only the link was removed", and that the link to its database is gone and "the database it led to is kept, at <file>".
+- **Check:** `HATCHABOT_DB` in the install's `.env` (or the install's `data/hatchabot.sqlite`) was a link (`ls -l` showed `->`), and the file still there is the one it pointed at.
+- **Cause:** SQLite follows a link to its database, and makes its `-wal` and `-shm`, and the server its lock, beside the file the link leads to. The purge removes the files at the path the install names, which is the link.
+- **Fix:** if no other install uses that database, delete it, with the files beside it named for it (`<name>-wal`, `<name>-shm`, `<name>-journal`, `<name>.lock`). Its agents' volumes were removed by the purge.
+- **Fixed in:** `v2.193.0` (said; the database the link led to is kept)
+- **Code:** `scripts/uninstall.sh` — `rm_db`, `DB_KEPT`

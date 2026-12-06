@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -8,6 +8,10 @@ import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { seedRunningAgent } from './support/world.js';
+import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
+import { rmSync } from 'node:fs';
+import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 
 /**
  * The whole point, end to end: two agents, one bot. Agent A holds the only bot
@@ -66,7 +70,7 @@ describe('one bot, two agents, taking turns', () => {
 
     // Archive A: the bot goes back, and what was kept about its volume's writers is forgotten (seventh review).
     const forgot: string[] = [];
-    Object.assign(provider, { forgetVolumeWriters: (ref: string) => { forgot.push(ref); } });
+    Object.assign(provider, { oneShots: { sweepOneShots: async () => 0, stopVolumeWriters: async () => undefined, forgetVolumeWriters: (ref: string) => { forgot.push(ref); } } });
     await archiveAgent(deps as any, 'a');
     expect(store.getAgent('a')!.state).toBe('ARCHIVED');
     expect(pool.availableCount()).toBe(1);
@@ -90,5 +94,56 @@ describe('one bot, two agents, taking turns', () => {
     expect(restored.agent.state).toBe('RUNNING');
     expect(store.getChannelForAgent('a')!.accountId).toBe('secondbot');
     expect(store.getAgent('a')!.name).toBe('Budget Tracker');
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('archiving a pasted bot keeps a lease another agent took meanwhile (audit #089)', () => {
+  it('a create the moment archive has parked it finds no spare: the bot is the archiving agent\'s until its row goes (HB-1263 review)', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const telegram = async () => new Response(JSON.stringify({ ok: true, result: true }), { headers: { 'content-type': 'application/json' } });
+    const pool = new TelegramPoolProvisioner((w.store as unknown as { db: never }).db, w.secrets, { fetchImpl: telegram as never, renameBackoffMs: [] });
+    const add = pool.addToPool.bind(pool);
+    let between: string | undefined;
+    pool.addToPool = async (...a: Parameters<typeof pool.addToPool>) => {
+      await add(...a);
+      between = await pool.provision({ agentId: 'garden', agentName: 'Garden', slug: 'garden', ownerId: w.owner }).then((c) => c.accountId, (err: Error) => err.name);
+    };
+    const channel = { pool, release: (accountId: string, opts?: never) => pool.release(accountId, opts) };
+    await archiveAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: channel as never, log: () => {} }, id);
+    expect(between).toBe('PoolExhaustedError');
+    expect(w.store.getAgent(id)?.state).toBe('ARCHIVED');
+    // Archived, its row gone: a spare now, its token kept.
+    expect(pool.list().find((b) => b.username === 'kitchenbot')?.leasedTo).toBeUndefined();
+    expect(pool.availableCount(w.owner)).toBe(1);
+    expect(await w.secrets.get('telegram/bot/kitchenbot')).toBe('bot-token-123');
+  });
+
+  it('a release named for another agent than the one leasing the bot keeps that lease: not spare, and its token cannot be removed', async () => {
+    const w = await world();
+    const pool = new TelegramPoolProvisioner((w.store as unknown as { db: never }).db, w.secrets, { fetchImpl: (async () => new Response('{"ok":true}')) as never, renameBackoffMs: [] });
+    await pool.addToPool('kitchenbot', 'bot-token-123', w.owner);
+    await pool.provision({ agentId: 'garden', agentName: 'Garden', slug: 'garden', ownerId: w.owner });
+    await pool.release('kitchenbot', { reason: 'archived', agentId: 'kitchen' });
+    expect(pool.list().find((b) => b.username === 'kitchenbot')?.leasedTo).toBe('garden');
+    expect(pool.availableCount(w.owner)).toBe(0);
+    await expect(pool.removeFromPool('kitchenbot')).rejects.toThrow(/leased to an agent/);
+    expect(await w.secrets.get('telegram/bot/kitchenbot')).toBe('bot-token-123');
+  });
+
+  it("a release named for the agent that holds the lease still ends it", async () => {
+    const w = await world();
+    const pool = new TelegramPoolProvisioner((w.store as unknown as { db: never }).db, w.secrets, { fetchImpl: (async () => new Response('{"ok":true}')) as never, renameBackoffMs: [] });
+    await pool.addToPool('gardenbot', 'made-up-token', w.owner);
+    await pool.provision({ agentId: 'garden', agentName: 'Garden', slug: 'garden', ownerId: w.owner });
+    await pool.release('gardenbot', { reason: 'archived', agentId: 'garden' });
+    expect(pool.availableCount(w.owner)).toBe(1);
   });
 });

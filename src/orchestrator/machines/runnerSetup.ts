@@ -1,12 +1,11 @@
-import { createGzip } from 'node:zlib';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
-import { chmod, link, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { dockerConnArgs } from '../../providers/runnerEndpoint.js';
+import { runnerImageDocker } from '../../providers/imageCopy.js';
 import { APT_PACKAGE_NAME, recipeDockerfile } from './imageRecipe.js';
 import { BUILD_INPUTS_LABEL, inputsDiffer, parseBuildInputs } from './buildInputs.js';
 import { coalescer } from '../../util/queues.js';
@@ -464,6 +463,8 @@ export async function installRuntimeImage(
   const docker = opts.docker ?? 'docker';
   const image = opts.image ?? 'hatchabot-runtime:latest';
   const { signal } = opts;
+  // Its docker calls, here and on the runner (src/providers/imageCopy.ts, HB-1629).
+  const d = runnerImageDocker(docker, endpoint);
   // Asked after each step: a stop ends the install there, whatever came back.
   const stopped = () => ({ ok: false, stopped: true as const, error: `Stopped: ${String(signal?.reason ?? 'the install was stopped.')}` });
   if (signal?.aborted) return stopped();
@@ -475,7 +476,7 @@ export async function installRuntimeImage(
   // OpenClaw (multi-arch) instead. This machine's daemon was asked, and an
   // image built for another CPU here (under emulation) was copied to a
   // runner of this machine's kind as matching (HB-1188).
-  const [built, there] = await Promise.all([imageArch(docker, image, signal), dockerArch(docker, dockerConnArgs(endpoint), signal)]);
+  const [built, there] = await Promise.all([d.imageCpu(image, signal), d.thereCpu(signal)]);
   if (signal?.aborted) return stopped();
   // No such image here is no passing glitch: said by its name, as the copy
   // (docker save) said it before (review of HB-1188).
@@ -484,7 +485,7 @@ export async function installRuntimeImage(
   // machine's CPU, as before: docker records it for every image it builds or
   // pulls, so one built here for another CPU says so.
   const byMachine = built === 'unsaid';
-  const here = typeof built === 'object' ? built.cpu : byMachine ? await dockerArch(docker, [], signal) : undefined;
+  const here = typeof built === 'object' ? built.cpu : byMachine ? await d.hereCpu(signal) : undefined;
   if (signal?.aborted) return stopped();
   // Both must be known. One that could not be read (a `docker info` that
   // failed just then, or said nothing usable) fell through to the copy, and a
@@ -507,7 +508,7 @@ export async function installRuntimeImage(
     const bad = extras.find((p) => p.length > 64 || !APT_PACKAGE_NAME.test(p));
     if (bad) return { ok: false, error: `This machine's image records an extra package "${bad.slice(0, 40)}" that is not a package name, so it cannot be made again on that runner (${there}; this machine's image is ${here}).` };
     const pullMs = Math.min(opts.timeoutMs ?? PULL_CEILING_MS, PULL_CEILING_MS);
-    const pulled = await dockerRun(docker, [...dockerConnArgs(endpoint), 'pull', '--quiet', ref], pullMs, signal);
+    const pulled = await d.pull(ref, pullMs, signal);
     if (signal?.aborted) return stopped();
     if (pulled.timedOut) {
       const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
@@ -518,7 +519,7 @@ export async function installRuntimeImage(
       return { ok: false, error: `That runner is ${there} and this machine's image ${here}, so it needs the published image ${ref}, and pulling it there failed: ${pulled.stderr.slice(-300) || `exit ${pulled.code}`}` };
     }
     // The tag must hold the OpenClaw asked for (build-runtime-image.sh's rule: a pulled image proves its version by its label).
-    const [has = '', theirs = ''] = (await dockerRun(docker, [...dockerConnArgs(endpoint), 'image', 'inspect', '--format', `{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "${BUILD_INPUTS_LABEL}" }}`, ref], 60_000, signal)).stdout.trim().split('|');
+    const [has = '', theirs = ''] = (await d.labels(ref, ['org.agentclaw.openclaw-version', BUILD_INPUTS_LABEL], signal)).stdout.trim().split('|');
     if (signal?.aborted) return stopped();
     if (has !== openclawVersion) return { ok: false, error: `The published image ${ref} carries OpenClaw ${has || 'unknown'}, not ${openclawVersion}; not using it.` };
     // Built from what this machine's was, but for its packages, which are laid
@@ -529,7 +530,7 @@ export async function installRuntimeImage(
     const said = differs ? { differs } : {};
     if (extras.length) {
       // Built straight under the image's name: until it has built, the runner keeps the image it had.
-      const built = await buildOn(docker, dockerConnArgs(endpoint), image, recipeDockerfile({ tag: image, base: ref, packages: extras, channels: [] }), {
+      const built = await d.build(image, recipeDockerfile({ tag: image, base: ref, packages: extras, channels: [] }), {
         'org.hatchabot.extra-packages': extras.join(' '),
         'org.hatchabot.rebuilt-from-recipe': '1',
       }, opts.timeoutMs ?? 3 * 3600_000, signal);
@@ -537,152 +538,11 @@ export async function installRuntimeImage(
       if (built.code !== 0) return { ok: false, error: `That runner is ${there} and this machine's image ${here}, so it pulled the published image ${ref}; adding this machine's extra packages (${extras.join(', ')}) to it there failed, and the runner keeps the image it had: ${(built.stderr || built.stdout).slice(-300) || `exit ${built.code}`}` };
       return { ok: true, pulled: ref, ...said };
     }
-    const tagged = await dockerRun(docker, [...dockerConnArgs(endpoint), 'tag', ref, image], 60_000, signal);
+    const tagged = await d.tag(ref, image, signal);
     if (signal?.aborted) return stopped();
     if (tagged.code !== 0) return { ok: false, error: `Tagging ${ref} as ${image} on the runner failed: ${tagged.stderr.slice(-300)}` };
     return { ok: true, pulled: ref, ...said };
   }
-  return new Promise((resolve) => {
-    const save = spawn(docker, ['save', image]);
-    const load = spawn(docker, [...dockerConnArgs(endpoint), 'load']);
-    // Fast compression: the layers are plain tars, so even level 1 roughly
-    // halves what crosses the link, at little CPU here.
-    const gzip = createGzip({ level: 1 });
-    save.stdout.pipe(gzip).pipe(load.stdin);
-    // A dead receiver EPIPEs the sender; without handlers that's an uncaught
-    // stream error that kills the whole control plane.
-    save.stdout.on('error', () => {});
-    gzip.on('error', () => {});
-    load.stdin.on('error', () => {});
-    let stderr = '';
-    save.stderr.on('data', (d) => (stderr += d));
-    load.stderr.on('data', (d) => (stderr += d));
-    let settled = false;
-    const onStop = () => { save.kill('SIGKILL'); load.kill('SIGKILL'); finish(stopped()); };
-    const finish = (r: { ok: boolean; error?: string; stopped?: true }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(overall);
-      clearTimeout(stall);
-      signal?.removeEventListener('abort', onStop);
-      resolve(r);
-    };
-    const kill = (error: string) => { save.kill('SIGKILL'); load.kill('SIGKILL'); finish({ ok: false, error }); };
-    signal?.addEventListener('abort', onStop, { once: true });
-    const stallMs = opts.stallMs ?? 3 * 60_000;
-    let stall = setTimeout(() => kill('The copy stopped moving (nothing for 3 minutes): is the runner still reachable?'), stallMs);
-    const overall = setTimeout(() => kill('Timed out copying the image to the runner.'), opts.timeoutMs ?? 3 * 3600_000);
-    stall.unref();
-    overall.unref();
-    let bytes = 0;
-    let told = 0;
-    save.stdout.on('data', (c: Buffer) => {
-      bytes += c.length;
-      clearTimeout(stall);
-      stall = setTimeout(() => kill('The copy stopped moving (nothing for 3 minutes): is the runner still reachable?'), stallMs);
-      stall.unref();
-      if (opts.onProgress && Date.now() - told > 1000) { told = Date.now(); opts.onProgress({ bytes, total: opts.total }); }
-    });
-    let saveCode: number | null = null;
-    let loadCode: number | null | undefined; // undefined until the receiver has closed
-    const judge = () => {
-      if (loadCode === 0 && saveCode === 0) return finish({ ok: true });
-      // The receiver is gone: a sender left running blocks on its full pipe
-      // for good, holding a daemon export (audit, 2026-10-22).
-      if (saveCode === null) save.kill('SIGKILL');
-      finish({ ok: false, error: stderr.slice(-400) || `exit ${saveCode ?? '?'}/${loadCode}` });
-    };
-    save.on('close', (code) => {
-      saveCode = code;
-      if (code !== 0) load.kill('SIGKILL');
-      // Everything is sent: the runner unpacks the last layers now, and on a
-      // slow disk that can take minutes with nothing moving here — it was
-      // killed as "stalled" just before it finished (2026-10-09). The overall
-      // limit still stands.
-      else clearTimeout(stall);
-      if (loadCode !== undefined) judge();
-    });
-    load.on('close', (code) => {
-      loadCode = code;
-      opts.onProgress?.({ bytes, total: opts.total });
-      // Loaded, and the sender has sent everything but not yet closed: its
-      // exit decides, not a kill that reported a good copy as failed (HB-0319).
-      if (code === 0 && saveCode === null) return;
-      judge();
-    });
-    save.on('error', (err) => { load.kill('SIGKILL'); finish({ ok: false, error: String(err.message).slice(0, 200) }); });
-    load.on('error', (err) => { save.kill('SIGKILL'); finish({ ok: false, error: String(err.message).slice(0, 200) }); });
-  });
-}
-
-/** What CPU a Docker daemon runs on (`docker info`'s Architecture: x86_64, aarch64), in an image platform's words (cpuName), or undefined when it does not say. */
-async function dockerArch(docker: string, conn: string[], signal?: AbortSignal): Promise<string | undefined> {
-  const r = await dockerRun(docker, [...conn, 'info', '--format', '{{.Architecture}}'], 30_000, signal);
-  const a = r.stdout.trim();
-  return r.code === 0 && /^[A-Za-z0-9_-]{1,32}$/.test(a) ? cpuName(a) : undefined;
-}
-
-/**
- * What CPU an image here was built for (its platform's Architecture: amd64,
- * arm64) (HB-1188); 'missing' when there is no such image here, 'unsaid' when
- * it is here and says none, undefined when docker could not be asked.
- */
-async function imageArch(docker: string, image: string, signal?: AbortSignal): Promise<{ cpu: string } | 'missing' | 'unsaid' | undefined> {
-  const r = await dockerRun(docker, ['image', 'inspect', '--format', '{{.Architecture}}', image], 30_000, signal);
-  const a = r.stdout.trim();
-  if (r.code !== 0) return /No such (image|object)|image not known/i.test(r.stderr) ? 'missing' : undefined;
-  if (a === '' || a === '<no value>') return 'unsaid';
-  return /^[A-Za-z0-9_-]{1,32}$/.test(a) ? { cpu: cpuName(a) } : undefined;
-}
-
-/**
- * A CPU in the words of Docker's platforms (amd64, arm64, arm, 386): `docker
- * info` gives the kernel's (x86_64, aarch64), an image its platform's, and the
- * two are compared.
- */
-function cpuName(arch: string): string {
-  const a = arch.toLowerCase();
-  if (a === 'x86_64' || a === 'x86-64' || a === 'x64') return 'amd64';
-  if (a === 'aarch64' || a === 'armv8' || a === 'armv8l') return 'arm64';
-  if (/^armv[5-7]/.test(a) || a === 'armhf' || a === 'armel') return 'arm';
-  if (/^i[3-6]86$/.test(a) || a === 'x86') return '386';
-  return a;
-}
-
-/** `docker build` of one Dockerfile (the whole context, so it streams to a remote daemon as easily), tagged and labelled. */
-async function buildOn(docker: string, conn: string[], tag: string, dockerfile: string, labels: Record<string, string>, timeoutMs: number, signal?: AbortSignal): Promise<DockerRan> {
-  const dir = await mkdtemp(join(tmpdir(), 'hatchabot-install-'));
-  try {
-    await writeFile(join(dir, 'Dockerfile'), dockerfile, 'utf8');
-    return await dockerRun(docker, [...conn, 'build', '-t', tag, ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), dir], timeoutMs, signal);
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-/** What one docker call said; `timedOut` when its time limit killed it, `stopped` when its signal did. */
-type DockerRan = { code: number; stdout: string; stderr: string; timedOut?: true; stopped?: true };
-
-/** One docker call with no input, its output, and a time limit; `signal` kills it (HB-1254), and an aborted one never starts. */
-function dockerRun(docker: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<DockerRan> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve({ code: 1, stdout: '', stderr: 'stopped', stopped: true });
-    const child = spawn(docker, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    let why: 'timedOut' | 'stopped' | undefined;
-    child.stdout.on('data', (d) => (stdout += d));
-    child.stderr.on('data', (d) => (stderr += d));
-    const timer = setTimeout(() => { why ??= 'timedOut'; child.kill('SIGKILL'); }, timeoutMs);
-    timer.unref();
-    const onStop = () => { why ??= 'stopped'; child.kill('SIGKILL'); };
-    signal?.addEventListener('abort', onStop, { once: true });
-    const done = (r: DockerRan) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onStop);
-      resolve(why ? { ...r, [why]: true } : r);
-    };
-    child.on('error', (err) => done({ code: 1, stdout, stderr: String(err.message) }));
-    child.on('close', (code) => done({ code: code ?? 1, stdout, stderr }));
-  });
+  const copied = await d.copy(image, { stallMs: opts.stallMs, timeoutMs: opts.timeoutMs, total: opts.total, onProgress: opts.onProgress, signal });
+  return copied.stopped ? stopped() : copied;
 }

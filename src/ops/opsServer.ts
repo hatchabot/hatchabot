@@ -1,5 +1,6 @@
 import http from 'node:http';
 import net from 'node:net';
+import { underWay } from '../util/queues.js';
 
 /**
  * The management agent's only way out of its jail (docs/ops-agent-design.md).
@@ -160,7 +161,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
   // no traffic either way for OPS_TUNNEL_IDLE_MS is closed.
   const MAX_TUNNELS = Number(process.env.HATCHABOT_OPS_MAX_TUNNELS) || 24;
   const TUNNEL_IDLE_MS = Number(process.env.HATCHABOT_OPS_TUNNEL_IDLE_MS) || 10 * 60_000;
-  const tunnelsBy = new Map<string, number>();
+  /** Each key's open tunnels (counted). */
+  const tunnelsBy = underWay();
   server.on('connect', (req, client, head) => {
     const sock = client as net.Socket;
     const deny = (code: string) => { sock.end(`HTTP/1.1 ${code}\r\n\r\n`); };
@@ -176,8 +178,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     }
     const host = m[1]!;
     const who = key ?? '';
-    if ((tunnelsBy.get(who) ?? 0) >= MAX_TUNNELS) {
-      log('ops.proxy_busy', { tunnels: tunnelsBy.get(who) });
+    if (tunnelsBy.count(who) >= MAX_TUNNELS) {
+      log('ops.proxy_busy', { tunnels: tunnelsBy.count(who) });
       return deny('429 Too Many Requests');
     }
 
@@ -192,15 +194,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     const openTunnel = () => {
       if (clientEnded || sock.destroyed) { sock.destroy(); return; }
       // Counted again at open: the peer check is async and several may pass it together.
-      if ((tunnelsBy.get(who) ?? 0) >= MAX_TUNNELS) return deny('429 Too Many Requests');
-      tunnelsBy.set(who, (tunnelsBy.get(who) ?? 0) + 1);
-      let closed = false;
-      const done = () => {
-        if (closed) return;
-        closed = true;
-        const n = (tunnelsBy.get(who) ?? 1) - 1;
-        if (n > 0) tunnelsBy.set(who, n); else tunnelsBy.delete(who);
-      };
+      if (tunnelsBy.count(who) >= MAX_TUNNELS) return deny('429 Too Many Requests');
+      const done = tunnelsBy.enter(who); // its slot, given back once however the tunnel ends
       sock.setTimeout(TUNNEL_IDLE_MS, () => { sock.destroy(); up.destroy(); done(); });
       const ready = () => {
         sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');

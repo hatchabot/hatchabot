@@ -25,6 +25,13 @@
   before it reaches `main`: it waits for every check (test, ui, secrets,
   upgrade, kit-checks) and merges with a rebase. The dev repo has no branch
   rules, so `land.sh` is the gate; nothing else pushes to `main`.
+- **Decided (2026-12-04): no branch rule on the dev repo's `main`.**
+  `scripts/land.sh` stays the way in. The dev repo is private, with one
+  maintainer, and what reaches users is gated after `main`, not by it: a
+  release is tagged by `release.sh`, which asks CI on the commit's push to
+  `main` first and tags nothing it did not pass (below, "How CI gates a
+  release"). A commit pushed past `land.sh` can sit on `main`, but
+  `release.sh` does not tag it unless CI passed on it there.
 
 ## The kit checks (known vulnerable pins, unsafe code patterns)
 
@@ -92,9 +99,10 @@ release the next patch version. A moved dev tag cancels its release.
 
 Never published (`publish.toml` `exclude`): `publish.toml`,
 `.github/dependabot.yml` (Dependabot runs in the dev repo), `backlog.md`
-(the open bugs and tasks), `docs/architecture-spec.md` (the architecture
-review; its specification is public in `docs/architecture.md`) and the
-provider `scripts/private-values`.
+(the open bugs and tasks) and `backlog-archive.md` (its finished items,
+moved there by `scripts/docs-archive.mjs`), `docs/architecture-spec.md`
+(the architecture review; its specification is public in
+`docs/architecture.md`) and the provider `scripts/private-values`.
 
 ### A change to `publish.toml`
 
@@ -158,6 +166,16 @@ New installs take **`stable`**, which names a release in `channels.json` on
 ./scripts/channels.sh                  # where every channel points, and the releases
 ```
 
+**Decided (2026-12-04): `latest` takes every release before its live tests
+run.** The live tests run on the main machine, which follows `latest`
+(`follow-latest.sh`, `deploy-release.sh`): a release has to be there to be
+tested, so holding `latest` back for them would hold back the tests
+themselves. `latest` is the channel of what was released (`release.sh`
+tagged it once CI passed), not yet what passed the live tests; the gate on those is the move of `beta` and
+`stable`, which `promote.sh` refuses while a live test is due or failed on
+the release (docs/live-tests.md). An install that chose `latest` takes a
+release as soon as it is out, as the main machine does.
+
 Promote from a `main` that matches `origin/main` exactly (it refuses
 otherwise, so nothing unpushed rides along) and a published release: the
 public repo must have its tag, and its GitHub release must be published
@@ -174,7 +192,12 @@ forward asks GitHub first: it refuses a release whose CI run for the push to
 `main` failed (the dev repo's; for a release from before the dev repo, the
 public repo's), naming the run, waits for one still running, and stops when
 there is no run or no `gh` — `HATCHABOT_PROMOTE_IGNORE_CI=1` goes on without
-the check. Moving a channel back (a rollback) is not held to it. It stops
+the check. Moving a channel back (a rollback) is not held to it. Neither goes
+on in silence: a promote that skips CI or the live tests, by an override or
+by moving back, is refused unless `HATCHABOT_PROMOTE_REASON='<one line>'`
+says why, which it prints and keeps in the promote commit's message
+(`Not checked: … Why: …`), so `git log -- channels.json` is the record of
+every check skipped (HB-1630). It stops
 (exit 4) when `publish.toml` on `main` has changed since the last release
 tag (`publish.toml at <sha> has changed since vA.B.C, the last release
 tag`): the fast-lane tag goes on `main`, and the publisher's gate holds it
@@ -256,8 +279,9 @@ node scripts/live.mjs run clean-install -- --ai-source "<an AI source name>"   #
 git add docs/live-test-runs.md && git commit -m "Live tests: …" && git push
 ```
 
-`HATCHABOT_PROMOTE_IGNORE_LIVE=1` promotes without them; a rollback is not
-held to it.
+`HATCHABOT_PROMOTE_IGNORE_LIVE=1` promotes without them, with
+`HATCHABOT_PROMOTE_REASON` saying why (above); a rollback is not held to
+them, but says why too.
 
 The machine you develop on can run every release first, automatically:
 
@@ -303,8 +327,8 @@ channel moves within about ten minutes.
 So the rhythm is: tag and deploy to your own machines as often as you like;
 promote to `beta` when a release is worth testers' time; promote to `stable`
 once it has run for a while without surprises. Rolling `stable` back is the
-same command with an older tag (it asks first; with no terminal,
-`HATCHABOT_PROMOTE_BACK=1` is the yes). CI checks that every tag
+same command with an older tag and `HATCHABOT_PROMOTE_REASON='<why>'` (it
+asks first; with no terminal, `HATCHABOT_PROMOTE_BACK=1` is the yes). CI checks that every tag
 `channels.json` names exists. The installer remembers each install's channel
 (its `data/channel`), so re-running it upgrades along that channel.
 
@@ -447,6 +471,41 @@ among them. Anything else is "could not check".
 5. Deploy it once it is published (below), then promote it when it has held
    up (above).
 
+### How CI gates a release
+
+CI is checked once, before the tag is made: `scripts/release.sh` runs
+`release-check.sh --wait-ci`, which asks the dev repo's CI run for the
+version commit's push to `main`, waits for one still going, and tags
+nothing unless it passed (step 4 above). Nothing asks CI after that:
+
+- The public repo's release workflow cannot ask the dev repo's CI: the dev
+  repo is private and another owner's, and the workflow's token reads only
+  the public repo.
+- It could ask the public repo's own CI, which runs on the publisher's push
+  of the release commit to `main` (the same files), but that run does not
+  pass today: its `test` job does not finish within its time limit on
+  GitHub's runners, so every release commit's run ends `cancelled`
+  (HB-1640). Asking it would stop every release.
+
+So the workflow's **check** runs `release-check.sh --tagged` without
+`--wait-ci`, and with `--tagged` CI is asked only with `--wait-ci`. A tag
+made by `release.sh` passed CI in the dev repo; a tag made by hand, past
+`release.sh`, and pushed to the dev repo is not CI-checked anywhere: the
+publisher publishes it as it publishes any. Tag only with `release.sh`.
+
+Once the public repo's CI `test` job passes on GitHub's runners (HB-1640),
+the release workflow turns the check on with one flag: **`--wait-ci`** on
+the `release-check.sh "${TAG#v}" --tagged` line of `release.yml`'s **check**
+job. It then asks the public repo's run of `ci.yml` for the publisher's push
+of the tag's commit to `main`, waits for it to appear and to finish (up to
+45 minutes, `HATCHABOT_CI_WAIT_SECS`), and stops the release when it did not
+pass, is not there, or cannot be read (no `gh`, no answer). With the flag,
+the job also needs `GH_TOKEN: ${{ github.token }}` in that step's `env`
+(its `actions: read` lets it list runs) and a `timeout-minutes` above the
+wait (it is 10), and the test that holds the line as it is today changes with
+it (`test/scriptsRelease.test.ts`, "the release workflow runs --tagged
+without --wait-ci").
+
 ### What the release workflow does
 
 `.github/workflows/release.yml` (started on the public repo by the
@@ -456,8 +515,9 @@ cancelled):
 
 1. **check** (read-only): `scripts/release-check.sh --tagged` — the tag
    names a commit on `main`, and `package.json` and CHANGELOG there say the
-   version — and the notes against the privacy fingerprints
-   (`privacy-ci.mjs --text`; no fingerprints fails).
+   version; CI is not asked yet (above, "How CI gates a release") — and the
+   notes against the privacy fingerprints (`privacy-ci.mjs --text`; no
+   fingerprints fails).
 2. **bundles** and **image** (read-only, nothing pushed): the three bundles
    with their `.sha256` (`bundles.yml`), and the multi-arch runtime image as
    OCI archives with its index made in advance (`runtime-image-build.yml`,
@@ -540,7 +600,10 @@ repo `cksci/hatchabot-dev` is private, with no branch rules (`land.sh`
 lands every change), and its own CI runners on the main machine: every
 job runs there, `ui` too, with rootless podman for its Chrome container
 (the publish kit's `runner/containers.sh`), so dev CI spends no Actions
-minutes. The public repo's CI runs on GitHub's runners. `scripts/promote.sh` reads
+minutes. The public repo's CI runs on GitHub's runners, where the `test` job is
+four jobs, `test (1/4)` to `test (4/4)`, each a quarter of the suite (`vitest
+run --shard`): a runner there has four vCPUs, and the whole suite did not fit
+in one job (HB-1640). `scripts/promote.sh` reads
 its result on the release and says so (a ⚠ line, not a gate: `public_ci_note`).
 
 ## The privacy check

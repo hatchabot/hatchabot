@@ -8,11 +8,13 @@ import { quoteOutput } from '../../ops/notify.js';
 import { beginOperation, currentBootId, handleFor, type OpHandle } from '../coordination/operations.js';
 import type { ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, descendants, openBuildLog, readLogTail } from './derivedImage.js';
+import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
+import { descendants } from '../../util/processTree.js';
 import { isDerived, VERSION_TAG } from './buildInputs.js';
 import { buildFailureReason, needsSharedEmbedder } from './buildFailure.js';
 import { APT_PACKAGE_NAME } from './imageRecipe.js';
 import { imageRepository } from '../../domain/imageRepository.js';
+import { coalescer, underWay } from '../../util/queues.js';
 
 /** One thing that stops a runtime image tag being deleted (imageBlockers). */
 export type ImageBlocker = { kind: 'pin' | 'class' | 'derived' | 'container'; name: string; label: string; fix: string; mine: boolean; agentId?: string };
@@ -41,16 +43,17 @@ export const BASE_LOG_GRACE_MS = 10_000;
  * Dockerfile on this box.
  *
  * Its state, sorted (HB-0809):
- *  - `buildingImages`: the derived images building in this process (a lock;
- *    the store's BUILDING status is the signal across requests, and a build
- *    a restart cut off is marked failed as this is built);
+ *  - `buildingImages`: the derived images building in this process (a lock,
+ *    an `underWay`; the store's BUILDING status is the signal across
+ *    requests, and a build a restart cut off is marked failed as this is
+ *    built);
  *  - the base build (`baseBuild`, a plain variable), the npm dist-tags read
  *    within the hour (`distTagsCache`) and the read under way that every
- *    viewer meanwhile shares (`distTagsRead`), and the base build under way
+ *    viewer meanwhile shares (`distTagsRead`, a `coalescer`), and the base build under way
  *    (`baseHalt`: its ceiling timer and its process group), which `stop()`
  *    ends;
- *  - the derived builds under way (`derivedHalts`: each one's stop), which
- *    `stop()` ends too.
+ *  - the derived builds under way (`derivedHalt`: the stop of every one
+ *    started since the last `stop()`), which `stop()` ends too.
  *
  * Nothing here knows about HTTP: a route checks who is asking, asks this,
  * and words the answer.
@@ -64,6 +67,14 @@ export interface RuntimeImages {
   isBuilding(name: string): boolean;
   /** Build a derived image from its row, in the background; its owner is told how it ended. Nothing when one is building. */
   kickImageBuild(name: string): void;
+  /**
+   * A derived image's record written as the route checked it, marked
+   * building (its base packages kept unless given), and its build started
+   * (kickImageBuild) (HB-1621: the routes' write).
+   */
+  buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }): void;
+  /** A derived image Docker has removed: its record forgotten, then its build logs, which were kept for ever (HB-1190; HB-1621: the route's). */
+  forgetDerived(name: string): Promise<void>;
   /** Docker's view of which images are held, or null when it cannot be asked. */
   readImagesInUse(localHost: Host | undefined): Promise<ImagesInUse | null>;
   /** Why a built default build may not move `latest` now (an engine-free image with the shared service off, agents it would strand), or nothing (HB-1450 review). */
@@ -307,7 +318,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
 
   // In-process guard against two concurrent builds of the same name (the store's
   // BUILDING status is the cross-request signal; this stops a double-submit).
-  const buildingImages = new Set<string>();
+  const buildingImages = underWay();
   // A build this process never finished (a restart mid-build) is FAILED,
   // not BUILDING for ever with Rebuild and Delete greyed out (night review).
   store.failInterruptedImageBuilds();
@@ -362,12 +373,14 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
    */
   let baseHalt: (() => void) | undefined;
   /**
-   * Each derived build under way, to stop it for stop(): docker leads a
+   * The stop of every derived build under way, for stop(): docker leads a
    * process group of its own, so a service stop no longer ended it, and a
    * Rebuild after the restart ran beside the build left over, onto the same
-   * tag (review of HB-1026).
+   * tag (review of HB-1026). One for every build started since the last
+   * stop(), which aborts it and makes the next: each build keeps the signal
+   * it started with.
    */
-  const derivedHalts = new Set<AbortController>();
+  let derivedHalt = new AbortController();
   /** Default base build: the same script an operator runs by hand, output to a log file. */
   const buildBaseImage = (opts: BaseBuildOpts): Promise<{ ok: boolean; error?: string }> =>
     new Promise((resolve) => {
@@ -493,12 +506,11 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     if (buildingImages.has(name)) return;
     const rec = store.getDerivedImage(name);
     if (!rec) return;
-    buildingImages.add(name);
-    const halt = new AbortController();
-    derivedHalts.add(halt);
+    const built = buildingImages.enter(name);
+    const { signal } = derivedHalt;
     const build = deps.buildImage ?? buildDerivedImage;
     void build({
-      name, base: rec.base, basePackages: rec.basePackages, dockerfile: rec.dockerfile, tag: rec.tag, dataDir: buildDataDir, signal: halt.signal,
+      name, base: rec.base, basePackages: rec.basePackages, dockerfile: rec.dockerfile, tag: rec.tag, dataDir: buildDataDir, signal,
       // READY as soon as its image has taken its tag, not once its log has
       // closed: a service stop in the log's grace (up to 10 seconds) left the
       // record BUILDING, and the start after marked a good image failed (HB-1292).
@@ -509,7 +521,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
         // after marks it failed (failInterruptedImageBuilds), unless its
         // image took its tag before the stop: then it is READY, if the
         // database still takes it.
-        if (halt.signal.aborted) {
+        if (signal.aborted) {
           if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null); } catch { /* closing: the start after marks it failed */ } }
           log.info({ name, ok: res.ok }, 'derived image build stopped with the service');
           return;
@@ -529,7 +541,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
         log.error({ err, name }, 'derived image build threw');
         notify(rec.createdBy, `The derived image "${name}" FAILED to build: ${quoteOutput(err, 400)}`);
       })
-      .finally(() => { buildingImages.delete(name); derivedHalts.delete(halt); });
+      .finally(built);
   };
 
   /** Docker's view of which images are held, or null when it cannot be asked. */
@@ -589,7 +601,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     // A name a build of it left (checkTag) is not another tag: Delete removes it too.
     const lastTag = !!imageId && inUse!.tags.filter((t) => t.imageId === imageId && t.tag !== checkTag(tag)).length === 1;
     const held = lastTag ? inUse!.containers.filter((c) => c.imageId === imageId) : [];
-    const containerOf = (a: Agent) => (a.runtimeRef ? providerFor(a.hostId).containerName?.(a.runtimeRef) ?? a.runtimeRef : undefined);
+    const containerOf = (a: Agent) => (a.runtimeRef ? providerFor(a.hostId).containers?.containerName(a.runtimeRef) ?? a.runtimeRef : undefined);
     const containers: ImageBlocker[] = held.flatMap((c): ImageBlocker[] => {
       const a = localHost && agents.find((x) => x.hostId === localHost.id && containerOf(x) === c.name);
       if (a && pins.some((p) => p.agentId === a.id)) return []; // clearing the pin clears its container
@@ -682,9 +694,9 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     if (!hostId || typeof tag !== 'string' || typeof latest !== 'string') return undefined;
     let timer: NodeJS.Timeout | undefined;
     try {
-      const provider = providerFor(hostId);
-      if (!provider.inspectImage) return undefined;
-      const answered = Promise.all([provider.inspectImage(tag), provider.inspectImage(latest)]);
+      const images = providerFor(hostId).images;
+      if (!images) return undefined;
+      const answered = Promise.all([images.inspectImage(tag), images.inspectImage(latest)]);
       const unanswered = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error('docker did not answer')), 60_000); timer.unref(); });
       const [built, named] = await Promise.race([answered, unanswered]);
       if (!built.id || built.id !== named.id) return undefined;
@@ -775,14 +787,15 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
   // `latest` (npm did not answer: fetchOpenclawDistTags gives {} for a
   // timeout or a refusal) for five minutes, so a blip at a start does not
   // hide "upgrade available" for the hour.
-  let distTagsRead: Promise<OpenclawDistTags> | undefined;
+  const distTagsRead = coalescer<OpenclawDistTags>();
   const distTags = async (): Promise<OpenclawDistTags> => {
     const keep = distTagsCache?.tags.latest ? 3_600_000 : 5 * 60_000;
     if (distTagsCache && Date.now() - distTagsCache.at <= keep) return distTagsCache.tags;
-    distTagsRead ??= (async () => getDistTags())()
-      .then((tags) => { distTagsCache = { at: Date.now(), tags }; return tags; })
-      .finally(() => { distTagsRead = undefined; });
-    return distTagsRead;
+    return distTagsRead.run('', async () => {
+      const tags = await getDistTags();
+      distTagsCache = { at: Date.now(), tags };
+      return tags;
+    });
   };
 
   return {
@@ -791,6 +804,11 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     dataDir: buildDataDir,
     isBuilding: (name) => buildingImages.has(name),
     kickImageBuild,
+    buildDerived: (rec) => { store.upsertDerivedImage(rec); kickImageBuild(rec.name); },
+    forgetDerived: async (name) => {
+      store.deleteDerivedImage(name);
+      await removeBuildLogs(name, buildDataDir).catch(() => {});
+    },
     readImagesInUse,
     defaultRefusal,
     derivedBase,
@@ -800,8 +818,8 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     distTags,
     stop: () => {
       const halt = baseHalt; baseHalt = undefined; halt?.();
-      for (const h of derivedHalts) h.abort();
-      derivedHalts.clear();
+      derivedHalt.abort();
+      derivedHalt = new AbortController();
     },
   };
 }

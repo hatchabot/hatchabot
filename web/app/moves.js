@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: budgetSwitchLostOnExport, channelsLostOnExport, renderPeers */
 
 async function renderPeers() {
   try {
@@ -16,24 +17,24 @@ async function addPeer() {
   // Its own error line: aiErr sits in the AI tab, so these errors were never seen (v2.157.0).
   $('peerErr').textContent = '';
   if (!name || !url || !token) { $('peerErr').textContent = 'Name, URL and token are all needed.'; return; }
-  $('peerAddBtn').disabled = true;
-  try {
-    await api('/v1/peers', { method: 'POST', body: { name, url, token } });
-    $('peerName').value = ''; $('peerUrl').value = ''; $('peerToken').value = '';
-    toast('Server added');
-    await renderPeers();
-  } catch (e) { $('peerErr').textContent = e.message; }
-  finally { $('peerAddBtn').disabled = false; }
+  await withBusy($('peerAddBtn'), async () => {
+    try {
+      await api('/v1/peers', { method: 'POST', body: { name, url, token } });
+      $('peerName').value = ''; $('peerUrl').value = ''; $('peerToken').value = '';
+      toast('Server added');
+      await renderPeers();
+    } catch (e) { $('peerErr').textContent = e.message; }
+  });
 }
 
 async function delPeer(id, name) {
-  if (!confirm(`Forget "${name}"? Agents already moved there are unaffected.`)) return;
+  if (!await askConfirm(`Forget "${name}"? Agents already moved there are unaffected.`)) return;
   try { await api(`/v1/peers/${id}`, { method: 'DELETE' }); await renderPeers(); }
   catch (e) { toast(e.message); }
 }
 
 async function runsHere(id, name) {
-  if (!confirm(`Mark "${name}" as running here again?\n\nOnly do this if it is NOT running on the other server — two copies polling one Telegram bot will fight over every message.`)) return;
+  if (!await askConfirm(`Mark "${name}" as running here again?\n\nOnly do this if it is NOT running on the other server — two copies polling one Telegram bot will fight over every message.`)) return;
   try {
     await api(`/v1/agents/${id}`, { method: 'PATCH', body: { runsHere: true } });
     toast('Cleared — you can start it here now');
@@ -49,11 +50,11 @@ async function moveHostAgent(id, name) {
   const others = hosts.filter(h => h.id !== a?.hostId);
   if (!others.length) return toast('There is no other runner to move to — add one in ⚙ Settings → Hosts.', 8000);
   const list = others.map((h, i) => `${i + 1}. ${h.name}${h.kind === 'local' ? ' (this machine)' : ''}`).join('\n');
-  const pick = prompt(`Move "${name}" to which runner?\n\n${list}\n\nEnter a number:`);
+  const pick = await askText(`Move "${name}" to which runner?\n\n${list}\n\nEnter a number:`);
   if (pick === null) return;
   const host = others[Number(pick) - 1];
   if (!host) return toast('No such host');
-  if (!confirm(`Move "${name}" to ${host.name}?\n\nIt stops, its memory is copied over, and it starts there. Same bot, same members — nothing else changes. If anything fails it stays where it is.`)) return;
+  if (!await askConfirm(`Move "${name}" to ${host.name}?\n\nIt stops, its memory is copied over, and it starts there. Same bot, same members — nothing else changes. If anything fails it stays where it is.`)) return;
   try {
     const r = await moveHostPost(id, host, name);
     // Since v2.156.0 the move goes on on the server (202): its tile shows the step, a toast the end.
@@ -75,7 +76,7 @@ async function moveHostPost(id, host, name) {
     return await api(`/v1/agents/${id}/move-host`, { method: 'POST', body: { hostId: host.id } });
   } catch (e) {
     if (e.code !== 'pinned_image_missing') throw e;
-    if (!confirm(`${e.message}\n\nMove "${name}" on ${host.name}'s default image now?`)) throw new Error('kept where it is');
+    if (!await askConfirm(`${e.message}\n\nMove "${name}" on ${host.name}'s default image now?`)) throw new Error('kept where it is');
     return api(`/v1/agents/${id}/move-host`, { method: 'POST', body: { hostId: host.id, dropPin: true } });
   }
 }
@@ -110,11 +111,11 @@ async function rehostAgent(id, name) {
   try { peers = await api('/v1/peers'); } catch (e) { return toast(e.message); }
   if (!peers.length) return (openAiDlg('servers'), toast('Register the destination cluster server first', 6000));
   const list = peers.map((p, i) => `${i + 1}. ${p.name} (${p.url})`).join('\n');
-  const pick = prompt(`Move "${name}" to which cluster server?\n\n${list}\n\nEnter a number:`);
+  const pick = await askText(`Move "${name}" to which cluster server?\n\n${list}\n\nEnter a number:`);
   if (pick === null) return;
   const peer = peers[Number(pick) - 1];
   if (!peer) return toast('No such server');
-  if (!confirm(`Move "${name}" to the cluster at ${peer.name}?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt stops here, transfers with its memory and members, and starts there — managed from that server's dashboard from now on. This copy stays STOPPED (not deleted) — never start both, they would fight over the same Telegram bot.`)) return;
+  if (!await askConfirm(`Move "${name}" to the cluster at ${peer.name}?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt stops here, transfers with its memory and members, and starts there — managed from that server's dashboard from now on. This copy stays STOPPED (not deleted) — never start both, they would fight over the same Telegram bot.`)) return;
   // Waits only for the other server's yes (its preflight); the move then goes on on the server (202).
   toast(`Asking ${peer.name} whether it can take ${name}…`, 60000, 'progress');
   const body = { peerId: peer.id };
@@ -126,7 +127,7 @@ async function rehostAgent(id, name) {
       // of its own vendor: offered as the source to move onto instead.
       const c = e.code === 'source_choice' && e.data?.sourceChoice;
       if (!c) throw e;
-      if (!confirm(`${e.message}\n\nMove "${name}" onto ${c.name} (${c.vendor}/${c.model}) on ${peer.name} instead?`)) return toast('Not moved.');
+      if (!await askConfirm(`${e.message}\n\nMove "${name}" onto ${c.name} (${c.vendor}/${c.model}) on ${peer.name} instead?`)) return toast('Not moved.');
       toast(`Asking ${peer.name} whether it can take ${name} onto ${c.name}…`, 60000, 'progress');
       res = await api(`/v1/agents/${id}/rehost`, { method: 'POST', body: { ...body, aiProfileId: c.id } });
     }

@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: loadProposals, pairingsDrop, pairTick, refresh, renderV2Joins */
 
 // ---- the cards your Hatchabot agent files ----------------------------------
 // It can only propose; each change arrives here with its full content and
@@ -184,15 +185,16 @@ function mgmtFailedCard(f, into) {
     again.textContent = 'File it again';
     again.title = 'A new card with the same change, waiting for your Confirm. Check first that it did not happen.';
     again.addEventListener('click', async () => {
-      again.disabled = true;
       try {
-        const r = await api(`/v1/proposals/${encodeURIComponent(f.confirmId)}/again`, { method: 'POST', body: {} });
-        v2DismissProp(f.confirmId);
-        // Where the new card is, by the cards list's rule: a cost or model card is a Usage → Recommended item.
-        toast(`Filed again: its card is ${r?.where === 'recommended' ? 'under Usage → Recommended' : 'under Alerts'}. Confirm it there once you are sure it did not happen.`, 6000);
-        v2PropSig = '';
-        await loadProposals();
-      } catch (e) { toast(e.message, 9000); again.disabled = false; }
+        await withBusy(again, async () => {
+          const r = await api(`/v1/proposals/${encodeURIComponent(f.confirmId)}/again`, { method: 'POST', body: {} });
+          v2DismissProp(f.confirmId);
+          // Where the new card is, by the cards list's rule: a cost or model card is a Usage → Recommended item.
+          toast(`Filed again: its card is ${r?.where === 'recommended' ? 'under Usage → Recommended' : 'under Alerts'}. Confirm it there once you are sure it did not happen.`, 6000);
+          v2PropSig = '';
+          await loadProposals();
+        }, { on: 'failed' });
+      } catch (e) { toast(e.message, 9000); }
     });
     row.appendChild(again);
   }
@@ -253,7 +255,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember =
   // on admits it at birth. A mis-tap on a stranger's card would hand them the
   // run of the fleet, and the name on that card is theirs to choose — so this
   // one asks, and says the name back.
-  if (asSelf && !confirm(`Link ${who || 'this account'} to you?\n\nOnly do this if that is YOUR OWN ${V2_CHAN_LABEL[kind] || kind} account. It becomes your identity everywhere: every agent you create will admit it without asking.\n\nIf it is somebody else, press Cancel and use "Let them in" instead.`)) return;
+  if (asSelf && !await askConfirm(`Link ${who || 'this account'} to you?\n\nOnly do this if that is YOUR OWN ${V2_CHAN_LABEL[kind] || kind} account. It becomes your identity everywhere: every agent you create will admit it without asking.\n\nIf it is somebody else, press Cancel and use "Let them in" instead.`)) return;
   try {
     const res = await api(`/v1/agents/${id}/pairing/approve`, { method: 'POST', body: { code, kind, ...(asSelf ? { asSelf: true } : {}), ...(!asSelf && asMember ? { asMember } : {}) } });
     pairingsDrop(id, code, kind);
@@ -275,7 +277,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember =
 
 async function denyPair(id, code, who, kind = 'telegram') {
   // "Not now", not a ban — say so, so nobody assumes this blocks them for good.
-  if (!confirm(`Turn away ${who}'s request to talk to this agent?\n\nThey are not blocked — they can ask again by messaging the bot.`)) return;
+  if (!await askConfirm(`Turn away ${who}'s request to talk to this agent?\n\nThey are not blocked — they can ask again by messaging the bot.`)) return;
   try {
     const r = await api(`/v1/agents/${id}/pairing/deny`, { method: 'POST', body: { code, kind } });
     pairingsDrop(id, code, kind); // turned away, or no longer there: either way not to be answered again

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -460,14 +460,18 @@ describe('scripts/release.sh stops when publish.toml changed since the last rele
 });
 
 describe('scripts/release-check.sh (the public repo\'s release workflow runs it too, --tagged)', () => {
-  it('--tagged: the tag on origin names a commit on main; that commit is checked, and CI is not asked', () => {
+  it('--tagged: the tag on origin names a commit on main; that commit is checked, and CI is not asked without --wait-ci (HB-1640)', () => {
     const w = world();
     const sha = w.landed('9.8.7');
     w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
     w.landed('9.8.8');
-    const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example']);
-    expect(r.status, out(r)).toBe(0);
-    expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nnewest=true\nprerelease=false\n`);
+    // CI that failed, was cancelled or is still going: not asked, so not a refusal.
+    for (const ci of ['failure', 'cancelled', 'running:success']) {
+      const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example'], { HB_CI: ci });
+      expect(r.status, out(r)).toBe(0);
+      expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nnewest=true\nprerelease=false\n`);
+      expect(r.stderr).toContain(`✓ v9.8.7: ${sha.slice(0, 9)} is on main, package.json and CHANGELOG say 9.8.7 (CI not asked: --wait-ci asks it)`);
+    }
     expect(w.ghLog()).toBe('');
     const none = w.run('release-check.sh', ['9.8.9', '--tagged']);
     expect(none.status).toBe(1);
@@ -479,6 +483,75 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     expect(off.status).toBe(1);
     expect(off.stderr).toContain('which is not on main');
     expect(w.run('release-check.sh', ['9.8.7', '--tagged', '--commit', sha]).status).toBe(2);
+    expect(w.ghLog()).toBe('');
+  });
+
+  it('the release workflow runs --tagged without --wait-ci for now, so CI on the public repo stops no release (HB-1640)', () => {
+    // The public repo's CI test job does not finish on GitHub's runners: its run ends cancelled on
+    // every release commit. Turning the check on is adding --wait-ci there (docs/releasing.md,
+    // "How CI gates a release"), with a job long enough to wait: this test changes with it.
+    const yml = readFileSync('.github/workflows/release.yml', 'utf8');
+    const line = /bash scripts\/release-check\.sh "\$\{TAG#v\}" (.*)\| tee -a "\$GITHUB_OUTPUT"/.exec(yml)?.[1] ?? '';
+    expect(line).toContain('--tagged --repo "$GITHUB_REPOSITORY"');
+    expect(line).not.toContain('--wait-ci');
+    const check = yml.slice(yml.indexOf('\n  check:\n'), yml.indexOf('\n  bundles:'));
+    expect(check).toContain('timeout-minutes: 10');
+    expect(check).not.toContain('GH_TOKEN');
+    expect(check).not.toContain('HATCHABOT_CI_APPEAR_SECS');
+    // Run as the workflow runs it, with that CI cancelled or still going: it passes, and gh is never called.
+    const w = world();
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    for (const ci of ['cancelled', 'running:failure', 'none']) {
+      const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example', '--notes', join(w.root, 'notes.md')], { HB_CI: ci });
+      expect(r.status, out(r)).toBe(0);
+      expect(r.stdout).toContain(`commit=${sha}`);
+    }
+    expect(w.ghLog()).toBe('');
+  });
+
+  it('--tagged --wait-ci asks CI on --repo and fails closed: CI that failed, no run, no answer, no gh, or still going past the wait (HB-1630)', () => {
+    const w = world();
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    const tagged = (extra: Record<string, string> = {}) => w.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci', '--repo', 'example-owner/example'], { HATCHABOT_CI_APPEAR_SECS: '0', ...extra });
+    const ok = tagged();
+    expect(ok.status, out(ok)).toBe(0);
+    expect(ok.stderr).toContain(`✓ v9.8.7: ${sha.slice(0, 9)} is on main, package.json and CHANGELOG say 9.8.7, CI passed on example-owner/example`);
+    // The run for that commit's push to main, in the repository the workflow runs in.
+    expect(w.ghLog()).toBe(`gh run list --repo example-owner/example --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 --json databaseId,status,conclusion -q .[] | "\\(.databaseId) \\(.status) \\(.conclusion)"\n`);
+    const refused = (r: ReturnType<typeof tagged>, why: string) => { expect(r.status, out(r)).toBe(1); expect(r.stderr).toContain(why); expect(r.stdout).toBe(''); };
+    refused(tagged({ HB_CI: 'failure' }), `CI failed on ${sha.slice(0, 9)} (failure): https://github.com/example-owner/example/actions/runs/4242`);
+    refused(tagged({ HB_CI: 'cancelled' }), 'CI failed on');
+    refused(tagged({ HB_CI: 'none' }), `No CI run for the push to main of ${sha.slice(0, 9)}`);
+    refused(tagged({ HB_CI: 'pr-only' }), 'No CI run for the push to main');   // a pull request's run is not main's
+    refused(tagged({ HB_CI: 'running:success', HATCHABOT_CI_WAIT_SECS: '0' }), 'is still running after 0 min');
+    // gh that cannot answer, and none at all.
+    writeFileSync(join(w.root, 'bin', 'gh'), '#!/usr/bin/env bash\necho "HTTP 502" >&2; exit 1\n', { mode: 0o755 });
+    refused(tagged(), `Could not ask GitHub about CI for ${sha.slice(0, 9)}`);
+    // No gh anywhere on the PATH: node by a link of its own, the system's commands but gh (the real one is never run).
+    rmSync(join(w.root, 'bin', 'gh'));
+    mkdirSync(join(w.root, 'node-only'));
+    symlinkSync(process.execPath, join(w.root, 'node-only', 'node'));
+    const PATH = `${join(w.root, 'bin')}:${join(w.root, 'node-only')}:${systemPathWithout(join(w.root, 'nogh'), ['gh'])}`;
+    refused(tagged({ PATH }), "Can't check CI: the gh command is not installed.");
+  });
+
+  it('--tagged --wait-ci waits for the run to be listed and to finish (HB-1630)', () => {
+    const w = world();
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    const late = w.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci', '--repo', 'example-owner/example'], { HB_CI: 'late:success', HATCHABOT_CI_APPEAR_SECS: '30' });
+    expect(late.status, out(late)).toBe(0);
+    expect(late.stderr).toContain('No CI run listed yet');
+    expect(late.stdout).toContain(`commit=${sha}`);
+    const v = world();
+    const vsha = v.landed('9.8.7');
+    v.git(v.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', vsha); v.git(v.work, 'push', '-q', 'origin', 'v9.8.7');
+    const going = v.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci', '--repo', 'example-owner/example'], { HB_CI: 'running:failure' });
+    expect(going.status).toBe(1);
+    expect(going.stderr).toContain('still running — waiting for it');
+    expect(going.stderr).toContain(`CI failed on ${vsha.slice(0, 9)} (failure)`);
   });
 
   it('prints the outputs; newest only when above every release tag; a pre-release is never newest', () => {
@@ -544,6 +617,16 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     const r = w.run('release-check.sh', ['9.8.7', '--notes', notes]);
     expect(r.status, out(r)).toBe(0);
     expect(readFileSync(notes, 'utf8')).toBe('### Added\n- A thing.\n\n### Fixed\n- Another.\n');
+  });
+
+  it('--notes stops at the next heading of its level, so the CHANGELOG\'s "## Older versions" foot is no version\'s notes (HB-1632)', () => {
+    const w = world();
+    // The oldest version kept is the one released: the foot follows it.
+    w.landed('9.8.7', '# Changelog\n\n## [9.8.7] — 2026-10-10\n\n### Fixed\n- An agent no longer stalls.\n\n## Older versions\n\nEarlier releases are in `docs/changelog/`:\n\n- [1.x](docs/changelog/1.x.md)\n');
+    const notes = join(w.root, 'notes.md');
+    const r = w.run('release-check.sh', ['9.8.7', '--notes', notes]);
+    expect(r.status, out(r)).toBe(0);
+    expect(readFileSync(notes, 'utf8')).toBe('### Fixed\n- An agent no longer stalls.\n');
   });
 
   it('reads a CHANGELOG far bigger than a pipe buffer (the first dry run ended silently, exit 141)', () => {

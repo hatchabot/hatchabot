@@ -25,7 +25,7 @@ function fixture() {
     execShellOnVolume: async (_ref: string, script: string) => run(['sh', '-c', script]),
     // A one-shot shell is PID 1 each time. Model its repeated PID rather than
     // the test host's unrelated PID; a crash can leave its .part-1 behind.
-    writeToVolume: async (_ref: string, argv: string[], input: Buffer) => run(argv.map(arg => arg.replaceAll('$$', '1')), input),
+    files: { writeToVolume: async (_ref: string, argv: string[], input: Buffer) => run(argv.map(arg => arg.replaceAll('$$', '1')), input) },
   } as unknown as RuntimeProvider;
   return { home, provider };
 }
@@ -79,4 +79,22 @@ describe('atomic core-file replacement', () => {
       expect(readdirSync(home).sort()).toEqual(['MEMORY.md', 'bin']);
     });
   }
+});
+
+describe('big files are written on stdin, not in one shell argument (night review)', () => {
+  it('a 150 KB MEMORY.md goes through the volume write; a small one through the shell', async () => {
+    const { MockProvider } = await import('../src/providers/mockProvider.js');
+    const { writeCoreFile } = await import('../src/orchestrator/files/snapshots.js');
+    const provider = new MockProvider();
+    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} });
+    const big = 'x'.repeat(150_000);
+    await writeCoreFile(provider, runtimeRef, 'kitchen', 'MEMORY.md', big);
+    expect(provider.written).toHaveLength(1);
+    expect(provider.written[0]!.bytes.toString('utf8')).toBe(big);
+    expect(provider.written[0]!.argv.at(-2)).toBe('/home/node/.openclaw/agents/kitchen/agent/MEMORY.md');
+    const before = provider.written.length;
+    await writeCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', 'small');
+    expect(provider.written.length).toBe(before);
+    expect(provider.execLog.some((c) => String(c).includes('base64 -d'))).toBe(true);
+  });
 });

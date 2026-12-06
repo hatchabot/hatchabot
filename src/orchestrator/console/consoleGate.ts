@@ -86,11 +86,11 @@ export function createConsoleGate(deps: ConsoleGateDeps): ConsoleGate {
     if (agent.gatewayPort) {
       // A runner's agent publishes on the RUNNER's loopback: the provider
       // tunnels to it. This machine's own agents: the port itself.
-      const p = providerFor(agent.hostId);
-      return p.gatewayEndpoint ? p.gatewayEndpoint(agent.gatewayPort, agent.runtimeRef) : { host: '127.0.0.1', port: agent.gatewayPort };
+      const containers = providerFor(agent.hostId).containers;
+      return containers ? containers.gatewayEndpoint(agent.gatewayPort, agent.runtimeRef) : { host: '127.0.0.1', port: agent.gatewayPort };
     }
     // An older management agent, built before the doorman: reached by container address.
-    const ip = agent.ops && agent.runtimeRef ? await providerFor(agent.hostId).containerIp?.(agent.runtimeRef) : undefined;
+    const ip = agent.ops && agent.runtimeRef ? await providerFor(agent.hostId).containers?.containerIp(agent.runtimeRef) : undefined;
     return ip ? { host: ip, port: 18789 } : undefined;
   };
   /**

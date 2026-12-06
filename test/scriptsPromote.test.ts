@@ -53,6 +53,23 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
+  // The world's clock (HB-1631): git's dates and the fast lane's tag names
+  // (`date -u +%Y%m%dT%H%M%SZ`) come from it, and only tick() moves it, a
+  // second at a time. Both go by the second: two tags made in one second of
+  // the machine's clock had one name, and a tag made in the second of a
+  // published one counted as published. The tests waited 1.1 s of real time
+  // between them, which a loaded machine stretched and nothing needed.
+  // `date +%s` (the wait for CI) stays the machine's.
+  let now = Date.UTC(2026, 10, 2, 9) / 1000;
+  const clock = join(root, 'clock');
+  writeFileSync(clock, String(now));
+  const tick = () => { now++; writeFileSync(clock, String(now)); };
+  const dates = () => ({ GIT_AUTHOR_DATE: `@${now} +0000`, GIT_COMMITTER_DATE: `@${now} +0000` });
+  const realDate = ['/usr/bin/date', '/bin/date'].find((p) => existsSync(p))!;
+  writeFileSync(join(bin, 'date'), `#!/usr/bin/env bash
+case "$*" in *%Y*) exec ${realDate} -d "@$(cat ${JSON.stringify(clock)})" "$@" ;; esac
+exec ${realDate} "$@"
+`, { mode: 0o755 });
   const env = {
     HOME: home, PATH: `${bin}:/usr/bin:/bin`,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -61,7 +78,7 @@ esac
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com',
   };
   const git = (cwd: string, ...args: string[]) => {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+    const r = spawnSync('git', args, { cwd, env: { ...env, ...dates() }, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
     return r.stdout;
   };
@@ -89,7 +106,7 @@ esac
   git(work, 'push', '-q', pub, 'main');
   publish('v1.1.0');
   const promote = (extra: Record<string, string> = {}, ...args: string[]) =>
-    spawnSync('bash', [join(work, 'scripts', 'promote.sh'), ...args], { cwd: work, env: { ...env, HATCHABOT_LAND_DIRECT: '1', HATCHABOT_DISPATCH_POLL: '0', ...extra }, encoding: 'utf8' });
+    spawnSync('bash', [join(work, 'scripts', 'promote.sh'), ...args], { cwd: work, env: { ...env, ...dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_DISPATCH_POLL: '0', ...extra }, encoding: 'utf8' });
   const channels = () => readFileSync(join(work, 'channels.json'), 'utf8');
   /** The fast-lane tags on origin: "name commit subject". */
   const fastLane = () => git(origin, 'for-each-ref', '--format=%(refname:short) %(*objectname) %(contents:subject)', 'refs/tags/channels-*').trim();
@@ -107,7 +124,7 @@ esac
     if (r.status !== 0) throw new Error(r.stderr);
     git(pw, 'push', '-q', 'origin', 'HEAD:main');
   };
-  return { root, bin, origin, pub, work, git, promote, channels, publish, fastLane, publishFastLane };
+  return { root, bin, origin, pub, work, git, promote, channels, publish, fastLane, publishFastLane, tick, dates };
 }
 
 describe('scripts/promote.sh', () => {
@@ -179,9 +196,20 @@ describe('scripts/promote.sh asks CI first (it was red for eight days unseen, 20
     const r = w.promote({ HB_CI: 'none' }, 'v1.1.0');
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/No CI run for v1\.1\.0 .*HATCHABOT_PROMOTE_IGNORE_CI=1/);
-    const forced = w.promote({ HB_CI: 'none', HATCHABOT_PROMOTE_IGNORE_CI: '1' }, 'v1.1.0');
+    // The override alone is refused: a check skipped says why (HB-1630).
+    const asked = readFileSync(join(w.root, 'gh.log'), 'utf8');
+    const silent = w.promote({ HB_CI: 'none', HATCHABOT_PROMOTE_IGNORE_CI: '1' }, 'v1.1.0');
+    expect(silent.status).toBe(1);
+    expect(silent.stderr).toContain("Nothing changed: promoting v1.1.0 to stable this way does not check CI (HATCHABOT_PROMOTE_IGNORE_CI=1). Say why in HATCHABOT_PROMOTE_REASON='<one line>'");
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+    expect(readFileSync(join(w.root, 'gh.log'), 'utf8').slice(asked.length)).not.toContain('run list');   // refused before asking CI
+    const forced = w.promote({ HB_CI: 'none', HATCHABOT_PROMOTE_IGNORE_CI: '1', HATCHABOT_PROMOTE_REASON: 'GitHub\nis down' }, 'v1.1.0');
     expect(forced.status, forced.stdout + forced.stderr).toBe(0);
+    expect(forced.stdout).toContain('⚠ Not checked: CI (HATCHABOT_PROMOTE_IGNORE_CI=1). Why: GitHub is down');
     expect(forced.stdout).toContain('CI not checked');
+    // Kept in the promote commit, one line, where git log -- channels.json finds it.
+    expect(w.git(w.work, 'log', '-1', '--format=%B', '--', 'channels.json').trim())
+      .toBe('Promote v1.1.0 to stable\n\nNot checked: CI (HATCHABOT_PROMOTE_IGNORE_CI=1).\nWhy: GitHub is down');
   });
 
   it('the public repo\'s CI on the release is read and said, on its own commit; it stops nothing (HB-0379)', () => {
@@ -226,17 +254,35 @@ describe('scripts/promote.sh asks CI first (it was red for eight days unseen, 20
     // Built from scratch, as every script test's environment is (review, 2026-10-09).
     const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { HB_CI: 'failure', HATCHABOT_LAND_DIRECT: '1' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HB_CI: 'failure', HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies' }),
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(w.channels()).toContain('"stable": "v0.9.0"');
+    expect(r.stdout).toContain('⚠ Not checked: CI and the live tests (a move back from v1.0.0). Why: v1.0.0 loses replies');
+    expect(w.git(w.work, 'log', '-1', '--format=%B').trim())
+      .toBe('Promote v0.9.0 to stable\n\nNot checked: CI and the live tests (a move back from v1.0.0).\nWhy: v1.0.0 loses replies');
+  });
+
+  it('a rollback with no reason is refused before it asks for the yes, and changes nothing (HB-1630)', () => {
+    const w = world();
+    w.git(w.work, 'tag', 'v0.9.0'); w.publish('v0.9.0');
+    for (const reason of [undefined, '  \n ']) {
+      const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
+        cwd: w.work, encoding: 'utf8', input: 'y\n',
+        env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_BACK: '1', ...(reason === undefined ? {} : { HATCHABOT_PROMOTE_REASON: reason }) }),
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain('Nothing changed: promoting v0.9.0 to stable this way does not check CI and the live tests (a move back from v1.0.0). Say why in HATCHABOT_PROMOTE_REASON');
+      expect(r.stdout).not.toContain('Moving stable back');
+      expect(w.channels()).toContain('"stable": "v1.0.0"');
+    }
   });
 });
 
 describe('scripts/promote.sh moving a channel back with no terminal (HB-0071)', () => {
   const back = (w: ReturnType<typeof world>, input: string, extra: Record<string, string> = {}) => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
     cwd: w.work, encoding: 'utf8', input, timeout: 20_000,
-    env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { HATCHABOT_LAND_DIRECT: '1', ...extra }),
+    env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies', ...extra }),
   });
 
   it('nothing on stdin: refuses, saying why and how to say yes, and changes nothing', () => {
@@ -297,9 +343,14 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
 
   it('the override goes on without them, and says so', () => {
     const w = withLive('');
-    const r = w.run({ HATCHABOT_PROMOTE_IGNORE_LIVE: '1' });
+    expect(w.run({ HATCHABOT_PROMOTE_IGNORE_LIVE: '1' }).status).toBe(1);   // with no reason: refused (HB-1630)
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+    const r = w.run({ HATCHABOT_PROMOTE_IGNORE_LIVE: '1', HATCHABOT_PROMOTE_REASON: 'the runner is away' });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('Live tests not checked');
+    expect(r.stdout).toContain('⚠ Not checked: the live tests (HATCHABOT_PROMOTE_IGNORE_LIVE=1). Why: the runner is away');
+    expect(w.git(w.work, 'log', '-1', '--format=%B').trim())
+      .toBe('Promote v1.1.0 to stable\n\nNot checked: the live tests (HATCHABOT_PROMOTE_IGNORE_LIVE=1).\nWhy: the runner is away');
   });
 });
 
@@ -577,7 +628,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     w.git(w.root, 'clone', '-q', w.pub, clone);
     writeFileSync(join(clone, 'channels.json'), '{\n  "stable": "v1.0.0",\n  "beta": "v1.0.0"\n}\n');
     w.git(clone, 'commit', '-qam', 'Release v1.2.0'); w.git(clone, 'push', '-q', 'origin', 'main');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);   // tag names go by the second
+    w.tick();   // tag names and dates go by the second
     const again = w.promote({}, 'v1.1.0');
     expect(again.status, again.stdout + again.stderr).toBe(0);
     expect(again.stdout).toContain('has lost it since');
@@ -620,7 +671,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     w.git(w.work, 'fetch', '-q', 'origin');
     expect(w.git(w.work, 'rev-parse', 'origin/main').trim()).toBe(before);
     expect(w.channels()).toContain('"stable": "v1.1.0"');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);   // tag names go by the second
+    w.tick();   // tag names and dates go by the second
     const forced = w.promote({ HATCHABOT_PROMOTE_IGNORE_WAITING: '1' }, 'v1.2.0');
     expect(forced.status, forced.stdout + forced.stderr).toBe(0);
     expect(w.fastLane().split('\n')).toHaveLength(2);
@@ -629,9 +680,8 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
   it('a release that puts an older tag\'s file back: the published tags are done, and it asks again', () => {
     const w = world();
     const copy = () => w.publishFastLane();
-    const tick = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
-    expect(w.promote({}, 'v1.1.0', 'stable').status).toBe(0); copy(); tick();   // T1 {1.1, 1.0}, published
-    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); copy(); tick();     // T2 {1.1, 1.1}, published
+    expect(w.promote({}, 'v1.1.0', 'stable').status).toBe(0); copy(); w.tick();   // T1 {1.1, 1.0}, published
+    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); copy(); w.tick();     // T2 {1.1, 1.1}, published
     // A release tagged before T2 puts T1's file back on the public repo.
     const clone = join(w.root, 'pubwork');
     w.git(w.root, 'clone', '-q', w.pub, clone);
@@ -644,7 +694,6 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
   });
 
   // Final audit, 2026-10-22: which tags the publisher is done with is read from its commits.
-  const tick = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);   // tag names go by the second
   const releaseFile = (w: ReturnType<typeof world>, stable: string, beta: string) => {
     const clone = join(w.root, 'pubrel');
     if (!existsSync(clone)) w.git(w.root, 'clone', '-q', w.pub, clone);
@@ -654,17 +703,17 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
   };
   const back = (w: ReturnType<typeof world>, tag: string, ch = 'stable') => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), tag, ch], {
     cwd: w.work, encoding: 'utf8', input: 'y\n',
-    env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { HATCHABOT_LAND_DIRECT: '1' }),
+    env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
   });
 
   it('a tag asked again after a release put the old file back waits, so a rollback after it is held', () => {
     const w = world();
     w.git(w.work, 'tag', 'v1.0.0'); w.publish('v1.0.0');
-    expect(w.promote({}, 'v1.1.0').status).toBe(0); w.publishFastLane(); tick();   // T0: stable v1.1.0, published
+    expect(w.promote({}, 'v1.1.0').status).toBe(0); w.publishFastLane(); w.tick();   // T0: stable v1.1.0, published
     releaseFile(w, 'v1.0.0', 'v1.0.0');                                             // a release puts the old file back
     const again = w.promote({}, 'v1.1.0');                                          // T1 asks for T0's file again
     expect(again.stdout).toContain('has lost it since');
-    tick();
+    w.tick();
     const r = back(w, 'v1.0.0');
     expect(r.status, r.stdout + r.stderr).toBe(1);   // T1 is still to come: a rollback now would be undone by it
     expect(r.stderr).toContain('is still waiting for the publisher');
@@ -673,10 +722,10 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
 
   it('a blocked tag before a published one is done, even when a release brings its file back', () => {
     const w = world();
-    expect(w.promote({}, 'v1.1.0').status).toBe(0); tick();                       // T1: its gate blocks it, never published
+    expect(w.promote({}, 'v1.1.0').status).toBe(0); w.tick();                       // T1: its gate blocks it, never published
     w.git(w.work, 'tag', 'v1.2.0'); w.git(w.work, 'push', '-q', 'origin', 'v1.2.0'); w.publish('v1.2.0');
     expect(w.promote({ HATCHABOT_PROMOTE_IGNORE_WAITING: '1' }, 'v1.2.0').status).toBe(0);   // T2
-    w.publishFastLane(); tick();
+    w.publishFastLane(); w.tick();
     releaseFile(w, 'v1.1.0', 'v1.0.0');                                             // T1's file, by a release
     const r = w.promote({}, 'v1.2.0');
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -691,8 +740,8 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     w.git(w.work, 'fetch', '-q', 'origin', `+refs/tags/${t1}:refs/tags/${t1}`);
     w.git(w.work, 'tag', '-a', 'channels-manual', `${t1}^{commit}`, '-m', 'hatchabot channels: stable → v1.1.0');
     w.git(w.work, 'push', '-q', 'origin', 'refs/tags/channels-manual', `:refs/tags/${t1}`);
-    w.publishFastLane('channels-manual'); tick();
-    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); tick();             // T2: sorts before "channels-manual"
+    w.publishFastLane('channels-manual'); w.tick();
+    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); w.tick();             // T2: sorts before "channels-manual"
     w.git(w.work, 'tag', 'v1.2.0'); w.git(w.work, 'push', '-q', 'origin', 'v1.2.0'); w.publish('v1.2.0');
     const r = w.promote({}, 'v1.2.0');
     expect(r.status, r.stdout + r.stderr).toBe(1);                               // T2 still waits
@@ -716,11 +765,11 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     const w = world();
     expect(w.promote({}, 'v1.1.0').status).toBe(0);         // T1: its gate blocks it, so it never reaches the public repo
     w.git(w.work, 'tag', 'v1.2.0'); w.git(w.work, 'push', '-q', 'origin', 'v1.2.0'); w.publish('v1.2.0');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    w.tick();
     expect(w.promote({ HATCHABOT_PROMOTE_IGNORE_WAITING: '1' }, 'v1.2.0').status).toBe(0);   // T2
     w.publishFastLane();   // the publisher copies T2's file
     w.git(w.work, 'tag', 'v1.3.0'); w.git(w.work, 'push', '-q', 'origin', 'v1.3.0'); w.publish('v1.3.0');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    w.tick();
     const r = w.promote({}, 'v1.3.0');
     expect(r.status, r.stdout + r.stderr).toBe(0);           // T1, blocked for good, no longer holds it back
     expect(w.fastLane().split('\n')).toHaveLength(3);
@@ -731,7 +780,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     w.git(w.work, 'tag', 'v0.9.0'); w.publish('v0.9.0');
     const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { HATCHABOT_LAND_DIRECT: '1' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     const msg = w.git(w.origin, 'for-each-ref', '--format=%(contents)', 'refs/tags/channels-*');
@@ -743,19 +792,18 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     const w = world();
     const back = (ch: string) => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v1.0.0', ch], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { HATCHABOT_LAND_DIRECT: '1' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${join(w.work, '..', 'bin')}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
     });
     const copy = () => w.publishFastLane();   // the publisher copies the fast lane
-    const tick = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);   // tag names go by the second
     w.git(w.work, 'tag', 'v1.0.0'); w.publish('v1.0.0');
     // Public history: {1.0, 1.0} → {1.0, 1.1} → {1.1, 1.1}.
-    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); copy(); tick();
-    expect(w.promote({}, 'v1.1.0', 'stable').status).toBe(0); copy(); tick();
+    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0); copy(); w.tick();
+    expect(w.promote({}, 'v1.1.0', 'stable').status).toBe(0); copy(); w.tick();
     // Back: {1.0, 1.1} (had before), then {1.0, 1.0} (had before), the first not copied yet.
     const s = back('stable');
     expect(s.status, s.stdout + s.stderr).toBe(0);
     expect(w.fastLane().split('\n')).toHaveLength(3);
-    tick();
+    w.tick();
     const b = back('beta');
     expect(b.status).toBe(1);
     expect(b.stderr).toContain('is still waiting for the publisher');

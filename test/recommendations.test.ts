@@ -19,7 +19,7 @@ import { REST_BY_NAME } from '../src/mgmt/restTools.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { publicClassFor } from '../src/api/publicRoutes.js';
 import { OPS_AGENTS_MD, OPS_MODEL_REVIEW_MESSAGE } from '../src/ops/opsAgent.js';
-import { markInterruptedConfirms } from '../src/api/ops/mgmtChat.js';
+import { markInterruptedConfirms } from '../src/orchestrator/ops/mgmtCards.js';
 import { clockOf } from '../src/orchestrator/usage/tokenHealth.js';
 
 /** Recommended (docs/recommendations-design.md). Every name, figure and id is made up. */
@@ -199,12 +199,12 @@ describe('the list: each check becomes an item, ranked', () => {
 
     // Running in this process: the card says so, with no second Compact button.
     compaction('ta_run', NOW - 2 * 60_000, 'running', {});
-    compactingNow.add('budget');
+    const compacting = compactingNow.enter('budget');
     try {
       expect(card()!.title).toBe("Budget Tracker's conversation is being compacted");
       expect(card()!.action).toMatchObject({ kind: 'open-agent' });
       expect(card()!.concern).toContain('the result goes to your chat');
-    } finally { compactingNow.delete('budget'); }
+    } finally { compacting(); }
     // A "running" row this process is not running (a restart cut it off): the advice stands.
     expect(card()!.action).toMatchObject({ kind: 'compact' });
 

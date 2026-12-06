@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
@@ -6,10 +6,12 @@ import { MockProvider, importsTook } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
-import { OAuthStateJar, gogAccounts, googleAuthUrl, materializeConnection, parseOAuthClient, syncConnections } from '../src/orchestrator/google/googleConnections.js';
+import { OAuthStateJar, gogAccounts, googleAuthUrl, materializeConnection, parseOAuthClient, syncConnections, GOOGLE_CLIENT_REF } from '../src/orchestrator/google/googleConnections.js';
 import { stripManagedSections } from '../src/orchestrator/transfer/template.js';
 import { syncDataSourceDocs } from '../src/orchestrator/files/agentsMd.js';
 import { urlIs } from './helpers/urlHost.js';
+import { makeWorld, seedRunningAgent, as } from './support/world.js';
+import { until } from './helpers/until.js';
 
 /** The browser-binding cookie the start route set (night review, 2026-09-28). */
 const nonceOf = (res: { cookies: Array<{ name: string; value: string }> }) => res.cookies.find((c) => c.name === 'hb_oauth')?.value ?? '';
@@ -156,7 +158,6 @@ describe('replacing or removing the OAuth client', () => {
       await new Promise((r) => setTimeout(r, 3));
     };
     const attachment = async (f: any) => (await f.inject({ method: 'GET', url: '/v1/connections', headers: H })).json().connections[0].attachedTo[0];
-    const until = async (cond: () => boolean | Promise<boolean>) => { for (let i = 0; i < 200 && !(await cond()); i++) await new Promise((r) => setTimeout(r, 10)); };
     const pushed = (w: { provider: MockProvider }, value: string) => {
       const scripts = w.provider.execLog.filter((a) => a[0] === 'sh').map((a) => a[1] ?? '');
       return scripts.some((x) => x.includes('gog auth credentials') && [...x.matchAll(/echo "([A-Za-z0-9+/=]+)" \| base64 -d > /g)].some((m) => Buffer.from(m[1]!, 'base64').toString('utf8').includes(value)));
@@ -169,7 +170,7 @@ describe('replacing or removing the OAuth client', () => {
       const res = await put(w.f, { clientId: CID, clientSecret: 'FAKE-FIXTURE-ROTATED' });
       expect(res.statusCode).toBe(200);
       expect(res.json()).toMatchObject({ reconnect: 0, pushing: 1, waiting: 0 });
-      await until(async () => (await attachment(w.f)).secretPending === false);
+      await until("the push to the agent to clear its mark", async () => (await attachment(w.f)).secretPending === false);
       expect(pushed(w, 'FAKE-FIXTURE-ROTATED')).toBe(true);
       expect(await attachment(w.f)).toMatchObject({ secretPending: false, stale: false });
     });
@@ -545,8 +546,8 @@ describe('attach / detach / remove', () => {
     w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ accounts: [{ email: 'chris@example.com' }] }), stderr: '' });
     const start = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: H });
     expect(start.statusCode, start.body).toBe(200);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(w.provider.execLog.some((c) => c[0] === 'sh' && String(c[1] ?? '').includes('gog auth remove --force -- "chris@example.com"'))).toBe(true);
+    // Waited for, not slept for (HB-1631).
+    await until('the Start to remove the detached account', () => w.provider.execLog.some((c) => c[0] === 'sh' && String(c[1] ?? '').includes('gog auth remove --force -- "chris@example.com"')));
   });
 
   it('a connection deleted while its agent was stopped comes off at Start (night review)', async () => {
@@ -559,9 +560,8 @@ describe('attach / detach / remove', () => {
     expect((await w.f.inject({ method: 'DELETE', url: `/v1/connections/${conn.id}`, headers: H })).statusCode).toBe(200);
     expect(w.store.connectionRemovals('a1')).toEqual([conn.email]);
     expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: H })).statusCode).toBe(200);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(w.provider.execLog.some((c) => c[0] === 'sh' && String(c[1] ?? '').includes(`gog auth remove --force -- "${conn.email}"`))).toBe(true);
-    expect(w.store.connectionRemovals('a1')).toEqual([]);
+    await until('the Start to remove the deleted connection and clear its record', () =>
+      w.provider.execLog.some((c) => c[0] === 'sh' && String(c[1] ?? '').includes(`gog auth remove --force -- "${conn.email}"`)) && !w.store.connectionRemovals('a1').length);
   });
 
   /** Hold the next shell script matching `what` until the test lets it go; record imports (when done) and removes. */
@@ -840,9 +840,8 @@ describe('attach / detach / remove', () => {
     expect(w.store.connectionRemovals('a1')).toEqual(['mailbox@example.org']);
     expect(removeOf(w.provider.execLog, 'mailbox@example.org')).toBe(0);
     expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: H })).statusCode).toBe(200);
-    await settle();
+    await until("the Start's sync to remove the account and clear its record", () => removeOf(w.provider.execLog, 'mailbox@example.org') > 0 && !w.store.connectionRemovals('a1').length);
     expect(removeOf(w.provider.execLog, 'mailbox@example.org')).toBe(1);
-    expect(w.store.connectionRemovals('a1')).toEqual([]);
   });
 
   it('re-attaching the same account before the agent starts drops the pending removal; the credential stays', async () => {
@@ -855,9 +854,9 @@ describe('attach / detach / remove', () => {
     await w.f.inject({ method: 'POST', url: '/v1/agents/a1/connections/attach', headers: H, payload: { connectionId: w.connId } });
     expect(w.store.connectionRemovals('a1')).toEqual([]);
     expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: H })).statusCode).toBe(200);
-    await settle();
+    // The sync's removals come before its imports: once the import is seen, no removal is still to come.
+    await until("the Start's sync to import the account", () => w.provider.secretShells.some((s) => s.includes('gog auth import --email "mailbox@example.org"')));
     expect(removeOf(w.provider.execLog, 'mailbox@example.org')).toBe(0);
-    expect(w.provider.secretShells.some((s) => s.includes('gog auth import --email "mailbox@example.org"'))).toBe(true);
   });
 
   it('a stale record for an account attached again is cleared by sync without removing it', async () => {
@@ -1047,5 +1046,64 @@ describe('syncConnections retries a removal until it is verified (issue #11)', (
     await syncConnections({ store: w.store, secrets: w.secrets, provider: rt.provider }, 'a1', w.ref);
     expect(rt.removes()).toBeGreaterThan(0);
     expect(w.store.connectionRemovals('a1')).toEqual([EMAIL]);
+  });
+});
+
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+describe('Google connections: freshness and an unreadable list (audit #074, #075)', () => {
+  it('a reconnect during a slow import leaves that agent shown as stale', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    const conn = { id: 'conn-1', ownerId: w.owner, kind: 'google', email: 'grandma@example.org', services: ['gmail'], secretRef: 'connection/conn-1', clientId: 'made-up-client' };
+    await w.secrets.put(GOOGLE_CLIENT_REF, JSON.stringify({ clientId: 'made-up-client', clientSecret: 'made-up client half' }));
+    await w.secrets.put(conn.secretRef, 'first made-up refresh value');
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const importing = new Promise<void>((r) => { entered = r; });
+    const shell = w.provider.execShell.bind(w.provider);
+    w.provider.execShell = async (ref, script, opts) => {
+      if (!script.includes('gog auth import')) return shell(ref, script, opts);
+      entered(); await gate; return { code: 0, stdout: importsTook(script), stderr: '' };
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-10-20T10:00:00Z'));
+      w.store.insertConnection(conn);
+      w.store.attachConnection('a1', conn.id, false);
+      const done = materializeConnection({ store: w.store, secrets: w.secrets, provider: w.provider }, { id: 'a1', slug: 'kitchen', runtimeRef: w.store.getAgent('a1')!.runtimeRef! }, conn.id);
+      await importing;
+      // The owner reconnects the account: a new token and a new consent time.
+      vi.setSystemTime(new Date('2026-10-20T10:01:00Z'));
+      await w.secrets.put(conn.secretRef, 'second made-up refresh value');
+      w.store.insertConnection(conn);
+      vi.setSystemTime(new Date('2026-10-20T10:02:00Z'));
+      release();
+      expect(await done).toEqual({ ok: true });
+      const listed = await w.f.inject({ method: 'GET', url: '/v1/connections', headers: as() });
+      expect(listed.json().connections[0]).toMatchObject({ staleCount: 1, attachedTo: [{ id: 'a1', stale: true }] });
+      // A later import reads the new token and is current again.
+      w.provider.execShell = async (_ref, script) => ({ code: 0, stdout: importsTook(script), stderr: '' });
+      vi.setSystemTime(new Date('2026-10-20T10:03:00Z'));
+      await materializeConnection({ store: w.store, secrets: w.secrets, provider: w.provider }, { id: 'a1', slug: 'kitchen', runtimeRef: w.store.getAgent('a1')!.runtimeRef! }, conn.id);
+      const again = await w.f.inject({ method: 'GET', url: '/v1/connections', headers: as() });
+      expect(again.json().connections[0]).toMatchObject({ staleCount: 0, attachedTo: [{ id: 'a1', stale: false }] });
+    } finally { release(); vi.useRealTimers(); }
+  });
+});
+
+describe("an agent's Google accounts when the read fails (audit #075)", () => {
+  it('a failed read is a 502, not an empty list', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    w.provider.execResponses.set('sh', { code: 1, stdout: '', stderr: 'temporary exec failure' });
+    const failed = await w.f.inject({ method: 'GET', url: '/v1/agents/a1/connections', headers: as() });
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json()).not.toHaveProperty('accounts');
+    w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ accounts: [{ email: 'grandma@example.org', auth: 'oauth' }] }), stderr: '' });
+    const read = await w.f.inject({ method: 'GET', url: '/v1/agents/a1/connections', headers: as() });
+    expect(read.json()).toEqual({ accounts: [{ email: 'grandma@example.org', client: 'default', auth: 'oauth' }] });
+    w.provider.execResponses.set('sh', { code: 0, stdout: '{"accounts":[]}', stderr: '' });
+    expect((await w.f.inject({ method: 'GET', url: '/v1/agents/a1/connections', headers: as() })).json()).toEqual({ accounts: [] });
   });
 });

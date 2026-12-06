@@ -4,12 +4,14 @@ import QRCode from 'qrcode';
 import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Agent } from '../../domain/types.js';
+import type { Security } from '../../orchestrator/accounts/security.js';
 import { internalPrincipal } from '../principal.js';
 import { isPublic } from '../trust.js';
 import { autoUpgradeStatus } from '../../ops/autoUpgrade.js';
 import { funnelOff, funnelOn, funnelPreflight, funnelStatus, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
 import { clearPublicIntent, readPublicIntent, writePublicIntent } from '../../ops/publicIntent.js';
 import { proxyPort } from '../proxyListener.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * "Reach it from anywhere": the public-access switch, with Tailscale Funnel
@@ -32,7 +34,10 @@ export async function funnelOnPrivatePort(privatePort: number): Promise<boolean 
 }
 
 export interface ReachDeps {
+  /** For what the routes read: the accounts, the record, the notices. */
   store: Store;
+  /** What goes on the security record, a notice seen, someone's sessions ended (the accounts service's `security`). */
+  security: Security;
   secrets: SecretStore;
   ownsLocalHost(req: FastifyRequest): boolean;
   appUrlFor(): string | undefined;
@@ -65,7 +70,7 @@ declare module 'fastify' {
 export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void {
   const api = app.publicAccess;
   if (!api) return; // no sign-in registered (a bare test app): nothing public to switch
-  const { store, secrets } = deps;
+  const { store, secrets, security } = deps;
   const envPath = (): string => process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
   const mainPort = (): number => Number(process.env.PORT ?? 8080) || 8080;
   const inTests = !!process.env.VITEST && !process.env.HATCHABOT_TAILSCALE_BIN?.trim();
@@ -167,7 +172,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
       : await unsetEnvVar(envPath(), 'HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR');
     if (!wrote.ok) return reply.code(409).send({ error: wrote.error ?? 'Could not write .env' });
     if (on) process.env.HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR = '1'; else delete process.env.HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR;
-    store.recordSecurity('public.guests_without_second_factor', req.principal?.ownerId, { on });
+    security.record('public.guests_without_second_factor', req.principal?.ownerId, { on });
     deps.trace('public.guests_without_second_factor', { on });
     // Off: a guest's open console at the public address closes with the exception (the sweep after this request).
     return statusBody();
@@ -210,6 +215,13 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
   };
 
   /**
+   * A switch of public access under way, on or off or a recovery: one at a
+   * time (an `underWay` with one key). A second is refused, and a look
+   * meanwhile does not take back the note of the switch in hand.
+   */
+  const switching = underWay();
+
+  /**
    * Take back what a switch that died left behind (docs/public-access.md,
    * "A crash while switching").
    *
@@ -223,20 +235,20 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
    *    next thing to open that port would be on the internet. Removed.
    */
   const recover = async (when: 'startup' | 'status'): Promise<PublicRecovery> => {
-    if (switching) return {};
+    if (switching.has()) return {};
     const intent = readPublicIntent(envPath());
     const cfg = api.config();
     const port = (n: unknown, dflt: number): number => (Number.isInteger(n) && (n as number) > 0 && (n as number) < 65536 ? (n as number) : dflt);
     if (intent) {
-      switching = true;
+      const held = switching.enter();
       try {
         const target = { port: port(intent.port, cfg.port), funnelPort: port(intent.funnelPort, cfg.funnelPort) };
         const left = await undo(target, true);
         app.log.error({ when, began: intent.at ?? null, funnelRemoved: !left.funnelError, ...(left.funnelError ? { funnelError: left.funnelError, command: left.command } : {}) },
           'public.recovered: turning public access on had begun and never finished; it was turned back off');
-        try { store.recordSecurity('public.recovered', undefined, { when, began: intent.at ?? null, funnelRemoved: !left.funnelError }); } catch { /* the record must not stop the recovery */ }
+        try { security.record('public.recovered', undefined, { when, began: intent.at ?? null, funnelRemoved: !left.funnelError }); } catch { /* the record must not stop the recovery */ }
         return { rolledBack: true, ...(left.funnelError ? { funnelError: left.funnelError, command: left.command } : {}) };
-      } finally { switching = false; }
+      } finally { held(); }
     }
     // Under a test runner nothing reads this machine's real Tailscale; tests name their own stand-in.
     if (cfg.on || inTests) return {};
@@ -245,7 +257,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
     const r = await funnelOff(cfg.port, cfg.funnelPort);
     app.log.error({ when, port: cfg.port, removed: r.ok, ...(r.ok ? {} : { funnelError: r.error, command: r.command }) },
       'public.funnel_leftover: Tailscale Funnel pointed at the public listener\'s port while public access is off');
-    try { store.recordSecurity('public.funnel_leftover', undefined, { when, port: cfg.port, removed: r.ok }); } catch { /* best effort */ }
+    try { security.record('public.funnel_leftover', undefined, { when, port: cfg.port, removed: r.ok }); } catch { /* best effort */ }
     return r.ok ? { leftoverRemoved: true } : { funnelError: r.error, command: r.command };
   };
   app.decorate('publicAccessRecover', recover);
@@ -254,7 +266,6 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
   const funnelLeft = (left: { funnelError?: string; command?: string }): { warning?: string; command?: string } =>
     left.funnelError ? { warning: `Tailscale's Funnel entry could not be removed (${left.funnelError}). Hatchabot is not serving it. Run: ${left.command}`, command: left.command } : {};
 
-  let switching = false;
   app.post<{ Body: { confirm?: boolean } }>('/v1/public-access/on', async (req, reply) => {
     const no = ownerOnly(req);
     if (no) return reply.code(403).send({ error: no });
@@ -263,8 +274,8 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
     if (req.body?.confirm !== true) {
       return reply.code(400).send({ error: `${PUBLIC_CONFIRM_TEXT} Confirm to go on.`, needsConfirm: true, confirmText: PUBLIC_CONFIRM_TEXT });
     }
-    if (switching) return reply.code(409).send({ error: 'Public access is being switched right now.' });
-    switching = true;
+    const held = switching.tryEnter();
+    if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });
     let funnelMayBeOn = false;
     try {
       if (api.config().on && api.status().serving) return { ...(await statusBody()), alreadyOn: true };
@@ -309,7 +320,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
         const left = await undo(cfg, true);
         return reply.code(409).send({ error: `Turned back off: ${after.map((c) => `${c.title} (${c.detail})`).join('; ') || 'the public listener is not serving'}.`, failing: after, ...funnelLeft(left) });
       }
-      store.recordSecurity('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });
+      security.record('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });
       deps.trace('public.on', { url: fun.url });
       // 7. Finished: the note goes. From here a restart keeps public access on.
       funnelMayBeOn = false;
@@ -320,28 +331,28 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
       if (funnelMayBeOn) await undo({ port: api.config().port, funnelPort: api.config().funnelPort }, true).catch(() => undefined);
       throw err;
     } finally {
-      switching = false;
+      held();
     }
   });
 
   app.post('/v1/public-access/off', async (req, reply) => {
     const no = ownerOnly(req);
     if (no) return reply.code(403).send({ error: no });
-    if (switching) return reply.code(409).send({ error: 'Public access is being switched right now.' });
-    switching = true;
+    const held = switching.tryEnter();
+    if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });
     try {
       const cfg = { port: api.config().port, funnelPort: api.config().funnelPort };
       const was = api.config().on;
       // Answer first when this request itself came through the public address: the listener is about to close under it.
       const out = await undo(cfg, true, { afterAnswer: isPublic(req) });
-      if (was) store.recordSecurity('public.off', req.principal?.ownerId, { funnelRemoved: !out.funnelError });
+      if (was) security.record('public.off', req.principal?.ownerId, { funnelRemoved: !out.funnelError });
       deps.trace('public.off', { funnelRemoved: !out.funnelError });
       return {
         on: false, serving: false,
         ...(out.funnelError ? { warning: `Hatchabot stopped serving the public address, but Tailscale's Funnel entry could not be removed (${out.funnelError}). Run: ${out.command}`, command: out.command } : {}),
       };
     } finally {
-      switching = false;
+      held();
     }
   });
 
@@ -378,7 +389,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
   app.post<{ Params: { id: string } }>('/v1/security/notices/:id/seen', async (req, reply) => {
     const me = req.principal?.ownerId;
     if (!me || internalPrincipal(req)) return reply.code(401).send({ error: 'auth required' });
-    return { ok: store.markSecurityNoticeSeen(me, req.params.id) };
+    return { ok: security.noticeSeen(me, req.params.id) };
   });
 
   app.get('/v1/security/devices', async (req) => {
@@ -394,10 +405,8 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
     const target = req.params.ownerId;
     const known = store.localAccount(target) || store.emailForOwner(target) !== undefined || store.listSecurityLog(1, target).length > 0;
     if (!known) return reply.code(404).send({ error: 'Not found' });
-    store.bumpSessionEpoch(target);
-    const cliTokens = store.revokePersonalCliTokens(target);
-    store.forgetDevices(target);
-    store.recordSecurity('signed_out_everywhere', target, { by: req.principal?.ownerId });
+    // Their sessions everywhere, their command-line tokens and the browsers remembered end; on the record as the owner's doing.
+    const cliTokens = security.endSessions(target, { recordBy: { by: req.principal?.ownerId } });
     deps.trace('security.signed_out_everywhere', { target, cliTokens });
     return { ok: true, cliTokens };
   });

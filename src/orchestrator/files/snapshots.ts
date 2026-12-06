@@ -150,7 +150,8 @@ export async function writeFileInAgent(
   const q = JSON.stringify(path);
   const exec = (script: string) => via.onVolume ? provider.execShellOnVolume(runtimeRef, script, { image: via.image }) : provider.execShell(runtimeRef, script);
   const small = b64.length <= ARGV_SAFE_B64;
-  if (!small && !provider.writeToVolume) return { code: 1, stdout: '', stderr: 'this machine cannot write a file that large into the agent' };
+  const files = provider.files;
+  if (!small && !files) return { code: 1, stdout: '', stderr: 'this machine cannot write a file that large into the agent' };
   if (!ifUnchanged) {
     // A fixed .tmp (or the one-shot's repeated PID) may be an old link to
     // another core file. Reserve our own unpredictable name exclusively;
@@ -159,7 +160,7 @@ export async function writeFileInAgent(
     const qt = `${q}${suffix}`;
     const prepare = `T=${qt}; (set -C; : > "$T") || exit 1; trap 'rm -f -- "$T"' EXIT; trap 'exit 1' HUP INT TERM; `;
     if (small) return exec(`set -e; ${prepare}echo ${JSON.stringify(b64)} | base64 -d > ${qt} && mv -fT -- ${qt} ${q}`);
-    return provider.writeToVolume!(runtimeRef, ['sh', '-c',
+    return files!.writeToVolume(runtimeRef, ['sh', '-c',
       'set -e; T="$2"; (set -C; : > "$T") || exit 1; trap \'rm -f -- "$T"\' EXIT; trap \'exit 1\' HUP INT TERM; cat > "$T" && mv -fT -- "$T" "$1"',
       'sh', path, `${path}${suffix}`], Buffer.from(b64, 'base64'));
   }
@@ -172,7 +173,7 @@ export async function writeFileInAgent(
       let done: ExecResult;
       if (small) done = await exec(`set -e; echo ${JSON.stringify(b64)} | base64 -d > ${qt}; ${swap}`);
       else {
-        const staged = await provider.writeToVolume!(runtimeRef, ['sh', '-c', 'cat > "$1"', 'sh', tmp], Buffer.from(b64, 'base64'));
+        const staged = await files!.writeToVolume(runtimeRef, ['sh', '-c', 'cat > "$1"', 'sh', tmp], Buffer.from(b64, 'base64'));
         done = staged.code !== 0 ? staged : await exec(`set -e; ${swap}`);
       }
       renamed = done.code === 0;

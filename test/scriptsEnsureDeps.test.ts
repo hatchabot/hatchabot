@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 
 // Every test here runs real shell scripts in a sandbox; vitest's 5 s was not
 // enough under load on the self-hosted runner (2026-10-23).
@@ -76,11 +77,6 @@ describe('scripts/ensure-deps.sh checks the database driver once per Node (audit
 });
 
 describe('scripts/ensure-deps.sh runs one install per folder at a time (HB-1067)', () => {
-  const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  async function until(what: () => boolean, ms = 15_000) {
-    const end = Date.now() + ms;
-    while (!what()) { if (Date.now() > end) throw new Error('timed out waiting'); await sleepMs(50); }
-  }
   // npm ci as a shim that empties node_modules, as npm ci does, and holds
   // there until the test lets it go (or 20 s pass, so none outlives a failed test).
   function heldInstall() {
@@ -93,6 +89,10 @@ rm -rf node_modules; mkdir node_modules
 n=0; while [ ! -e '${release}' ] && [ "$n" -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
 echo "npm $* done" >> '${join(i.app, '..', 'calls.log')}'
 `, { mode: 0o755 });
+    // Each one-second wait for the lock, written down: a look that found it held.
+    const looks = join(i.app, '..', 'lock-looks');
+    writeFileSync(join(i.app, '..', 'bin', 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
+    const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const start = (extra: Record<string, string> = {}) => {
       const p = spawn('bash', [join(i.app, 'scripts', 'ensure-deps.sh')], { env: scriptEnv(join(i.app, '..', 'home'), `${join(i.app, '..', 'bin')}:/usr/bin:/bin`, extra) });
       let out = '';
@@ -100,7 +100,7 @@ echo "npm $* done" >> '${join(i.app, '..', 'calls.log')}'
       const done = new Promise<number | null>((r) => p.on('close', (code) => r(code)));
       return { done, out: () => out };
     };
-    return { ...i, release, start };
+    return { ...i, release, start, lookedAt };
   }
 
   for (const [label, tzA, tzB] of [['in one time zone', '', ''], ['the first in one time zone and the second in another (review of HB-1067)', 'JST-9', 'EST5']] as const) it(`a second run while the first is installing waits, then finds the install done: one npm ci, not two at once (${label})`, async () => {
@@ -108,11 +108,14 @@ echo "npm $* done" >> '${join(i.app, '..', 'calls.log')}'
     const a = i.start(tzA ? { TZ: tzA } : {});
     let b: ReturnType<typeof i.start> | undefined;
     try {
-      await until(() => i.calls().includes('npm ci --no-audit --no-fund begun'));
+      await until("the first run's npm ci to begin", () => i.calls().includes('npm ci --no-audit --no-fund begun'));
       b = i.start(tzB ? { TZ: tzB } : {});
+      const twoAtOnce = () => i.calls().filter((c) => c.endsWith('begun')).length > 1;
       // Waiting, or (as before the lock) emptying node_modules beside the first.
-      await until(() => b!.out().includes('Waiting for another install of the dependencies') || i.calls().filter((c) => c.endsWith('begun')).length > 1);
-      await sleepMs(500);
+      await until('the second run to wait for the lock or begin an npm ci', () => b!.out().includes('Waiting for another install of the dependencies') || twoAtOnce());
+      // Not a moment's grace but two more looks: the lock still held each time, it waits on, and begins nothing.
+      const before = i.lookedAt();
+      await until('the second run to look at the held lock twice more', () => i.lookedAt() >= before + 2 || twoAtOnce());
       expect(i.calls()).toEqual(['npm ci --no-audit --no-fund begun']); // the second has not begun one
     } finally {
       writeFileSync(i.release, ''); // let the shims go, however the test went

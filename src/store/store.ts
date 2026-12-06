@@ -20,7 +20,8 @@ import type {
   DiscordBotRow,
 } from '../domain/types.js';
 import { assertTransition } from '../domain/stateMachine.js';
-import { applySchemaSteps, checkSchemaVersion } from './schemaVersion.js';
+import { SCHEMA_STEPS, applySchemaSteps, checkSchemaVersion, type SchemaStanding, type SchemaStep } from './schemaVersion.js';
+import { beginSchemaWork, copyBeforeSchemaSteps, type FolderRoom, type SchemaWork } from './schemaCopy.js';
 
 /**
  * What is kept for an agent across a restart (the `agent_holds` table,
@@ -321,15 +322,36 @@ export const OWNER_COLUMNS: ReadonlyArray<{
 ];
 
 export class Store {
-  constructor(private readonly db: Database.Database) {
-    this.#migrate();
+  /**
+   * `steps`: this release's schema steps; a test gives a list with more, and
+   * `copy.statfs`, the room its folder has for the copy before them.
+   */
+  constructor(private readonly db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, copy: { statfs?: FolderRoom } = {}) {
+    this.#migrate(steps, copy);
   }
 
-  #migrate(): void {
+  #migrate(steps: readonly SchemaStep[], copy: { statfs?: FolderRoom }): void {
     // Before anything here touches it: a database a newer release changed in
     // a way this one cannot work with stops the start (SchemaTooNewError);
     // one newer by additive steps only is warned of once (schemaVersion.ts).
-    const schema = checkSchemaVersion(this.db);
+    const schema = checkSchemaVersion(this.db, steps);
+    // Then, before anything changes it either: a copy of it, when a step due
+    // here is one a release before this cannot read. Not made, the start
+    // stops with nothing changed (SchemaCopyError; schemaCopy.ts, HB-1634).
+    // From before the copy until all below is done, or the start failed, a
+    // marker beside the database (<database>.schema-work, this pid) lets the
+    // health waits of restart.sh and deploy-release.sh know the start is busy.
+    const work = beginSchemaWork(this.db, schema.kind === 'behind' ? steps : []);
+    try {
+      if (work) copyBeforeSchemaSteps(this.db, steps, copy);
+      this.#migrateTables(schema, steps, work);
+    } finally {
+      work?.end();
+    }
+  }
+
+  /** The tables, the schema steps due and the one-time changes to data: all of a start's work on the database after the copy. */
+  #migrateTables(schema: SchemaStanding, steps: readonly SchemaStep[], work: SchemaWork | undefined): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
 
@@ -1230,7 +1252,10 @@ export class Store {
     // schemaVersion.ts, each run once (HB-0813). A new column gets a step
     // there, appended; before, they were a list of ALTERs here that ran on
     // every start.
-    if (schema.kind === 'behind') applySchemaSteps(this.db);
+    if (schema.kind === 'behind') {
+      work?.doing('running the schema steps');
+      applySchemaSteps(this.db, steps);
+    }
     // token_samples held context sizes until 2026-09-28: dropped once, so the
     // first real reading does not count the whole history as that moment's use.
     // 'transcripts-archives' (v2.104.0): the counter also holds deleted and

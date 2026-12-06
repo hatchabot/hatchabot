@@ -21,7 +21,7 @@ import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
 import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
-import { coalescer, semaphore } from '../../util/queues.js';
+import { coalescer, semaphore, underWay } from '../../util/queues.js';
 
 export interface HibernateDeps {
   store: Store;
@@ -99,8 +99,15 @@ async function idleBlocker(deps: HibernateDeps, a: Agent, now: number, afterMs: 
 /** The choice to sleep no longer holds once the lock is taken: it stays up. The sweep has nothing to report; by hand, the reason is the answer. */
 export class NoLongerSleepy extends Error {}
 
-/** Agents whose bedtime mark this process is still reading: the wake poll leaves their placeholder alone. */
-const markPending = new Set<string>();
+/**
+ * Agents whose bedtime mark this process is still reading: the wake poll
+ * leaves their placeholder alone. The read comes after the sleep's
+ * reservation (whileBusy) is let go, so two sleeps of one agent can read at
+ * once (woken and put to sleep again while the first's read is still out):
+ * a hold per read (`enter`, counted), and the agent is left alone until the
+ * last of them has read.
+ */
+const markPending = underWay();
 
 /**
  * Put an agent to sleep. `opts.idle`: the idle sweep's, so the settings it
@@ -184,9 +191,9 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
   // mark, "already handled", and could not wake the agent. Only what was sent
   // before bedtime counts as the gateway's unconfirmed batch; an update with
   // no date of its own (a button press) is taken to be part of it.
-  markPending.add(a.id);
+  const reading = markPending.enter(a.id);
   let waiting: Array<{ id: number; date?: number }> | undefined;
-  try { waiting = await telegramWaitingUpdates(deps, a); } finally { markPending.delete(a.id); }
+  try { waiting = await telegramWaitingUpdates(deps, a); } finally { reading(); }
   const mark = markBefore(waiting, bedtime);
   const still = deps.store.getAgent(a.id);
   if (still?.state !== 'STOPPED' || !still.hibernatedAt) return still ?? a;
@@ -197,10 +204,11 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
 
 /** The idle sweep: every eligible agent goes to sleep. Returns who did. */
 /** One idle sweep at a time: a second pass from a stale listing reached agents the first had just put to sleep, and logged false failures (night review). */
-let idleSweeping = false;
+const idleSweeping = underWay();
 export async function hibernateSweep(deps: HibernateDeps, now = Date.now(), afterMs = hibernateAfterMs()): Promise<string[]> {
-  if (!afterMs || idleSweeping) return [];
-  idleSweeping = true;
+  if (!afterMs) return [];
+  const pass = idleSweeping.tryEnter();
+  if (!pass) return [];
   const out: string[] = [];
   try {
     for (const a of deps.store.listAllActiveAgents()) {
@@ -215,7 +223,7 @@ export async function hibernateSweep(deps: HibernateDeps, now = Date.now(), afte
       }
     }
   } finally {
-    idleSweeping = false;
+    pass();
   }
   return out;
 }
@@ -272,7 +280,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
               await inLimitsTurn(a.id, () => applyCurrentLimits(a.id)).catch(() => {});
             } else {
               const lim = agentMemoryLimits(deps.store, now);
-              await provider.updateMemory?.(now.runtimeRef, lim.memory, lim.swap).catch(() => {});
+              await provider.resources?.updateMemory(now.runtimeRef, lim.memory, lim.swap).catch(() => {});
             }
             await provider.start(now.runtimeRef);
           }
@@ -420,10 +428,10 @@ const WAKE_CHECKS_AT_ONCE = 8;
  * The mail checks run WAKE_CHECKS_AT_ONCE at a time; the wakes stay one at a
  * time, in the order their mail was found, as before.
  */
-let sweeping = false;
+const sweeping = underWay();
 export async function wakeSweep(deps: HibernateDeps): Promise<string[]> {
-  if (sweeping) return [];
-  sweeping = true;
+  const pass = sweeping.tryEnter();
+  if (!pass) return [];
   const woke = new Set<string>();
   try {
     const sleepers = deps.store.listAllActiveAgents()
@@ -453,6 +461,6 @@ export async function wakeSweep(deps: HibernateDeps): Promise<string[]> {
     if (failed) throw failed.reason;
     return sleepers.filter((a) => woke.has(a.id)).map((a) => a.id);
   } finally {
-    sweeping = false;
+    pass();
   }
 }

@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: syncThemeChrome */
 
 // Register the service worker so the app is installable and shell-cached.
 // Best-effort: a failure here never blocks the app.
@@ -116,6 +117,9 @@ document.addEventListener('click', (e) => {
 for (const dlg of document.querySelectorAll('dialog')) {
   dlg.addEventListener('click', (e) => {
     if (e.target !== dlg) return;
+    // The second click of a double-click is not one on the backdrop: the first, on a button that asks, opened the dialog
+    // before it landed, and a browser's confirm() swallowed it (HB-1626).
+    if (e.detail > 1) return;
     const r = dlg.getBoundingClientRect();
     const inPanel = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     // Through 'cancel', so a dialog that refuses to go (the sign-in, a

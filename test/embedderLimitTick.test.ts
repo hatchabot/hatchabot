@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { Store } from '../src/store/store.js';
 import { EmbedderService, EMBED_MODEL_FILE, sha256File } from '../src/embedder/embedder.js';
+import { until } from './helpers/until.js';
 
 /**
  * The health loop's start of a memory search engine off its memory limit
@@ -15,7 +16,8 @@ import { EmbedderService, EMBED_MODEL_FILE, sha256File } from '../src/embedder/e
  *   refuse  - Docker will not remove the engine (the door's removal works)
  *   noimage - a runner without the runtime image: its files cannot be copied there
  *   busy    - the engine is at work (a re-index), by `docker stats`
- *   slow    - the loop's look at the engine answers late, with what it saw first
+ *   slow    - the loop's look at the engine answers late, with what it saw first: it says so (`looking`)
+ *             and holds until the test lets it go (`go`), or 20 s
  * A runner's calls carry its connection flags, taken off before matching.
  */
 class MemSecrets {
@@ -38,7 +40,8 @@ case "$*" in
   "network inspect "*) exit 0 ;;
   "inspect --format {{.State.Running}}|"*" hatchabot-embedder")
     [ -f "$d/engine" ] || exit 1
-    seen=$(cut -d'|' -f2- "$d/engine"); [ -f "$d/slow" ] && sleep 0.8
+    seen=$(cut -d'|' -f2- "$d/engine")
+    if [ -f "$d/slow" ]; then : > "$d/looking"; i=0; while [ ! -e "$d/go" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; fi
     printf 'true|%s\\n' "$seen" ;;
   "inspect --format {{.State.Running}} hatchabot-embedder") [ -f "$d/engine" ] && echo true || exit 1 ;;
   "inspect --format {{.State.Running}} hatchabot-embed-door") [ -f "$d/door" ] && echo true || exit 1 ;;
@@ -128,10 +131,12 @@ describe('the health loop and an engine off its memory limit (HB-1021 review)', 
       process.env.HATCHABOT_EMBEDDER_MEMORY = '4g';
       r.flag('slow');
       const tick = r.svc.healthTick();
-      await new Promise((res) => setTimeout(res, 300));
+      // The tick has looked (and holds what it saw); the owner's press lands, whole, before it goes on.
+      await until("the health tick's look at the engine, held", () => existsSync(join(r.dir, 'looking')));
       r.flag('slow', false);
-      const owner = lands === 'Restart' ? r.svc.restart() : r.svc.stop();
-      const [said] = await Promise.all([tick, owner]);
+      await (lands === 'Restart' ? r.svc.restart() : r.svc.stop());
+      r.flag('go');
+      const said = await tick;
       expect([lands, said]).toEqual([lands, says]);
       expect(r.events).not.toContain('embedder.limit_restart');
       expect(r.engineRuns()).toBe(lands === 'Restart' ? 2 : 1);

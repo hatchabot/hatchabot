@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { probeGitSource, type GitProbeRunner } from '../src/orchestrator/apps/gitSource.js';
+import { until } from './helpers/until.js';
 
 /**
  * The Test button on a data source (Settings → Data, 2026-10-23): a folder is
@@ -147,14 +148,10 @@ describe('probeGitSource', () => {
    */
   const strays: number[] = [];
   afterEach(() => { for (const pid of strays.splice(0)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } });
-  const gone = async (pid: number) => {
-    for (let i = 0; i < 200; i++) {
-      try { process.kill(pid, 0); } catch { return true; }
-      // A process killed but not yet reaped by its new parent is gone too.
-      try { if (/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'))) return true; } catch { return true; }
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    return false;
+  const gone = (pid: number) => {
+    try { process.kill(pid, 0); } catch { return true; }
+    // A process killed but not yet reaped by its new parent is gone too.
+    try { return /^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return true; }
   };
   async function withShimGit<T>(script: string, fn: (home: string) => Promise<T>): Promise<T> {
     const home = tmp();
@@ -169,17 +166,34 @@ describe('probeGitSource', () => {
 
   it('a timeout ends git and the ssh it started, answers at once, and removes the key (HB-0930)', async () => {
     await withShimGit(
-      // An ssh that hangs after it connected, keeping git's output open.
-      '/bin/sleep 30 &\necho $! > "$HOME/ssh.pid"\nprintf "%s" "$GIT_SSH_COMMAND" > "$HOME/ssh-command"\nwait',
+      // An ssh that hangs after it connected, keeping git's output open far longer than the test runs: an
+      // answer that waits for it never comes. Not a race against the wall clock, which a loaded machine
+      // stretches (HB-1631): either the time limit ends git and its ssh, or nothing does.
+      '/bin/sleep 600 &\necho $! > "$HOME/ssh.pid.part"\n/bin/mv "$HOME/ssh.pid.part" "$HOME/ssh.pid"\nprintf "%s" "$GIT_SSH_COMMAND" > "$HOME/ssh-command"\nwait',
       async (home) => {
-        const started = Date.now();
-        const probe = probeGitSource({ repoUrl: 'git@github.com:example-owner/thing.git', privateKey: KEY }, { timeoutMs: 1000 });
-        const answer = await Promise.race([probe, new Promise((r) => setTimeout(() => r('still waiting'), 8000))]);
-        const ssh = Number(readFileSync(join(home, 'ssh.pid'), 'utf8'));
-        strays.push(ssh);
-        expect(answer).toMatchObject({ ok: false, reason: 'timeout' });
-        expect(Date.now() - started).toBeLessThan(8000);
-        expect(await gone(ssh)).toBe(true);
+        // The time limit is a timer the test moves (setTimeout faked), set as git starts: no answer at 999 ms of
+        // its 1000, the answer at 1000. A wait on the wall clock alone also passed a limit floored at 10 s, where
+        // main's 8 s budget stood (HB-1631 review).
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        let ssh = 0;
+        try {
+          let answer: unknown;
+          void probeGitSource({ repoUrl: 'git@github.com:example-owner/thing.git', privateKey: KEY }, { timeoutMs: 1000 }).then((a) => { answer = a; }, (e: unknown) => { answer = e; });
+          // Its pid first, so the ssh is killed afterwards whatever the probe does.
+          const pidFile = join(home, 'ssh.pid');
+          ssh = Number(await until('the shim to start its ssh', () => existsSync(pidFile) && readFileSync(pidFile, 'utf8')));
+          strays.push(ssh);
+          await vi.advanceTimersByTimeAsync(999);
+          expect(answer, 'the probe answered before its time limit').toBeUndefined();
+          await vi.advanceTimersByTimeAsync(1);
+          // Its time up, the answer is a few turns of the event loop away: inside the test's own 20 s, so a probe
+          // that does not answer fails here by name.
+          await until("the probe's answer, from its time limit and not from the ssh ending", () => answer, { ms: 5_000 });
+          expect(answer).toMatchObject({ ok: false, reason: 'timeout' });
+        } finally {
+          vi.useRealTimers();
+        }
+        await until('the ssh git started to be killed with it', () => gone(ssh));
         const keyFile = /-i '([^']+)'/.exec(readFileSync(join(home, 'ssh-command'), 'utf8'))?.[1] ?? '';
         expect(keyFile).toMatch(/hb-git-probe-/);
         expect(existsSync(keyFile)).toBe(false);

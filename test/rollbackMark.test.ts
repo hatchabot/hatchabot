@@ -320,8 +320,8 @@ describe('the rollback note beside the database (HB-0840)', () => {
   });
 
   it('every script\'s advice, when it cannot write the note, gives the rollback\'s own time (review of HB-0840)', () => {
-    // upgrade.sh and deploy-release.sh say it in the helpers they share (HB-0636).
-    for (const f of ['scripts/upgrade-helpers.sh', 'scripts/restart.sh']) {
+    // upgrade.sh, deploy-release.sh and restart.sh say it in scripts/service-env.sh, which they read (HB-0636, HB-1634).
+    for (const f of ['scripts/service-env.sh']) {
       const src = readFileSync(f, 'utf8');
       expect(src, f).toContain('Once there is room: printf \'%s\\n\' $at > \\"$mark\\""');
       expect(src, f).not.toMatch(/Once there is room: date /);

@@ -9,6 +9,8 @@ import { pairingKind } from '../src/orchestrator/channels/knocks.js';
 import { claimFirstContact } from '../src/orchestrator/members/claim.js';
 import type { ChannelConnector } from '../src/channels/connector.js';
 import type { Agent, Channel } from '../src/domain/types.js';
+import type { SecretStore } from '../src/secrets/secretStore.js';
+import { routesWorld } from './helpers/routesWorld.js';
 
 /**
  * The channels service (HB-0808): an agent's chat bots and the people knocking
@@ -220,12 +222,13 @@ describe('the chat bots', () => {
   });
 
   it('re-checks one agent\'s channels at a time', () => {
-    const { startRecheck, endRecheck } = world().channels.bots;
-    expect(startRecheck('a1')).toBe(true);
-    expect(startRecheck('a1')).toBe(false);
-    expect(startRecheck('a2')).toBe(true);
-    endRecheck('a1');
-    expect(startRecheck('a1')).toBe(true);
+    const { startRecheck } = world().channels.bots;
+    const first = startRecheck('a1');
+    expect(first).toBeTypeOf('function');
+    expect(startRecheck('a1')).toBeUndefined();
+    expect(startRecheck('a2')).toBeTypeOf('function');
+    first!();
+    expect(startRecheck('a1')).toBeTypeOf('function');
   });
 
   it('DMs each active person linked on the app, or the ids given, and counts those that went', async () => {
@@ -664,6 +667,26 @@ describe('knocks', () => {
     expect(expectedKnock(a, { id: '9077', kind: 'telegram' })).toBe(true);
   });
 
+  it('one pairing sweep at a time: one started while a sweep reads does nothing; the next after it reads again (HB-1622)', async () => {
+    const w = world();
+    const id = `door-${++seq}`;
+    w.agent(id);
+    w.channel(id, 'telegram', 'DoorBot');
+    w.requests.set(`rt-${id}`, []);
+    let open!: () => void;
+    w.pairingHold = new Promise<void>((r) => { open = r; });
+    const { sweepPendingPairings } = w.channels.knocks;
+    const first = sweepPendingPairings();
+    await vi.waitFor(() => expect(w.pairingReads).toBe(1));
+    await sweepPendingPairings();
+    expect(w.pairingReads).toBe(1);
+    open();
+    await first;
+    const reads = w.pairingReads;
+    await sweepPendingPairings();
+    expect(w.pairingReads).toBeGreaterThan(reads);
+  });
+
   it('a knock a join passed over is never the one waited for, with nobody on the list yet, or another window open to anyone (HB-1221 review)', async () => {
     const w = world();
     const id = `door-${++seq}`;
@@ -933,5 +956,59 @@ describe('knocks', () => {
     w.channels.stop();
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(w.requests.get('rt-a1')).toHaveLength(1);
+  });
+});
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+class MemSecrets implements SecretStore {
+  map = new Map<string, string>();
+  async put(r: string, v: string) { this.map.set(r, v); }
+  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
+  async delete(r: string) { this.map.delete(r); }
+}
+
+describe('two Telegram attaches at once (routes-b #1)', () => {
+  it('the second answers 409, not 500, and one channel row is made', async () => {
+    const secrets = new MemSecrets();
+    let leases = 0;
+    const channel = {
+      kind: 'telegram',
+      pool: { owns: () => false, ownerOf: () => undefined, availableCount: () => 1, list: () => [] },
+      async provision() {
+        leases++;
+        await new Promise((r) => setTimeout(r, 40));
+        await secrets.put('telegram/bot/spare_bot', 'made-up-token-0000');
+        return { accountId: 'spare_bot', secretRef: 'telegram/bot/spare_bot', deepLink: 'https://t.me/spare_bot' };
+      },
+      async release() {}, async syncDisplayName() {},
+    };
+    const w = await routesWorld({ channel });
+    w.agent('tax', { state: 'STOPPED' });
+    const [a, b] = await Promise.all([
+      w.f.inject({ method: 'POST', url: '/v1/agents/tax/telegram', headers: H, payload: {} }),
+      w.f.inject({ method: 'POST', url: '/v1/agents/tax/telegram', headers: H, payload: {} }),
+    ]);
+    const codes = [a.statusCode, b.statusCode].sort();
+    expect(codes[0]).toBe(202);
+    expect(codes[1]).toBe(409);
+    expect(w.store.listChannelsForAgent('tax')).toHaveLength(1);
+    expect(leases).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('a spare pool bot\'s token pasted while the agent waits for one (runtime #1)', () => {
+  it('is refused with the pool named, as the attach route does', async () => {
+    const channel = { kind: 'telegram', pool: { availableCount: () => 1, owns: (u: string) => u.toLowerCase() === 'sparebot' }, release: async () => {}, submitToken: async () => ({ username: 'sparebot' }) };
+    const w = await routesWorld({ channel });
+    w.agent('park', { state: 'PROVISIONING' });
+    w.store.setAgentPendingAction('park', { type: 'bot_token' } as never);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true, result: { username: 'sparebot' } }), { status: 200 }));
+    try {
+      const r = await w.f.inject({ method: 'POST', url: '/v1/agents/park/channel-token', headers: H, payload: { token: '123456:made-up-token-for-the-test' } });
+      // A token problem: 400, so the CLI's adopt asks for another (twelfth review of fix/r3-cli).
+      expect(r.statusCode).toBe(400);
+      expect(r.json().error).toMatch(/spare bot in the pool/);
+    } finally { fetchSpy.mockRestore(); }
   });
 });

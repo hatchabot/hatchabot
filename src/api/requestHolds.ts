@@ -1,6 +1,11 @@
 import type { FastifyRequest } from 'fastify';
+import type { Capacity } from '../orchestrator/lifecycle/capacity.js';
+import { ownerIdOf } from './principal.js';
 
 /**
+ * What a request holds until it answers (HB-0630): its keys held once, and
+ * its place under the agent caps.
+ *
  * One request at a time for a key (an agent's un-archive, an owner's manager
  * setup): a double-click ran both, and each made its own (night review).
  * Held until the request's handler answers, however long its work takes
@@ -11,18 +16,38 @@ import type { FastifyRequest } from 'fastify';
  * and a lapse at ten minutes let a second request in while a slow first one
  * (a big import, a clone's export) still worked.
  *
+ * Agent caps, checked by EVERY path that creates or revives a live agent
+ * (create, import, restore from file, clone, derive, accept a shared
+ * template, un-archive): the agent lifecycle service's `capacity`
+ * (src/orchestrator/lifecycle/capacity.ts) counts, and each request that
+ * passed holds a place until its row is made (`capRowMade`, HB-1121) or it
+ * answers, with its keys.
+ *
  * `registerRoutes` (src/api/routes.ts) builds one and lets go of a request's
- * holds at its onSend; the routes ask `holdOnce` through the RouteContext.
- * It was a Map and two functions of `registerRoutes` until HB-1619.
+ * holds at its onSend; the routes ask `holdOnce`, `capProblem` and
+ * `capRowMade` through the RouteContext. They were a Map and four functions
+ * of `registerRoutes` until HB-1619.
  */
-export interface OnceHolds {
+export interface RequestHolds {
   /** False when another request holds the key; else this request holds it (again). */
   holdOnce(req: FastifyRequest, key: string): boolean;
-  /** Let go of every key this request holds (its onSend). */
+  /** Why this caller may not make one more agent now, or undefined, and then a place is held for the request. */
+  capProblem(req: FastifyRequest): string | undefined;
+  /** Its row is made and counts itself (HB-1121): the request's place goes now. */
+  capRowMade(req: FastifyRequest): void;
+  /** Let go of everything this request holds: its keys, then its place (its onSend). */
   release(reqId: string): void;
 }
 
-export function createOnceHolds(): OnceHolds {
+export interface RequestHoldsDeps {
+  /** The agent caps' places (the agent lifecycle service's `capacity`). */
+  capacity: Pick<Capacity, 'claim' | 'release'>;
+  /** Is the caller the machine's owner? Asked only when a member's ceiling applies. */
+  ownsLocalHost: (req: FastifyRequest) => boolean;
+}
+
+export function createRequestHolds(deps: RequestHoldsDeps): RequestHolds {
+  const { capacity, ownsLocalHost } = deps;
   const onceHeld = new Map<string, string>(); // key → request
   return {
     holdOnce: (req, key) => {
@@ -31,8 +56,11 @@ export function createOnceHolds(): OnceHolds {
       onceHeld.set(key, req.id);
       return true;
     },
+    capProblem: (req) => capacity.claim(req.id, ownerIdOf(req), () => ownsLocalHost(req)),
+    capRowMade: (req) => { capacity.release(req.id); },
     release: (reqId) => {
       for (const [k, id] of onceHeld) if (id === reqId) onceHeld.delete(k);
+      capacity.release(reqId);
     },
   };
 }

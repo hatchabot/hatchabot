@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { appendBuildLogLine, buildDerivedImage, openBuildLog, readLogTail } from '../src/orchestrator/machines/derivedImage.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
+import { until } from './helpers/until.js';
 
 /**
  * A build log's own file work (derivedImage.ts, BuildLog): what it does
@@ -34,8 +35,6 @@ const tool = (name: string) => ['/usr/bin', '/bin'].map((d) => join(d, name)).fi
 const LAYER = (c: string) => `sha256:${c.repeat(64)}`;
 /** What a made-up docker says of an image: the base is one layer, what a build makes (its check name) runs as node on it. */
 const CHECKS = `case "$1" in image) case "$5" in *-check:*) echo '["${LAYER('c')}","node",["${LAYER('a')}","${LAYER('c')}"],null]';; *) echo '["${LAYER('a')}","node",["${LAYER('a')}"],null]';; esac; exit 0;; tag|rmi) exit 0;; esac`;
-/** Until `ok`, or `ms` have gone by. */
-const until = async (ok: () => boolean, ms = 3000) => { for (const t0 = Date.now(); !ok() && Date.now() - t0 < ms;) await new Promise((r) => setTimeout(r, 20)); };
 /** What comes first on a log: its open, its error's code, or nothing for `ms` ("waiting"). */
 const firstOf = (log: NodeJS.EventEmitter, ms = 2000) => new Promise<string>((r) => {
   log.once('open', () => r('open'));
@@ -60,11 +59,19 @@ describe("a line put at a build log's end once it is closed (HB-1508)", () => {
     await appendBuildLogLine(gone, 'Then Hatchabot made it the fleet default.');
     expect(existsSync(gone)).toBe(false);
     if (existsSync(tool('mkfifo'))) {
+      // Nobody ever reads it: a line that waited for a reader would never be put, so the line must end
+      // on its own, not within a wall-clock budget a loaded machine stretches (HB-1631).
       const fifo = join(dir, 'pipe.log');
       execFileSync(tool('mkfifo'), [fifo]);
-      const t0 = Date.now();
-      await appendBuildLogLine(fifo, 'Then Hatchabot made it the fleet default.');
-      expect(Date.now() - t0).toBeLessThan(2000);
+      let put = false;
+      const putting = appendBuildLogLine(fifo, 'Then Hatchabot made it the fleet default.').finally(() => { put = true; });
+      try {
+        await until('the line put at a pipe nobody reads to end without waiting for a reader', () => put, { ms: 15_000 });
+        await putting;
+      } finally {
+        // Waited on (the old way): a reader lets the open end, and its thread go.
+        if (!put) { const reader = openSync(fifo, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK); await putting.catch(() => {}); closeSync(reader); }
+      }
     }
   });
 });
@@ -141,7 +148,11 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
     // holds it (a pipe nobody reads no longer does, HB-1289).
     mkdirSync(join(dir, 'bin'));
     const docker = join(dir, 'bin', 'docker');
-    writeFileSync(docker, `#!/bin/sh\n${CHECKS}\necho "the first line"; exec ${tool('sleep')} 5\n`);
+    // Its docker hangs until the test lets it go (a minute at most, so none outlives a failed test): the build's
+    // answer must come from its time limit while docker and the log's write both still hang, whatever the
+    // machine's load, where a wall-clock budget of 3 s stood for "before docker ends" (HB-1631).
+    const go = join(dir, 'go');
+    writeFileSync(docker, `#!/bin/sh\n${CHECKS}\necho "the first line"; i=0; while [ ! -e ${JSON.stringify(go)} ] && [ "$i" -lt 600 ]; do ${tool('sleep')} 0.1; i=$((i + 1)); done\n`);
     chmodSync(docker, 0o755);
     let held: (() => void) | undefined;
     let heldFd = -1;
@@ -157,22 +168,33 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
     fsHooks.close = (real, args) => { if (heldFd >= 0) closed.push(args[0] as number); return real(...args); };
     const was = process.env.PATH;
     process.env.PATH = join(dir, 'bin');
+    // The time limit and the log's grace are timers the test moves (setTimeout faked), once docker's first line is
+    // held at the log: the answer comes at the grace's end, 300 ms after the limit, and not a moment before. A wait
+    // on the wall clock alone also passed a grace of the default 10 s, the one asked for ignored (HB-1631 review).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const t0 = Date.now();
-      const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 });
+      let res: Awaited<ReturnType<typeof buildDerivedImage>> | undefined;
+      void buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 })
+        .then((r) => { res = r; }, (e: unknown) => { res = { ok: false, error: String(e) }; });
+      await until("docker's first line to be held at the log's write", () => heldFd >= 0);
+      await vi.advanceTimersByTimeAsync(500 + 299);
+      expect(res, "the answer came before the log's grace had ended").toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await until("the build's answer while its docker and its log's write still hang", () => res);
       expect(res).toEqual({ ok: false, error: 'Build timed out.' });
-      expect(Date.now() - t0).toBeLessThan(3000);
       expect(heldFd).toBeGreaterThanOrEqual(0);
       expect(closed).not.toContain(heldFd);
       // The write ends, and only then the file closes.
       held!();
-      await until(() => closed.includes(heldFd));
+      await until('the log to close once its held write ends', () => closed.includes(heldFd));
       expect(closed).toContain(heldFd);
     } finally {
+      vi.useRealTimers();
       process.env.PATH = was;
       held?.();
+      writeFileSync(go, '');
     }
-  }, 10_000);
+  });
 });
 
 describe('a build log read while it is cut back (HB-1293)', () => {
@@ -261,18 +283,30 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
     });
     const was = process.env.PATH;
     process.env.PATH = join(dir, 'bin');
+    // The log's grace is a timer the test moves (setTimeout faked): the build is still running at 299 ms of its
+    // 300, and has ended at 300. A wait on the wall clock alone also passed the default grace of 10 s, the one
+    // asked for ignored (HB-1631 review). The build sets two timers: its time limit as its script starts, and the
+    // log's grace as the script ends; the clock is moved only once both are set.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-      await until(() => !!held);
+      await until("the log's last write to be held", () => !!held);
       expect(held).toBeDefined();
-      await until(() => !images.baseBuildNow().running, 5000);
+      await until("the build to begin its log's grace, its script ended", () => timers.mock.calls.length >= 2);
+      await vi.advanceTimersByTimeAsync(299);
+      expect(images.baseBuildNow().running, "the build ended before its log's grace had").toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await until('the base build to end with its last write still held', () => !images.baseBuildNow().running);
       expect(images.baseBuildNow()).toMatchObject({ running: false, ok: true });
     } finally {
+      timers.mockRestore();
+      vi.useRealTimers();
       process.env.PATH = was;
       images.stop();
       held?.();
     }
-  }, 10_000);
+  });
 
   it('a failed build whose log cannot be read back ends all the same, by its exit code (review of HB-1290)', async () => {
     // A failure is judged by its log's end, read back from the disk; on a
@@ -296,17 +330,26 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
     });
     const was = process.env.PATH;
     process.env.PATH = join(dir, 'bin');
+    // The read's while is a timer the test moves (setTimeout faked), set just before the read begins: the build is
+    // still running at 299 ms of its 300, and has ended at 300, by its exit code. A wait on the wall clock alone also
+    // passed the default while of 10 s, the one asked for ignored (HB-1631 review).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-      await until(() => reads > 0 && !images.baseBuildNow().running, 5000);
+      await until('the failed build to begin reading its log back', () => reads > 0);
+      await vi.advanceTimersByTimeAsync(299);
+      expect(images.baseBuildNow().running, 'the build ended before the read of its log had had its while').toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await until('the failed build to end with its log never read back', () => !images.baseBuildNow().running);
       expect(reads).toBe(1);
       expect(images.baseBuildNow()).toMatchObject({ running: false, ok: false, error: 'The build stopped with code 3; see its log.' });
     } finally {
+      vi.useRealTimers();
       process.env.PATH = was;
       spy.mockRestore();
       images.stop();
     }
-  }, 10_000);
+  });
 });
 
 describe("a derived build's stop and log leftovers (HB-1292)", () => {
@@ -335,10 +378,23 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     const was = process.env.PATH;
     process.env.PATH = join(dir, 'bin');
     try {
+      // One deadline for both waits, inside the test's own 30 s: a wait that never ends fails here, naming what
+      // it waited for, and the finally puts PATH back before the next test starts (HB-1631).
+      const deadline = Date.now() + 25_000;
+      const waitFor = async (what: string, ok: () => boolean) => {
+        while (!ok()) {
+          if (Date.now() > deadline) throw new Error(`gave up waiting for ${what}`);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
       images.kickImageBuild('media');
-      await until(() => existsSync(tagged), 5000);
+      // Its line whole, not only the file: the shell makes the file before echo writes to it (seen at load 60).
+      await waitFor('docker tag to name the built image', () => existsSync(tagged) && readFileSync(tagged, 'utf8').endsWith('\n'));
       expect(readFileSync(tagged, 'utf8')).toMatch(/ hatchabot-runtime:derived-media\n$/);
-      await until(() => store.getDerivedImage('media')?.status !== 'BUILDING', 1000);
+      // Both, in either order: on a busy machine the log's writes queue behind its first, and the record was
+      // READY before its last line was handed to the file, "expected undefined to be defined" a second after
+      // (HB-1631). That write is never let go, so the log is in its grace whichever came first.
+      await waitFor("the log's last line held and the record no longer BUILDING", () => !!held && store.getDerivedImage('media')?.status !== 'BUILDING');
       expect(held).toBeDefined();
       expect(images.isBuilding('media')).toBe(true); // its log is still in its grace
       images.stop();
@@ -349,7 +405,7 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
       process.env.PATH = was;
       held?.();
     }
-  }, 10_000);
+  });
 
   it('a write cut short is not gone on with once the log has been let go (review of HB-1026)', async () => {
     // The rest of a partial write, after the log was let go, could land in
@@ -372,11 +428,11 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     const closed: number[] = [];
     fsHooks.close = (real, args) => { closed.push(args[0] as number); return real(...args); };
     log.write('a line of build output\n');
-    await until(() => !!answer);
+    await until('the first write to be held', () => !!answer);
     log.destroy(); // let go: the build's grace is over
     expect(closed).not.toContain(fd); // not under the write in flight
     answer!();
-    await until(() => closed.includes(fd));
+    await until('the log to close once its write in flight is answered', () => closed.includes(fd));
     expect(asked).toEqual([23]);
     expect(readFileSync(p, 'utf8')).toBe('a lin');
   });

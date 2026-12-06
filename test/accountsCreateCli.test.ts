@@ -1,12 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerAuth } from '../src/api/signIn/auth.js';
 import { Store } from '../src/store/store.js';
+import { scriptEnv } from './helpers/scriptEnv.js';
 
 /**
  * `hatchabot accounts create`: the owner made from a terminal (S1 — a
@@ -66,5 +67,30 @@ describe('accounts create', () => {
     expect((await f.inject({ method: 'GET', url: `/v1/local-accounts/claim?code=${code}` })).json().owner).toBe(false);
     const claimed = await f.inject({ method: 'POST', url: '/v1/local-accounts/claim', payload: { code, password: 'chosen-by-member' } });
     expect(claimed.json().recoveryCode).toBeUndefined();
+  }, 60_000);
+});
+
+// Night review, 2026-09-28: the CLI and the scripts.
+
+const dirs: string[] = [];
+
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+describe('hatchabot accounts reset-password', () => {
+  it('revokes the account\'s CLI tokens (not rehost ones), so a token from a stolen session dies with the reset', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-night-reset-')); dirs.push(dir);
+    const db = join(dir, 'hatchabot.sqlite');
+    const store = new Store(new Database(db));
+    store.insertLocalAccount({ id: 'acct-1', username: 'sam', pwHash: 'x', pwSalt: 'y', hostOwner: true, createdAt: new Date().toISOString() } as never);
+    const plain = store.createCliToken('acct-1', 'laptop');
+    const rehost = store.createCliToken('acct-1', 'peer', 90, 'rehost');
+    const r = spawnSync('npx', ['tsx', 'src/cli.ts', 'accounts', 'reset-password', 'sam', 'a-new-long-password-1'], {
+      encoding: 'utf8', env: scriptEnv(dir, process.env.PATH ?? '/usr/bin:/bin', { HATCHABOT_DB: db, HATCHABOT_AUTH: 'accounts' }),
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/1 CLI token was revoked/);
+    const after = new Store(new Database(db));
+    expect(after.ownerForCliToken(plain.token)).toBeUndefined();
+    expect(after.ownerForCliToken(rehost.token)).toBe('acct-1');
   }, 60_000);
 });

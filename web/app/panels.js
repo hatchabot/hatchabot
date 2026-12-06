@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: confirmRebuild, cronEditingId, del, endCronEdit, invite, invShare, invWebFor, loadCrons, loadRecommended,
+   prepareCrons, reasonFor, reasonsSaid, rebuild, rebuildChangesIt, rebuildOrMark, rebuildOtherReasons,
+   recEarlierSpike, renderBotWho, renderEditMembers, tgWebLink, updateBlurb */
 
 // ---- Recommended (recommendations.ts, docs/recommendations-design.md) ------------
 // One ranked list of the cost, model and token advice: the top of Usage, and each
@@ -75,34 +78,30 @@ async function recAct(id, i, btn) {
   if (a.kind === 'open-sources') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openAiDlg('ai'); }
   if (a.kind === 'open-budgets') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openBudgets(); }
   if (!a.path) return;
-  if (a.confirm && !confirm(a.confirm)) return;
-  const row = btn?.closest('.rec-btns');
-  for (const b of row?.querySelectorAll('button') ?? []) b.disabled = true;
+  if (a.confirm && !await askConfirm(a.confirm)) return;
+  const row = [...btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []];
   try {
-    const r = await api(a.path, { method: a.method || 'POST', body: a.body || {}, headers: { 'x-hatchabot-recommendation': it.id } });
-    toast(r?.message || r?.text || 'Done.', 6000);
-    await recReload();
-    void loadProposals(); void refresh(false);
-  } catch (e) {
-    for (const b of row?.querySelectorAll('button') ?? []) b.disabled = false;
-    toast(e.message, 8000);
-  }
+    await withBusy(row, async () => {
+      const r = await api(a.path, { method: a.method || 'POST', body: a.body || {}, headers: { 'x-hatchabot-recommendation': it.id } });
+      toast(r?.message || r?.text || 'Done.', 6000);
+      await recReload();
+      void loadProposals(); void refresh(false);
+    }, { on: 'failed' });
+  } catch (e) { toast(e.message, 8000); }
 }
 async function recNotNow(id, btn) {
   const it = v2RecItems.get(id); if (!it) return;
-  for (const b of btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []) b.disabled = true;
   try {
-    // A card behind it is cancelled, as its Cancel did (the agent hears so).
-    if (it.proposalId) await api(`/v1/proposals/${encodeURIComponent(it.proposalId)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
-    await api(`/v1/recommendations/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: {} });
-    for (const el of document.querySelectorAll(`[data-rec="${CSS.escape(id)}"]`)) el.remove();
-    toast('Put away — it comes back if its cause changes.', 5000);
-    await recReload();
-    void refresh(false);
-  } catch (e) {
-    for (const b of btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []) b.disabled = false;
-    toast(e.message, 8000);
-  }
+    await withBusy([...btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []], async () => {
+      // A card behind it is cancelled, as its Cancel did (the agent hears so).
+      if (it.proposalId) await api(`/v1/proposals/${encodeURIComponent(it.proposalId)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
+      await api(`/v1/recommendations/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: {} });
+      for (const el of document.querySelectorAll(`[data-rec="${CSS.escape(id)}"]`)) el.remove();
+      toast('Put away — it comes back if its cause changes.', 5000);
+      await recReload();
+      void refresh(false);
+    }, { on: 'failed' });
+  } catch (e) { toast(e.message, 8000); }
 }
 /** From an Alerts line: the agent's Usage tab, with that item marked. */
 function v2OpenRec(agentId, recId) { v2RecFocus = recId; openV2Agent(agentId, 'usage'); }
@@ -326,7 +325,7 @@ async function renderEditMembers() {
  */
 /** Web chat on or off for a member; turning it ON says what it gives them (2026-09-29). */
 async function setWebChat(agentId, userId, name, on) {
-  if (on && !confirm(`Let ${name} chat with this agent on the web?\n\nThey will have a member's rights, exactly like a Telegram member: they can chat and ask it to use its tools, but not schedule tasks or change its settings.\n\nThey get OpenClaw's own chat with only their own conversations (on an agent rebuilt with this release; until then, Hatchabot's simpler chat).`)) return;
+  if (on && !await askConfirm(`Let ${name} chat with this agent on the web?\n\nThey will have a member's rights, exactly like a Telegram member: they can chat and ask it to use its tools, but not schedule tasks or change its settings.\n\nThey get OpenClaw's own chat with only their own conversations (on an agent rebuilt with this release; until then, Hatchabot's simpler chat).`)) return;
   const f = forAgent(agentId);
   try {
     await api(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}/web-chat`, { method: 'PUT', body: { on } });
@@ -355,10 +354,10 @@ function handleTyped(v) {
  * changed); '': left empty, unless `required`; else the handle, without its
  * @s or link.
  */
-function askHandle(question, { required = false } = {}) {
+async function askHandle(question, { required = false } = {}) {
   let asked = question, given = '';
   for (let tries = 0; tries < 3; tries++) {
-    const typed = prompt(asked, given);
+    const typed = await askText(asked, { value: given });
     if (typed === null) return null;
     if (!typed.trim() && !required) return '';
     const handle = handleTyped(typed);
@@ -393,7 +392,7 @@ async function reopenDoor(agentId, userId, name, invitedAs, needsHandle) {
   let handle = '';
   if (!invitedAs) {
     // Their invite named them by a link with no name in it: theirs is asked for, and empty is not offered (HB-1439 review).
-    handle = askHandle(needsHandle
+    handle = await askHandle(needsHandle
       ? `Let ${them} in again: the door opens for 30 minutes on the app they joined with.\n\nTheir invite named them by a link with no name in it, so Hatchabot can't tell who to let in. Their @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`
       : `Let ${them} in again: the door opens for 30 minutes on the app they joined with.\n\nTheir @handle (Telegram username, or their Slack / Discord name), and only they are let in. Leave empty to let in whoever writes first:`,
     { required: !!needsHandle });
@@ -406,7 +405,7 @@ async function reopenDoor(agentId, userId, name, invitedAs, needsHandle) {
     catch (e) {
       if (e.code !== 'needs-handle' || !current()) throw e;
       // Asked in the server's words: why it needs one is the server's to say (HB-1439 review).
-      handle = askHandle(`${e.message}\n\nTheir @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`, { required: true });
+      handle = await askHandle(`${e.message}\n\nTheir @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`, { required: true });
       if (!handle) return;
       r = await api(url, { method: 'POST', body: { handle } });
     }
@@ -440,7 +439,7 @@ async function renderKnownPeople() {
 }
 
 async function addKnownPerson(forId, userId, name) {
-  if (!confirm(`Let ${name} message this agent?\n\nThey can already talk to another of your agents, so no invite or pairing is needed — they are added straight away.`)) return;
+  if (!await askConfirm(`Let ${name} message this agent?\n\nThey can already talk to another of your agents, so no invite or pairing is needed — they are added straight away.`)) return;
   const f = forAgent(forId);
   try {
     await api(`/v1/agents/${forId}/members/known`, { method: 'POST', body: { userId } });
@@ -834,7 +833,7 @@ async function toggleCron(jobId, enabled) {
 let cronRunBusy = false;
 async function runCron(jobId, isShell) {
   if (cronRunBusy) return; // a second click would double-fire the task
-  if (isShell && !confirm('Run this shell task now? It executes a command on the agent.')) return;
+  if (isShell && !await askConfirm('Run this shell task now? It executes a command on the agent.')) return;
   cronRunBusy = true;
   $('cronErr').textContent = '';
   try {
@@ -844,7 +843,7 @@ async function runCron(jobId, isShell) {
   finally { cronRunBusy = false; }
 }
 async function deleteCron(jobId, name) {
-  if (!confirm(`Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`)) return;
+  if (!await askConfirm(`Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`)) return;
   $('cronErr').textContent = '';
   try {
     await api(`/v1/agents/${cronAgentId}/crons/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
@@ -873,7 +872,7 @@ async function invite(id, name) {
   const webOnly = web && !!a && !v2ChannelKinds(a).length;
   // A new object per opening: an answer for an invite opened before (another
   // agent's, or this one's last time) finds it gone and fills nothing (audit #063).
-  const mine = invWebFor = { id, name, epoch: sharingEpoch, person: pagePerson, shown: false };
+  const mine = invWebFor = { id, name, epoch: latest.now('sharing'), person: pagePerson, shown: false };
   invShare = null;
   $('invWeb').hidden = !web;
   $('invWebLink').hidden = true; $('invWebLink').textContent = '';
@@ -883,7 +882,7 @@ async function invite(id, name) {
   if (webOnly) { $('invAgent').textContent = name; invShare = null; mine.shown = true; $('inviteDlg').showModal(); return; }
   try {
     // One that is no handle is asked for again, never sent to be kept as none: the invite was anyone's (HB-1439 review).
-    const who = askHandle(
+    const who = await askHandle(
       `Who is this invite for?\n\nTheir Telegram @handle — then only they can use it, and anyone else who messages the bot is turned away.\n\nLeave blank if you don't know it: whoever redeems the web link and messages first within 30 minutes is admitted. Someone who comes by the Telegram link always waits for your tap.`,
     );
     if (who === null) return; // cancelled
@@ -918,7 +917,7 @@ async function invite(id, name) {
 /** The web-chat link: minted only when asked for — each one is a way in (2026-09-29). */
 let invWebFor = null;
 function inviteCurrent(inv) {
-  return !!inv && invWebFor === inv && inv.epoch === sharingEpoch && inv.person === pagePerson && !pagePersonAway && !pageSignedOut;
+  return !!inv && invWebFor === inv && inv.epoch.ok() && inv.person === pagePerson && !pagePersonAway && !pageSignedOut;
 }
 $('inviteDlg').addEventListener('close', () => {
   // close is queued: the next invitation may already be waiting for its API
@@ -929,16 +928,17 @@ async function makeWebChatInvite() {
   if (!inviteCurrent(invWebFor) || !$('inviteDlg').open) return;
   // The invite this link is for: closed, and another agent's opened while it was
   // made, A's link landed in B's invite, ready to copy as B's (audit #063).
-  const forInv = invWebFor;
-  $('invWebBtn').disabled = true;
+  const forInv = invWebFor, current = () => inviteCurrent(forInv) && $('inviteDlg').open;
   try {
-    const inv = await api(`/v1/agents/${forInv.id}/invites`, { method: 'POST', body: { webChat: true } });
-    if (!inviteCurrent(forInv) || !$('inviteDlg').open) return;
-    $('invWebLink').textContent = inv.url ?? (location.origin + inv.path);
-    $('invWebLink').hidden = false;
-    $('invWebBtn').hidden = true;
-    $('invWebCopy').hidden = false;
-  } catch (e) { if (inviteCurrent(forInv) && $('inviteDlg').open) { toast(e.message, 8000); $('invWebBtn').disabled = false; } }
+    await withBusy($('invWebBtn'), async () => {
+      const inv = await api(`/v1/agents/${forInv.id}/invites`, { method: 'POST', body: { webChat: true } });
+      if (!current()) return;
+      $('invWebLink').textContent = inv.url ?? (location.origin + inv.path);
+      $('invWebLink').hidden = false;
+      $('invWebBtn').hidden = true;
+      $('invWebCopy').hidden = false;
+    }, { on: 'failed', current });
+  } catch (e) { if (current()) toast(e.message, 8000); }
 }
 async function copyWebChatInvite() {
   const ok = await copyText($('invWebLink').textContent);
@@ -1074,18 +1074,18 @@ function rebuildOtherReasons(a) {
  * `what` names the action; the answer is the user's, so the caller stops on false.
  * `a`: the agent as the server has just said it, when the caller has that (newer than the page's poll).
  */
-function confirmRebuild(id, what, a = agents.find(x => x.id === id)) {
+async function confirmRebuild(id, what, a = agents.find(x => x.id === id)) {
   if (!a || a.state !== 'RUNNING') return true;
   const now = a.busy
     ? `It is working on something right now — that stops, unfinished, and it starts again from its memory.`
     : `Anything it is doing stops, and it starts again from its memory.`;
-  return confirm(`${what} rebuilds "${a.name}" now, which takes it offline for a minute or two.\n${now}\n\nGo ahead?`);
+  return await askConfirm(`${what} rebuilds "${a.name}" now, which takes it offline for a minute or two.\n${now}\n\nGo ahead?`);
 }
 async function rebuild(id) {
-  if (!confirmRebuild(id, 'Rebuild')) return;
+  if (!await confirmRebuild(id, 'Rebuild')) return;
   // Asked for by name, this is the one thing that does start a stopped agent: say so.
   const down = agents.find(x => x.id === id);
-  if (down?.state === 'STOPPED' && !confirm(`A rebuild ends with "${down.name}" running, on its chat apps and able to spend on its AI source. It is ${down.hibernatedAt ? 'asleep' : 'stopped'} now.\n\nRebuild and start it?`)) return;
+  if (down?.state === 'STOPPED' && !await askConfirm(`A rebuild ends with "${down.name}" running, on its chat apps and able to spend on its AI source. It is ${down.hibernatedAt ? 'asleep' : 'stopped'} now.\n\nRebuild and start it?`)) return;
   try {
     await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: {} });
     toast('Rebuilding — memory is kept');
@@ -1149,7 +1149,7 @@ async function rebuildAll(btn) {
   // About a minute each on ordinary hardware, several at a time.
   const minutes = Math.max(1, Math.round((list.length / atOnce) * 1.1));
   const later = down.length ? `${down.length} stopped or sleeping agent${down.length === 1 ? ' stays' : 's stay'} down, and ${down.length === 1 ? 'is' : 'each is'} rebuilt when it next starts.` : '';
-  if (!confirm(!list.length ? `No agent is running. ${later}\n\nGo ahead?` :
+  if (!await askConfirm(!list.length ? `No agent is running. ${later}\n\nGo ahead?` :
     `Rebuild ${list.length} running agent${list.length === 1 ? '' : 's'} on the current runtime image?\n\n` +
     `Each gets a new container (memory kept) and briefly goes offline while it ` +
     `restarts. A pre-rebuild snapshot is taken automatically.\n\n` +
@@ -1157,7 +1157,6 @@ async function rebuildAll(btn) {
     `You can close this page — it carries on.${later ? `\n\n${later}` : ''}`
   )) return;
 
-  if (btn) btn.disabled = true;
   let started = 0, skipped = 0, nextStart = 0, failed = 0; const reasons = [];
   // Immediate feedback — the POSTs now return fast (the snapshot moved into the
   // background task server-side), but say so up front so the row never sits
@@ -1168,16 +1167,17 @@ async function rebuildAll(btn) {
   // Fire sequentially: each call returns as soon as its rebuild is queued, so
   // this staggers the snapshots rather than hammering the box all at once.
   // Each agent keeps its own guards server-side (busy, moved-away, in-flight).
-  for (const a of [...list, ...down]) {
-    try {
-      const r = await rebuildOrMark(a);
-      if (r === 'next start') nextStart++; else if (r === 'rebuilding') started++; else if (r === 'busy') skipped++;
-    } catch (e) {
-      // Anything but busy failed, and is named with its reason, as Bulk actions names them: not passed off as busy.
-      failed++; if (reasons.length < 3) reasons.push(reasonFor(a.name, e));
+  await withBusy(btn, async () => {
+    for (const a of [...list, ...down]) {
+      try {
+        const r = await rebuildOrMark(a);
+        if (r === 'next start') nextStart++; else if (r === 'rebuilding') started++; else if (r === 'busy') skipped++;
+      } catch (e) {
+        // Anything but busy failed, and is named with its reason, as Bulk actions names them: not passed off as busy.
+        failed++; if (reasons.length < 3) reasons.push(reasonFor(a.name, e));
+      }
     }
-  }
-  if (btn) btn.disabled = false;
+  });
   const took = Math.max(1, Math.round((started / atOnce) * 1.1));
   toast(`${started || !(nextStart || skipped || failed) ? `Rebuilding ${started} agent${started === 1 ? '' : 's'}, ${atOnce} at a time — about ${took} minute${took === 1 ? '' : 's'}. ` : ''}`
     + `${nextStart ? `${nextStart} not running: ${nextStart === 1 ? 'it is' : 'each is'} rebuilt when it next starts. ` : ''}`
@@ -1199,7 +1199,7 @@ async function del(id, name) {
     : '';
   // Its volume stays in the nightly backup sets until they age out
   // (scripts/backup-volumes.sh, 14 days) — say so, not "forever" (2026-09-30).
-  const typed = prompt(`This permanently erases "${name}" and everything it remembers. Copies in this machine's nightly backups are removed as they age out (14 days).${botNote}\n\nType the agent's name to confirm:`);
+  const typed = await askText(`This permanently erases "${name}" and everything it remembers. Copies in this machine's nightly backups are removed as they age out (14 days).${botNote}\n\nType the agent's name to confirm:`);
   if (typed === null) return;
   if (typed.trim() !== name) { toast('Name did not match — nothing deleted.'); return; }
   // The bot is parked in the pool by default (server-side): bots are the
@@ -1214,11 +1214,12 @@ async function del(id, name) {
 }
 
 async function kick(agentId, userId, label) {
-  if (!confirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`)) return;
   // For the agent whose Members list it was pressed in: its list is read again only while its forms are (HB-1487). The
   // button's then read the members of whichever agent was shown by then. Said in a toast, as before, with the agent's name
-  // once another agent's sheet is shown (HB-1486); nothing once the page is another person's, or signed out (HB-1486 review).
+  // once another agent's sheet is shown (HB-1486); nothing once the page is another person's, or signed out (HB-1486 review):
+  // the page as it was at the press, before the question (the page's own dialog, HB-1626).
   const f = forAgent(agentId), page = sharingPage();
+  if (!await askConfirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`)) return;
   try {
     await api(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     if (!page()) return;

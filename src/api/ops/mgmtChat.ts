@@ -5,7 +5,8 @@ import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { quoteOutput } from '../../ops/notify.js';
 import { Broker } from '../../mgmt/broker.js';
-import { PendingStore, type PendingConfirm } from '../../mgmt/pendingStore.js';
+import type { PendingConfirm } from '../../mgmt/pendingStore.js';
+import type { InterruptedConfirm, MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
 import { HttpApiClient, type Requester } from '../../mgmt/apiClient.js';
 import { toolDef } from '../../mgmt/tools.js';
 import { safeEqual } from '../../util/safeEqual.js';
@@ -44,7 +45,10 @@ interface Confirmer {
 }
 
 export interface MgmtChatDeps {
+  /** For what the routes read: a card, an owner's cards, their agents. */
   store: Store;
+  /** The cards and each change of one (orchestrator/ops/mgmtCards.ts, HB-1621). */
+  cards: MgmtCards;
   secrets: SecretStore;
   /** Test seams for the management agent's web tools. */
   opsWeb?: Partial<OpsWebDeps>;
@@ -60,20 +64,6 @@ export interface MgmtChatDeps {
   machineOwner?: (req: FastifyRequest) => boolean;
 }
 
-/**
- * Cards a confirm was carrying out when the process ended (HB-1053). A confirm
- * marks its card confirmed before the change runs, so that a second tap cannot
- * run it twice; a restart between the two left the card confirmed with no
- * outcome, the change not made, and nothing said: the card was gone from the
- * list and confirming it again was "Already handled". Run at start-up, before
- * anything can confirm, so each one found is a previous process's. Each is
- * told, as a failure is, and never run again: it may have happened in part.
- */
-export function markInterruptedConfirms(store: Store): InterruptedConfirm[] {
-  return store.markInterruptedMgmtProposals((rec) =>
-    `⚠ Interrupted — ${rec.summary ?? rec.tool ?? 'a change'}: Hatchabot restarted while it was carrying this out, so it may not have happened, or only in part. Check, and if it is not done, File it again.`);
-}
-export type InterruptedConfirm = ReturnType<Store['markInterruptedMgmtProposals']>[number];
 
 /**
  * What the owner's management agent is told at start about their cards a
@@ -89,16 +79,8 @@ export function interruptedConfirmsNote(cards: InterruptedConfirm[]): string {
 }
 
 export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void {
-  const { store, secrets } = deps;
-  const pendingStore = new PendingStore({
-    ttlMs: 24 * 3600_000,
-    backing: {
-      get: (id) => store.getMgmtProposal<PendingConfirm>(id) as PendingConfirm | undefined,
-      put: (rec) => store.putMgmtProposal(rec),
-      resolve: (id, status) => store.resolveMgmtProposal(id, status, Date.now()),
-      sweep: (now) => store.sweepMgmtProposals(now),
-    },
-  });
+  const { store, secrets, cards } = deps;
+  const pendingStore = cards.pending;
   // Nothing called sweep(): cards were kept for ever and overdue ones never
   // marked expired (night review, 2026-09-27). Hourly, off the event loop's books.
   const proposalSweep = setInterval(() => { try { pendingStore.sweep(); } catch { /* next hour */ } }, 3600_000);
@@ -236,7 +218,7 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
         error: out.reason === 'expired' ? 'That card expired — ask again.' : out.reason === 'missing' ? 'No such proposal.' : 'Already handled.',
       });
     }
-    store.setMgmtProposalOutcome(id, out.text);
+    cards.recordOutcome(id, out.text);
     // A card the management agent filed: tell it how it went, in its own chat.
     // Confirming used to be silent there — the owner had to ask it later what
     // had happened (2026-09-19). Only its own cards, so a change the owner made
@@ -429,16 +411,8 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
       return reply.code(409).send({ error: waits ? `It was filed again already: its card is ${PLACE_WORDS[cardPlace(req, ownerId, card)]}.` : 'It was filed again already, and that card is not waiting any more.' });
     }
     if (openProposals(ownerId) >= OPEN_PROPOSALS_CAP) return reply.code(409).send({ error: `There are already ${OPEN_PROPOSALS_CAP} changes waiting for you. Confirm or cancel some first.` });
-    const fresh = store.transact(() => {
-      const rec = pendingStore.create({
-        ownerId, chatId: old.chatId, fromUserId: old.fromUserId, tool: old.tool, resolved: old.resolved, summary: old.summary,
-        source: old.source, note: old.note, risk: old.risk, refiledFrom: old.id, firstFiledAtMs: old.firstFiledAtMs ?? old.createdAtMs,
-      }, Math.max(0, old.expiresAtMs - old.createdAtMs));
-      if (!store.setMgmtProposalRefiled(old.id, rec.id)) throw new Error('filed again meanwhile');
-      // The guard's switch back: the model change's ledger named the card a restart cut off (its guardCard).
-      if (old.resolved?.guardOf) store.moveModelChangeGuard(old.resolved.guardOf, old.id, rec.id);
-      return rec;
-    });
+    // The new card, the old one marked and the guard's ledger moved, in one transaction.
+    const fresh = cards.refile(ownerId, old);
     return { confirmId: fresh.id, summary: fresh.summary.split('\n')[0], where: cardPlace(req, ownerId, fresh) };
   });
   app.post<{ Params: { id: string; verb: string } }>('/v1/proposals/:id/:verb', async (req, reply) => {

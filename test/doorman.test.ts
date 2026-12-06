@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { firstThen, heldPort, onFreePort, TAKEN } from './helpers/ports.js';
+import { until } from './helpers/until.js';
 import { DOORMAN_CONSOLE_PORT, DOORMAN_DOOR_PORT, doormanRoutes, doormanScript, HOST_ALIAS } from '../src/ops/doorman.js';
 
 /**
@@ -61,14 +62,12 @@ describe('the forwarder', () => {
         let err = ''; let ended = false;
         child.stderr!.on('data', (d) => { err += d; });
         child.once('exit', () => { ended = true; });
-        let answer = '';
-        for (const t0 = Date.now(); Date.now() - t0 < 10_000;) {
+        // Not up yet (refused), or someone else's listener until the script ends: asked again.
+        return until(`the door on ${listen} to answer from the far end, or its script to end`, async () => {
           if (ended) return /EADDRINUSE/.test(err) ? TAKEN : `ended: ${err}`;
-          answer = await ask(listen);
-          if (answer === 'FAR-END') return answer;
-          await new Promise((r) => setTimeout(r, 50)); // not up yet (refused), or someone else's listener until the script ends
-        }
-        return answer;
+          const answer = await ask(listen);
+          return answer === 'FAR-END' && answer;
+        }, { ms: 10_000, every: 50 });
       }, { choose: firstThen(held.port) });
       expect(got).toBe('FAR-END');
       expect(port).not.toBe(held.port);

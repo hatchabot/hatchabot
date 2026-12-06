@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { APP_VERSION } from '../src/domain/appVersion.js';
-import { opsToolsFingerprint } from '../src/ops/opsTools.js';
+import { opsToolsFingerprint, opsDoorTools } from '../src/ops/opsTools.js';
+import { MANIFEST } from '../src/mgmt/tools.js';
 
 /**
  * A management agent reads its tool list once, when its gateway starts. After
@@ -46,5 +47,22 @@ describe('remembering which version an agent was built against', () => {
     store.setAgentOps(agent.id, true);
     await buildRuntimeSpec(deps as never, agent.id);
     expect(store.appliedAppVersion(agent.id)).toBe(opsToolsFingerprint());
+  });
+});
+
+describe("management agent's restart key", () => {
+  it('is a hash of the list the door serves: stable, and moves when the list does', () => {
+    const a = opsToolsFingerprint();
+    expect(a).toMatch(/^tools:[0-9a-f]{16}$/);
+    expect(opsToolsFingerprint()).toBe(a);
+    const tools = opsDoorTools();
+    expect(tools.some((t) => t.name === 'web_search')).toBe(true);
+    // The mutate tools carry the `why` argument the door adds.
+    expect(tools.some((t) => (t.inputSchema as { properties?: Record<string, unknown> }).properties?.why)).toBe(true);
+    const original = tools[0]!.description;
+    // Changing any tool text changes the key (restored after).
+    MANIFEST[0]!.description = `${original} (changed)`;
+    try { expect(opsToolsFingerprint()).not.toBe(a); } finally { MANIFEST[0]!.description = original; }
+    expect(opsToolsFingerprint()).toBe(a);
   });
 });

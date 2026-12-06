@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
 
 // scripts/restart.sh's health probe asks the listener as the service is
 // configured (#225). Sandboxed: a temp HOME, and shims for systemctl,
@@ -24,6 +25,7 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true });
   writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
+  writeFileSync(join(repo, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(repo, 'scripts', 'ensure-deps.sh'), `#!/usr/bin/env bash\nexit ${depsRc}\n`, { mode: 0o755 });
   writeFileSync(join(repo, '.env'), env);
   if (data) mkdirSync(join(repo, 'data'));
@@ -40,7 +42,12 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   // The last argument is the URL; only the listener's real address answers.
   const page = join(root, 'page');
   writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\nurl="\${@: -1}"\necho "$* " >> ${JSON.stringify(asked)}\n${hangs ? HANGS : ''}[ "$url" = ${JSON.stringify(serving)} ] || [ "$url" = "\${FAKE_ALSO_SERVING:-}" ] || exit 1\n[ ! -f ${JSON.stringify(page)} ] || cat ${JSON.stringify(page)}\n`, { mode: 0o755 });
-  const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, `${bin}:${system}`), ...extra }, timeout: 15_000 });
+  // Each of its probes' waits (`sleep 1`) moves the script's own clock (SECONDS) on by the whole minute it waits
+  // for an answer: one that does not answer is given up on at its second probe, as it would be a minute on, not
+  // after sixty probes run back to back, several process starts each: 17 s at load 330 on CI,
+  // against the 15 s this run is given (HB-1631).
+  const minuteOn = { 'BASH_FUNC_sleep%%': '() { SECONDS=$((SECONDS + 60)); }' };
+  const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, `${bin}:${system}`), ...minuteOn, ...extra }, timeout: 15_000 });
   let calls: string[] = [];
   try { calls = readFileSync(asked, 'utf8').trim().split('\n'); } catch { /* never called */ }
   return { status: r.status, out: r.stdout + r.stderr, calls, repo };
@@ -294,12 +301,8 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
   });
 
   it('a .env it cannot read (no node, or one that fails) is said: the note goes beside the default database, and where it may not be (review of HB-0840)', () => {
-    // mark_rolled_back as restart.sh has it, the same as scripts/upgrade-helpers.sh's (test/nightScripts.test.ts).
-    const fns = ['mark_rolled_back', 'systemd_major', 'env_named', 'rolled_back_note'].map((name) => {
-      const src = readFileSync('scripts/restart.sh', 'utf8');
-      const at = src.indexOf(`\n${name}() {\n`);
-      return src.slice(at + 1, src.indexOf('\n}\n', at) + 2);
-    }).join('\n');
+    // mark_rolled_back as restart.sh reads it: scripts/service-env.sh's, the one copy (HB-1634).
+    const fns = `. ${JSON.stringify(join(process.cwd(), 'scripts', 'service-env.sh'))}`;
     const mark = (node: 'none' | 'fails' | 'works', env: string | undefined) => {
       const root = mkdtempSync(join(tmpdir(), 'hb-unread-')); dirs.push(root);
       const dir = join(root, 'install'); mkdirSync(join(dir, 'data'), { recursive: true }); mkdirSync(join(dir, 'elsewhere'));
@@ -340,4 +343,158 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
     expect(r.status, r.out).toBe(0);
     expect(existsSync(gone)).toBe(false);
   });
+});
+
+describe('scripts/restart.sh while the start is busy with its database (<database>.schema-work.<pid>, HB-1634)', () => {
+  const NEVER = 1_000_000_000;
+  /**
+   * A fake install whose start is busy with its database: markers beside it
+   * (`db`, as .env names it or the default) for `pids` from before the
+   * restart (`beforeBoot`: written before the machine started); the curl
+   * shim (busyCurl) makes the `changes` to them at their probes, and answers
+   * from `up` on. Sandboxed as above (shims for systemctl, launchctl,
+   * journalctl, uname and curl), with a `sleep` that moves the script's own
+   * clock instead of waiting (clockedSleep).
+   */
+  function busy(o: { pids: number[]; beforeBoot?: boolean; changes?: MarkerChange[]; up?: number; env?: string; db?: string; files?: string[]; extra?: Record<string, string> }) {
+    const root = mkdtempSync(join(tmpdir(), 'hb-restart-busy-')); dirs.push(root);
+    const home = join(root, 'home'); mkdirSync(home);
+    const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
+    writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
+    writeFileSync(join(repo, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
+    writeFileSync(join(repo, 'scripts', 'ensure-deps.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(repo, '.env'), (o.env ?? '').replaceAll('<root>', root) + 'PORT=9137\n');
+    for (const f of o.files ?? []) writeFileSync(join(repo, f), 'made-up');
+    const named = (o.db ?? 'data/hatchabot.sqlite').replaceAll('<root>', root);
+    const db = named.startsWith('/') ? named : join(repo, named);
+    mkdirSync(dirname(db), { recursive: true });
+    for (const pid of o.pids) writeMarker(db, pid, o.beforeBoot);
+    const bin = join(root, 'bin'); mkdirSync(bin);
+    for (const tool of ['systemctl', 'launchctl', 'journalctl']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    symlinkSync(process.execPath, join(bin, 'node'));
+    writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Linux\n', { mode: 0o755 });
+    const count = join(root, 'curl.count'), clock = join(root, 'clock.log');
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\n${busyCurl({ count, db, changes: o.changes ?? [], up: o.up ?? NEVER, answer: ':' })}`, { mode: 0o755 });
+    const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, `${bin}:/usr/bin:/bin`), ...clockedSleep(clock), ...(o.extra ?? {}) }, timeout: 60_000 });
+    return { status: r.status, out: r.stdout + r.stderr, probes: Number(readFileSync(count, 'utf8')), clock: clockReached(clock) };
+  }
+  const WAITS = /Hatchabot's start is copying its database before a change to its form, or making that change \(.*\/data\/hatchabot\.sqlite\.schema-work\.\d+\): waiting for it, up to 30 minutes, then for the rest of the start\./;
+  const DONE = "Hatchabot's start is no longer busy with its database: waiting for the rest of the start.";
+  // Each runs a script that probes hundreds of times: slow on a busy machine.
+  const SLOW = 120_000;
+  const RESTARTED = /Hatchabot's start restarted while changing its database \(a new start is at it: .*\.schema-work\.\d+\): not waiting longer for it\./g;
+  const gone = (at: number, pid = LIVE_PID): MarkerChange => ({ at, pid, gone: true });
+
+  it('a copy done before the usual 60 s: the rest of the start still has its 60 s from then (S1)', () => {
+    const r = busy({ pids: [LIVE_PID], changes: [gone(40)], up: 70 });
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toMatch(WAITS);
+    expect(r.out).toContain(DONE);
+    expect(r.out).toContain('Hatchabot is up on http://localhost:9137');
+    expect(r.probes).toBe(70);
+    // The same start with no marker: the usual 60 (by the script's clock, which real time moves too), and it fails.
+    const none = busy({ pids: [], up: 70 });
+    expect(none.status).toBe(1);
+    expect(none.probes).toBeLessThanOrEqual(60);
+    expect(none.clock).toBeLessThanOrEqual(60);
+  }, SLOW);
+
+  it('a marker that does not change for minutes (the copy flushed to disk, a slow step) keeps the wait while its process lives (S2)', () => {
+    const r = busy({ pids: [LIVE_PID], changes: [gone(150)], up: 180 });
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toMatch(WAITS);
+    expect(r.probes).toBe(180);
+    expect(r.clock).toBeGreaterThanOrEqual(175);
+  }, SLOW);
+
+  it('a slow step after the copy is waited for as the copy is (S3)', () => {
+    const r = busy({ pids: [LIVE_PID], changes: [{ at: 40, pid: LIVE_PID, doing: 'running the schema steps' }, gone(120)], up: 150 });
+    expect(r.status, r.out).toBe(0);
+    expect(r.out.match(/waiting for it, up to 30 minutes/g)).toHaveLength(1);   // said once
+    expect(r.out).toContain(DONE);
+    expect(r.probes).toBe(150);
+  }, SLOW);
+
+  it('a marker whose process is gone, or one written before the machine started (its pid another process\'s since), is passed over: the usual 60', () => {
+    for (const w of [{ pids: [gonePid()] }, { pids: [LIVE_PID], beforeBoot: true }]) {
+      const r = busy(w);
+      expect(r.status).toBe(1);
+      expect(r.out).not.toContain('schema-work');
+      expect(r.out).toContain("Service was restarted but isn't answering");
+      expect(r.probes).toBeLessThanOrEqual(60);
+      expect(r.clock).toBeLessThanOrEqual(60);
+    }
+  }, SLOW);
+
+  it('a start that fails as it changes the database and is restarted (a crash loop under Restart=) is not waited for: the usual time from the last it was busy, said once', () => {
+    const r = busy({ pids: [LIVE_PID], changes: [gone(5), { at: 6, pid: OTHER_LIVE_PID }, gone(12, OTHER_LIVE_PID), { at: 13, pid: 1 }] });
+    expect(r.status).toBe(1);
+    expect(r.out).toMatch(WAITS);
+    expect(r.out.match(RESTARTED)).toHaveLength(1);
+    expect(r.clock).toBeLessThanOrEqual(66);   // its last busy probe (about 4 s in), and the 60 s from then
+    expect(r.probes).toBeLessThanOrEqual(66);
+  }, SLOW);
+
+  it('a CLI command busy beside the service, ending first or starting first, is no restart: the wait follows the service to its end', () => {
+    // The CLI's marker (OTHER_LIVE_PID) beside the service's from the start; the CLI ends first.
+    const cliEnds = busy({ pids: [LIVE_PID, OTHER_LIVE_PID], changes: [gone(10, OTHER_LIVE_PID), gone(70)], up: 100 });
+    expect(cliEnds.status, cliEnds.out).toBe(0);
+    expect(cliEnds.out).not.toMatch(RESTARTED);
+    expect(cliEnds.probes).toBe(100);
+    // The CLI's alone first, the service's from probe 5, the CLI done at 10.
+    const cliFirst = busy({ pids: [OTHER_LIVE_PID], changes: [{ at: 5, pid: LIVE_PID }, gone(10, OTHER_LIVE_PID), gone(70)], up: 100 });
+    expect(cliFirst.status, cliFirst.out).toBe(0);
+    expect(cliFirst.out).not.toMatch(RESTARTED);
+    expect(cliFirst.probes).toBe(100);
+  }, SLOW);
+
+  it('bounded by HATCHABOT_RESTART_COPY_WAIT_SECS from the start of the wait, never past it, and never less than the usual 60', () => {
+    const at = (secs: string) => busy({ pids: [LIVE_PID], extra: { HATCHABOT_RESTART_COPY_WAIT_SECS: secs } });
+    const two = at('120');
+    expect(two.status).toBe(1);
+    expect(two.out).toMatch(/Hatchabot's start is still busy with its database after 2 minutes \(.*\.schema-work\.\d+\): not waiting longer for it\./);
+    // The last wait on was chosen before the bound (a real second may tick
+    // between that and the sleep); none after it.
+    expect(two.clock).toBeLessThanOrEqual(120);
+    expect(two.clock).toBeGreaterThanOrEqual(115);
+    // Read as a number in base 10: 090 is 90 seconds, not a bash octal error.
+    const ninety = at('090');
+    expect(ninety.status).toBe(1);
+    expect(ninety.out).toContain('up to 90 seconds, then for the rest of the start.');
+    expect(ninety.out).toMatch(/still busy with its database after 90 seconds/);
+    expect(ninety.clock).toBeLessThanOrEqual(90);
+    expect(ninety.clock).toBeGreaterThanOrEqual(85);
+    // Under the usual 60: the usual 60.
+    const half = at('30');
+    expect(half.status).toBe(1);
+    expect(half.clock).toBeLessThanOrEqual(60);
+    expect(half.clock).toBeGreaterThanOrEqual(55);
+    const zero = at('0');
+    expect(zero.out).toMatch(/still busy with its database after 0 minutes/);
+    expect(zero.out).not.toContain('waiting for it, up to');
+    expect(zero.clock).toBeLessThanOrEqual(60);
+    // Not a number: the 30 minutes.
+    const soon = busy({ pids: [LIVE_PID], changes: [gone(70)], up: 100, extra: { HATCHABOT_RESTART_COPY_WAIT_SECS: 'soon' } });
+    expect(soon.status, soon.out).toBe(0);
+    expect(soon.out).toMatch(WAITS);
+  }, SLOW);
+
+  it('the marker is beside the database the service opens: HATCHABOT_DB, AGENTCLAW_DB, or the database from before the rename (R6)', () => {
+    const worlds = [
+      { env: 'HATCHABOT_DB=<root>/elsewhere/house.sqlite\n', db: '<root>/elsewhere/house.sqlite' },
+      { env: 'AGENTCLAW_DB=data/older.sqlite\n', db: 'data/older.sqlite' },
+      { db: 'data/agentclaw.sqlite', files: ['data/agentclaw.sqlite'] },
+    ];
+    for (const w of worlds) {
+      const r = busy({ pids: [LIVE_PID], changes: [gone(70)], up: 100, ...w });
+      expect(r.status, `${JSON.stringify(w)}\n${r.out}`).toBe(0);
+      expect(r.out).toContain(`${w.db.replace('<root>/', '')}.schema-work.${LIVE_PID}`);
+      expect(r.probes).toBe(100);
+    }
+    // One beside a database the service does not open is not its start's.
+    const other = busy({ pids: [LIVE_PID], env: 'HATCHABOT_DB=data/house.sqlite\n', db: 'data/hatchabot.sqlite', up: 100 });
+    expect(other.status).toBe(1);
+    expect(other.out).not.toContain('schema-work');
+    expect(other.probes).toBeLessThanOrEqual(60);
+  }, SLOW);
 });

@@ -1,4 +1,5 @@
 import type { ChannelProvisioner } from '../../channels/channel.js';
+import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
@@ -18,6 +19,7 @@ import { applyReconcileRule } from './reconcile.js';
 import { recoverSnapshotRestore, resumeSnapshotRestore } from '../files/snapshots.js';
 import { resumeImport, startCutOffDownloads } from '../transfer/transfer.js';
 import { recoverAdoptWorkspace, resumeAdoptWorkspace } from '../transfer/adopt.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * After a restart: settle every operation the last process left running
@@ -35,28 +37,28 @@ export interface ResumeContext {
   /** How a resumed move calls the other server (migrate's peerFetch). */
   peerFetch?: MigrateDeps['peerFetch'];
   providerForHost: (hostId: string) => RuntimeProvider | undefined;
-  /** The agent's timeline + journal writer (routes' trace). */
+  /** The agent's timeline + journal writer (the trace every service is handed). */
   logFor?: (agentId: string | null) => (event: string, detail: Record<string, unknown>) => void;
   sleep?: (ms: number) => Promise<void>;
   /** Does this machine answer? (moveHost's machineAnswers by default.) */
   answers?: (p: RuntimeProvider) => Promise<boolean>;
   /**
-   * Put a rebuild queued before the restart back in the queue (the routes'
-   * kickRebuild, with the agent as it was asked for). False: it may not run
-   * now (another rebuild already under way, an operation on disk).
+   * Put a rebuild queued before the restart back in the queue (the rebuild
+   * queue's kickRebuild, with the agent as it was asked for). False: it may
+   * not run now (another rebuild already under way, an operation on disk).
    */
   requeueRebuild?: (op: Operation) => boolean;
   /**
-   * The recovery a source switch chained after its rebuild (the routes'
-   * memory.history.afterRebuild), for one this pass finishes itself: run
+   * The recovery a source switch chained after its rebuild (the memory
+   * service's history.afterRebuild), for one this pass finishes itself: run
    * once `done` settles, if the rebuild put it on its new source.
    */
   recoverAfterRebuild?: (agentId: string, done: Promise<unknown>) => void;
-  /** How to reach an agent's apps (the routes' appDeps); undefined when it has no runtime. */
+  /** How to reach an agent's apps (the apps service's appDeps); undefined when it has no runtime. */
   appDeps?: (agentId: string) => InstallDeps | undefined;
-  /** Tell an owner on their chat app (the routes' tellOwner), for what a restart settles with nobody watching. */
+  /** Tell an owner on their chat app (tellOwner, src/channels/notify.ts), for what a restart settles with nobody watching. */
   tellOwner?: (ownerId: string, agentId: string, text: string) => Promise<boolean>;
-  /** What a Start runs once it is up (the routes' clearPinsWhenUp), for an agent a recovery started. */
+  /** What a Start runs once it is up (the after-start's startHooksFor), for an agent a recovery started. */
   afterStart?: (agentId: string) => void;
   /**
    * Start a stopped agent as the Start button does (power.ts startStopped:
@@ -69,8 +71,81 @@ export interface ResumeContext {
   startStopped?: (agentId: string, opts: { ownerAsked: boolean; stillOwed?: () => boolean }) => Promise<{ ok: boolean; rebuilding?: boolean; error?: string; notOwed?: true; leftOwed?: true }>;
   /** A rebuild of the agent under way or queued (the rebuild queue's isInFlight): it starts the agent. */
   isInFlight?: (agentId: string) => boolean;
-  /** An archive's Discord and Slack bots, parked as it finishes (the routes' parkArchivedChannels). */
+  /** An archive's Discord and Slack bots, parked as it finishes (the channels service's parkArchivedChannels). */
   parkOtherChannels?: ArchiveDeps['parkOtherChannels'];
+}
+
+/**
+ * The long operations' context as the process builds it, and what is done
+ * with it: the boot's pass, the owner's choice on a held operation and the
+ * ten-minute retry of the held ones' questions. Its rules: a rebuild a
+ * restart put back in the queue is followed by the recovery its source
+ * switch chained (HB-0832), while the agent is on that source; a host that
+ * is gone has no provider; an agent's apps are reached only while it has a
+ * runtime; and a start for an agent that is gone is refused ('Not found').
+ * It was `opsCtx`, an object of `registerRoutes`, until HB-1619; the agent
+ * lifecycle, built before it, reaches `recover` through its named port.
+ */
+export interface OperationsResume {
+  /** At boot, after the first reconcile: settle what the last process left running (startResumeOperations). */
+  start(): ResumingOperations;
+  /** The owner's choice on a held operation (recoverOperation). */
+  recover(opId: string, action: string): Promise<Operation>;
+  /** Ask again, every 10 minutes, the questions a held operation is waiting on (startOperationRetryLoop). */
+  retryLoop(intervalMs?: number): NodeJS.Timeout;
+}
+
+export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels'> {
+  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
+  providerFor: (hostId: string) => RuntimeProvider;
+  /** A line to the log AND to the agent's timeline. */
+  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+  /** A rebuild through the queue (the setup and rebuild queue's kickRebuild). */
+  kickRebuild: (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } }) => boolean;
+  /** The recovery a source switch chains after its rebuild (the memory service's history.afterRebuild). */
+  afterRebuild: (agentId: string, done?: Promise<unknown>) => void;
+  /** How to reach a running agent's apps (the apps service's appDeps). */
+  appDepsOf: (a: Agent) => InstallDeps;
+  /** What a Start runs once it is up (the after-start's startHooksFor). */
+  afterStart: (agentId: string) => void;
+  /** Start a stopped agent as the Start button does (the lifecycle's power.startStopped). */
+  startStopped: (a: Agent, opts: { ownerAsked: boolean; stillOwed?: () => boolean }) => ReturnType<NonNullable<ResumeContext['startStopped']>>;
+}
+
+export function createOperationsResume(deps: OperationsResumeDeps): OperationsResume {
+  const { store, providerFor, trace, kickRebuild } = deps;
+  const ctx: ResumeContext = {
+    store, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, peerFetch: deps.peerFetch,
+    providerForHost: (hostId) => { try { return providerFor(hostId); } catch { return undefined; } },
+    logFor: (agentId) => trace(agentId ?? undefined),
+    // A rebuild queued before the restart takes its place in the queue again.
+    requeueRebuild: (op) => {
+      const p = op.params as { checkpoint?: boolean; was?: Partial<Agent>; recoverOn?: string };
+      const kicked = kickRebuild(op.agentId!, { checkpoint: p.checkpoint === true, ...(p.recoverOn ? { recoverOn: p.recoverOn } : {}), resume: { opId: op.id, was: (p.was ?? {}) as Agent } });
+      // The recovery a source switch chained after it (HB-0832): chained again, while the agent is
+      // on the source it was asked for (switched again since, that switch says what follows).
+      if (kicked && p.recoverOn && store.getAgent(op.agentId!)?.aiProfileId === p.recoverOn) deps.afterRebuild(op.agentId!);
+      return kicked;
+    },
+    // The same for a rebuild the pass finishes itself (HB-1445).
+    recoverAfterRebuild: (agentId, done) => deps.afterRebuild(agentId, done),
+    appDeps: (agentId) => { const a = store.getAgent(agentId); return a?.runtimeRef ? deps.appDepsOf(a) : undefined; },
+    tellOwner: deps.tellOwner,
+    afterStart: deps.afterStart,
+    // An adopt's starts are the Start button's (HB-0980 review): the owner's own
+    // choice as the owner asked, one a restart left as the machine's own.
+    startStopped: (agentId, opts) => {
+      const a = store.getAgent(agentId);
+      return a ? deps.startStopped(a, opts) : Promise.resolve({ ok: false, error: 'Not found' });
+    },
+    isInFlight: deps.isInFlight,
+    parkOtherChannels: deps.parkOtherChannels,
+  };
+  return {
+    start: () => startResumeOperations(ctx),
+    recover: (opId, action) => recoverOperation(ctx, opId, action),
+    retryLoop: (intervalMs) => startOperationRetryLoop(ctx, intervalMs),
+  };
 }
 
 export class RecoverError extends Error {
@@ -462,11 +537,11 @@ export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
 }
 
 export function startOperationRetryLoop(ctx: ResumeContext, intervalMs = 10 * 60_000): NodeJS.Timeout {
-  let running = false;
+  const running = underWay();
   const timer = setInterval(() => {
-    if (running) return;
-    running = true;
-    void retryHeldOperations(ctx).catch(() => {}).finally(() => { running = false; });
+    const pass = running.tryEnter();
+    if (!pass) return;
+    void retryHeldOperations(ctx).catch(() => {}).finally(pass);
   }, intervalMs);
   timer.unref();
   return timer;

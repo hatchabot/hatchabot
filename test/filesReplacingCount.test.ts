@@ -196,7 +196,7 @@ describe('a restore counts as its row begins, inside its take; one its own check
       stop: async () => {},
       start: async () => {},
       status: async () => ({ phase: 'stopped' as const }),
-      reachable: async () => false,
+      runner: { reachable: async () => false, dispose: () => {}, pushEmbedKeys: async () => {} },
     };
     const backups = createBackups({
       store, secrets,

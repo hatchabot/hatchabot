@@ -204,7 +204,9 @@ describe('the embedding service', () => {
 });
 
 describe('what provisioning is handed', () => {
-  afterEach(() => { delete process.env.HATCHABOT_EMBED_URL; delete process.env.HATCHABOT_EMBED_KEY; delete process.env.HATCHABOT_EMBED_MODEL; delete process.env.HATCHABOT_DB; });
+  // Put back as it was, not deleted: without HATCHABOT_DB a later test's routes kept their files in the checkout's data/ (HB-1550).
+  const db = process.env.HATCHABOT_DB;
+  afterEach(() => { delete process.env.HATCHABOT_EMBED_URL; delete process.env.HATCHABOT_EMBED_KEY; delete process.env.HATCHABOT_EMBED_MODEL; process.env.HATCHABOT_DB = db; });
   async function app() {
     // The service keeps its files beside the database: a scratch one, never the checkout's data/.
     process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-embed-app-')), 'hatchabot.sqlite');
@@ -448,13 +450,15 @@ describe('HB-0346: services starting at once share one model fetch', () => {
     const inCopy = new Promise<void>((r) => { entered = r; });
     const copies: string[] = [];
     const provider = {
-      copyFromImage: async (_image: string, _src: string, to: string) => {
-        copies.push(to);
-        writeFileSync(to, content.subarray(0, 4)); // half of it, then the gate
-        entered();
-        await gate;
-        writeFileSync(to, content);
-        return true;
+      images: {
+        copyFromImage: async (_image: string, _src: string, to: string) => {
+          copies.push(to);
+          writeFileSync(to, content.subarray(0, 4)); // half of it, then the gate
+          entered();
+          await gate;
+          writeFileSync(to, content);
+          return true;
+        },
       },
     };
     const make = (hostId?: string) => new EmbedderService({
@@ -479,7 +483,7 @@ describe('HB-0346: services starting at once share one model fetch', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-model-'));
     const ref = join(dataDir, 'ref'); writeFileSync(ref, 'copied-model');
     const svc = new EmbedderService({
-      provider: () => ({ copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, 'wrong'); return true; } }) as never,
+      provider: () => ({ images: { copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, 'wrong'); return true; } } }) as never,
       secrets: new MemSecrets(), store: {} as never, dataDir, runtimeImage: 'x:1', doorScript: 'noop', doorBind: async () => '127.0.0.1',
       modelSha256: await sha256File(ref), modelUrl: 'http://127.0.0.1:9/model.gguf',
     });
@@ -512,13 +516,28 @@ describe('HB-0346: services starting at once share one model fetch', () => {
     const live = `${EMBED_MODEL_FILE}.${process.ppid}.0a1b2c3d.part`;
     for (const f of [...stale, live, 'other.gguf.1.0a1b2c3d.part']) writeFileSync(join(models, f), 'half');
     const svc = new EmbedderService({
-      provider: () => ({ copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, content); return true; } }) as never,
+      provider: () => ({ images: { copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, content); return true; } } }) as never,
       secrets: new MemSecrets(), store: {} as never, dataDir, runtimeImage: 'x:1', doorScript: 'noop', doorBind: async () => '127.0.0.1',
       modelSha256: await sha256File(ref),
     });
     await svc.ensureModel();
     expect(readdirSync(models).sort()).toEqual([EMBED_MODEL_FILE, live, 'other.gguf.1.0a1b2c3d.part'].sort());
   });
+});
+
+/**
+ * A runner's provider with only the key copy and the removal of interest: its
+ * runner and embedding capabilities whole (provider.ts), the rest doing nothing.
+ */
+const runnerWith = (o: { pushEmbedKeys: (files: { serverKeyFile: string; keysFile: string }) => Promise<void>; removeEmbedder: () => Promise<void> }) => ({
+  runner: { reachable: async () => true, dispose: () => {}, pushEmbedKeys: o.pushEmbedKeys },
+  embedding: {
+    removeEmbedder: o.removeEmbedder,
+    ensureEmbedder: async () => { throw new Error('This host cannot run the embedding service.'); },
+    embedderStatus: async () => ({ embedder: 'absent' as const, door: 'absent' as const }),
+    stopEmbedder: async () => {},
+    embedderStats: async () => undefined,
+  },
 });
 
 describe('HB-0349: removing a runner\'s service waits out a key copy under way', () => {
@@ -530,7 +549,7 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
     let entered!: () => void;
     const inPush = new Promise<void>((r) => { entered = r; });
     let pushes = 0;
-    const provider = {
+    const provider = runnerWith({
       pushEmbedKeys: async (files: { serverKeyFile: string; keysFile: string }) => {
         pushes++;
         readFileSync(files.serverKeyFile, 'utf8');
@@ -540,7 +559,7 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
         order.push('pushed');
       },
       removeEmbedder: async () => { order.push('removed'); },
-    };
+    });
     const secrets = new MemSecrets();
     await secrets.put('embedder/key/runner-1', 'made-up-engine-key');
     let tokens: Array<{ tokenHash: string; agentId: string; state: string; hostId: string }> = [];
@@ -573,10 +592,10 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
     const gate = new Promise<void>((r) => { release = r; });
     let entered!: () => void;
     const inPush = new Promise<void>((r) => { entered = r; });
-    const provider = {
+    const provider = runnerWith({
       pushEmbedKeys: async () => { order.push('push'); entered(); await gate; order.push('pushed'); },
       removeEmbedder: async () => { order.push('remove-start'); await new Promise((r) => setTimeout(r, 10)); order.push('remove-end'); },
-    };
+    });
     let tokens: Array<{ tokenHash: string; agentId: string; state: string; hostId: string }> = [];
     const svc = new EmbedderService({
       provider: () => provider as never, hostId: 'runner-1', secrets: new MemSecrets(), store: { listEmbedTokens: () => tokens } as never,
@@ -602,10 +621,10 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
     let entered!: () => void;
     const inPush = new Promise<void>((r) => { entered = r; });
     let removedThere = 0;
-    const provider = {
+    const provider = runnerWith({
       pushEmbedKeys: () => { entered(); return new Promise<void>(() => {}); }, // the runner dropped off mid-copy
       removeEmbedder: async () => { removedThere++; },
-    };
+    });
     const secrets = new MemSecrets();
     await secrets.put('embedder/key/runner-1', 'made-up-engine-key');
     const svc = new EmbedderService({

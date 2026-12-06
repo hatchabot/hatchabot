@@ -81,7 +81,7 @@ function world(opts: { drillSweepEveryMs?: number } = {}): World {
   const w = { store, fileText: 'notes\n', inFlight: new Set(), gone: new Set(), archiving: new Set(), warned: [], traced: [], turns: [] } as unknown as World;
   const provider = {
     execShell: async () => { w.onRead?.(); return { code: 0, stdout: w.fileText, stderr: '' }; },
-    reachable: async () => false,
+    runner: { reachable: async () => false, dispose: () => {}, pushEmbedKeys: async () => {} },
   };
   const chain = new Map<string, Promise<unknown>>();
   w.backups = createBackups({

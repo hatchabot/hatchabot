@@ -5,6 +5,7 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { MACHINE, machineTz, monthKey, monthName, nextMonth } from '../src/orchestrator/usage/budgets.js';
+import { midMonthClock } from './helpers/clock.js';
 
 /**
  * An agent's tile and the machine's budget (HB-1315): only a pause marks it
@@ -18,6 +19,7 @@ const OWNER = 'owner-tile';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function app() {
+  midMonthClock();
   const store = new Store(new Database(':memory:'));
   const provider = new MockProvider();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);

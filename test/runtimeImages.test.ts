@@ -10,6 +10,7 @@ import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.j
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { until } from './helpers/until.js';
 
 // Runtime tab (v1.2.0): fleet image inventory, promote, base build, classes
 // carrying an image, and the 🧪 trial flag.
@@ -583,10 +584,17 @@ describe('POST /v1/runtime/build', () => {
   it('two default builds asked for at once while the followers are read: one builds (HB-1063)', async () => {
     let builds = 0;
     const { f, provider } = await world(() => { builds++; return new Promise(() => {}); });
-    // Docker takes a moment to say what each follower runs.
+    // Docker says what each follower runs only once both requests have asked it of the same one: both are
+    // reading the followers at once, held there, not given a time to get there (HB-1631).
     const info = provider.info.bind(provider);
-    provider.info = async (ref: string) => { await new Promise((r) => setTimeout(r, 50)); return info(ref); };
-    const both = await Promise.all([1, 2].map(() => f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.9', candidate: false } })));
+    const asked: string[] = [];
+    let answer!: () => void;
+    const held = new Promise<void>((r) => { answer = r; });
+    provider.info = async (ref: string) => { asked.push(ref); await held; return info(ref); };
+    const asking = Promise.all([1, 2].map(() => f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.9', candidate: false } })));
+    await until('both build requests to ask Docker what the same follower runs', () => asked.some((ref, i) => asked.indexOf(ref) !== i));
+    answer();
+    const both = await asking;
     expect(both.map((r) => r.statusCode).sort()).toEqual([202, 409]);
     expect(builds).toBe(1);
   });

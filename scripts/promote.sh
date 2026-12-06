@@ -5,7 +5,8 @@
 #   ./scripts/promote.sh v2.31.0            # stable
 #   ./scripts/promote.sh v2.32.0-beta.1 beta
 #   HATCHABOT_PROMOTE_TRAILERS='Co-Authored-By: …' ./scripts/promote.sh v2.31.0
-#   HATCHABOT_PROMOTE_BACK=1 ./scripts/promote.sh v2.30.0   # back, with no one to ask
+#   HATCHABOT_PROMOTE_BACK=1 HATCHABOT_PROMOTE_REASON='v2.31.0 loses replies' ./scripts/promote.sh v2.30.0
+#                                            # back, with no one to ask, saying why
 #   HATCHABOT_PROMOTE_PUBLISHER_COPY_MATCHES=1 ./scripts/promote.sh v2.31.0
 #
 # Tagging a release makes it `latest` and nothing more; `stable` only moves
@@ -226,6 +227,24 @@ copy_check "$(git rev-parse origin/main)" "Nothing landed: channels.json on main
 # should never happen by accident.
 # "~" sorts below everything in sort -V, so a prerelease ranks below its final release.
 NEWER="$(printf '%s\n%s\n' "$CURRENT" "$TAG" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')"
+# What this promote does not check, and why (HB-1630). A move back is held
+# to neither CI nor the live tests, and HATCHABOT_PROMOTE_IGNORE_CI=1 or
+# HATCHABOT_PROMOTE_IGNORE_LIVE=1 skips one going forward: none of them goes
+# on in silence. The person says why in HATCHABOT_PROMOTE_REASON (one line),
+# which is printed here and kept in the promote commit's message, where
+# `git log -- channels.json` finds it. Asked before anything else, so a
+# promote with no reason changes nothing and asks nothing.
+SKIPPED=""
+if [ -n "$CURRENT" ] && [ "$NEWER" = "$CURRENT" ]; then SKIPPED="CI and the live tests (a move back from $CURRENT)"
+else
+  [ "${HATCHABOT_PROMOTE_IGNORE_CI:-}" != 1 ] || SKIPPED="CI (HATCHABOT_PROMOTE_IGNORE_CI=1)"
+  [ "${HATCHABOT_PROMOTE_IGNORE_LIVE:-}" != 1 ] || SKIPPED="${SKIPPED:+$SKIPPED and }the live tests (HATCHABOT_PROMOTE_IGNORE_LIVE=1)"
+fi
+REASON="$(printf '%s' "${HATCHABOT_PROMOTE_REASON:-}" | tr '\n\r\t' '   ' | sed 's/^ *//; s/ *$//')"
+if [ -n "$SKIPPED" ]; then
+  [ -n "$REASON" ] || die "Nothing changed: promoting $TAG to $CH this way does not check $SKIPPED. Say why in HATCHABOT_PROMOTE_REASON='<one line>': it is printed and kept in the promote commit's message."
+  echo "⚠ Not checked: $SKIPPED. Why: $REASON"
+fi
 # The yes comes from a terminal, or a line on stdin; with no terminal and
 # nothing on stdin the question used to end the script with no word (read
 # failing under set -e), or wait for ever on a pipe nobody wrote to (HB-0071).
@@ -245,7 +264,7 @@ fi
 # wait for it. A rollback is not held to it — an older tag may predate a fix.
 ci_gate() {
   if [ "${HATCHABOT_PROMOTE_IGNORE_CI:-}" = 1 ]; then echo "⚠ CI not checked (HATCHABOT_PROMOTE_IGNORE_CI=1)."; return 0; fi
-  local how="HATCHABOT_PROMOTE_IGNORE_CI=1 promotes without the check"
+  local how="HATCHABOT_PROMOTE_IGNORE_CI=1, with HATCHABOT_PROMOTE_REASON saying why, promotes without the check"
   command -v gh >/dev/null 2>&1 || die "Can't check CI: the gh command is not installed ($how)."
   local slug sha runs id st end
   slug="$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')"
@@ -311,9 +330,9 @@ public_ci_note() {
 live_gate() {
   if [ "${HATCHABOT_PROMOTE_IGNORE_LIVE:-}" = 1 ]; then echo "⚠ Live tests not checked (HATCHABOT_PROMOTE_IGNORE_LIVE=1)."; return 0; fi
   [ -f scripts/live.mjs ] || return 0
-  command -v node >/dev/null 2>&1 || die "Can't check the live tests: node is not on PATH (HATCHABOT_PROMOTE_IGNORE_LIVE=1 promotes without the check)."
+  command -v node >/dev/null 2>&1 || die "Can't check the live tests: node is not on PATH (HATCHABOT_PROMOTE_IGNORE_LIVE=1, with HATCHABOT_PROMOTE_REASON saying why, promotes without the check)."
   node scripts/live.mjs gate "$TAG" \
-    || die "Live tests are due for $TAG — run them (node scripts/live.mjs run <name>), commit docs/live-test-runs.md, then promote. HATCHABOT_PROMOTE_IGNORE_LIVE=1 promotes without them. Nothing changed."
+    || die "Live tests are due for $TAG — run them (node scripts/live.mjs run <name>), commit docs/live-test-runs.md, then promote. HATCHABOT_PROMOTE_IGNORE_LIVE=1, with HATCHABOT_PROMOTE_REASON saying why, promotes without them. Nothing changed."
   echo "✓ No live test is due for $TAG"
 }
 if [ -z "$CURRENT" ] || [ "$NEWER" != "$CURRENT" ]; then ci_gate; live_gate; fi
@@ -346,6 +365,11 @@ grep -q "\"$CH\": \"$TAG\"" channels.json || { undo; die "Could not update chann
 # per line): a fixed Co-Authored-By and session URL stamped every promote
 # with a session that never made it (review, 2026-09-29).
 MSG="Promote $TAG to $CH"
+# What it did not check, and why (SKIPPED, above): the promote's own record.
+[ -z "$SKIPPED" ] || MSG="$MSG
+
+Not checked: $SKIPPED.
+Why: $REASON"
 [ -z "${HATCHABOT_PROMOTE_TRAILERS:-}" ] || MSG="$MSG
 
 $HATCHABOT_PROMOTE_TRAILERS"

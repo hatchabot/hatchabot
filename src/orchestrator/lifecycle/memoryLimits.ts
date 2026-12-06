@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { defaultMemoryCap, effectiveMemoryCap, formatMemoryCap, memberMemoryMax, parseMemoryCap } from '../../domain/memoryCap.js';
 import { agentMemoryLimits, formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
 import type { Agent } from '../../domain/types.js';
-import { ProviderError, type RuntimeProvider } from '../../providers/provider.js';
+import { ProviderError, type ContainerResources, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { keyedLock, sixAtATimeWhenReady } from '../../util/queues.js';
+import { cachedReads, keyedLock, rounds, sixAtATimeWhenReady, type Asked } from '../../util/queues.js';
 import { containerUp, type UpWait } from '../coordination/afterRestart.js';
 import { busyDone, isBusy } from '../coordination/busy.js';
 import { syncMemoryBudget } from '../files/agentsMd.js';
@@ -17,9 +18,11 @@ import { syncMemoryBudget } from '../files/agentsMd.js';
  * State, each sorted for HB-0809:
  *  - `limitApplies`, each agent's turn for its container's limits: an
  *    in-process lock. The limits themselves are in the store, and the limits
- *    check puts back on a container what a restart left half done.
+ *    check puts back on a container what a restart left half done. Not
+ *    re-entrant: a turn asked for inside the same agent's turn is refused
+ *    (LimitsTurnNested), not left waiting for itself (`limitsHeld`).
  *  - `budgetSyncs`, the agents being told a new budget: an in-process lock
- *    with one wanted run behind it. A run still waiting when the process
+ *    with one wanted run behind it (`rounds`). A run still waiting when the process
  *    ends (the agent busy or being rebuilt), or never asked for because it
  *    ended between a cap's write and the ask, is made up for by the next
  *    process: it tells every running agent its budget once (`tellRunning`),
@@ -86,8 +89,20 @@ export interface MemoryLimitsDeps {
   upWait: UpWait;
 }
 
+/** An agent's limits turn asked for inside its own: a mistake in the code, refused rather than waiting for itself. */
+export class LimitsTurnNested extends Error {
+  constructor(agentId: string) {
+    super(`A change of agent ${agentId}'s memory limits asked for its turn inside its own turn: it would wait for itself (HB-1622).`);
+    this.name = 'LimitsTurnNested';
+  }
+}
+
 export interface MemoryLimits {
-  /** An agent's turn for its container memory limits (applyCurrentLimits): one at a time per agent. */
+  /**
+   * An agent's turn for its container memory limits (applyCurrentLimits):
+   * one at a time per agent. Not re-entrant: asked for inside the same
+   * agent's turn, refused (LimitsTurnNested).
+   */
   inLimitsTurn<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
   /**
    * The limits that apply to an agent put on its container, as stored or
@@ -98,7 +113,12 @@ export interface MemoryLimits {
   limitsTold(agentId: string, opts?: { when?: string; tellIf?: (now: Agent) => boolean }): Promise<LimitsOut>;
   /** For limitsTold's `tellIf`: the cap it runs on now is not `before`. */
   capMovedFrom(before: string): (now: Agent) => boolean;
-  /** A class taken off: its limits, now or after a rebuild under way. Never rejects. */
+  /**
+   * A class taken off: its limits, now or after a rebuild under way. Asked
+   * from inside the agent's limits turn (an edit whose write took the class
+   * off), queued behind that turn, which its caller never waits for inside
+   * it. Never rejects.
+   */
   limitsAfterDetach(agentId: string): Promise<Kept>;
   /** A running agent whose memory cap moved hears its new budget (AGENTS.md). Never rejects. */
   tellMemoryBudget(agentId: string): Promise<void>;
@@ -138,12 +158,14 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
   const capMovedFrom = (before: string) => (now: Agent): boolean =>
     effectiveMemoryCap(now, now.classId ? store.getAgentClass(now.classId) : undefined) !== before;
   /** A class taken off: its limits, now or after a rebuild under way (detachClassIfDrifted). Never rejects. */
-  const limitsAfterDetach = (agentId: string): Promise<Kept> => {
+  // Outside any turn held now: asked from inside the agent's own (an edit
+  // whose write took its class off), it is queued behind it, by design.
+  const limitsAfterDetach = (agentId: string): Promise<Kept> => limitsHeld.exit(() => {
     const rebuilding = inFlight(agentId);
     if (!rebuilding) return limitsTold(agentId);
     void rebuilding.catch(() => undefined).then(() => limitsTold(agentId)).catch(() => undefined);
     return Promise.resolve({});
-  };
+  });
   /**
    * How a change of an agent's limits reaches its container: the limits that
    * apply to it put on its container, as stored (its own, its class's, the
@@ -179,8 +201,35 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
    *   neither, which puts the container back on what the store says.
    */
   const limitApplies = keyedLock();
+  /**
+   * The limits turns the code running now holds, each while its `fn` runs:
+   * what it sets off and leaves running is not in it once it has settled.
+   *
+   * A shared run (a coalescer's, a cachedReads read, a rounds run) that a
+   * turn starts keeps the turn's context for its whole life, so one that
+   * asked the same agent's turn while that turn still ran would be refused
+   * where a caller from outside would have waited. None does: the one
+   * shared run that takes a limits turn is the wake (`waking`, hibernate.ts),
+   * and nothing a limits turn runs starts a wake. The helpers do not shed
+   * the context: they cannot tell a run its starter awaits (which must be
+   * refused, or it waits for itself) from one it does not.
+   */
+  const limitsHeld = new AsyncLocalStorage<ReadonlyArray<{ agentId: string; live: boolean }>>();
   /** An agent's turn for its container memory limits (applyCurrentLimits): limitsTold takes it for a class path, PATCH for its own cap or swap. */
-  const inLimitsTurn = <T>(agentId: string, fn: () => Promise<T>): Promise<T> => limitApplies.run(agentId, fn);
+  const inLimitsTurn = <T>(agentId: string, fn: () => Promise<T>): Promise<T> => {
+    const held = limitsHeld.getStore() ?? [];
+    if (held.some((h) => h.live && h.agentId === agentId)) {
+      // A mistake in the code, which most callers would take for limits not
+      // put on: said here, with where it was asked from, or nobody sees it.
+      const err = new LimitsTurnNested(agentId);
+      console.error(`[limits turns] ${err.message}\n${err.stack ?? ''}`);
+      return Promise.reject(err);
+    }
+    const mine = { agentId, live: true };
+    return limitApplies.run(agentId, () => limitsHeld.run([...held, mine], async () => {
+      try { return await fn(); } finally { mine.live = false; }
+    }));
+  };
   const applyCurrentLimits = async (agentId: string, how: { change?: LimitsChange; forClass?: boolean } = {}): Promise<LimitsOut> => {
     const { change } = how;
     const now = store.getAgent(agentId);
@@ -199,14 +248,15 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
     try { prov = providerFor(now.hostId); } catch {
       return { why: 'its machine is not known here', memoryPending: 'Its container kept its old memory limits (its machine is not known here); a rebuild applies them.' };
     }
-    if (!prov.updateMemory) return {};
-    try { await prov.updateMemory(now.runtimeRef, lim.memory, lim.swap); return { applied: lim }; }
+    const res = prov.resources;
+    if (!res) return {};
+    try { await res.updateMemory(now.runtimeRef, lim.memory, lim.swap); return { applied: lim }; }
     catch (err) {
       const said = err instanceof ProviderError ? err.userMessage : undefined;
       // Its machine answers, and the change did not go on: whatever the error,
       // a change of its own is refused and not stored. Kept only for a
       // machine that does not answer (asleep, offline).
-      if (change && (prov.reachable ? await prov.reachable().catch(() => false) : true)) {
+      if (change && (prov.runner ? await prov.runner.reachable().catch(() => false) : true)) {
         return { refused: said, why: said };
       }
       return { why: said ?? 'memory cap not applied', memoryPending: `Its container kept its old memory limits (${said ?? 'not applied'}); a rebuild applies them.` };
@@ -236,7 +286,7 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
    * rebuild, which may have written AGENTS.md before the cap moved.
    * Stopped or moved away, it is left to its next start. Never rejects.
    */
-  const budgetSyncs = new Map<string, { again: boolean; done: Promise<void> }>();
+  const budgetSyncs = rounds();
   const BUDGET_BUSY_MAX_MS = 30 * 60_000;
   /** The waits for a busy agent under way, and whether stop() was called: it ends them, and no run starts after it. */
   const budgetWaits = new Set<{ timer: NodeJS.Timeout; stop: AbortController }>();
@@ -248,55 +298,49 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
   };
   const tellMemoryBudget = (agentId: string): Promise<void> => {
     if (stopped) return Promise.resolve();
-    const at = budgetSyncs.get(agentId);
-    if (at) { at.again = true; return at.done; }
-    const entry = { again: true, done: Promise.resolve() };
-    budgetSyncs.set(agentId, entry);
-    entry.done = (async () => {
-      let raced = 0;
-      // Checked and let go with nothing awaited between, so no ask falls between the two.
-      // Anything that throws (its machine gone: providerFor) ends this one,
-      // traced, and lets the next ask start afresh.
+    let raced = 0;
+    // One round of the run (rounds: asked again meanwhile, it runs once
+    // more; checked and let go with nothing awaited between, so no ask falls
+    // between the two). Anything that throws (its machine gone: providerFor)
+    // ends the run, traced, and lets the next ask start afresh.
+    const round = async (asked: Asked): Promise<void> => {
       try {
-        while (entry.again && !stopped) {
-          entry.again = false;
-          const a = store.getAgent(agentId);
-          if (!a?.runtimeRef || a.state !== 'RUNNING' || a.migratedTo) continue;
-          const rebuilding = inFlight(agentId);
-          if (rebuilding) { await rebuilding.catch(() => undefined); entry.again = true; continue; }
-          if (isBusy(agentId)) {
-            // Its wait ends with the agent free or the time limit, and a wait
-            // that timed out is taken off the agent's waiters (busyDone's signal).
-            const stop = new AbortController();
-            let timedOut = false;
-            const timer = setTimeout(() => { timedOut = true; stop.abort(); }, BUDGET_BUSY_MAX_MS);
-            timer.unref?.();
-            const wait = { timer, stop };
-            budgetWaits.add(wait);
-            await busyDone(agentId, stop.signal);
-            clearTimeout(timer);
-            budgetWaits.delete(wait);
-            if (stopped) break;
-            if (!timedOut) { entry.again = true; continue; }
-            trace(agentId)('memory.budget_not_told', { why: `it stayed busy (a backup, a move) for ${BUDGET_BUSY_MAX_MS / 60_000} minutes; the next change of its cap tells it` });
-            // Asked again while it waited: that ask is not dropped, it waits its own while.
-            continue;
-          }
-          const provider = providerFor(a.hostId);
-          const out = await syncMemoryBudget({ store, provider }, a.id, a.runtimeRef, trace(a.id), (commit) => withAgentsMdTurn(agentId, commit))
-            .catch(() => 'failed' as const);
-          if (out === 'changed') {
-            if (++raced < 3) entry.again = true;
-            else trace(agentId)('memory.budget_not_told', { why: 'AGENTS.md kept changing while it was written' });
-          }
+        if (stopped) { asked.again = false; return; }
+        const a = store.getAgent(agentId);
+        if (!a?.runtimeRef || a.state !== 'RUNNING' || a.migratedTo) return;
+        const rebuilding = inFlight(agentId);
+        if (rebuilding) { await rebuilding.catch(() => undefined); asked.again = true; return; }
+        if (isBusy(agentId)) {
+          // Its wait ends with the agent free or the time limit, and a wait
+          // that timed out is taken off the agent's waiters (busyDone's signal).
+          const stop = new AbortController();
+          let timedOut = false;
+          const timer = setTimeout(() => { timedOut = true; stop.abort(); }, BUDGET_BUSY_MAX_MS);
+          timer.unref?.();
+          const wait = { timer, stop };
+          budgetWaits.add(wait);
+          await busyDone(agentId, stop.signal);
+          clearTimeout(timer);
+          budgetWaits.delete(wait);
+          if (stopped) { asked.again = false; return; }
+          if (!timedOut) { asked.again = true; return; }
+          trace(agentId)('memory.budget_not_told', { why: `it stayed busy (a backup, a move) for ${BUDGET_BUSY_MAX_MS / 60_000} minutes; the next change of its cap tells it` });
+          // Asked again while it waited: that ask is not dropped, it waits its own while.
+          return;
+        }
+        const provider = providerFor(a.hostId);
+        const out = await syncMemoryBudget({ store, provider }, a.id, a.runtimeRef, trace(a.id), (commit) => withAgentsMdTurn(agentId, commit))
+          .catch(() => 'failed' as const);
+        if (out === 'changed') {
+          if (++raced < 3) asked.again = true;
+          else trace(agentId)('memory.budget_not_told', { why: 'AGENTS.md kept changing while it was written' });
         }
       } catch (err) {
+        asked.again = false;
         trace(agentId)('memory.budget_not_told', { why: String((err as Error)?.message ?? err).slice(0, 200) });
-      } finally {
-        budgetSyncs.delete(agentId);
       }
-    })();
-    return entry.done;
+    };
+    return budgetSyncs.run(agentId, round);
   };
   /**
    * What a restart cost (HB-0809): an ask still waiting for a busy or
@@ -312,15 +356,10 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
    * restarted) is waited for a little first (afterRestart.ts).
    */
   const tellRunning = async (ready: (agentId: string) => Promise<void> = async () => undefined): Promise<void> => {
-    const answers = new Map<string, Promise<boolean>>();
-    const machineAnswers = (hostId: string): Promise<boolean> => {
-      let known = answers.get(hostId);
-      if (!known) {
-        known = (async () => { const p = providerFor(hostId); return p.reachable ? p.reachable() : true; })().catch(() => false);
-        answers.set(hostId, known);
-      }
-      return known;
-    };
+    // Each machine asked once in this pass (a memo of this call alone).
+    const answers = cachedReads<boolean>({ keepMs: Infinity });
+    const machineAnswers = (hostId: string): Promise<boolean> =>
+      answers.get(hostId, () => (async () => { const p = providerFor(hostId); return p.runner ? p.runner.reachable() : true; })().catch(() => false));
     try {
       const running = store.listAllActiveAgents().filter((a) => a.state === 'RUNNING' && !!a.runtimeRef && !a.migratedTo);
       await sixAtATimeWhenReady(running, (a) => ready(a.id), async (a) => {
@@ -386,8 +425,8 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
     const after = async () => {
       const now = store.getAgent(agent.id) ?? agent;
       const lim = out.applied ?? agentMemoryLimits(store, now);
-      let host: Awaited<ReturnType<NonNullable<RuntimeProvider['compressedSwap']>>> | undefined;
-      if (lim.swap) { try { host = await providerFor(now.hostId).compressedSwap?.(); } catch { /* no reading */ } }
+      let host: Awaited<ReturnType<ContainerResources['compressedSwap']>> | undefined;
+      if (lim.swap) { try { host = await providerFor(now.hostId).resources?.compressedSwap(); } catch { /* no reading */ } }
       trace(agent.id)('memory.swap_set', { swap: own ?? 'default', effective: lim.swap ?? 'off', live: !!out.applied, ...(lim.swap && host && !host.compressed ? { withheld: host.kind } : {}) });
     };
     return { record: () => store.setAgentSwapAllowance(agent.id, own), after, live: !!out.applied, ...(out.memoryPending ? { memoryPending: out.memoryPending, why: out.why } : {}) };

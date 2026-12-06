@@ -50,6 +50,24 @@ export const webChatKey = (agentId: string, userId: string): string => `${agentI
 export const webChatBusy = (inFlight: Set<string>, agentId: string): boolean =>
   [...inFlight].some((k) => k.startsWith(`${agentId} `));
 
+/**
+ * The web chat turns in flight, `${agentId} ${userId}`: one per person at a
+ * time (the routes refuse a second send while the first answers), and an
+ * agent anyone is mid-turn with is kept awake (`busy`: the busy answer's
+ * `webChatTurn`, src/orchestrator/lifecycle/agentBusy.ts). Built once by
+ * registerRoutes, which held the Set itself until HB-1619; the routes take
+ * `inFlight`.
+ */
+export interface WebChatTurns {
+  inFlight: Set<string>;
+  busy(agentId: string): boolean;
+}
+
+export function createWebChatTurns(): WebChatTurns {
+  const webChatInFlight = new Set<string>();
+  return { inFlight: webChatInFlight, busy: (agentId) => webChatBusy(webChatInFlight, agentId) };
+}
+
 export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): void {
   const { store } = deps;
   // Turns started per (agent, person) in the last hour live in SQLite

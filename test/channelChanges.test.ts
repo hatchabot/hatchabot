@@ -11,6 +11,8 @@ import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { AGENT_GONE, OPS_ALONE, TOKEN_CHECK_THROTTLED } from '../src/api/routeContext.js';
 import { OPS_ALONE as PAIRING_OPS_ALONE } from '../src/orchestrator/channels/pairingChanges.js';
 import { AGENT_GONE as SERVICE_GONE, TOKEN_CHECK_THROTTLED as SERVICE_THROTTLED } from '../src/orchestrator/channels/botChanges.js';
+import { rmSync } from 'node:fs';
+import { deferred, dirs, closers, world } from './helpers/agentRoutesWorld.js';
 
 /**
  * The bot changes of an agent's chat apps, pinned from the outside (HB-1621):
@@ -1660,5 +1662,59 @@ describe('POST /v1/agents/:id/allow-knocks: whether anyone may knock', () => {
     release();
     await vi.waitFor(() => expect(writes).toEqual(['telegram:pairing']));
     await vi.waitFor(() => expect(w.store.agentHolds('knock-door')).toEqual([]));
+  });
+});
+
+afterEach(async () => {
+  for (const c of closers.splice(0)) await c();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('Telegram detach stops the runtime whatever the record says (HB-0273)', () => {
+  it('a STOPPED record whose container still runs: stopped before its bot is released', async () => {
+    const w = await world();
+    await w.agent('kitchen', { state: 'STOPPED', webOnly: false });
+    w.store.insertChannel({ id: 'ch', agentId: 'kitchen', kind: 'telegram', accountId: 'kitchen_helper_bot', secretRef: 'pool/kitchen', deepLink: 'https://t.me/kitchen_helper_bot', createdAt: 'now' });
+    w.channel.pool.owns = () => true;
+    let phaseAtRelease = '';
+    w.channel.release = async () => { phaseAtRelease = w.provider.runtimes.get('mock://kitchen')!.phase; };
+    const r = await w.f.inject({ method: 'DELETE', url: '/v1/agents/kitchen/telegram', headers: H });
+    expect(r.statusCode).toBe(202);
+    expect(phaseAtRelease).toBe('stopped');
+    expect(w.store.getChannelForAgent('kitchen')).toBeUndefined();
+  });
+
+  it('a runtime that will not stop keeps its bot, and the detach says so', async () => {
+    const w = await world();
+    await w.agent('garden', { webOnly: false });
+    w.store.insertChannel({ id: 'ch', agentId: 'garden', kind: 'telegram', accountId: 'garden_helper_bot', secretRef: 'pool/garden', deepLink: 'https://t.me/garden_helper_bot', createdAt: 'now' });
+    w.provider.stop = async () => { throw new Error('daemon not answering'); };
+    const r = await w.f.inject({ method: 'DELETE', url: '/v1/agents/garden/telegram', headers: H });
+    expect(r.statusCode).toBe(409);
+    expect(r.json().error).toMatch(/did not stop/);
+    expect(w.released).toEqual([]);
+    expect(w.store.getChannelForAgent('garden')?.accountId).toBe('garden_helper_bot');
+  });
+});
+
+describe('a Telegram attach finishing on a deleted agent (HB-0296)', () => {
+  it('connects nothing, and the bot it found goes back', async () => {
+    const w = await world();
+    await w.agent('laundry');
+    const entered = deferred(), gate = deferred();
+    w.channel.provision = async () => {
+      entered.resolve(); await gate.promise;
+      await w.secrets.put('channel/late', 'made-up-bot-secret');
+      return { accountId: 'laundry_helper_bot', secretRef: 'channel/late', deepLink: 'https://t.me/laundry_helper_bot' };
+    };
+    const add = w.f.inject({ method: 'POST', url: '/v1/agents/laundry/telegram', headers: H, payload: {} });
+    await entered.promise;
+    expect((await w.f.inject({ method: 'DELETE', url: '/v1/agents/laundry', headers: H })).statusCode).toBeLessThan(300);
+    gate.resolve();
+    const r = await add;
+    expect(r.statusCode).toBe(409);
+    expect(w.store.getChannelForAgent('laundry')).toBeUndefined();
+    expect(w.secrets.map.has('channel/late')).toBe(false);
+    expect(w.released).toContainEqual({ accountId: 'laundry_helper_bot', agentId: 'laundry' });
   });
 });

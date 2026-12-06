@@ -3,7 +3,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { SEARCH_KEY_REF } from './fleetKeys.js';
-import { OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
+import { OPS_AGENT_SEARCHES, OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
 import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
 
 /**
@@ -28,6 +28,8 @@ export interface FleetSearch {
   agentTest(agent: Agent & { runtimeRef: string }): Promise<AgentSearchTest>;
   /** A key changed, so what the fleet should use may have: checked again, in the background. */
   keyChanged(): void;
+  /** A search the Hatchabot agent made through its own door (mgmtChat's opsWeb), counted in the month's searches as its own (HB-1619: the routes counted it). */
+  hatchabotAgentSearched(provider: string): void;
   /** End the tick's timer. */
   stop(): void;
 }
@@ -92,6 +94,7 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
   return {
     watch: searchWatch,
     view: searchView,
+    hatchabotAgentSearched: (provider) => { store.addSearch(OPS_AGENT_SEARCHES, provider, new Date().toISOString()); },
     async check() {
       await searchWatch.check();
       return searchView();

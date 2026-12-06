@@ -299,3 +299,21 @@ tests that run on their own.
 | 2026-12-02 | candidate-gate | pass | v2.199.0 | 2 | OpenClaw 2026.9.8 |
 | 2026-12-02 | regress-autonomous | pass | v2.199.0 | 6 | OpenClaw 2026.9.8 |
 | 2026-12-03 | privacy | pass | v2.199.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-05 | upgrade-check | pass | v2.201.0 | 1 |  |
+| 2026-12-05 | privacy | pass | v2.201.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-05 | runner-scenarios | pass | v2.201.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-12-05 | transfer | pass | v2.201.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-05 | apps | pass | v2.201.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-05 | console | pass | v2.201.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-05 | browser | fail | v2.201.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-05 | google-plain-request | pass | v2.201.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-05 | skills | pass | v2.201.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-05 | core-features | pass | v2.201.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-05 | telegram | skip | v2.201.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-05 | candidate-gate | pass | v2.201.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-05 | regress-autonomous | pass | v2.201.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-05 | restore-drill | pass | v2.201.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-05 | smoke-adopt | pass | v2.201.0 | 1 |  |
+| 2026-12-05 | browser | fail | v2.201.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-05 | browser | pass | v2.201.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-05 | browser | pass | v2.201.0 | 6 | OpenClaw 2026.9.8 |

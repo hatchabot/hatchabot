@@ -12,7 +12,7 @@
  * dropped. They are serialised per agent, so two builds finishing together
  * cannot run two turns at once.
  */
-import { keyedLock } from '../util/queues.js';
+import { keyedLock, underWay } from '../util/queues.js';
 
 export interface OpsNoteAgent {
   id: string;
@@ -68,7 +68,8 @@ export function createOpsNotifier(deps: OpsNotifyDeps): OpsNotifier {
   // Per owner (each has one manager): a manager rebuilt or moved while a note
   // waits is the same queue, and a recreated one is too.
   const chains = keyedLock();
-  const queued = new Map<string, number>();
+  /** The notes queued or in their turn, per owner (counted). */
+  const queued = underWay();
   // No manager, or one that cannot take a turn right now (stopped,
   // rebuilding, moving): the outcome is still on the home screen.
   const ready = (ownerId: string): OpsNoteAgent | undefined => {
@@ -79,11 +80,11 @@ export function createOpsNotifier(deps: OpsNotifyDeps): OpsNotifier {
     notify(ownerId, body) {
       const agent = ready(ownerId);
       if (!agent) return Promise.resolve();
-      if ((queued.get(ownerId) ?? 0) >= MAX_QUEUED) {
-        deps.log?.('ops.note_dropped', { agentId: agent.id, queued: queued.get(ownerId) });
+      if (queued.count(ownerId) >= MAX_QUEUED) {
+        deps.log?.('ops.note_dropped', { agentId: agent.id, queued: queued.count(ownerId) });
         return Promise.resolve();
       }
-      queued.set(ownerId, (queued.get(ownerId) ?? 0) + 1);
+      const counted = queued.enter(ownerId);
       return chains.run(ownerId, async () => {
         try {
           // The manager as it is NOW: the one seen when the note was queued
@@ -96,7 +97,7 @@ export function createOpsNotifier(deps: OpsNotifyDeps): OpsNotifier {
           deps.log?.('ops.note', { agentId: now.id, ok: r.ok, ...(r.ok ? {} : { error: String(r.error ?? '').slice(0, 200) }) });
         } finally {
           // In the turn, so the next note's turn starts with it counted out.
-          queued.set(ownerId, Math.max(0, (queued.get(ownerId) ?? 1) - 1));
+          counted();
         }
       }).catch(() => {});
     },

@@ -386,3 +386,11 @@ describe('bulk adopt-agents passes the checkpoint flag through to rebuild', () =
     expect(store.getAgent('a1')!.aiProfileId).toBe('p2');
   });
 })
+
+describe('live model refs (night review)', () => {
+  it('an OpenAI source gets openai/, as the build writes it', async () => {
+    const { prefixedModelRef } = await import('../src/domain/modelRefs.js');
+    expect(prefixedModelRef({}, { vendor: 'openai', model: 'gpt-5' })).toBe('openai/gpt-5');
+    expect(prefixedModelRef({}, { vendor: 'anthropic', model: 'claude-opus-4-8' })).toBe('anthropic/claude-opus-4-8');
+  });
+});

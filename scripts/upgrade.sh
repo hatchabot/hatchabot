@@ -53,40 +53,49 @@ DIR="$PWD"
 # deps_holder_gone, deps_take, deps_lock, deps_unlock, restore_deps;
 # kept_tries, kept_record; checkout_recorded; git_running_here,
 # clear_own_index_lock, save_other_edits, repair_tree (a run cut off
-# part-way); older_release,
-# mark_rolled_back, systemd_major, env_named, rolled_back_note, left_ran,
-# unmark_rolled_back (the rollback's note); service_port (the listener's
-# port).
-HELPERS_BLOB=9d164eaedd24f2f19485c1ade1813db80b790f95
+# part-way); repair_failed (a repair that stopped, 7); older_release,
+# left_ran, unmark_rolled_back (the rollback's note).
+# Then scripts/service-env.sh, read the same way (SERVICE_ENV_BLOB), whose
+# one copy restart.sh and the other scripts that read .env read too
+# (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
+# systemd_major, env_named (.env as the service reads it), service_port
+# (the listener's port).
+HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
+SERVICE_ENV_BLOB=5a7faf67c5ed2ca2ff3ca2dc8ce2b9e590378d99
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
   # the cd above moved from there (a relative one not from the install, as
   # `bash upgrade.sh` in scripts/, read as a full disk, 5).
   self=""; [ -z "$HERE" ] || self="$HERE/${0##*/}"
   [ -n "$self" ] && [ -f "$self" ] || { echo "Could not find this script ($0) to run it from a temporary copy, so nothing was changed. Run it by its path, scripts/upgrade.sh in the install, then try again."; exit 2; }
-  NO_HELPERS="This upgrade.sh needs scripts/upgrade-helpers.sh as its own release has it, and found it neither in $DIR's git nor beside it, so nothing was changed. Put this release's scripts/ folder back whole, then try again."
-  from=""
-  if [ -e .git ] && git --no-replace-objects cat-file -e "$HELPERS_BLOB" 2>/dev/null; then from=git
-  elif [ -n "$HERE" ] && [ -f "$HERE/upgrade-helpers.sh" ]; then from="$HERE/upgrade-helpers.sh"; fi
-  [ -n "$from" ] || { echo "$NO_HELPERS"; exit 2; }
+  no_helpers() { echo "This upgrade.sh needs scripts/$1 as its own release has it, and found it neither in $DIR's git nor beside it, so nothing was changed. Put this release's scripts/ folder back whole, then try again."; exit 2; }
   # The copy is removed however this ends but by its exec (and by an exec that
   # failed: execfail, so set -e ends it here, through the trap).
-  tmp=""; trap 'rm -f "$tmp"' EXIT
+  tmp=""; part=""; trap 'rm -f "$tmp" "$part"' EXIT
   # Its own message and exit 5: under set -e a full temp folder ended this with
   # exit 1, which the channel timer reads as "this release is bad" (HB-0438),
   # and with 3 a disk that stayed full set the release aside (HB-0470).
   COPY_SHORT="Could not make a temporary copy of this script (a full disk?): nothing was changed. Free some space, then try again."
-  tmp="$(mktemp)" && if [ "$from" = git ]; then git --no-replace-objects cat-file blob "$HELPERS_BLOB" > "$tmp"; else cat "$from" > "$tmp"; fi || { echo "$COPY_SHORT"; exit 5; }
-  # The bytes read are judged, not the file before them: with git, they are
-  # the file this was made with, or nothing goes on.
-  if [ -e .git ] && [ "$(git hash-object --stdin < "$tmp" 2>/dev/null)" != "$HELPERS_BLOB" ]; then echo "$NO_HELPERS"; exit 2; fi
-  { echo; cat "$self"; } >> "$tmp" || { echo "$COPY_SHORT"; exit 5; }
+  { tmp="$(mktemp)" && part="$(mktemp)"; } || { echo "$COPY_SHORT"; exit 5; }
+  for lib in "upgrade-helpers.sh $HELPERS_BLOB" "service-env.sh $SERVICE_ENV_BLOB"; do
+    from=""
+    if [ -e .git ] && git --no-replace-objects cat-file -e "${lib#* }" 2>/dev/null; then from=git
+    elif [ -n "$HERE" ] && [ -f "$HERE/${lib% *}" ]; then from="$HERE/${lib% *}"; fi
+    [ -n "$from" ] || no_helpers "${lib% *}"
+    if [ "$from" = git ]; then git --no-replace-objects cat-file blob "${lib#* }" > "$part"; else cat "$from" > "$part"; fi || { echo "$COPY_SHORT"; exit 5; }
+    # The bytes read are judged, not the file before them: with git, they are
+    # the file this was made with, or nothing goes on.
+    if [ -e .git ] && [ "$(git hash-object --stdin < "$part" 2>/dev/null)" != "${lib#* }" ]; then no_helpers "${lib% *}"; fi
+    { cat "$part"; echo; } >> "$tmp" || { echo "$COPY_SHORT"; exit 5; }
+  done
+  rm -f "$part"; part=""
+  cat "$self" >> "$tmp" || { echo "$COPY_SHORT"; exit 5; }
   shopt -s execfail
   HATCHABOT_UPGRADE_COPY="$tmp" HATCHABOT_UPGRADE_DIR="$DIR" exec bash "$tmp" "$@"
 fi
 DIR="$HATCHABOT_UPGRADE_DIR"; cd "$DIR"
 # The copy has them all, or it was not made by the lines above.
-declare -F upgrade_helpers_end >/dev/null || { echo "This run of upgrade.sh has not got the helpers it needs (scripts/upgrade-helpers.sh), so nothing was changed. Run scripts/upgrade.sh itself, with no HATCHABOT_UPGRADE_COPY set."; exit 2; }
+declare -F upgrade_helpers_end service_env_end >/dev/null || { echo "This run of upgrade.sh has not got the helpers it needs (scripts/upgrade-helpers.sh and scripts/service-env.sh), so nothing was changed. Run scripts/upgrade.sh itself, with no HATCHABOT_UPGRADE_COPY set."; exit 2; }
 
 # Whatever ends this script ends here. A failure the script did not plan for
 # (set -e after node_modules was moved aside, a failed mv in the bundle swap)
@@ -620,10 +629,8 @@ restart_back() {
   else echo "$1 is back in $DIR, but it did not come up (above), and $SWAPPING could not be written (a full disk, or something in its way), so nothing restarts it again: once that is fixed, run $DIR/scripts/restart.sh"; fi
   return 1
 }
-# repair_failed: a repair below stopped before the release was touched: 7 (to
-# a timer that knows it, finish), which is no try of the release. Counted as
-# one (3), a repair that kept failing set a good release aside (HB-1431).
-repair_failed() { REPAIR_FAILED=1; exit 7; }
+# repair_failed (scripts/upgrade-helpers.sh): a repair below stopped before
+# the release was touched, 7, no try of it (HB-1431).
 if [ "$BUNDLED" = 1 ] && [ -f "$SWAPPING" ]; then
   BACK_TO="$(sed -n 's/^from //p' "$SWAPPING" | sed -n 1p)"
   if grep -qx put-back "$SWAPPING"; then

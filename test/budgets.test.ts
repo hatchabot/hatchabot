@@ -20,6 +20,7 @@ import { REST_BY_NAME } from '../src/mgmt/restTools.js';
 import { riskOf } from '../src/mgmt/broker.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { OPS_AGENTS_MD, OPS_MODEL_REVIEW_MESSAGE } from '../src/ops/opsAgent.js';
+import { midMonthClock } from './helpers/clock.js';
 
 /** Budgets (docs/features.md, "Budgets"). Every name, figure and id is made up. */
 
@@ -706,6 +707,7 @@ describe('the budget routes', () => {
   });
 
   it('set, read, pause at once when quiet, start by hand, remove', async () => {
+    midMonthClock();
     const { f, store } = await app();
     const now = Date.now();
     store.setModelProfile('r1', { since: now - 30 * DAY, models: opus(now, 30), promptErrors: 0, crons: 0, firstCall: now - 60 * DAY, hourly: true } as StoredProfile, iso(now));
@@ -751,6 +753,7 @@ describe('the budget routes', () => {
   });
 
   it("a pause from a month that is over, still owed its start, is on its tile, and Start ends it (HB-1011)", async () => {
+    midMonthClock();
     const { f, store, provider } = await app();
     const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
     const month = monthKey(Date.now(), machineTz()), last = prevMonth(month);
@@ -781,6 +784,7 @@ describe('the budget routes', () => {
   });
 
   it("an ended pause of its own budget, still owed its start, is on its tile after the budget is removed (HB-1316)", async () => {
+    midMonthClock();
     const { f, store, provider } = await app();
     const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
     const last = prevMonth(monthKey(Date.now(), machineTz()));
@@ -800,6 +804,7 @@ describe('the budget routes', () => {
   });
 
   it("this month's pause of its own budget, the budget removed and the start it was owed failed, is on its tile too (HB-1316)", async () => {
+    midMonthClock();
     const { f, store, provider } = await app();
     const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
     const month = monthKey(Date.now(), machineTz());
@@ -823,6 +828,7 @@ describe('the budget routes', () => {
   });
 
   it("this Hatchabot's budget raised this month, or its cheaper model of a month that is over not undone yet: the agent's tile says so (HB-1496)", async () => {
+    midMonthClock();
     const { f, store, provider } = await app();
     const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
     const month = monthKey(Date.now(), machineTz()), last = prevMonth(month);
@@ -851,6 +857,7 @@ describe('the budget routes', () => {
   });
 
   it("an ended machine-budget pause tells the machine's spend to its owner only; a member's tile has their agent's own (HB-1011)", async () => {
+    midMonthClock();
     const { f, store, provider } = await app();
     const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
     const last = prevMonth(monthKey(Date.now(), machineTz()));
@@ -993,6 +1000,7 @@ describe('"cheaper model" at the limit', () => {
   });
 
   it('Start leaves a budget\'s cheaper model in place, to come back on the 1st (audit, 2026-10-20)', async () => {
+    midMonthClock();
     const { f, store } = await app();
     const month = monthKey(Date.now(), (await import('../src/orchestrator/usage/budgets.js')).machineTz());
     store.setAgentModel('r1', 'claude-haiku-4-5');

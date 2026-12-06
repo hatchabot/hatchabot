@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { ARCHITECTURE_MAP, PLAYBOOK, mapAreas, mapText, playbookAreas, playbookText } from '../src/orchestrator/diagnostics/playbook.js';
+import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
 
 /**
  * The knowledge pack (docs/troubleshooting.md, docs/architecture-map.md):
@@ -7,10 +10,16 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
  * that names a file or function that moved sends the agent the wrong way, so
  * every path must exist and every symbol must still be in its file; a "Fixed
  * in" must be a real release. Both are public: no addresses of any kind.
+ * The playbook is an index and the area files it names in
+ * docs/troubleshooting/ (HB-1632): its entries are read from there, as the
+ * Hatchabot agent reads them (playbook.ts). The map likewise: an index and
+ * the section files it names in docs/architecture-map/, read as one.
  */
 const PATH = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*(\/|\.(ts|mjs|cjs|js|sh|md|html|json|yml|yaml|service|timer|example|plist|runtime|browser))$/;
 const read = (p: string) => readFileSync(p, 'utf8');
-const releases = new Set([...read('CHANGELOG.md').matchAll(/^## \[(\d+\.\d+\.\d+)\]/gm)].map((m) => m[1]));
+/** Every release the changelog has: CHANGELOG.md's, and the older ones in docs/changelog/ (HB-1632). */
+const changelogs = ['CHANGELOG.md', ...(existsSync('docs/changelog') ? readdirSync('docs/changelog').filter((n) => n.endsWith('.md')).map((n) => join('docs/changelog', n)) : [])];
+const releases = new Set(changelogs.flatMap((f) => [...read(f).matchAll(/^## \[(\d+\.\d+\.\d+)\]/gm)].map((m) => m[1])));
 
 type RefSource = { kind: 'missing' } | { kind: 'directory' } | { kind: 'file'; text: string; symbols: Map<string, boolean> };
 // The repository is immutable during this check. Hundreds of entries name
@@ -37,13 +46,26 @@ function refs(text: string): Array<{ path: string; symbols: string[] }> {
   }
   return out;
 }
+/**
+ * A symbol is in a file as a whole word: `ASK_TIMEOUT_MS` is not in a file
+ * that has only `HATCHABOT_ASK_TIMEOUT_MS`, nor `Agen` in one with `Agent`.
+ * An edge of the symbol that is not a word character (`(`, `/`, `"`) needs
+ * nothing next to it.
+ */
+function namedIn(text: string, symbol: string): boolean {
+  const word = /\w/;
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const before = word.test(symbol[0]!) ? '(?<!\\w)' : '';
+  const after = word.test(symbol.at(-1)!) ? '(?!\\w)' : '';
+  return new RegExp(before + escaped + after).test(text);
+}
 function checkRefs(where: string, text: string, bad: string[]) {
   for (const { path, symbols } of refs(text)) {
     const source = refSource(path);
     if (source.kind === 'missing') { bad.push(`${where}: no ${path}`); continue; }
     if (source.kind === 'directory') continue;
     for (const s of symbols) {
-      if (!source.symbols.has(s)) source.symbols.set(s, source.text.includes(s));
+      if (!source.symbols.has(s)) source.symbols.set(s, namedIn(source.text, s));
       if (!source.symbols.get(s)) bad.push(`${where}: \`${s}\` is not in ${path}`);
     }
   }
@@ -54,26 +76,31 @@ const PUBLIC = [
   [/\.ts\.net\b/, 'a Tailscale name'],
 ] as const;
 
-it('cached references still report each missing path and symbol, while accepting directories and valid symbols', () => {
+it('cached references still report each missing path and symbol, and a symbol that is only part of a word, while accepting directories and valid symbols', () => {
   const bad: string[] = [];
-  const text = '`src/` `directory description` `src/domain/types.ts` `Agent` `__knowledge_pack_missing_symbol__` `src/knowledge-pack-missing-fixture.ts`';
+  const text = '`src/` `directory description` `src/domain/types.ts` `Agent` `Agen` `__knowledge_pack_missing_symbol__` `src/knowledge-pack-missing-fixture.ts`';
   checkRefs('first entry', text, bad);
   checkRefs('second entry', text, bad);
   expect(bad).toEqual([
+    'first entry: `Agen` is not in src/domain/types.ts',
     'first entry: `__knowledge_pack_missing_symbol__` is not in src/domain/types.ts',
     'first entry: no src/knowledge-pack-missing-fixture.ts',
+    'second entry: `Agen` is not in src/domain/types.ts',
     'second entry: `__knowledge_pack_missing_symbol__` is not in src/domain/types.ts',
     'second entry: no src/knowledge-pack-missing-fixture.ts',
   ]);
 });
 
 describe('docs/troubleshooting.md', () => {
-  const doc = existsSync('docs/troubleshooting.md') ? read('docs/troubleshooting.md') : '';
-  const entries = doc.split(/^### /m).slice(1);
+  const files = [PLAYBOOK, ...playbookAreas(process.cwd())];
+  const doc = playbookText(process.cwd()) ?? '';
+  // Cut as the readers cut it (headings.mjs): a heading in a code fence starts no entry.
+  const entries = entryChunks(doc).map((c) => c.slice(4));
 
   it('exists, with entries', () => {
     expect(doc, 'docs/troubleshooting.md is missing').not.toBe('');
     expect(entries.length).toBeGreaterThanOrEqual(20);
+    for (const f of files) expect(existsSync(f), `${f} is named by the index and missing`).toBe(true);
   });
 
   it('every entry says how to check, the cause, the fix, when it was fixed and where the code is', () => {
@@ -82,7 +109,7 @@ describe('docs/troubleshooting.md', () => {
       const title = e.split('\n')[0]!.slice(0, 70);
       for (const f of ['Check', 'Cause', 'Fix', 'Fixed in', 'Code']) if (!new RegExp(`^- \\*\\*${f}:\\*\\*`, 'm').test(e)) bad.push(`${title}: no ${f}`);
       const fixed = /^- \*\*Fixed in:\*\*\s*(.*)$/m.exec(e)?.[1] ?? '';
-      for (const [, v] of fixed.matchAll(/`v(\d+\.\d+\.\d+)`/g)) if (!releases.has(v!)) bad.push(`${title}: v${v} is not a release in CHANGELOG.md`);
+      for (const [, v] of fixed.matchAll(/`v(\d+\.\d+\.\d+)`/g)) if (!releases.has(v!)) bad.push(`${title}: v${v} is not a release in CHANGELOG.md or docs/changelog/`);
       if (fixed && !/`v\d+\.\d+\.\d+`|—/.test(fixed)) bad.push(`${title}: Fixed in is a version in backticks or —`);
       const code = /^- \*\*Code:\*\*\s*(.*)$/m.exec(e)?.[1] ?? '';
       if (code && !refs(code).length) bad.push(`${title}: Code names no file`);
@@ -91,17 +118,45 @@ describe('docs/troubleshooting.md', () => {
     expect(bad).toEqual([]);
   });
 
+  // The index lists areas, not entries (HB-1632): a pointer names the area file, and the entry is there, its
+  // title having the words. An entry moved to another file, or retitled, fails it until the pointer follows.
+  it('an entry the code sends someone to by its words is there: in the file named, in its title', () => {
+    const named: Array<{ from: string; file: string; words: string }> = [];
+    const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true })
+      .flatMap((d) => (d.isDirectory() ? walk(join(dir, d.name)) : /\.(ts|js)$/.test(d.name) ? [join(dir, d.name)] : []));
+    const FILE = 'docs\\/troubleshooting(?:\\.md|\\/[A-Za-z0-9._-]+\\.md)';
+    for (const f of [...walk('src'), ...walk('web/app')]) {
+      // `docs/troubleshooting/<area>.md, "Two installs share one data folder"` and `see \"git host key\" in docs/troubleshooting/<area>.md`
+      for (const m of read(f).matchAll(new RegExp(`(${FILE}), "([^"]+)"|\\\\?"([^"\\\\]+)\\\\?" in (${FILE})`, 'g'))) {
+        named.push({ from: f, file: (m[1] ?? m[4])!, words: (m[2] ?? m[3])! });
+      }
+    }
+    expect(named.length).toBeGreaterThanOrEqual(2);
+    const entryTitlesOf = (text: string) => entryChunks(text).map((b) => b.slice(4).split('\n')[0]!.trim());
+    const astray = named.filter(({ file, words }) => {
+      if (file === PLAYBOOK || !existsSync(file)) return true;
+      return !entryTitlesOf(read(file)).some((t) => t.includes(words));
+    }).map((n) => `${n.from}: "${n.words}" in ${n.file}`);
+    expect(astray, 'Name the area file that has the entry (the index lists none), with words of its title').toEqual([]);
+  });
+
   it('is public: no addresses', () => {
-    for (const [re, what] of PUBLIC) expect(re.test(doc), `troubleshooting.md has ${what}: ${re.exec(doc)?.[0]}`).toBe(false);
+    for (const f of files) {
+      const text = existsSync(f) ? read(f) : '';
+      for (const [re, what] of PUBLIC) expect(re.test(text), `${f} has ${what}: ${re.exec(text)?.[0]}`).toBe(false);
+    }
   });
 });
 
 describe('docs/architecture-map.md', () => {
-  const doc = existsSync('docs/architecture-map.md') ? read('docs/architecture-map.md') : '';
+  // The index's head and every section file it names, as the search and the Hatchabot agent read them.
+  const doc = mapText('.') ?? '';
 
-  it('exists, with sections', () => {
+  it('exists, with sections, and every section file it names is there', () => {
     expect(doc, 'docs/architecture-map.md is missing').not.toBe('');
     expect(doc.match(/^## /gm)?.length ?? 0).toBeGreaterThanOrEqual(8);
+    expect(mapAreas('.').filter((f) => !existsSync(f)), `${ARCHITECTURE_MAP} names section files that are not there`).toEqual([]);
+    if (mapAreas('.').length) expect(doc.match(/^## /gm)!.length, `each file of docs/architecture-map/ is one "## " section, linked from ${ARCHITECTURE_MAP}`).toBe(mapAreas('.').length);
   });
 
   it('every file it names exists, and every symbol after a file is in it', () => {

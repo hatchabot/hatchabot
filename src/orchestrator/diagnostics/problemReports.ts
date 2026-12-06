@@ -50,7 +50,7 @@ export interface ProblemReports {
   /** The private names and known credentials a public report is masked with. Built for one report and dropped. */
   reportRedaction(caller: ReportCaller, agentRef?: string): Promise<PublicRedactContext>;
   /** A draft masked again as it leaves, with its link, file name and known problems. */
-  reportView(raw: ReportRow, ctx: PublicRedactContext): ReportRow & { issueUrl: string; trimmed: boolean; fileName: string; reviewPath: string; known: Array<{ title: string; fixedIn?: string }> };
+  reportView(raw: ReportRow, ctx: PublicRedactContext): ReportRow & { issueUrl: string; trimmed: boolean; fileName: string; reviewPath: string; known: Array<{ title: string; fixedIn?: string; file: string }> };
   /** The playbook entries a symptom most likely is, in full. */
   knownFor(symptom: string): ReturnType<typeof matchKnownProblems>;
   /** A file or folder of the installed source. Throws with the words for a 400. */

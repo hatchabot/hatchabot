@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: agentChannelLinks, chanIcon, editGroupName, httpsUrl, pendingTodoName, renderV2, retireMadeTodos,
+   V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP, V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2Find,
+   v2IconHTML, v2LoadCosts, v2LoadRecent, v2Mine, v2Money, v2PlaceInGroup, v2Sort, v2Status, v2View, v2ViewKey */
 
 // ---- the home screen (v2) -----------------------------------------------------
 // The icon home screen: agents as icons in groups, a click opens the agent to
@@ -611,7 +614,7 @@ async function addTodo(boxId = 'v2TodoNew') {
   } catch (e) { toast(e.message); }
 }
 async function removeTodo(id, name) {
-  if (!confirm(`Remove "${name}" from the plan?`)) return;
+  if (!await askConfirm(`Remove "${name}" from the plan?`)) return;
   try {
     await api(`/v1/agent-todos/${id}`, { method: 'DELETE' });
     await loadTodos();
@@ -892,7 +895,7 @@ async function v2MoveInGroup(id, delta, ev) {
 async function v2SetGroup(id, value) {
   let group = value;
   if (value === V2_NEW_GROUP) {
-    group = (prompt('Name the new group:') || '').trim();
+    group = (await askText('Name the new group:') || '').trim();
     if (!group) { $('v2GroupSel').value = v2Find(id)?.group || ''; return; }
   }
   try {
@@ -978,7 +981,7 @@ async function moveGroup(name, dir) {
 // Only on the person's own agents, not the management agent's icon.
 let v2MenuFor = null; // { id, back: the icon focus goes back to, items }
 const v2MenuOk = (el, a) => !!a && !el.dataset.v2fixed && v2Mine(a) && !a.ops;
-/** The menu's entries for this agent, by the rules its page's buttons follow (v2RenderSheetBar, v2Pane's overview). */
+/** The menu's entries for this agent, by the rules its page's buttons follow (v2RenderSheetBar, renderV2Pane's overview). */
 function v2MenuItems(a) {
   const id = a.id, n = a.name, run = a.state === 'RUNNING', built = !!a.runtimeRef;
   const items = [['Open', () => v2Open(id)], ['Settings', () => openV2Agent(id)]];
@@ -1162,8 +1165,8 @@ function v2RenderHub() {
  * it proposes arrives as ordinary cards.
  */
 async function askOpsSuggest(el) {
-  const person = pagePerson, epoch = voiceEpoch;
-  const current = () => person === pagePerson && epoch === voiceEpoch && !pagePersonAway && !pageSignedOut;
+  const person = pagePerson, epoch = latest.now('voice');
+  const current = () => person === pagePerson && epoch.ok() && !pagePersonAway && !pageSignedOut;
   if (el) { el.dataset.busy = '1'; el.textContent = 'Asking…'; }
   // It is a real turn on a real model — half a minute is normal, and a silent
   // button for that long reads as broken.
@@ -1182,10 +1185,11 @@ async function askOpsSuggest(el) {
 }
 
 async function v2SetupOps(btn) {
-  btn.disabled = true; btn.textContent = 'Setting up…';
   try {
-    await api('/v1/ops-agent', { method: 'POST', body: {} });
-    toast('Setting up your Hatchabot agent — about a minute.', 6000);
-    await refresh(false);
-  } catch (e) { toast(e.message, 9000); btn.disabled = false; btn.textContent = 'Set it up'; }
+    await withBusy(btn, async () => {
+      await api('/v1/ops-agent', { method: 'POST', body: {} });
+      toast('Setting up your Hatchabot agent — about a minute.', 6000);
+      await refresh(false);
+    }, { busy: 'Setting up…', done: 'Set it up', on: 'failed' });
+  } catch (e) { toast(e.message, 9000); }
 }

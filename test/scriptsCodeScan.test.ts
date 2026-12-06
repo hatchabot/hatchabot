@@ -19,7 +19,7 @@ import { join } from 'node:path';
  * helpers, word for word (restart.sh, setup-host.sh, first-run-link.sh,
  * ensure-deps.sh).
  */
-const SCANNED_WHOLE = ['upgrade.sh', 'deploy-release.sh', 'upgrade-helpers.sh', 'restart.sh', 'setup-host.sh', 'first-run-link.sh', 'ensure-deps.sh'];
+const SCANNED_WHOLE = ['upgrade.sh', 'deploy-release.sh', 'upgrade-helpers.sh', 'service-env.sh', 'restart.sh', 'setup-host.sh', 'first-run-link.sh', 'ensure-deps.sh'];
 
 const FORMS: Array<[string, RegExp]> = [
   ['a case pattern on the `in` line', /(?:^|[;&|({)]|\b(?:do|then|else)\b)\s*case\s.*?\sin[ \t]+[^\s#]/],

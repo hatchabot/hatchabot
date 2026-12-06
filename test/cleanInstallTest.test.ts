@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
 import { endedOn, resultOf } from '../scripts/live.mjs';
 import { doctorReport, type DoctorFacts } from '../src/doctor.js';
+import { bounded } from './helpers/scriptRun.js';
 
 /**
  * scripts/clean-install-test.sh with no VM: a temp HOME and a PATH holding only
@@ -14,6 +15,13 @@ import { doctorReport, type DoctorFacts } from '../src/doctor.js';
  * prove how a real VM or a real firewall behaves; the `clean-install` live tests do.
  */
 const TOOLS = ['bash', 'sh', 'date', 'mkdir', 'chmod', 'grep', 'sed', 'tail', 'seq', 'uname', 'tr', 'cat', 'dirname', 'cut', 'nproc', 'timeout', 'rm', 'awk', 'getconf', 'touch'];
+/** Where each of TOOLS is on this machine, looked up once for the file: one shell, not twenty a run (HB-1631). */
+const TOOL_PATHS = spawnSync('bash', ['-c', 'for t; do command -v "$t" || echo; done', '_', ...TOOLS], { encoding: 'utf8' }).stdout.split('\n');
+/**
+ * A run's bound (`bounded`): a run takes a second or two with the machine idle (the waits' sixty tries
+ * the longest); at 25 s, inside a test's thirty, one that hangs fails there, named (HB-1631).
+ */
+const RUN_MS = 25_000;
 
 type World = {
   /** Bash, run for each "is cloud-init done?": prints what the VM would. `$c` is the count of asks. */
@@ -43,11 +51,11 @@ function run(w: World, args: string[] = [], script = 'scripts/clean-install-test
   const root = mkdtempSync(join(tmpdir(), 'hb-clean-')); dirs.push(root);
   const bin = join(root, 'bin'), home = join(root, 'home');
   mkdirSync(bin); mkdirSync(home);
-  for (const t of TOOLS) {
-    const p = spawnSync('bash', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim();
+  TOOLS.forEach((t, i) => {
+    const p = TOOL_PATHS[i]!.trim();
     expect(p, t).not.toBe('');
     symlinkSync(p, join(bin, t));
-  }
+  });
   const shim = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   shim('id', 'echo "ubuntu lxd"');
   shim('sg', `echo "sg $*" >>'${root}/sg.log'; exit 1`);
@@ -98,10 +106,10 @@ case "$*" in
     echo "PASS the first account is the host owner"; exit 0 ;;
 esac
 exit 0`);
-  const r = spawnSync(join(bin, 'bash'), [resolve(script), ...args], {
-    cwd: root, encoding: 'utf8', timeout: 60_000,
+  const r = bounded(script, RUN_MS, spawnSync(join(bin, 'bash'), [resolve(script), ...args], {
+    cwd: root, encoding: 'utf8', timeout: RUN_MS,
     env: { HOME: home, PATH: bin },
-  });
+  }));
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
   const lxc = read('lxc.log').split('\n').filter(Boolean);
   const runDir = join(home, 'hatchabot-clean-install');
@@ -113,7 +121,6 @@ exit 0`);
     vmLog: () => { const f = join(runDir, runs[0] ?? 'none', 'vm-stopped.log'); return existsSync(f) ? readFileSync(f, 'utf8') : ''; },
   };
 }
-const T = 30_000;
 const DOCKER_BLAMED = /Docker's firewall is dropping|sudo iptables -I DOCKER-USER/;
 
 describe('the wait for cloud-init (HB-0381)', () => {
@@ -128,13 +135,13 @@ describe('the wait for cloud-init (HB-0381)', () => {
     expect(r.read('count.probe').trim()).toBe('5');
     expect(r.lxc.findIndex((l) => l.includes('ping -c1 -W5 1.1.1.1'))).toBeGreaterThan(r.lxc.findLastIndex((l) => l.includes('command -v cloud-init')));
     expect(r.code, r.out).toBe(0);
-  }, T);
+  });
 
   it('an image with no cloud-init is ready as soon as it answers', () => {
     const r = run({ probe: `[ "$c" -le 2 ] && exit 1; echo "no cloud-init"` }, ['--no-upgrade']);
     expect(r.read('count.probe').trim()).toBe('3');
     expect(r.code, r.out).toBe(0);
-  }, T);
+  });
 
   it('cloud-init disabled, or finished in error, is not waited out', () => {
     const off = run({ probe: 'echo "cloud-init status: disabled"' }, ['--no-upgrade']);
@@ -143,7 +150,7 @@ describe('the wait for cloud-init (HB-0381)', () => {
     const err = run({ probe: 'echo "cloud-init status: error"' }, ['--no-upgrade']);
     expect(err.read('count.probe').trim()).toBe('1');
     expect(err.out).toMatch(/status: error: going on/);
-  }, T);
+  });
 
   it('60 tries with cloud-init still running: says so, blames the VM or the machine, and goes no further', () => {
     const r = run({ probe: 'echo "cloud-init status: running"' });
@@ -154,20 +161,20 @@ describe('the wait for cloud-init (HB-0381)', () => {
     expect(r.pings).toBe(0);
     expect(r.installs).toBe(0);
     expect(r.code).toBe(1);
-  }, T);
+  });
 
   it('60 tries with no answer at all: says that', () => {
     const r = run({ probe: 'exit 1' });
     expect(r.read('count.probe').trim()).toBe('60');
     expect(r.out).toMatch(/not ready after 60 tries, \d+ seconds \(its agent never answered\)/);
     expect(r.code).toBe(1);
-  }, T);
+  });
 
   it('an agent that answered and then stopped: says that instead', () => {
     const r = run({ probe: '[ "$c" = 1 ] && { echo "cloud-init status: running"; exit 0; }; exit 1' });
     expect(r.out).toMatch(/not ready after 60 tries, \d+ seconds \(its agent stopped answering\)/);
     expect(r.code).toBe(1);
-  }, T);
+  });
 
   it('says how long the wait really was, not what 60 quiet tries would take', () => {
     // The real clock barely moves with a shim for sleep: `waited` is read from the script and run with SECONDS set.
@@ -186,7 +193,7 @@ describe('the ping (HB-0381)', () => {
     expect(r.pings).toBe(4);
     expect(r.out).not.toMatch(/no internet/);
     expect(r.code, r.out).toBe(0);
-  }, T);
+  });
 
   it('is bounded: 24 tries, then "no internet"', () => {
     const r = run({ ping: 'exit 1', route: '' });
@@ -194,20 +201,20 @@ describe('the ping (HB-0381)', () => {
     expect(r.out).toMatch(/✗ the VM has no internet/);
     expect(r.installs).toBe(0);
     expect(r.code).toBe(1);
-  }, T);
+  });
 
   it('no default route: the VM or machine, with no word of Docker', () => {
     const r = run({ ping: 'exit 1', route: '', firewall: { forward: '-P FORWARD DROP', dockerUser: '-N DOCKER-USER' } });
     expect(r.out).toMatch(/no default route/);
     expect(r.out).toMatch(/load average now/);
     expect(r.out).not.toMatch(/Docker/);
-  }, T);
+  });
 
   it('cannot reach the bridge: not Docker, whose rules are for what passes through', () => {
     const r = run({ ping: 'exit 1', gatewayPing: 1, firewall: { forward: '-P FORWARD DROP', dockerUser: '-N DOCKER-USER' } });
     expect(r.out).toMatch(/cannot reach LXD's bridge \(198\.51\.100\.1\)/);
     expect(r.out).not.toMatch(/Docker/);
-  }, T);
+  });
 
   it('an LXD that does not answer is not a finding: no route or bridge is blamed', () => {
     for (const w of [{ routeSilent: true }, { gatewaySilent: true }]) {
@@ -217,13 +224,13 @@ describe('the ping (HB-0381)', () => {
       expect(r.out, said).toMatch(/load average now/);
       expect(r.out, said).not.toMatch(/no default route|cannot reach LXD's bridge|Docker/);
     }
-  }, T);
+  });
 
   it('this machine offline too: says that, not Docker', () => {
     const r = run({ ping: 'exit 1', hostPing: 1, firewall: { forward: '-P FORWARD DROP', dockerUser: '-N DOCKER-USER' } });
     expect(r.out).toMatch(/This machine cannot reach the internet either/);
     expect(r.out).not.toMatch(/Docker/);
-  }, T);
+  });
 
   it('Docker\'s firewall is named, with the fix, only when that is what was found', () => {
     const found = run({ ping: 'exit 1', firewall: { forward: '-P FORWARD DROP\n-A FORWARD -j DOCKER-USER', dockerUser: '-N DOCKER-USER\n-A DOCKER-USER -j RETURN' } });
@@ -239,14 +246,14 @@ describe('the ping (HB-0381)', () => {
       expect(r.out, JSON.stringify(firewall)).not.toMatch(DOCKER_BLAMED);
       expect(r.out).toMatch(/Docker's firewall is not what drops it/);
     }
-  }, T);
+  });
 
   it('a firewall it cannot read: says how to look, and blames nothing', () => {
     const r = run({ ping: 'exit 1', firewall: null });
     expect(r.out).not.toMatch(DOCKER_BLAMED);
     expect(r.out).toMatch(/could not be read without a password/);
     expect(r.out).toMatch(/sudo iptables -S DOCKER-USER/);
-  }, T);
+  });
 });
 
 describe('a VM that stops by itself (HB-0381)', () => {
@@ -263,14 +270,14 @@ describe('a VM that stops by itself (HB-0381)', () => {
     blamed(r);
     expect(r.read('count.probe').trim()).toBe('2');
     expect(r.pings).toBe(0);
-  }, T);
+  });
 
   it('during the pings: not "no internet"', () => {
     const r = run({ ping: 'touch "$R/stopped"; exit 1' });
     blamed(r);
     expect(r.pings).toBe(1);
     expect(r.out).not.toMatch(/no internet/);
-  }, T);
+  });
 
   it('during the install: not the install\'s failure, and LXD\'s lines are kept', () => {
     const r = run({ stopAt: 'install' });
@@ -279,31 +286,31 @@ describe('a VM that stops by itself (HB-0381)', () => {
     expect(r.read('journal.log')).toMatch(/-u snap\.lxd\.daemon --since/);
     expect(r.vmLog()).toMatch(/Instance stopped instance=hb-clean-/);
     expect(r.vmLog()).not.toMatch(/another line/); // only the lines naming this VM
-  }, T);
+  });
 
   it('in a step that prints nothing without it: the run does not end as a pass', () => {
     const r = run({ stopAt: 'firstrun' }, ['--no-upgrade']);
     blamed(r);
     expect(r.out).not.toMatch(/── \d+ passed/);
-  }, T);
+  });
 
   it('names no cause: the reason VMs stop is still not known', () => {
     const r = run({ stopAt: 'install' });
     expect(r.out).not.toMatch(/out of memory|OOM|because of (the )?load|caused by/i);
-  }, T);
+  });
 
   it('a failed install on a running VM stays the install\'s failure', () => {
     const r = run({ installOk: false });
     expect(r.out).toMatch(/✗ install from/);
     expect(r.out).not.toMatch(/stopped by itself|not of the install/);
     expect(r.code).toBe(1);
-  }, T);
+  });
 
   it('an LXD too busy to answer is not a stopped VM', () => {
     const r = run({ installOk: false, infoFails: true });
     expect(r.out).toMatch(/✗ install from/);
     expect(r.out).not.toMatch(/stopped by itself/);
-  }, T);
+  });
 });
 
 describe('the whole run with no VM (HB-0378)', () => {
@@ -314,11 +321,11 @@ describe('the whole run with no VM (HB-0378)', () => {
     expect(r.code, r.out).toBe(0);
     expect(r.out).toMatch(/SKIP: step 4 did not run \(no --ai-source\)/);
     expect(resultOf(r.code, r.out, 'v9.1.0')).toBe('skip');
-  }, T);
+  });
   it('logs the load on a run that goes well, so a rerun can be compared with a failure', () => {
     const r = run({ before: 'v9.0.0', after: 'v9.1.0' });
     expect(r.out).toMatch(/load average now: [\d.]+ [\d.]+ [\d.]+/);
-  }, T);
+  });
   it('its last line says the version it ended on, in the form live.mjs reads', () => {
     const r = run({ before: 'v9.0.0', after: 'v9.1.0' });
     expect(r.code, r.out).toBe(0);
@@ -328,7 +335,7 @@ describe('the whole run with no VM (HB-0378)', () => {
     expect(resultOf(r.code, withStep4(r.out), 'v9.2.0')).toBe('skip');
     expect(r.out).toMatch(/deleted hb-clean-/);
     expect(r.read('sg.log')).toBe(''); // the shim for lxc was the only way in
-  }, T);
+  });
   it('a pre-release or test bundle keeps its whole tag, so it can pass only as itself', () => {
     for (const [tag, plain] of [['v2.132.0-test', 'v2.132.0'], ['v2.172.0-rc.1', 'v2.172.0']] as const) {
       const r = run({ before: tag }, ['--no-upgrade']);
@@ -336,12 +343,12 @@ describe('the whole run with no VM (HB-0378)', () => {
       expect(resultOf(r.code, withStep4(r.out), tag)).toBe('pass');
       expect(resultOf(r.code, withStep4(r.out), plain)).toBe('skip'); // the false pass: a branch's bundle clearing the plain release
     }
-  }, T);
+  });
 
   it('--no-upgrade ends on what the channel installed', () => {
     const r = run({ before: 'v9.0.0' }, ['--no-upgrade']);
     expect(endedOn(r.out)).toBe('v9.0.0');
-  }, T);
+  });
 });
 
 describe('the version it reads from doctor (HB-0404)', () => {
@@ -394,5 +401,5 @@ describe('the version it reads from doctor (HB-0404)', () => {
     expect(r.out).toContain('hbt upgrade v9.1.0: v9.0.0 → v9.1.0');
     expect(endedOn(r.out)).toBe('v9.1.0');
     expect(resultOf(r.code, r.out.replace(/^SKIP: step 4 .*$/m, ''), 'v9.1.0')).toBe('pass'); // as withStep4 above
-  }, T);
+  });
 });

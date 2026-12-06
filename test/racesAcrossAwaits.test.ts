@@ -16,6 +16,8 @@ import { machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
 import { agentMemoryLimits } from '../src/domain/swap.js';
 import { GOOGLE_CLIENT_REF, materializeConnections } from '../src/orchestrator/google/googleConnections.js';
 import { beginOperation, filesReplacingCount, noteFilesReplacing } from '../src/orchestrator/coordination/operations.js';
+import { midMonthClock } from './helpers/clock.js';
+import { turnWatch } from './helpers/lockTurns.js';
 
 /**
  * A check made before an await reserves nothing: each of these held one
@@ -88,7 +90,7 @@ describe('removing a runner (HB-0512)', () => {
   it('sweeps its finished one-shots while it still answers', async () => {
     const runner = new MockProvider();
     const sweeps: unknown[] = [];
-    (runner as unknown as { sweepOneShots: (o: unknown) => Promise<number> }).sweepOneShots = async (o) => { sweeps.push(o); return 1; };
+    runner.oneShots = { sweepOneShots: async (o) => { sweeps.push(o); return 1; }, stopVolumeWriters: async () => undefined, forgetVolumeWriters: () => {} };
     const w = await world({ providers: [['runner-mock', runner]] });
     w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'docker', provider: 'runner-mock', name: 'shed', settings: {}, createdAt: 'now' } as never);
     const r = await w.inject('DELETE', '/v1/hosts/h2');
@@ -100,7 +102,7 @@ describe('removing a runner (HB-0512)', () => {
 
   it('says what it could not remove there', async () => {
     const runner = new MockProvider();
-    (runner as unknown as { sweepOneShots: () => Promise<number> }).sweepOneShots = async () => { throw new Error('docker said no'); };
+    runner.oneShots = { sweepOneShots: async () => { throw new Error('docker said no'); }, stopVolumeWriters: async () => undefined, forgetVolumeWriters: () => {} };
     const w = await world({ providers: [['runner-mock', runner]] });
     w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'docker', provider: 'runner-mock', name: 'shed', settings: {}, createdAt: 'now' } as never);
     const r = await w.inject('DELETE', '/v1/hosts/h2');
@@ -1451,7 +1453,8 @@ describe('a change to the core files that hangs (HB-0566)', () => {
     }) as never;
     const snapping = ['k8', 'k9'].map((id) => Promise.resolve(w.inject('POST', `/v1/agents/${id}/snapshots`, { label: 'Before the recital' })));
     await g.reached;
-    // Each docker call takes a moment; the docs sync after a push (cat) is off the reply.
+    // Each docker call takes a moment, on the clock faked below (no real time);
+    // the docs sync after a push (cat) is off the reply.
     let running = 0;
     let most = 0;
     w.provider.execShell = (async (ref: string, script: string) => {
@@ -1597,8 +1600,9 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
     const archiving = Promise.resolve(w.inject('POST', '/v1/agents/a1/archive', {}));
     await g.reached;
     // A save that passed the route's checks while the archive dropped the row: its turn on the row comes after the drop.
+    const turns = turnWatch();
     const saving = Promise.resolve(w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values }));
-    await new Promise((r) => setTimeout(r, 100));
+    await turns.waitsOrEnds("the save waiting for the row's turn", saving); // HB-1631: was 100 ms
     g.release();
     const [archived, saved] = await Promise.all([archiving, saving]);
     expect(archived.statusCode, archived.body).toBe(200);
@@ -1630,8 +1634,9 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
     secrets.delete = async (r: string) => { if (hold && r.startsWith('app-pending/')) { hold = false; g.signal(); await g.held; } return del(r); };
     const deleting = Promise.resolve(w.inject('DELETE', '/v1/agents/a1'));
     await g.reached;
+    const turns = turnWatch();
     const saving = Promise.resolve(w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: {} }));
-    await new Promise((r) => setTimeout(r, 100));
+    await turns.waitsOrEnds("the save waiting for the row's turn", saving); // HB-1631: was 100 ms
     g.release();
     const [deleted, saved] = await Promise.all([deleting, saving]);
     expect(deleted.statusCode, deleted.body).toBeLessThan(300);
@@ -1721,6 +1726,7 @@ describe('peers changed while an agent was down (HB-0465)', () => {
   });
 
   it('a budget\'s resume starts it as it is: only the owner\'s Start rebuilds it for peers', async () => {
+    midMonthClock();
     const w = await world();
     await addAgent(w, 'b7', 'herb-garden', 'STOPPED');
     await addAgent(w, 'b8', 'compost-log', 'RUNNING');

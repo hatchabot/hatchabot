@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
+import { sixAtATimeWhenReady } from '../../util/queues.js';
+import { containerUp, type UpWait } from '../coordination/afterRestart.js';
 import { AgentBusyError, freedWithin, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../coordination/busy.js';
 import { syncDataSourceDocs } from './agentsMd.js';
 
@@ -23,8 +25,8 @@ import { syncDataSourceDocs } from './agentsMd.js';
  * agent's next rebuild. Let go only once the sections are on the file
  * (`syncDocsFor`); one refused (busy) or that failed (its container not up,
  * its write refused) stays owed, for the next sync of that agent that runs or
- * the next process, which syncs each agent still owed one (`resumeOperations`
- * in src/api/routes.ts, through `syncDocsFor`).
+ * the next process, which syncs each agent still owed one (`resumeOwed`, run
+ * by `resumeOperations` in src/api/routes.ts, through `syncDocsFor`).
  *
  * Its write is in the agent's AGENTS.md turn (the agent files service's
  * `withAgentsMdTurn`). It was three functions of `registerRoutes`
@@ -35,6 +37,16 @@ export interface DocsSync {
   syncDocsHeld(a: Agent, provider?: RuntimeProvider): Promise<void>;
   /** The sync for one ask (the boot's, for each one still owed): its hold let go, only if it is still that ask, once the sections are on the file. Never rejects. */
   syncDocsFor(a: Agent, provider: RuntimeProvider, ask: string, waits?: number): Promise<void>;
+  /**
+   * At boot (HB-0834): the syncs the last process owed (`owed`, read before
+   * the boot's pass over the operations), each run once its agent's own
+   * operations are settled (`settledFor`), six at a time, on a container that
+   * is up (waited for a little, `upWait`, as its model and limits are, then
+   * still owed). One synced or asked again since is that ask's; one whose
+   * agent is not running here any more is let go (its next setup or rebuild
+   * writes the sections). The routes' boot ran it until HB-1619.
+   */
+  resumeOwed(owed: Array<{ agentId: string; value: string }>, settledFor: (agentId: string) => Promise<unknown>, upWait: UpWait): Promise<unknown>;
 }
 
 export interface DocsSyncDeps {
@@ -77,5 +89,19 @@ export function createDocsSync(deps: DocsSyncDeps): DocsSync {
     await syncDocsFor(now, provider, ask, waits);
   };
 
-  return { syncDocsHeld, syncDocsFor };
+  const resumeOwed: DocsSync['resumeOwed'] = (owed, settledFor, upWait) =>
+    sixAtATimeWhenReady(owed, (o) => settledFor(o.agentId), async ({ agentId, value }) => {
+      if (store.agentHold(agentId, 'docs-sync') !== value) return; // synced by this process since, or asked again
+      const a = store.getAgent(agentId);
+      if (!a || a.state !== 'RUNNING' || !a.runtimeRef || a.migratedTo) { store.clearAgentHold(agentId, 'docs-sync', value); return; }
+      const provider = providerFor(a.hostId);
+      // A container the record says is running that is not up yet (the whole
+      // machine restarted, and Docker has not started it again): waited for a
+      // little, as its model and limits are, then still owed (afterRestart.ts).
+      if (!(await containerUp(provider, a.runtimeRef, upWait))) return;
+      // For the ask it is owed, so one this process made since (whose own sync serves it) is not let go here.
+      await syncDocsFor(a, provider, value);
+    });
+
+  return { syncDocsHeld, syncDocsFor, resumeOwed };
 }

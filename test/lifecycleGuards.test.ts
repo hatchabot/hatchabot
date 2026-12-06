@@ -6,6 +6,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { until } from './helpers/until.js';
 
 /**
  * Route-level guards around agents that are mid-operation or moved away.
@@ -186,6 +187,22 @@ describe('per-account agent cap', () => {
     } finally { delete process.env.HATCHABOT_MAX_AGENTS_TOTAL; }
   });
 
+  it('a request that passed the cap and then failed gives its place back with its answer: the next is let in (HB-1619)', async () => {
+    const { f, store } = await world();
+    store.setAgentState('a1', 'ARCHIVED'); // no live agent: one place under a cap of 1
+    process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '1';
+    try {
+      // Each holds the one place from its cap check until it answers, and makes no row.
+      const restore = await f.inject({ method: 'POST', url: '/v1/agents/no-such-agent/restore', headers: as });
+      expect(restore.statusCode).toBe(404);
+      const imported = await f.inject({ method: 'POST', url: '/v1/agents/import', headers: { ...as, 'content-type': 'application/octet-stream' }, payload: Buffer.alloc(0) });
+      expect(imported.json()).toEqual({ error: 'Send the .hatchabot file as the request body.' });
+      expect(imported.statusCode).toBe(400);
+      const res = await f.inject({ method: 'POST', url: '/v1/agents', headers: as, payload: { name: 'Second', aiProfileId: 'p1', hostId: 'h1' } });
+      expect(res.statusCode).toBe(202);
+    } finally { delete process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT; }
+  });
+
   it('does NOT count archived agents toward the cap (they hold no bot/container)', async () => {
     const { f, store } = await world();
     const prev = process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT;
@@ -300,7 +317,11 @@ describe('audit 2026-09-11 follow-ups', () => {
     const f = Fastify();
     await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as any });
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5']) expect((await f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as, payload: {} })).statusCode).toBe(202);
-    await new Promise((r) => setTimeout(r, 150));
+    // Where they stay while the gate is shut: three at the provider, the rebuilds of
+    // r4 and r5 still queued on their records. A limit of four never has both
+    // queued at once with three started (HB-1631: was 150 ms of sleep).
+    const waiting = () => ['r1', 'r2', 'r3', 'r4', 'r5'].filter((id) => store.listOperations([id]).some((o) => o.kind === 'rebuild' && o.status === 'queued'));
+    await until('three rebuilds at the provider and those of r4, r5 queued', () => started === 3 && waiting().join() === 'r4,r5');
     expect(started).toBe(3); // r4, r5 are queued, not running
     release();
     const deadline = Date.now() + 25_000;

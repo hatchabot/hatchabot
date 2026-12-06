@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
@@ -13,6 +13,7 @@ import { newBootForTests } from '../src/orchestrator/coordination/operations.js'
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { until } from './helpers/until.js';
 
 /**
  * Telegram's spare bots while Telegram is slow to answer: what a bot is
@@ -44,6 +45,20 @@ const gate = () => {
 
 /** A moment for whatever is not held to run its course. */
 const aMoment = () => new Promise((r) => setTimeout(r, 30));
+/** The pool's clock (Date) and its waits (setTimeout) faked and standing still until the test moves them; real again when the test ends. */
+const stillClock = () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+};
+/**
+ * A lease's answer (the bot's handle, or the error's name), waited for while the faked clock stands still: a lease
+ * that waits on its timer never answers, and this fails naming what it waited for (HB-1631).
+ */
+const answeredWithClockStill = async (lease: Promise<{ accountId: string }>, what = 'the lease') => {
+  let answer: string | undefined;
+  void lease.then((c) => { answer = c.accountId; }, (err: Error) => { answer = err.name; });
+  return until(`${what}: an answer with the clock standing still (not after a wait)`, () => answer);
+};
 
 function world(poolOpts: { goodbyeWaitMs?: number } = {}) {
   const db = new Database(':memory:');
@@ -251,16 +266,15 @@ describe('a spare asked for while its farewell goes out (HB-1266)', () => {
     await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
     await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
     w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: 'telegram/bot/mealplannerbot', deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
+    // The pool's clock and its waits are faked, and only the test moves them (HB-1631).
+    stillClock();
     // Let go; its caller then failed before it removed the row.
     await w.pool.release('mealplannerbot', { reason: 'swapped', agentId: 'a1' });
     expect(w.pool.availableCount(OWNER)).toBe(1);
-    await new Promise((r) => setTimeout(r, 250));
+    vi.advanceTimersByTime(250); // past the 200 ms a lease waits for that row
     expect(w.pool.availableCount(OWNER)).toBe(0);
-    const started = Date.now();
-    const lease = await w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER })
-      .then((c) => c.accountId, (err: Error) => err.name);
-    expect(lease).toBe('PoolExhaustedError');
-    expect(Date.now() - started).toBeLessThan(150);
+    // Not waited for: the lease answers while the clock stands still.
+    expect(await answeredWithClockStill(w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER }))).toBe('PoolExhaustedError');
   });
 
   it('waits no longer than its bound: a farewell that does not end leaves the pool empty for that lease', async () => {
@@ -281,15 +295,17 @@ describe('a spare asked for while its farewell goes out (HB-1266)', () => {
         await w.pool.addToPool('gardenlogbot', 'tok-garden', OWNER);
         await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
       }
-      const started = Date.now();
-      const lease = w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER })
-        .then((c) => c.accountId, (err: Error) => err.name);
-      await aMoment();
+      // The lease's wait is a faked timer the test never moves: taken at all, the spare was taken when it came,
+      // not at the end of the farewell's second (HB-1631).
+      stillClock();
+      const timers = vi.getTimerCount();
+      const lease = answeredWithClockStill(w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER }), how);
+      await until(`${how}: the lease to wait for the bot saying goodbye`, () => vi.getTimerCount() > timers);
       if (how === 'added') await w.pool.addToPool('gardenlogbot', 'tok-garden', OWNER);
       else if (how === 'given back') w.pool.returnUnused('gardenlogbot', 'a3');
       else await w.pool.release('gardenlogbot', { reason: 'swapped', agentId: 'a3' });
       expect(await lease, how).toBe('gardenlogbot');
-      expect(Date.now() - started, how).toBeLessThan(800);
+      vi.useRealTimers();
       g.open();
       await release;
     }
@@ -308,11 +324,10 @@ describe('a spare asked for while its farewell goes out (HB-1266)', () => {
 
   it('a bot it may not have (Change bot\'s own) is not waited for', async () => {
     const { w, g, release } = await sayingGoodbye();
-    const started = Date.now();
-    const during = await w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER, exclude: ['mealplannerbot'] })
-      .then((c) => c.accountId, (err: Error) => err.name);
+    stillClock();
+    const during = await answeredWithClockStill(w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER, exclude: ['mealplannerbot'] }));
     expect(during).toBe('PoolExhaustedError');
-    expect(Date.now() - started).toBeLessThan(5_000);
+    vi.useRealTimers();
     g.open();
     await release;
   });
@@ -345,6 +360,33 @@ describe('two releases of one bot at once (HB-1265)', () => {
     expect(w.pool.pendingName('mealplannerbot')).toBeUndefined();
     expect(w.names.get('tok-meal')).toBe('Garden Log');
     // Both farewells went out before the new agent's notice.
+    expect(w.sent.map(([, , t]) => /— end of this agent —/.test(t) ? 'farewell' : /this bot is now/.test(t) ? 'notice' : t)).toEqual(['farewell', 'farewell', 'notice']);
+  });
+
+  it('the first farewell to end, while the other is still out, does not free the bot either (HB-1622 review)', async () => {
+    const w = world();
+    w.agent('a1', 'Meal Planner');
+    w.agent('a2', 'Budget Tracker');
+    w.agent('a3', 'Garden Log');
+    await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
+    await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    w.store.insertMembership({ id: 'm1', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active', channelUserId: '9001' });
+    w.store.insertMembership({ id: 'm2', agentId: 'a2', userId: 'user-two', role: 'owner', status: 'active', channelUserId: '9002' });
+    const toFirst = w.hold('sendMessage', 'tok-meal', '9001');
+    const toSecond = w.hold('sendMessage', 'tok-meal', '9002');
+    const first = w.pool.release('mealplannerbot', { reason: 'deleted', agentId: 'a1' });
+    await toFirst.reached;
+    const second = w.pool.release('mealplannerbot', { reason: 'deleted', agentId: 'a2' });
+    await toSecond.reached;
+    // The farewell that went out first ends first; the second is still out.
+    toFirst.open();
+    await first;
+    const during = w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
+    await aMoment();
+    expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
+    toSecond.open();
+    await second;
+    expect((await during).accountId).toBe('mealplannerbot');
     expect(w.sent.map(([, , t]) => /— end of this agent —/.test(t) ? 'farewell' : /this bot is now/.test(t) ? 'notice' : t)).toEqual(['farewell', 'farewell', 'notice']);
   });
 });

@@ -15,6 +15,7 @@ import { LOCAL_MODEL, modelOption } from '../../domain/modelOptions.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
+import { keyedLock, underWay } from '../../util/queues.js';
 
 /** Said where an alarm is set, when no chat reaches its owner: what still works, and how to hear (HB-0403). */
 export const NO_CHAT_NOTE = 'No chat app can reach you for this, so no message will come. A limit still acts and shows under Alerts at 100%; a step shows only in the tile\'s tooltip. To be told, give your Hatchabot agent a chat app and link yourself on it.';
@@ -55,9 +56,9 @@ export interface MachineBudgetView { budget?: BudgetView; alertEvery?: StepView;
  * cheaper model and their undoing, a paused agent's bot answering whoever
  * writes, and the budgets and step alarms an owner sets.
  *
- * Its state, sorted (HB-0809): the pass under way (`budgetPassing`) and the
- * paused replies' sweep under way (`replySweeping`), plain variables: one at
- * a time. What a pass decided is in the store (`budget_pauses`); a model it
+ * Its state, sorted (HB-0809): the passes, one at a time in the order asked
+ * (`budgetPassing`, a `keyedLock`), and the paused replies' sweep under way
+ * (`replySweeping`, an `underWay`), one at a time. What a pass decided is in the store (`budget_pauses`); a model it
  * switched is asked for there (`apply`, HB-0809), and at the start
  * `AgentSettings.resume()` tells every running agent its memory budget.
  *
@@ -170,12 +171,11 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
   /**
    * Budgets (budgets.ts): after each usage pass, and at once when a budget
    * changes (record: false — the cost days are as fresh as the last pass).
-   * One pass at a time.
+   * One pass at a time, each asked for its own, in the order asked.
    */
-  let budgetPassing: Promise<unknown> | null = null;
+  const budgetPassing = keyedLock();
   const runBudgetPass = (opts: { record?: boolean } = {}): Promise<unknown> => {
     const go = async () => {
-      if (budgetPassing) await budgetPassing.catch(() => {});
       // A cheaper-model retry follows a restoration and a possibly slow
       // stop. Remember which restoration is ours across both waits, so an
       // owner edit during the stop is not overwritten before retry begins.
@@ -322,20 +322,18 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
         warn: (event, detail) => { deps.warn(detail, event); },
       }, Date.now(), opts).catch((err) => { deps.warn({ err: String(err) }, 'budget.pass_failed'); });
     };
-    const p = go().finally(() => { if (budgetPassing === p) budgetPassing = null; });
-    budgetPassing = p;
-    return p;
+    return budgetPassing.run('', go);
   };
   // A paused agent's bot answers whoever writes to it, once a chat (budgets.ts).
-  let replySweeping = false;
+  const replySweeping = underWay();
   const runPausedReplies = async () => {
-    if (replySweeping) return;
-    replySweeping = true;
+    const pass = replySweeping.tryEnter();
+    if (!pass) return;
     try {
       if (!store.listBudgetPauses({ open: true }).some((p) => p.kind === 'pause')) return;
       await pausedReplySweep({ store, secretOf: (ref) => deps.secretOf(ref), log: (event, detail) => { trace(String(detail.agentId ?? 'admin'))(event, detail); } }); }
     catch (err) { deps.warn({ err: String(err) }, 'budget.reply_failed'); }
-    finally { replySweeping = false; }
+    finally { pass(); }
   };
   const replies = deps.pausedReplyEveryMs > 0 ? setInterval(() => { void runPausedReplies(); }, deps.pausedReplyEveryMs).unref() : undefined;
 

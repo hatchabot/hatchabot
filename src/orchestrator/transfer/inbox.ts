@@ -62,6 +62,10 @@ export interface Inbox {
    * error thrown (TransferError for the file's refusals).
    */
   accept(shareId: string, share: { blob: Buffer; sourceAgentId?: string | null }, me: ShareCaller, o: { name?: string; aiProfileId?: string; hostId?: string; values?: Record<string, string>; onRow?: () => void }): Promise<{ agent: Agent; needs: unknown }>;
+  /** A share claimed for its Accept, before anything is awaited: false when it was accepted or dismissed already (HB-1621: the route's write). */
+  claim(shareId: string, ownerId: string): boolean;
+  /** A share turned away (HB-1621: the route's write). */
+  dismiss(shareId: string, ownerId: string): void;
 }
 
 /** What the inbox needs from the process it runs in. Functions only, so a test hands it fakes. */
@@ -81,6 +85,8 @@ export function createInbox(deps: InboxDeps): Inbox {
   const { store, providerFor, trace, kickProvision } = deps;
   const { materializeImportEffects } = deps.copies;
   return {
+    claim: (shareId, ownerId) => store.setShareStatus(shareId, 'accepted', ownerId),
+    dismiss: (shareId, ownerId) => { store.setShareStatus(shareId, 'dismissed', ownerId); },
     send: async (agent, me, toEmail, message) => {
       // The template is exactly what a shared file carries: SOUL/AGENTS,
       // its tasks, declared needs, NO bot/members/secrets — and whatever

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,19 @@ import { filesMb } from '../src/domain/filesLimit.js';
 import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { until } from './helpers/until.js';
+
+// Each ask for an agent's turn at its chat apps from outside members.ts (the file ceiling's, filesCap.ts), by
+// agent id: a test waits until a write has asked for its turn, not for a time (HB-1631). Its own calls from
+// members.ts (a door's write) are its own binding, not this one.
+const turnAsks = vi.hoisted(() => [] as string[]);
+vi.mock('../src/orchestrator/members/members.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/orchestrator/members/members.js')>();
+  return {
+    ...real,
+    inChannelConfigTurn: (...args: Parameters<typeof real.inChannelConfigTurn>) => { turnAsks.push(args[1]); return real.inChannelConfigTurn(...args); },
+  };
+});
 
 /**
  * Defaults for this machine (Settings → Hosts): written to .env by the app,
@@ -54,18 +67,18 @@ describe('machine defaults', () => {
     const refOf = (id: string) => w.store.getAgent(id)!.runtimeRef!;
     // Each config write, by runtime, as it lands; the first agent's is held.
     const landed: Array<[string, string]> = [];
-    let release!: () => void;
+    let release!: () => void, reached = false;
     const held = new Promise<void>((r) => { release = r; });
     const exec = w.provider.exec.bind(w.provider);
     w.provider.exec = async (ref, argv, opts) => {
       if (argv[0] === 'config' && argv[2] === 'channels.telegram.mediaMaxMb') {
-        if (ref === refOf(first) && argv[3] === '30') await held;
+        if (ref === refOf(first) && argv[3] === '30') { reached = true; await held; }
         landed.push([ref, argv[3]!]);
       }
       return exec(ref, argv, opts);
     };
     const putting = w.f.inject({ method: 'PUT', url: '/v1/machine-defaults', headers: as(), payload: { key: 'filesTelegram', value: '30' } });
-    await new Promise((r) => setTimeout(r, 30));
+    await until("the default's write to the first agent, held", () => reached);
     // The owner gives the second agent 5 MB of its own meanwhile.
     const own = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${second}`, headers: as(), payload: { filesMaxMb: 5 } });
     expect(own.statusCode, own.body).toBe(200);
@@ -95,8 +108,10 @@ describe('machine defaults', () => {
     };
     // A knock window opens the door; its write is on the volume.
     const door = setDmPolicy({ store: w.store, provider: w.provider }, { agentId: id, runtimeRef: w.store.getAgent(id)!.runtimeRef!, kind: 'telegram', accountId: 'kitchenbot', policy: 'pairing' });
+    const asked = turnAsks.length;
     const own = w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { filesMaxMb: 20 } });
-    await new Promise((r) => setTimeout(r, 50));
+    // Until it waits for its turn, or (as it was) writes without one.
+    await until('the file ceiling to ask for its turn at the chat apps, or to be written', () => turnAsks.slice(asked).includes(id) || landed.length > 0);
     // Was: written meanwhile, and OpenClaw's config set, finding the file changed under it by the door's write
     // ("config changed since last load"), refused it: the ceiling was not set, and said so as files.cap_failed.
     expect(landed).toEqual([]);
@@ -129,8 +144,9 @@ describe('machine defaults', () => {
       };
       const ref = w.store.getAgent(id)!.runtimeRef!;
       const door = setDmPolicy({ store: w.store, provider: w.provider }, { agentId: id, runtimeRef: ref, kind: 'telegram', accountId: 'kitchenbot', policy: 'pairing' });
+      const asked = turnAsks.length;
       const own = w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { filesMaxMb: 20 } });
-      await new Promise((r) => setTimeout(r, 50));
+      await until('the file ceiling to ask for its turn at the chat apps', () => turnAsks.slice(asked).includes(id));
       // While it waits for the door's write.
       if (change === 'rebuilt') w.store.setAgentRuntimeRef(id, 'rt-made-up-new');
       else w.store.setAgentState(id, 'STOPPED');
@@ -167,8 +183,9 @@ describe('machine defaults', () => {
     const { inChannelConfigTurn } = await import('../src/orchestrator/members/members.js');
     let release!: () => void;
     const slow = inChannelConfigTurn(w.store, 'r1', () => new Promise<void>((r) => { release = r; }));
+    const asked = turnAsks.length;
     const putting = w.f.inject({ method: 'PUT', url: '/v1/machine-defaults', headers: as(), payload: { key: 'filesTelegram', value: '20' } });
-    await new Promise((r) => setTimeout(r, 50));
+    await until("the default's file ceiling for r1 to ask for its turn", () => turnAsks.slice(asked).includes('r1'));
     w.store.setAgentState('r1', 'DELETING');
     release();
     await slow;

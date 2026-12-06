@@ -3,7 +3,7 @@
 // changes whenever another agent's forms are filled (prepareEdit). A save or a read learns
 // its agent once, at the press, from its handle (sheetSave(), sheetRead(): f.id), and what
 // comes back goes into the forms only through that handle, which refuses an answer for
-// an agent no longer shown or for a read asked again since (web/app/connections.js, forAgent).
+// an agent no longer shown or for a read asked again since (web/app/sheetstate.js, forAgent).
 // So, in the page's scripts:
 //
 // 1. No async function reads editAgentId, before its first await or after, and no function
@@ -40,7 +40,7 @@
 //    over B's own lock (the model button's "Apply the source change first", audit #050) or
 //    B's own save still out. A press holds its button through its handle (f.hold) and gives it
 //    back with f.done(), which sets it only while the forms are still its agent's, and as that
-//    agent has it (sheetButton, in web/app/connections.js). OWN_BUTTON names the functions,
+//    agent has it (sheetButton, in web/app/sheetstate.js). OWN_BUTTON names the functions,
 //    and the one button each, that have a guard of their own, with why.
 // 7. Every button held (`.hold('x')`), or pressed or set as an agent has it (sheetPress('x'),
 //    sheetButton('x')) when it is the edit dialog's, is one the page's SHEET_BUTTONS lists, by
@@ -207,13 +207,17 @@ function elementId(n) {
   return null;
 }
 
-/** The ids of the edit dialog's elements in the page (web/index.html): the forms the sheet borrows. */
+/**
+ * The ids of the edit dialog's elements in the page (web/index.html): the forms the sheet borrows. Not the
+ * dialog's own: opening, closing or asking whether it is open fills nothing, and $('editDlg') would make
+ * every function that closes it, or asks agentPrefix whether it is shown, one that fills the forms (HB-1625).
+ */
 export function sheetFormIds(html) {
   const start = html.search(/<dialog\b[^>]*\bid="editDlg"/);
   if (start < 0) return [];
   const body = html.slice(start, html.indexOf('</dialog>', start));
   if (body.indexOf('<dialog', 1) >= 0) throw new Error('sheetFormIds: a dialog inside editDlg, so where it ends is not known');
-  return [...new Set([...body.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))];
+  return [...new Set([...body.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))].filter((id) => id !== 'editDlg');
 }
 
 /** The page's top-level functions, declared or a const's: name → its function. */

@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
-import { inFlightCountForTests, LocalDockerProvider, resetVolumeWritersForTests, setVolumeEventSink, volumeEntriesForTests } from '../src/providers/localDockerProvider.js';
+import { inFlightCountForTests, LocalDockerProvider, resetVolumeWritersForTests, restoreWaitsForTests, setVolumeEventSink, volumeEntriesForTests } from '../src/providers/localDockerProvider.js';
 import { runtimeEventLog } from '../src/orchestrator/coordination/operations.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { Store } from '../src/store/store.js';
+import { until } from './helpers/until.js';
 
 /**
  * An everyday write to an agent's volume (a Files edit, a config write, an
@@ -382,14 +383,17 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + (skew += 40_000)); // each call asks the runner afresh
     try {
       const write = writer.writeToVolume(ref, ['sh', '-c', 'cat > /home/node/notes.md'], Buffer.from('note'));
-      for (let i = 0; i < 300 && !holding; i++) await new Promise((r) => setTimeout(r, 10));
-      expect(holding).toBe(true);
+      await until('the write held at its third look at its runner', () => holding);
       expect(argv()).toMatch(new RegExp(`^ps -a --filter volume=${vol} `, 'm'));
       expect(argv()).not.toMatch(/^run /m);
       const archive = join(dir, 'snapshot.tar.gz');
       writeFileSync(archive, gzipSync(Buffer.from('not really a tarball')));
       const restore = restorer.importStateFromFile(ref, archive);
-      await new Promise((r) => setTimeout(r, 300));
+      // It takes its place for the volume and waits there: a restore that did
+      // not wait would hold the volume at once and never be seen waiting
+      // (HB-1631: was 300 ms of sleep, which a loaded machine could pass with
+      // the restore not yet at the lock).
+      await until('the restore waiting for the write holding the volume', () => restoreWaitsForTests(vol));
       expect(argv()).not.toMatch(/^run /m); // the restore waits
       release();
       expect((await write).code).toBe(0);
@@ -399,7 +403,7 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
       expect(runs[0]).toMatch(/cat > \/home\/node\/notes\.md/);
       expect(argv()).not.toMatch(/^overlap /m);
       // The import's one-shot is removed after it, unawaited: seen to before the folder goes.
-      for (let i = 0; i < 300 && !/^rm -f hatchabot-io-/m.test(argv()); i++) await new Promise((r) => setTimeout(r, 10));
+      await until("the import's one-shot removed", () => /^rm -f hatchabot-io-/m.test(argv()));
     } finally { clock.mockRestore(); }
   });
 

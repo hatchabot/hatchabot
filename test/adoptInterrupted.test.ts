@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation, newBootForTests, operationRefusal, setStepHookForTests, settleStartsOwedOn, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { until } from './helpers/until.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'hb-adopt-cut-'));
 const prev = { cfg: process.env.OPENCLAW_CONFIG, db: process.env.OPENCLAW_STATE_DB };
@@ -65,8 +66,7 @@ async function world() {
 
 /** The rebuild a Start kicked has run (it holds the agent's busy flag, which the next test's agent of the same id would meet). */
 async function rebuilt(w: World, id: string): Promise<void> {
-  for (let i = 0; i < 400 && (isBusy(id) || w.store.getAgent(id)?.state === 'REBUILDING'); i++) await new Promise((d) => setTimeout(d, 10));
-  expect(isBusy(id)).toBe(false);
+  await until(`${id}'s rebuild to end`, () => !isBusy(id) && w.store.getAgent(id)?.state !== 'REBUILDING');
 }
 /** The adopt's own record (a rebuild a Start kicked has one of its own). */
 const adoptOp = (w: World, id: string) => w.store.listOperations([id]).find((o) => o.kind === 'adopt-workspace')!;

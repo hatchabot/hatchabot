@@ -25,7 +25,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { BrowserPanelChannel, PanelMethod } from '../../providers/browserPanelRelay.js';
-import { revisions } from '../../util/queues.js';
+import { revisions, underWay } from '../../util/queues.js';
 
 /** A panel with no input for this long closes (design: ten minutes). */
 export const PANEL_IDLE_MS = 10 * 60_000;
@@ -189,7 +189,8 @@ class Panel {
   /** Events before the page's stream is there (the address, a note); frames are held one at a time below. */
   #early: PanelEvent[] = [];
   #frame: { data: string; w: number; h: number; sessionId: number } | undefined;
-  #pumping = false;
+  /** The frame being sent, one at a time (no key). */
+  readonly #pumping = underWay();
   #idle: NodeJS.Timeout | undefined;
   #size: PanelSize;
   /** Back and Forward not yet taken, in order: one at a time (HB-1037). */
@@ -200,7 +201,8 @@ class Panel {
    * to the last step, with none begun after it, still takes that step.
    */
   readonly #stepTurns = revisions();
-  #stepping = false;
+  /** A Back or Forward under way: the next waits for it (an `underWay`, one key). */
+  readonly #stepping = underWay();
   closed = false;
 
   constructor(
@@ -282,15 +284,15 @@ class Panel {
    * the same place and went to the same entry: two Backs were one (HB-1037).
    */
   #step(): void {
-    if (this.#stepping || this.closed) return;
+    if (this.#stepping.has() || this.closed) return;
     const step = this.#steps.shift();
     if (step === undefined) return;
-    this.#stepping = true;
+    const stepping = this.#stepping.enter();
     const turn = this.#stepTurns.begin('step');
     const done = () => {
-      if (!turn.current() || !this.#stepping) return;
+      if (!turn.current() || !this.#stepping.has()) return;
       clearTimeout(timer);
-      this.#stepping = false;
+      stepping();
       this.#step();
     };
     const timer = setTimeout(done, HISTORY_STEP_MS);
@@ -376,14 +378,14 @@ class Panel {
 
   /** One frame at a time: sent, taken by the stream, then acknowledged so the browser sends the next. */
   #pump(): void {
-    if (this.#pumping || !this.#sink || !this.#frame || this.closed) return;
-    this.#pumping = true;
+    if (this.#pumping.has() || !this.#sink || !this.#frame || this.closed) return;
+    const sending = this.#pumping.enter();
     const f = this.#frame;
     this.#frame = undefined;
     const sink = this.#sink;
     void sink({ t: 'frame', data: f.data, w: f.w, h: f.h }).catch(() => {}).finally(() => {
       this.#send('Page.screencastFrameAck', { sessionId: f.sessionId });
-      this.#pumping = false;
+      sending();
       this.#pump();
     });
   }

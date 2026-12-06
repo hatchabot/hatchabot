@@ -25,7 +25,7 @@ import { EmbedderUntouchedError, type RuntimeProvider } from '../providers/provi
 import type { SecretStore } from '../secrets/secretStore.js';
 import type { Store } from '../store/store.js';
 import { processAlive } from '../domain/processAlive.js';
-import { keyedLock, revisions } from '../util/queues.js';
+import { keyedLock, revisions, underWay } from '../util/queues.js';
 
 /** llama.cpp's server image, by digest (proven 2026-09-18 on arm64 and amd64). */
 export const EMBEDDER_IMAGE = 'ghcr.io/ggml-org/llama.cpp:server@sha256:f26a6403915b6131b903717458aeeadd2527d2a6b8bf64bc9264bc6d16a40474';
@@ -219,8 +219,8 @@ export class EmbedderService {
   }
 
   async status(): Promise<EmbedderView> {
-    const provider = this.#o.provider();
-    const s = provider.embedderStatus ? await provider.embedderStatus().catch(() => ({ embedder: 'absent', door: 'absent' } as EmbedderStatus)) : { embedder: 'absent' as const, door: 'absent' as const };
+    const embedding = this.#o.provider().embedding;
+    const s = embedding ? await embedding.embedderStatus().catch(() => ({ embedder: 'absent', door: 'absent' } as EmbedderStatus)) : { embedder: 'absent' as const, door: 'absent' as const };
     return { ...s, enabled: this.enabled, modelPresent: existsSync(this.modelPath), external: this.external };
   }
 
@@ -241,8 +241,8 @@ export class EmbedderService {
     // file at `dest` is always whole, for a runner's start reading it to copy.
     const part = `${dest}.${process.pid}.${randomBytes(4).toString('hex')}.part`;
     try {
-      const provider = this.#o.provider();
-      if (provider.copyFromImage && (await provider.copyFromImage(this.#o.runtimeImage, EMBED_MODEL_IN_IMAGE, part).catch(() => false))) {
+      const images = this.#o.provider().images;
+      if (images && (await images.copyFromImage(this.#o.runtimeImage, EMBED_MODEL_IN_IMAGE, part).catch(() => false))) {
         if ((await sha256File(part).catch(() => '')) === want) {
           renameSync(part, dest);
           this.#o.log?.('embedder.model_copied', { from: this.#o.runtimeImage });
@@ -283,7 +283,7 @@ export class EmbedderService {
     writeFileSync(tmp, body, { mode: 0o600 });
     chmodSync(tmp, 0o600);
     renameSync(tmp, this.keysFile); // atomic: the door never reads a half-written file
-    if (this.#o.hostId && this.enabled && !this.#removing && body !== this.#pushed) this.#pushLater = this.#pushKeys(body);
+    if (this.#o.hostId && this.enabled && !this.#removing.has() && body !== this.#pushed) this.#pushLater = this.#pushKeys(body);
   }
 
   /**
@@ -298,13 +298,13 @@ export class EmbedderService {
   #pushLater: Promise<void> = Promise.resolve();
   /** Moved on by remove: a copy queued before it is not made after it (HB-0349). */
   #epoch = 0;
-  /** Set while remove runs: a key change meanwhile queues no copy, which would land after the volumes went. */
-  #removing = false;
+  /** Held while remove runs: a key change meanwhile queues no copy, which would land after the volumes went. */
+  readonly #removing = underWay();
   #pushKeys(body: string): Promise<void> {
     const epoch = this.#epoch;
     const next = this.#pushLater.catch(() => {}).then(async () => {
       if (epoch !== this.#epoch || body === this.#pushed) return;
-      await this.#o.provider().pushEmbedKeys?.(this.#keyFiles());
+      await this.#o.provider().runner?.pushEmbedKeys(this.#keyFiles());
       if (epoch === this.#epoch) this.#pushed = body;
     });
     next.catch((err) => this.#o.log?.('embedder.keys_push_failed', { host: this.#o.hostId, error: String(err).slice(0, 200) }));
@@ -371,8 +371,8 @@ export class EmbedderService {
     {
       if (opts.onlyIfEnabled && !this.enabled) return this.status();
       if (this.external) throw new Error(`An external embedding server is configured (HATCHABOT_EMBED_URL=${this.external}); nothing to start here.`);
-      const provider = this.#o.provider();
-      if (!provider.ensureEmbedder) throw new Error('This host cannot run the embedding service.');
+      const embedding = this.#o.provider().embedding;
+      if (!embedding) throw new Error('This host cannot run the embedding service.');
       await this.ensureModel();
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       this.syncKeys();
@@ -380,14 +380,14 @@ export class EmbedderService {
       const spec = await this.#spec();
       let s: EmbedderStatus;
       try {
-        s = await provider.ensureEmbedder(spec);
+        s = await embedding.ensureEmbedder(spec);
       } catch (err) {
         // Half up is worse than down: nothing would manage what was left running.
         // But the limit's start that failed before it changed anything (the old
         // engine Docker would not remove, a runner's files not copied) took a
         // service that was serving down, on its old limit (HB-1021 review):
         // left up instead, and the next tick tries again.
-        if (!(opts.limit && err instanceof EmbedderUntouchedError)) await provider.stopEmbedder?.().catch(() => {});
+        if (!(opts.limit && err instanceof EmbedderUntouchedError)) await embedding.stopEmbedder().catch(() => {});
         throw err;
       }
       if (opts.limit) opts.limit.replaced = !!s.engineReplaced;
@@ -406,7 +406,7 @@ export class EmbedderService {
           this.#pushed = undefined;
           const next = this.#pushLater.catch(() => {}).then(async () => {
             const now = this.#written;
-            await this.#o.provider().pushEmbedKeys?.(this.#keyFiles());
+            await this.#o.provider().runner?.pushEmbedKeys(this.#keyFiles());
             this.#pushed = now;
           });
           this.#pushLater = next;
@@ -421,7 +421,7 @@ export class EmbedderService {
   /** Stop, and remember it: the containers first, the record only once they are down (a hung daemon leaves the record honest). */
   stop(): Promise<EmbedderView> {
     return this.#serial(async () => {
-      await this.#o.provider().stopEmbedder?.();
+      await this.#o.provider().embedding?.stopEmbedder();
       rmSync(this.enabledFile, { force: true });
       mkdirSync(this.dir, { recursive: true });
       writeFileSync(this.stoppedFile, `${new Date().toISOString()}\n`);
@@ -446,19 +446,19 @@ export class EmbedderService {
       // goes there when the runner did not answer, so that removal does not
       // wait on a copy that may hang until its timeout.
       this.#epoch++;
-      this.#removing = true;
+      const removing = this.#removing.enter();
       let leftThere: string | undefined;
       try {
         if (onMachine) {
           await this.#pushLater.catch(() => {});
-          try { await this.#o.provider().removeEmbedder?.(); }
+          try { await this.#o.provider().embedding?.removeEmbedder(); }
           catch (err) { leftThere = (err instanceof Error ? err.message : String(err)).slice(0, 200); }
         }
         await this.#o.secrets.delete(`${EMBEDDER_KEY_REF}/${this.#o.hostId}`).catch(() => {});
         rmSync(this.dir, { recursive: true, force: true });
       } finally {
         // Gone with the folder: its enabled file no longer asks for copies.
-        this.#removing = false;
+        removing();
       }
       this.#pushed = undefined;
       this.#o.log?.('embedder.removed', { host: this.#o.hostId, onMachine, ...(leftThere ? { leftThere } : {}) });
@@ -469,7 +469,7 @@ export class EmbedderService {
   /** Stop and start as ONE turn: a Stop that lands meanwhile is not undone by the start half (30th audit). */
   restart(): Promise<EmbedderView> {
     return this.#serial(async () => {
-      await this.#o.provider().stopEmbedder?.();
+      await this.#o.provider().embedding?.stopEmbedder();
       if (!this.enabled) return this.status();
       return this.#startLocked({ onlyIfEnabled: true });
     });
@@ -480,7 +480,7 @@ export class EmbedderService {
     if (!this.enabled || this.external) return 'off';
     // A runner asleep (a laptop) is not a service that fell over.
     const p = this.#o.provider();
-    if (p.reachable && !(await p.reachable())) return 'unreachable';
+    if (p.runner && !(await p.runner.reachable())) return 'unreachable';
     const s = await this.status();
     if (s.embedder === 'running' && s.door === 'running') {
       this.syncKeys(); // archive and delete rewrite the file at once (store.onEmbedKeyRetired); this catches any other change
@@ -494,7 +494,7 @@ export class EmbedderService {
         // idle, as the memory restart below is, with no bound, as there. No
         // reading at all (stats Docker would not give) is not known busy, and
         // does not hold the new limit back.
-        const busy = await this.#o.provider().embedderStats?.().catch(() => undefined);
+        const busy = await this.#o.provider().embedding?.embedderStats().catch(() => undefined);
         if (busy && busy.cpuPct >= 5) return 'ok';
         const limit: { replaced?: boolean } = {};
         await this.#serial(() => this.#startLocked({ onlyIfEnabled: true, limit }));
@@ -510,7 +510,7 @@ export class EmbedderService {
       // ~360 MiB). It holds nothing between calls, so when it is over 80 % of
       // its limit AND idle, restart it — a few seconds of 502s that the
       // re-index step already retries through.
-      const st = await this.#o.provider().embedderStats?.().catch(() => undefined);
+      const st = await this.#o.provider().embedding?.embedderStats().catch(() => undefined);
       if (st && st.memLimitBytes > 0 && st.memBytes > 0.8 * st.memLimitBytes && st.cpuPct < 5) {
         this.#o.log?.('embedder.memory_restart', { memBytes: st.memBytes, memLimitBytes: st.memLimitBytes });
         await this.restart();

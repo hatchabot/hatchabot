@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SHIM_DNS, tailscaleShim } from './helpers/tailscaleShim.js';
-import { changing, closeAfterEach, ctx, envNow, turnOn, world } from './helpers/publicWorld.js';
+import { changing, closeAfterEach, ctx, envNow, turnOn, world, type World } from './helpers/publicWorld.js';
 import { publicAccessFacts, publicAccessLines } from '../src/doctor.js';
 import { publicIntentPath, readPublicIntent, writePublicIntent } from '../src/ops/publicIntent.js';
 import { funnelOff, parseFunnelStatus } from '../src/ops/tailnet.js';
@@ -62,6 +62,86 @@ exec '${w.shim.bin}' "$@"
     expect(existsSync(publicIntentPath(w.envFile))).toBe(false);
     // …and it can be turned on afterwards.
     w.h.store.recordSecurity = real;
+    expect((await turnOn(w)).statusCode).toBe(200);
+  }, 60_000);
+
+  /**
+   * A tailscale that holds one kind of Funnel change (turning it on, `--bg`, or
+   * off) until the test lets it go: a shell wrapper round the shim. The wait is
+   * bounded (20 s), so a wrapper whose test failed before letting it go stops
+   * by itself. Each test lets it go in a `finally`, before the folder goes.
+   */
+  const holding = (w: World, what: 'on' | 'off') => {
+    const waiting = join(w.dir, 'funnel-waiting'), go = join(w.dir, 'funnel-go');
+    const wrapper = join(w.shim.dir, 'tailscale-wrapper');
+    writeFileSync(wrapper, `#!/bin/sh
+hold=; for a in "$@"; do [ "$a" = ${what === 'on' ? '--bg' : 'off'} ] && hold=1; done
+if [ "$1" = funnel ] && [ -n "$hold" ]; then : > '${waiting}'; n=0; while [ ! -e '${go}' ] && [ "$n" -lt 400 ]; do sleep 0.05; n=$((n + 1)); done; fi
+exec '${w.shim.bin}' "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    process.env.HATCHABOT_TAILSCALE_BIN = wrapper;
+    return { held: () => existsSync(waiting), release: () => writeFileSync(go, '') };
+  };
+  const busy = { error: 'Public access is being switched right now.' };
+
+  it('while "on" is under way, a second switch either way is refused, and a look takes nothing back (HB-1622)', async () => {
+    const w = await world();
+    const marker = publicIntentPath(w.envFile);
+    const funnel = holding(w, 'on');
+    const on = turnOn(w);
+    try {
+      await vi.waitFor(() => expect(funnel.held()).toBe(true), { timeout: 20_000 });
+      expect(existsSync(marker)).toBe(true);
+      const again = await w.call('POST', '/v1/public-access/on', { confirm: true });
+      expect([again.statusCode, again.json()]).toEqual([409, busy]);
+      const off = await w.call('POST', '/v1/public-access/off', {});
+      expect([off.statusCode, off.json()]).toEqual([409, busy]);
+      // A look meanwhile: the note is this switch's own, not one a crash left, and stays.
+      expect((await w.call('GET', '/v1/public-access')).statusCode).toBe(200);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      funnel.release();
+      await on.catch(() => undefined);
+    }
+    expect((await on).statusCode).toBe(200);
+    expect(existsSync(marker)).toBe(false);
+    // Over: the next switch goes ahead.
+    expect((await w.call('POST', '/v1/public-access/off', {})).statusCode).toBe(200);
+  }, 60_000);
+
+  it('after an "off" the next switch goes ahead, and a look still takes back a switch that died (HB-1622)', async () => {
+    const w = await world();
+    expect((await turnOn(w)).statusCode).toBe(200);
+    expect((await w.call('POST', '/v1/public-access/off', {})).statusCode).toBe(200);
+    expect((await turnOn(w)).statusCode).toBe(200);
+    expect((await w.call('POST', '/v1/public-access/off', {})).statusCode).toBe(200);
+    writePublicIntent({ port: w.h.port, funnelPort: 8443 }, w.envFile);
+    expect((await w.call('GET', '/v1/public-access')).json().recovered).toEqual({ rolledBack: true });
+    expect(existsSync(publicIntentPath(w.envFile))).toBe(false);
+  }, 60_000);
+
+  it('while a look is taking back a switch that died, a switch either way is refused, so the recovery never undoes it (HB-1622)', async () => {
+    const w = await world();
+    // A switch that died with Funnel on: the recovery's own "funnel off" is what is held.
+    writePublicIntent({ port: w.h.port, funnelPort: 8443 }, w.envFile);
+    w.shim.setConfig(funnelEntry(w.h.port));
+    const funnel = holding(w, 'off');
+    const look = w.call('GET', '/v1/public-access');
+    try {
+      await vi.waitFor(() => expect(funnel.held()).toBe(true), { timeout: 20_000 });
+      const on = await w.call('POST', '/v1/public-access/on', { confirm: true });
+      expect([on.statusCode, on.json()]).toEqual([409, busy]);
+      const off = await w.call('POST', '/v1/public-access/off', {});
+      expect([off.statusCode, off.json()]).toEqual([409, busy]);
+    } finally {
+      funnel.release();
+      await look.catch(() => undefined);
+    }
+    expect((await look).json().recovered).toEqual({ rolledBack: true });
+    expect(w.shim.config().AllowFunnel ?? {}).toEqual({});
+    expect(existsSync(publicIntentPath(w.envFile))).toBe(false);
+    // Over: the next switch goes ahead.
     expect((await turnOn(w)).statusCode).toBe(200);
   }, 60_000);
 

@@ -13,6 +13,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const doc = readFileSync(join(root, 'docs', 'use-cases.md'), 'utf8');
 const tests = new Set(readdirSync(join(root, 'test')).filter((f) => f.endsWith('.ts')).map((f) => f.replace(/\.test\.ts$|\.ts$/, '')));
 const scripts = new Set(readdirSync(join(root, 'scripts')));
+// The click-through's scenarios are files of scripts/ui/ (HB-1627): one it names is looked for there too.
+const uiDir = join(root, 'scripts', 'ui');
+const uiScenarios = (script) => script !== 'ui-clickthrough.mjs' || !existsSync(uiDir) ? ''
+  : readdirSync(uiDir).filter((f) => f.endsWith('.js')).map((f) => `\n${readFileSync(join(uiDir, f), 'utf8')}`).join('');
 const rows = [...doc.matchAll(/^\| (\w[\w–-]*) \| (.+?) \| (.+?) \| (.+?) \|$/gm)].map((m) => ({ id: m[1], text: m[2], surfaces: m[3], coverage: m[4] }));
 const gaps = rows.filter((r) => /^(none|manual)/.test(r.coverage));
 const stale = [];
@@ -24,7 +28,7 @@ for (const r of rows) {
         const script = scoped[1].endsWith('.mjs') ? scoped[1] : `${scoped[1]}.mjs`;
         const path = join(root, 'scripts', script);
         if (!existsSync(path)) { stale.push(`${r.id}: "${scoped[1]}"`); continue; }
-        const source = readFileSync(path, 'utf8');
+        const source = readFileSync(path, 'utf8') + uiScenarios(script);
         for (const scenario of scoped[2].split(',').map((s) => s.trim())) {
           if (!/^[\w-]+$/.test(scenario)) continue;
           if (!new RegExp(`^\\s*${scenario}:\\s*async\\s*\\(`, 'm').test(source)) stale.push(`${r.id}: "${scoped[1]}: ${scenario}"`);

@@ -248,21 +248,22 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // said the limits were fine with nothing read (HB-1106).
     const unread = (n: number) => { sum.unread = (sum.unread ?? 0) + n; };
     // Its machine says it is not answering (asleep or offline): a state, not a fault.
-    const down = async (prov: RuntimeProvider) => !!prov.reachable && !(await prov.reachable().catch(() => false));
+    const down = async (prov: RuntimeProvider) => !!prov.runner && !(await prov.runner.reachable().catch(() => false));
     const agents = store.listAllActiveAgents().filter((a) => a.runtimeRef && (a.state === 'RUNNING' || a.state === 'STOPPED')
       && !isBusy(a.id) && !a.migratedTo && !!store.getHost(a.hostId) && (!opts.agentIds || opts.agentIds.includes(a.id)));
     const byHost = new Map<string, Agent[]>();
     for (const a of agents) byHost.set(a.hostId, [...(byHost.get(a.hostId) ?? []), a]);
     for (const [hostId, list] of byHost) {
       const prov = providerFor(hostId);
-      if (!prov.updateMemory || !prov.memoryLimitsLive) { unread(list.length); continue; }
+      const res = prov.resources;
+      if (!res) { unread(list.length); continue; }
       if (await down(prov)) { sum.away! += list.length; continue; }
       // The host's compressed swap, only where some agent here has an allowance.
       let compressed = false;
       const withSwap = list.filter((a) => !!agentMemoryLimits(store, a).swap);
       let swapChecked = withSwap.length > 0;
       if (withSwap.length) {
-        const sw = await prov.compressedSwap?.({ fresh: !opts.agentIds }).catch(() => undefined);
+        const sw = await res.compressedSwap({ fresh: !opts.agentIds }).catch(() => undefined);
         compressed = !!sw?.compressed;
         const state = sw ? sw.kind : 'unknown';
         if (swapSeen.has(hostId) && swapSeen.get(hostId) !== state) for (const a of withSwap) trace(a.id)('memory.swap_host', { compressed, kind: state });
@@ -275,7 +276,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
       // Only a container its docker said is not there counts as "none yet";
       // one it gave no answer for is not read (HB-1106).
       const missing = new Set<string>();
-      try { live = await prov.memoryLimitsLive(list.map((a) => a.runtimeRef!), { missing }); } catch {
+      try { live = await res.memoryLimitsLive(list.map((a) => a.runtimeRef!), { missing }); } catch {
         if (await down(prov)) sum.away! += list.length; else unread(list.length);
         continue; // next sweep
       }
@@ -300,7 +301,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
           // An allowance may have been saved while this sweep queued behind
           // PATCH; the original batch then had no reason to inspect swap.
           if (!swapChecked && agentMemoryLimits(store, now).swap) {
-            compressed = !!(await prov.compressedSwap?.({ fresh: !opts.agentIds }).catch(() => undefined))?.compressed;
+            compressed = !!(await res.compressedSwap({ fresh: !opts.agentIds }).catch(() => undefined))?.compressed;
             swapChecked = true;
             now = store.getAgent(a.id);
             if (!sameRuntime(now)) return;
@@ -310,7 +311,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
           let lim = agentMemoryLimits(store, now);
           let d = limitsDrift(wantedLimits(lim, compressed), l);
           if (!d.reassert) { driftSeen.delete(a.id); return; }
-          l = (await prov.memoryLimitsLive!([now.runtimeRef]).catch(() => undefined))?.get(now.runtimeRef);
+          l = (await res.memoryLimitsLive([now.runtimeRef]).catch(() => undefined))?.get(now.runtimeRef);
           now = store.getAgent(a.id);
           if (!l || !sameRuntime(now)) return;
           lim = agentMemoryLimits(store, now);
@@ -321,8 +322,8 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
           if (cgroupOnly) sum.cgroupDrifted++;
           let after: ReturnType<typeof limitsDrift> | undefined;
           try {
-            await prov.updateMemory!(now.runtimeRef, lim.memory, lim.swap);
-            const re = (await prov.memoryLimitsLive!([now.runtimeRef]).catch(() => undefined))?.get(now.runtimeRef);
+            await res.updateMemory(now.runtimeRef, lim.memory, lim.swap);
+            const re = (await res.memoryLimitsLive([now.runtimeRef]).catch(() => undefined))?.get(now.runtimeRef);
             after = re ? limitsDrift(wantedLimits(lim, compressed), re) : undefined;
           } catch { /* counted as failed below */ }
           const ok = !!after && !after.reassert;

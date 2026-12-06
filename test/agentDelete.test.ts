@@ -6,6 +6,8 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { exportAgent } from '../src/orchestrator/transfer/transfer.js';
+import { routesWorld } from './helpers/routesWorld.js';
 
 /**
  * Agent deletion teardown: a tombstone must leave no live credentials, must not
@@ -168,5 +170,45 @@ describe('the boot sweep of agent secrets nothing names (C089)', () => {
     expect(store.sweepOrphanAgentSecrets().sort()).toEqual(['agent-call-token/gone', 'agent-call-token/never', 'agent-env/e-orphan', 'app-pending/gone/app_password', 'app-pending/live/old_key', 'data-source/ds-orphan', 'telegram/pending/gone']);
     const left = (db.prepare('SELECT ref FROM secrets ORDER BY ref').all() as Array<{ ref: string }>).map((r) => r.ref);
     expect(left).toEqual(['agent-call-token/live', 'agent-env/e1', 'ai/p1', 'app-pending/live/app_password', 'data-source/ds1', 'telegram/bot/x', 'telegram/pending/live']);
+  });
+});
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+const NOW = Date.parse('2026-10-20T12:00:00Z');
+
+describe('a copy was downloaded: deleting the stopped source does not park its bot (lifecycle #3)', () => {
+  it('export records exportedAt; delete leaves the bot out of the pool unless asked; running again clears the mark', async () => {
+    const parked: string[] = [];
+    const channel = { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false, addToPool: async (u: string) => { parked.push(u); } }, release: async () => {} };
+    const w = await routesWorld({ channel });
+    const a = w.agent('src', { webOnly: false });
+    await w.secrets.put('chan/src', 'made-up-bot-token');
+    w.store.insertChannel({ id: 'c1', agentId: 'src', kind: 'telegram', accountId: 'srcbot', secretRef: 'chan/src', deepLink: 'https://t.me/srcbot', createdAt: 'now' });
+    const { runtimeRef } = await w.provider.provision({ agentId: 'src', slug: 'src', workspace: { files: {}, configPatch: { agentId: 'src', authMode: 'api-key' } as never }, env: {} });
+    await w.provider.start(runtimeRef);
+    w.provider.stateStore.set(runtimeRef, Buffer.from('memory'));
+    await exportAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: channel as never, sleep: async () => {} } as never, a.id);
+    expect(w.store.getAgent('src')!.state).toBe('STOPPED');
+    expect(w.store.getAgent('src')!.exportedAt).toBeTruthy();
+    const shown = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: H });
+    expect(shown.json().find((x: { id: string }) => x.id === 'src').exportedAt).toBeTruthy();
+    // Started again: an ordinary agent, the mark gone.
+    w.store.setAgentState('src', 'RUNNING');
+    expect(w.store.getAgent('src')!.exportedAt).toBeUndefined();
+    w.store.setAgentState('src', 'STOPPED');
+    w.store.setAgentExportedAt('src', iso(NOW));
+    const del = await w.f.inject({ method: 'DELETE', url: '/v1/agents/src', headers: H });
+    expect(del.statusCode).toBeLessThan(300);
+    expect(parked).toEqual([]);
+    // Asked for: parked as before.
+    const b = w.agent('src2', { state: 'STOPPED', webOnly: false, exportedAt: iso(NOW) });
+    await w.secrets.put('chan/src2', 'made-up-bot-token-2');
+    w.store.insertChannel({ id: 'c2', agentId: b.id, kind: 'telegram', accountId: 'srcbot2', secretRef: 'chan/src2', deepLink: 'https://t.me/srcbot2', createdAt: 'now' });
+    const del2 = await w.f.inject({ method: 'DELETE', url: '/v1/agents/src2?recycleBot=1', headers: H });
+    expect(del2.statusCode).toBeLessThan(300);
+    expect(parked).toEqual(['srcbot2']);
   });
 });

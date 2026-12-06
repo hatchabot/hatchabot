@@ -3,6 +3,7 @@ import { Jar, PUBLIC_HOST, PUBLIC_URL, publicApp, type PublicApp } from './helpe
 import { backupCodeHash, base32Decode, totp } from '../src/api/signIn/totp.js';
 import { SoftAuthenticator } from './helpers/softAuthenticator.js';
 import { seal, unseal } from '../src/api/signIn/secondFactor.js';
+import { createInvite } from '../src/orchestrator/members/invite.js';
 
 let h: PublicApp | undefined;
 afterEach(async () => { await h?.close(); h = undefined; });
@@ -402,5 +403,87 @@ describe('second factors: the seal on a stored secret', () => {
     for (const n of [12, 8, 4])
       expect(unseal(secret, [iv, ct, Buffer.from(tag!, 'base64url').subarray(0, n).toString('base64url')].join('.')), `${n}-byte tag`).toBeUndefined();
     expect(unseal(Buffer.alloc(32, 8), sealed)).toBeUndefined(); // another secret
+  });
+});
+
+describe('what a signed-in public session cannot read without the second factor again', () => {
+  it('an agent\'s Files tab (its home holds its tokens), and pending invitation codes', async () => {
+    h = await publicApp({ fullRoutes: true, env: { HATCHABOT_PUBLIC_STEPUP_MINUTES: '1' } });
+    const owner = await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
+    const login = await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'owner', password: owner.password } });
+    const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+    const made = (await h.app.inject({ method: 'POST', url: '/v1/local-accounts', headers: { cookie }, payload: { username: 'invited' } })).json();
+    expect(made.claimPath).toMatch(/^\/\?claim=/);
+    // The roster at the private address shows the invitation link; at the public one it does not.
+    const privRoster = (await h.app.inject({ url: '/v1/local-accounts', headers: { cookie } })).json();
+    expect(privRoster.find((a: any) => a.username === 'invited').claimPath).toBe(made.claimPath);
+    const pubRoster = (await h.pub('/v1/local-accounts', { jar })).json;
+    const row = pubRoster.find((a: any) => a.username === 'invited');
+    expect(row.pending).toBe(true);
+    expect(row.claimPath).toBeUndefined();
+    expect(JSON.stringify(pubRoster)).not.toContain(made.claimCode);
+    // Files: step-up, for reading as for writing.
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 2 * 60_000;
+      // The Files tab's check (check=1) too: the page asks for the factor on this answer.
+      for (const [method, path] of [['GET', '/v1/agents/a1/fs'], ['GET', '/v1/agents/a1/fs/file?path=.openclaw/openclaw.json'], ['GET', '/v1/agents/a1/fs/file?path=out/report.pdf&inline=1&check=1'], ['PUT', '/v1/agents/a1/fs/file?path=x']] as const) {
+        const r = await h.pub(path, { jar, method, ...(method === 'PUT' ? { body: {} } : {}) });
+        expect(r.status, path).toBe(401);
+        expect(r.json.secondFactor, path).toBe('step-up');
+      }
+      expect((await h.pub('/v1/agents', { jar })).status).toBe(200);
+    } finally { Date.now = realNow; }
+  });
+
+  it('an invitation to an agent cannot be accepted by a session the gate has not passed', async () => {
+    h = await publicApp({ fullRoutes: true });
+    const owner = await h.addAccount('owner', { owner: true });
+    const bob = await h.addAccount('bob', { totp: true });
+    const carol = await h.addAccount('carol', { totp: true });
+    await h.app.publicAccess!.evaluate();
+    h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Kitchen', slug: 'kitchen', state: 'STOPPED', aiProfileId: 'p1', hostId: 'host-local', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const invite = () => createInvite(h!.store, 'a1', owner.id, undefined, { webChat: true }).code;
+    // Bob has the password right and has NOT given his second factor.
+    const half = new Jar();
+    await h.pub('/v1/login', { body: { username: 'bob', password: bob.password }, jar: half });
+    const j1 = await h.pub('/v1/join', { body: { code: invite(), name: 'B' }, jar: half });
+    expect(j1.status).toBe(401);
+    // Carol's session is from the private address: no public pass.
+    const priv = await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'carol', password: carol.password }, headers: { 'x-forwarded-proto': 'https' } });
+    const j2 = await h.pub('/v1/join', { body: { code: invite(), name: 'C' }, headers: { cookie: String(priv.headers['set-cookie']).split(';')[0]! } });
+    expect(j2.status).toBe(401);
+    expect(h.store.rawDb().prepare(`SELECT COUNT(*) AS n FROM memberships WHERE agent_id = 'a1'`).get()).toEqual({ n: 0 });
+    // Signed in properly at the public address: accepted.
+    const full = await h.signIn('carol', carol.password, { totpSecret: carol.totpSecret });
+    const j3 = await h.pub('/v1/join', { body: { code: invite(), name: 'C' }, jar: full });
+    expect(j3.status, JSON.stringify(j3.json)).toBe(201);
+  });
+});
+
+describe('smaller things', () => {
+
+  it('passkey origins are only addresses this Hatchabot is configured at', async () => {
+    h = await publicApp({ off: true, env: { HATCHABOT_PUBLIC_URL: `https://${PUBLIC_HOST}`, HATCHABOT_PUBLIC_ACCESS_URL: `https://${PUBLIC_HOST}:8443` } });
+    expect(h.app.publicAccess!.origins().sort()).toEqual([`https://${PUBLIC_HOST}`, `https://${PUBLIC_HOST}:8443`]);
+  });
+
+  it('a member whose only passkey is for another address adds a factor here as a first one: a link, and the password', async () => {
+    h = await publicApp();
+    await h.addAccount('owner', { owner: true });
+    const m = await h.addAccount('member');
+    h.store.insertSecondFactor({ id: 'pk-elsewhere', ownerId: m.id, kind: 'passkey', credentialId: 'cred-x', rpId: 'localhost', data: '{}' });
+    await h.app.publicAccess!.evaluate();
+    const jar = await h.signIn('member', m.password); // not asked for the passkey: it does not work here, so they have none that counts
+    expect((await h.pub('/v1/agents', { jar })).json.secondFactor).toBe('enrol-link');
+    // A passkey made elsewhere was never asked for here, so it proves nothing: this is a first factor (second review).
+    expect((await h.pub('/v1/second-factor/totp', { jar, body: { current: m.password } })).json.secondFactor).toBe('enrol-link');
+    h.store.setLocalAccountClaim(m.id, 'a-reset-link', new Date(Date.now() + 60_000).toISOString());
+    const linked = new Jar();
+    expect((await h.pub('/v1/local-accounts/claim', { jar: linked, body: { code: 'a-reset-link', password: m.password } })).status).toBe(200);
+    expect((await h.pub('/v1/second-factor/totp', { jar: linked, body: {} })).status).toBe(401); // a session alone is not enough
+    expect((await h.pub('/v1/second-factor/totp', { jar: linked, body: { current: m.password } })).status).toBe(200);
   });
 });

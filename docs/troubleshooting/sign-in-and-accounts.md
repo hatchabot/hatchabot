@@ -1,0 +1,411 @@
+# Troubleshooting: Sign-in and accounts
+
+Covers: signing in (shared password, family accounts, Google), second factors and passkeys, invitations and reset links, and switching how people sign in.
+
+Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how to read an entry and lists every area's file.
+
+## Sign-in and accounts
+
+### Hatchabot will not start: "Refusing to start: sign-in is off, and under Docker Desktop every agent can reach this process"
+- **Check:** the install's `.env` has no `HATCHABOT_PASSWORD` and `HATCHABOT_AUTH` is `password` or unset, and the machine is a Mac (or runs Docker Desktop on Linux). `hatchabot logs` shows the line at start.
+- **Cause:** with sign-in off every request is treated as the owner. On Docker Desktop, agents reach Hatchabot at `host.docker.internal`, which is this machine's loopback, so any agent could call its API with the owner's powers. Rootless Docker was refused already; Docker Desktop was not (HB-0238).
+- **Fix:** turn sign-in on: `HATCHABOT_AUTH=accounts` in `.env` (the installer's default), or set a `HATCHABOT_PASSWORD`, then restart. A machine that is truly not Docker Desktop can say so with `HATCHABOT_DOCKER_DESKTOP=0`.
+- **Fixed in:** `v2.175.0`
+- **Code:** `src/api/signIn/auth.ts` — `noSignInRefusal`, `loopbackIsRemote`; `src/index.ts`
+
+### Password mode: requests to the app's address were served without the password
+- **Check:** the install signs in with one shared password (`HATCHABOT_AUTH=password`) and runs a version before v2.152.1; the log shows requests whose path ends in `#/message` with no sign-in.
+- **Cause:** the sign-in hooks exempted the agent-to-agent call by testing the raw URL, while the router stops at `#`: a hand-made request for `/v1/agents/<id>#/message` skipped the sign-in check and was served as `/v1/agents/<id>`, as the local owner, which in password mode is the owner. With accounts or Google sign-in the local owner owns nothing, so the same request found nothing.
+- **Fix:** upgrade to v2.152.1 or later. If the address was reachable by others, change the password and the agents' sensitive settings (Telegram tokens, API keys) as a precaution.
+- **Fixed in:** `v2.152.1`
+- **Code:** `src/api/signIn/auth.ts` — `isAgentMessageRoute`; `src/api/routedPath.ts` — `routedPath`
+
+### Google sign-in asks you to sign in again about every hour
+- **Check:** the install uses `HATCHABOT_AUTH=identity`; it happens on a release before v2.98.0, or when you switch between addresses (LAN address, localhost, the public one).
+- **Cause:** the session ended with Google's own token (about an hour). Each address also keeps its own cookie, so a different address always asks again.
+- **Fix:** upgrade (sessions last 14 days, `HATCHABOT_SESSION_DAYS`), and always open Hatchabot at the same address, ideally `HATCHABOT_PUBLIC_URL`.
+- **Fixed in:** `v2.98.0`
+- **Code:** `src/api/signIn/auth.ts` — `sessionTtlMs`, `HATCHABOT_SESSION_DAYS`
+
+### Google sign-in says "Your login could not be verified — try signing in again." just after a restart
+- **Check:** the install uses `HATCHABOT_AUTH=identity`; it happened within a minute of the service starting (or of Google rotating its keys), while someone else, or another tab, was signing in too; trying again a moment later works.
+- **Cause:** the first sign-in fetched Google's signing certificates, and the once-a-minute limit on that fetch sent every other sign-in arriving meanwhile straight to the still-empty cache, where it was refused.
+- **Fix:** upgrade; sign-ins that arrive during the fetch wait for it (still one request to Google). On an older version, sign in again.
+- **Fixed in:** `v2.162.0`
+- **Code:** `src/api/signIn/identity.ts` — `IdentityVerifier`
+
+### Google sign-in mode: a new email-and-password account says "Verify your email address, then sign in again", and no email came
+- **Check:** the install uses `HATCHABOT_AUTH=identity`; the account was made with **Create account** (not the Google button); no email from the project's Identity Platform arrived, spam folder included.
+- **Cause:** the server refuses an unverified email address (anyone could otherwise sign up as anyone), but before v2.162.0 the app never asked Identity Platform to send the verification email.
+- **Fix:** upgrade; **Create account** now sends the link and says where it went, and signing in before it was opened offers **Send the link again**. Or sign in with the Google button, which arrives verified.
+- **Fixed in:** `v2.162.0`
+- **Code:** `web/app/signin.js` — `idSendVerification`, `idSignUp`; `src/api/signIn/identity.ts` — `principalFor`
+
+### The sign-in screen says "This page is open over plain http from another device"
+- **Check:** the address bar shows `http://` and a LAN address or name (not `localhost` or `127.0.0.1`).
+- **Cause:** over plain http, what you sign in with (a password, or Google's sign-in token) and the session cookie it starts cross your network unencrypted, so anyone who can watch that network can copy the session. The sign-in still works; the notice says so.
+- **Fix:** open Hatchabot at its https address (the setup guide's "Turn on HTTPS" step: the tailnet address), or on the machine itself at `http://localhost:8080`.
+- **Fixed in:** `v2.169.0`
+- **Code:** `web/app/signin.js` — `plainHttpFromAfar`, `showLogin`
+
+### "Sign out" seemed to work, but the app is back, still signed in
+- **Check:** the page said nothing and reloaded into the app; the service was restarting or the network dropped at that moment.
+- **Cause:** the session cookie can only be ended by the server; before v2.162.0 a sign-out that never reached it was treated as done, and the reload found the cookie still valid.
+- **Fix:** upgrade; such a sign-out now says "Not signed out … This browser is still signed in" and stays put, so Sign out can be pressed again. On an older version, press Sign out again once the app answers (or "Sign out on every device").
+- **Fixed in:** `v2.162.0`
+- **Code:** `web/app/signin.js` — `signOut`
+
+### Creating the first account asks for a "setup code"
+- **Check:** you are on the first-run page from another device than the Hatchabot machine, or under rootless Docker, or on Docker Desktop (a Mac: from `v2.169.0` even at `localhost`).
+- **Cause:** by design: before any account exists, only someone on the machine itself, or holding the code printed at start-up, may create the owner account. Under rootless Docker and Docker Desktop an agent's request reaches Hatchabot from the machine's own loopback, so loopback is not proof of being on the machine there, and the code is asked of everyone (before `v2.169.0` a prompt-injected agent on a Mac could create the owner account in that window).
+- **Fix:** use the link the installer printed (it carries the code after `#setup=`), or find "first-run setup code" in the server log (`data/server.log` on a Mac), or run `hatchabot accounts create <you> --host-owner` on the machine.
+- **Fixed in:** `v2.169.0` (Docker Desktop asks for the code too)
+- **Code:** `src/index.ts` — `first-run setup code`; `src/api/signIn/accountsAuth.ts` — `onThisMachine`; `src/api/signIn/auth.ts` — `loopbackIsRemote`; `src/ops/opsServer.ts` — `dockerDesktop`; `scripts/first-run-link.sh` — `setup=`
+
+### Sign-in refuses after several wrong passwords
+- **Check:** the sign-in answers "Too many failed attempts — try again later." (HTTP 429).
+- **Cause:** the sign-in throttle: 10 failures per 15 minutes per address (`HATCHABOT_LOGIN_FAILS_PER_WINDOW`). Before v2.97.1, ten wrong guesses in password mode could lock out everyone.
+- **Fix:** wait 15 minutes; a forgotten password is reset as in the next entry.
+- **Fixed in:** `v2.97.1`
+- **Code:** `src/api/signIn/auth.ts` — `HATCHABOT_LOGIN_FAILS_PER_WINDOW`, `FAIL_WINDOW_MS`
+
+### An invitation or reset link says "Too many attempts — try again later."
+- **Check:** the link's page answers 429 after several links that had been used or had expired were opened from the same address.
+- **Cause:** from `v2.169.0` the link lookup (`GET /v1/local-accounts/claim`) counts misses like sign-in does (10 per 15 minutes per address), so codes cannot be guessed at speed. It is the links' own count: the password form is not locked by it.
+- **Fix:** wait 15 minutes, then open the newest link; ask for a new one if it has expired.
+- **Fixed in:** `v2.169.0`
+- **Code:** `src/api/signIn/accountsAuth.ts` — `registerAccountRoutes`; `src/api/signIn/auth.ts` — `throttleKeys`
+
+### The owner is locked out of the app
+- **Check:** "Forgot password?" is unavailable (no Telegram linked) and the recovery code is lost.
+- **Cause:** a forgotten password with no other way back.
+- **Fix:** on the machine: `hatchabot accounts reset-password <username>` (it prompts). Before v2.38.0 this command could not find the database on installs that keep data outside the checkout.
+- **Fixed in:** `v2.38.0`
+- **Code:** `src/cli.ts` — `reset-password`
+
+### The CLI says "login failed (401) — check HATCHABOT_PASSWORD"
+- **Check:** the install runs family accounts (`HATCHABOT_AUTH=accounts`), so there is no shared password.
+- **Cause:** a stale password (from an older install or a copied laptop) was sent instead of a token.
+- **Fix:** `hatchabot login` once (or Settings → Security → New token, then paste it). Newer releases say exactly that.
+- **Fixed in:** `v2.33.3`
+- **Code:** `src/cli.ts` — `uses per-person accounts`
+
+### Two accounts both have owner rights after first-run setup
+- **Check:** Settings → Accounts (or `GET /v1/local-accounts`) lists more than one host owner, all created within seconds of each other on a fresh install.
+- **Cause:** before v2.153.0, two first-account requests sent at the same moment both passed the "no accounts yet" check while their passwords were being hashed, and both became host owners.
+- **Fix:** upgrade. Then, as the owner you mean to keep, remove the extra account (or run `hatchabot accounts disable <user>`) and check the security record for what it did.
+- **Fixed in:** `v2.153.0`
+- **Code:** `src/api/signIn/accountsAuth.ts` — `'/v1/local-accounts/bootstrap'`
+
+### A recovery code reset the password twice, or the password you just chose does not work
+- **Check:** two "account.recovered_with_code" log lines for one account at nearly the same time, or two pages each showed a new recovery code.
+- **Cause:** before v2.153.0, the code was spent in a separate step after the new password was stored, so two requests with the same code could both succeed; the later one's password and recovery code won.
+- **Fix:** upgrade. Then sign in with the password from the page that answered last (or use the newest recovery code shown), and make a new recovery code under "Your account".
+- **Fixed in:** `v2.153.0`
+- **Code:** `src/api/signIn/accountsAuth.ts` — `'/v1/local-accounts/recover-with-code'`; `src/store/store.ts` — `recoverLocalAccount`
+
+### A password reset did not hold: the password chosen with the old one works instead, or "Your password was changed while this was being checked"
+- **Check:** the owner reset someone's password (in the app or with `hatchabot accounts reset-password`) while that person was changing it, or making a recovery code, with the old one; the security record and log show both at nearly the same time.
+- **Cause:** before v2.162.0 the change checked the old password, then stored the new one without looking again: a reset made during the check was overwritten, so whoever held the old password kept the account (and could mint a recovery code).
+- **Fix:** upgrade; a change or a new recovery code is stored only while the password that was checked is still the account's, and otherwise answers "Your password was changed while this was being checked". On an older version, reset the password again and make the person a new recovery code.
+- **Fixed in:** `v2.162.0`
+- **Code:** `src/api/signIn/accountsAuth.ts` — `PASSWORD_CHANGED_MEANWHILE`; `src/store/store.ts` — `setLocalAccountPassword`, `setLocalAccountRecovery`
+
+### A second factor nobody recognises on a member's account, or their password stopped working, with public access on
+- **Check:** Settings → Security record shows `second_factor.added` for an account with no factor before it, after a password change or recovery the person did not make; the service log shows `account.recovery_code_created` for that account shortly before it.
+- **Cause:** before v2.172.2, someone holding only a member's password could make a recovery code at the public address, use it, and add their own authenticator, because a recovery code counts as proof sent out of band. Accounts with owner rights, and accounts that already had a factor, could not be taken this way.
+- **Fix:** upgrade. If it happened: as the owner, at the private address, run `hatchabot second-factor reset <user>` and send the person a reset link. A code made before the upgrade stays good until it is used or replaced, so have anyone with no factor who may have lost their password make a new one, which replaces the old.
+- **Fixed in:** `v2.172.2`
+- **Code:** `src/api/publicRoutes.ts` — `me\/recovery-code`; `src/api/publicAccess.ts` — `FIRST_FACTOR_PROOF`
+
+### After a second-factor reset, an old sign-in at the public address works again without the new factor
+- **Check:** after the owner reset someone's factors (`hatchabot second-factor reset <user>`) and that person added a new one, a browser or copied cookie signed in before the reset reaches the public address, or opens a console there, without being asked for the new factor.
+- **Cause:** before v2.153.0, the public pass's "second factor given" mark was not tied to the person's set of factors; resetting closed open consoles but the mark counted again once any factor existed.
+- **Fix:** upgrade. Passes now carry a factor generation that a reset, a removed factor or a replaced authenticator app moves on, so older proofs ask for the new factor. On an older version, "Sign out on every device" for that person ends the old sign-ins.
+- **Fixed in:** `v2.153.0`
+- **Code:** `src/api/publicAccess.ts` — `factorAt`, `secondFactorsChanged`; `src/store/store.ts` — `second_factor_generations`
+
+### "That took too long. Start adding the passkey again." or "That passkey did not verify" with Hatchabot open in two tabs
+- **Check:** another tab (or window) asked for a passkey, to add one or to sign in, after this one did.
+- **Cause:** each person had one pending passkey challenge of each kind, so the second tab's request replaced the first tab's.
+- **Fix:** upgrade; each tab's passkey request now stands on its own (up to five at once). On an older version, finish in the tab that asked last, or start again.
+- **Fixed in:** `v2.160.0`
+- **Code:** `src/orchestrator/accounts/secondFactors.ts` — `issue`, `take`; `src/api/signIn/webauthn.ts` — `clientDataChallenge`
+
+### A passkey was added after the owner reset that person's second factors
+- **Check:** the security record shows `second_factor.reset` for them, then `second_factor.added` (passkey) within a few minutes, without them signing in again.
+- **Cause:** a passkey enrolment started before the reset kept its challenge and could finish after it.
+- **Fix:** upgrade; a reset (or a removed factor) voids every passkey request begun before it. Reset them again if the passkey is not theirs.
+- **Fixed in:** `v2.160.0`
+- **Code:** `src/api/signIn/secondFactor.ts` — `'/v1/second-factor/reset/:id'`; `src/orchestrator/accounts/secondFactors.ts` — `forgetCeremonies`
+
+### An authenticator app was added after a factor was removed or a password reset ("Your password or second factors changed while this was being checked")
+- **Check:** the security record shows `second_factor.added` (totp) after a `second_factor.removed` or a password reset; or adding one now says "Your password or second factors changed while this was being checked", or confirming one says "This setup was cancelled" right after a factor was removed.
+- **Cause:** an authenticator app shown before a factor was removed could still be confirmed after it, and a password checked while it was being reset (or the person's factors reset) still counted.
+- **Fix:** upgrade. Remove any factor you did not add; then add the app again: start over from **Add an authenticator app**, and sign in again first if your password was reset.
+- **Fixed in:** `v2.171.0`
+- **Code:** `src/api/signIn/secondFactor.ts` — `proveManage`; `src/orchestrator/accounts/secondFactors.ts` — `forgetCeremonies`, `startApp`
+
+### "This setup was cancelled" with the Add an authenticator app box still open
+- **Check:** Settings → You, with **Add an authenticator app** open: a factor was removed (here or in another tab) or reset by the owner, and the box stayed on the page. A code typed there is refused with "This setup was cancelled", or an older message telling you to close a box that has no close button.
+- **Cause:** removing or resetting a factor cancels an app still being added, on the server, but the page kept its box open and its QR code on show.
+- **Fix:** upgrade; the box closes when a factor is removed and when the server says the setup was cancelled. On an older version press **Add an authenticator app** again: it starts over, and any new QR code replaces the old one in the box. A code from the old QR code will not work: remove that entry from the app and scan the new one.
+- **Fixed in:** `v2.172.0`
+- **Code:** `web/app/signin.js` — `sfCloseTotp`, `sfRemove`, `sfConfirmTotp`; `src/api/signIn/secondFactor.ts` — `'/v1/second-factor/totp/confirm'`
+
+### Public access is on, but the owner has no second factor left
+- **Check:** Settings → You lists no passkey or authenticator app for an owner, public access is on, and the security record shows two `second_factor.removed` entries for them seconds apart.
+- **Cause:** before v2.162.0, removing a factor checked "is another one left?" before the password check, not after it: two removals sent at once each saw the other factor, and both went through.
+- **Fix:** upgrade; the check is made again after the password, with nothing in between it and the removal, so the second request is refused. On an older version, add a factor again at the private address (or turn public access off until you do).
+- **Fixed in:** `v2.162.0`
+- **Code:** `src/api/signIn/secondFactor.ts` — `lastOne`, `'/v1/second-factor/:id'`
+
+### "Make new backup codes" failed, and now neither the old codes nor any new ones work
+- **Check:** the request failed (a full disk, say) and Settings → You shows fewer than 10 backup codes, or none of your saved codes is accepted.
+- **Cause:** the old codes were deleted before the new ones were stored, one at a time; a failure part-way left only some new codes, which were never shown.
+- **Fix:** upgrade; the new set now replaces the old in one step, so a failure keeps your saved codes. On an older version, free the disk and make new codes again (your authenticator app or passkey proves it is you).
+- **Fixed in:** `v2.160.0`
+- **Code:** `src/store/store.ts` — `replaceBackupCodes`; `src/api/signIn/secondFactor.ts` — `newBackupCodes`
+
+### The service log shows an invitation code in a `/v1/agents/<id>/invites/<code>/knock-window` line
+- **Check:** `journalctl --user -u hatchabot | grep knock-window` shows the code in full.
+- **Cause:** the request log masked the code only in `/join/<code>` and `/v1/invites/<code>`, not on the nested route Copy or Share on an invite calls.
+- **Fix:** upgrade; any path segment after `/invites/` is masked. An invite whose code reached a log you share can be removed and made again.
+- **Fixed in:** `v2.160.0`
+- **Code:** `src/api/requestLog.ts` — `redactUrlForLog`
+
+### A `request.foreign_refused` log line shows an invitation code
+- **Check:** `journalctl --user -u hatchabot | grep foreign_refused` shows a `path` with a code after `/invites/` or `/join/`.
+- **Cause:** a request another site's page sent was refused (correctly), but the line saying so logged its path unmasked, unlike the request log.
+- **Fix:** upgrade; the refusal is logged with the code masked. An invite whose code reached a log you share can be removed and made again.
+- **Fixed in:** `v2.162.0`
+- **Code:** `src/api/requestOrigin.ts` — `registerOriginCheck`; `src/api/requestLog.ts` — `redactUrlForLog`
+
+### `hatchabot login` says "(chmod 600)", but `~/.config/hatchabot/env` is readable by other users
+- **Check:** `ls -l ~/.config/hatchabot/env` shows `-rw-r--r--` after a `hatchabot login`.
+- **Cause:** the file existed before with wider permissions (made by hand, or copied), and the login only set 0600 on a file it created; the token was written into the readable file.
+- **Fix:** `chmod 600 ~/.config/hatchabot/env`, and make a new token (⚙ Settings → Security) if others share the machine. From v2.160.0 every write leaves the file 0600.
+- **Fixed in:** `v2.160.0`
+- **Code:** `src/cli.ts` — `writeConfigValue`
+
+### After `HATCHABOT_URL=… hatchabot login`, other commands go to another server, or say the token was minted for another one
+- **Check:** `~/.config/hatchabot/env` has a `HATCHABOT_URL=` line naming another server than the one you signed in to, and the login was made with `HATCHABOT_URL` set rather than `--url`.
+- **Cause:** login saved the server only when it came from `--url`. Signed in through `HATCHABOT_URL`, the new token was saved beside the old server's address, and later commands sent it there.
+- **Fix:** upgrade, then log in again the same way: the server and its token are saved together. On an older release, use `--url`. If the token may have gone to a server that is not yours, revoke it (⚙ Settings → Security) and make a new one.
+- **Fixed in:** `v2.178.0`
+- **Code:** `src/cli.ts` — `doLogin`, `writeConfigValues`
+
+### `hatchabot login --email` says "signed in as …", but commands still act as the account used before
+- **Check:** `~/.config/hatchabot/env` holds both `HATCHABOT_TOKEN=` (or the old spelling, `AGENTCLAW_TOKEN=`) and `HATCHABOT_REFRESH_TOKEN=`, or `HATCHABOT_TOKEN` is set in your shell.
+- **Cause:** a saved access token is used before an email sign-in, and the email sign-in left the old token in place. A line in the old spelling is read as the same setting, and a sign-in took out only the new spelling.
+- **Fix:** upgrade, then sign in again: each login keeps only its own credential, in either spelling. On an older release, take the `HATCHABOT_TOKEN=` and `AGENTCLAW_TOKEN=` lines out of the file. A `HATCHABOT_TOKEN` in your shell still comes first (login now says so, for an email sign-in and for `--token` with another token): unset it.
+- **Fixed in:** `v2.178.0`
+- **Code:** `src/cli.ts` — `doLogin`, `envTokenNote`
+
+### After a sign-in on a shared browser, Settings → AI shows an API key the last person typed, or the plan box their text
+- **Check:** one person's session ended on that page (the sign-in screen appeared by itself) and another account signed in without the page being reloaded. **Add another AI source** still held a key, token or name the first person typed and did not add, or **Plan an agent…** on the home screen held their text.
+- **Cause:** the sign-in cleared dialogs, report text and unsaved source edits, but not these boxes. An unsaved key is a credential: pressing **Add source** would have saved it as the new person's source.
+- **Fix:** upgrade: when another account signs in, the add-a-source form (key, token, name and models) and the plan box are emptied, and the page loads again (see "Another account signed in on a shared browser…" below). A setup token that was added is now cleared from its box too, as an API key already was. On an older release, reload the page before handing it over.
+- **Fixed in:** `v2.174.0`
+- **Code:** `web/app/signin.js` — `pageClearLast`; `web/app/sources.js` — `addAiProfile`
+
+### Backup codes or a recovery code closed before you saved them, after the sign-in screen appeared by itself
+- **Check:** the codes (or the recovery code) were on the screen when the session ended, you signed back in as yourself on the same page without reloading it, and they were gone. Settings → You shows the codes were made (fewer left than you saved, or a recovery code dated today you never saw).
+- **Cause:** a sign-in closes what the last person had open. When the page had never read who you were, or could not read it at that sign-in, it could not tell you were the same person, and closed your codes with the rest. Until then they also stayed on the screen, dimmed, under the sign-in.
+- **Fix:** upgrade: codes open when the session ends leave the screen, and wait with whose they are (the server now says so with them). Sign in again as yourself and they are back, until you tick that you have saved them; if who you are cannot be read yet, they come back at the first read that works. Another account never sees them, and codes shown with no owner are given back to nobody. A click outside the codes, or Esc, no longer closes them before you tick that you have saved them. Codes that answer after the session ended wait behind the sign-in for their person too, and the recovery code made by **Turn on family accounts** is shown to the owner making the switch. On any release, codes you did not save can be replaced: **Make new backup codes**, or make a new recovery code, in Settings → You.
+- **Fixed in:** `v2.174.0`
+- **Code:** `web/app/signin.js` — `showBackupCodes`, `showRecoveryCode`, `pageSecretShown`, `pageSecretNotHere`, `pageSecretLater`, `pageSecretsPutAway`, `pageSecretsBack`, `pageClearLast`; `src/api/signIn/secondFactor.ts`; `src/api/signIn/accountsAuth.ts`; `src/orchestrator/accounts/familyAccounts.ts` (the switch's recovery code, with `ownerId`)
+
+### Another account signed in on a shared browser, and a form still held the last person's text
+- **Check:** one person's session ended on that page, or another tab signed in as someone else, and the page was not reloaded. A form such as the new-agent or task form still held what the first person typed, or a list was theirs until the next refresh.
+- **Cause:** a sign-in cleared what the page knew to clear (dialogs, chat drafts, report text, the add-a-source form), but the page keeps more for a person than that, and none of the rest was reset.
+- **Fix:** upgrade: when the page reads that another account than the one it showed is signed in, it loads again. It waits while a second-factor step is under way, so nothing that must be seen is lost: a sign-in finishing and the recovery code it shows, the second-factor prompt and the request it was for, an authenticator app or a passkey being added, a request for new codes, and backup codes or a recovery code on the screen. It reloads once that step ends. New codes that answer after the switch belong to the last account and are not shown to the new one (it says so; make new ones in Settings → You). The same account signing back in, or a first sign-in on a fresh page, does not reload. Another tab's switch is noticed when this tab is shown again, or at its next refresh. Until the reload, every password box and free-text form is emptied. On an older release, reload the page before handing it over.
+- **Fixed in:** `v2.174.0`
+- **Code:** `web/app/signin.js` — `sfDone`, `pagePersonIs`, `pageReloadWhenQuiet`, `pageSecondFactorBusy`, `pageHold`, `pageSigningIn`, `pageSignedIn`, `pageClearLast`
+
+### The second-factor prompt went away after a click beside it, and nothing asks for it again
+- **Check:** at the public address, the "Confirm it is you" or "One more step" box closed on a click outside it or Esc, and since then a sensitive change (or the whole page) waits with no prompt.
+- **Cause:** a click outside closed the prompt without answering it, and every later request waited on that same unanswered prompt without showing it.
+- **Fix:** upgrade: the prompt closes only by **Continue**, a passkey or **Cancel**, and it comes back if it is ever off the screen while a request waits on it. A prompt belongs to the session and the person it was raised for: when that session ends, when the page reads that someone else is signed in, or when the factor given turns out to be another account's (signed in in another tab or window meanwhile), the request waiting on it is answered "The second factor was not given." and is not sent, so nothing one person asked for is sent again under the next person's sign-in. On an older release, reload the page.
+- **Fixed in:** `v2.174.0`
+- **Code:** `web/app/signin.js` — `askSecondFactor`, `sfDone`, `sfCancel`, `sfDrop`, `pageSessionEnded`, `pagePersonIs`
+
+### A member's Settings shows forms that only answer "Only the account that set up this machine can do that"
+- **Check:** you are signed in with an account that does not own the machine (Settings → You has no host owner chip), and the refusal came from Voice & media key, Fleet search key, Add a runner, the "Every bot this server has a token for" drawer or the Default box on a source.
+- **Cause:** those forms were drawn for everyone, and the server refuses them for anyone but the owner, as it should.
+- **Fix:** nothing to repair: ask the machine's owner. Upgrade and they are hidden from other accounts.
+- **Fixed in:** `v2.173.0`
+- **Code:** `web/app/signin.js` — `paintMachineOwnerOnly`; `web/app/sources.js` — `renderAiList`
+
+### A request with a damaged session cookie answered 500 instead of asking to sign in
+- **Check:** the service log shows `ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH` ("Input buffers must have the same byte length") for a request whose session cookie (or public-address pass) ends in something other than 64 plain hex characters, such as accented letters.
+- **Cause:** the cookie's signature was compared by its number of characters, then byte for byte; a signature of 64 characters that are more than 64 bytes made the comparison throw. Every sign-in mode (password, accounts, Google) and the public-address pass read it that way. Nothing was let in.
+- **Fix:** none needed: sign in again, or clear the site's cookies. Since the fix, such a cookie is read as no sign-in (401).
+- **Fixed in:** `v2.178.0`
+- **Code:** `src/util/safeEqual.ts` — `safeEqual`; `src/api/signIn/accountsAuth.ts` — `sessionAccount`; `src/api/signIn/auth.ts` — `validSession`, `readSession`; `src/api/publicAccess.ts` — `decodePass`
+
+### A new recovery code showed an earlier code's words, such as "You are back in"
+- **Check:** in one visit to the page, a recovery code was shown with words of its own (after signing in with a recovery code, "You are back in…", or on turning on family accounts), and a new code made after it in Settings → You showed those same words above it.
+- **Cause:** a code shown with no words of its own left the last code's words in place.
+- **Fix:** nothing is wrong with the new code: it is the one to keep, and only the words above it were the earlier code's. Upgrade, and a code with no words of its own shows the dialog's own. On an older release, reload the page before making a new code.
+- **Fixed in:** —
+- **Code:** `web/app/signin.js` — `showRecoveryCode`, `RECOVERY_LEDE`
+
+### Rejoining through a new invitation revives a former administrator role
+- **Check:** revoke an administrator or owner membership, then admit that account through a new ordinary-user invitation. Its restored membership must have the role granted by that invitation.
+- **Cause:** reactivation retained the revoked membership's former role instead of applying ordinary member access.
+- **Fix:** explicitly restore re-admitted memberships as users, consistent with the invitation and other re-admission paths.
+- **Fixed in:** `v2.188.1`
+- **Code:** `src/store/store.ts` — `reactivateMembership`
+
+### Signed in with a password account named with my email, I don't see the agents of my Google sign-in (or the other way round)
+- **Check:** the install has Google sign-in and password accounts; the password account's username is the same email as the Google account.
+- **Cause:** they are two accounts. Hatchabot never joins a Google sign-in and a password account by their address: each has its own agents, AI sources, settings and memberships.
+- **Fix:** nothing is wrong. Sign in the way that owns what you want to see. To give the other account an agent, share it with that account (Sharing → Members → **Share with someone on this Hatchabot…**, where each person is marked Google or password), or send that account a copy with **📨 Send to someone here**.
+- **Fixed in:** —
+- **Code:** `src/store/store.ts` — `identityOwnerForEmail`, `listSignInAccounts`
+
+### Settings says "invitation not accepted yet" for someone who has used Hatchabot for months, and "Send a reset link" is gone
+- **Check:** in Settings, under "Accounts on this machine", the row has the chip and **Copy invitation**, with no agent count. They or the owner asked for a reset link recently, and it was not used. The link copied may say it has expired.
+- **Cause:** the roster called any code on the row an invitation, and an expired code stays on the row. A reset link is a code too, as is an invitation never claimed past its 48 hours.
+- **Fix:** upgrade. Their password was never affected. A member with a password keeps the agent count and **Send a reset link**, and an expired invitation says so, with **Send a new invitation**. Without upgrading: `hatchabot accounts reset-password <username>` on the machine.
+- **Fixed in:** `v2.173.0`
+- **Code:** `src/api/signIn/accountsAuth.ts` — `'/v1/local-accounts'`, `'/v1/local-accounts/:id/reset-link'`; `web/app/signin.js` — `loadAccounts`, `sendResetLink`, `copyAccountInvite`
+
+### Turning on family accounts answers "An account already exists — restart to finish switching", and restarting changes nothing
+- **Check:** the app still asks for the shared password after a restart, and `.env` has no `HATCHABOT_AUTH=accounts`. The service stopped, or the machine lost power, during the switch. The recovery code was never shown.
+- **Cause:** the switch makes the account first and writes `.env` second. A crash between the two left an account that nothing finished, and every try was refused because an account existed.
+- **Fix:** upgrade, then press **Turn on family accounts** again: an account nobody has used is replaced, the switch finishes, and a new recovery code is shown. An account that has been used, or was made with `hatchabot accounts create`, is kept and the answer says how to use it: set `HATCHABOT_AUTH=accounts` in `.env` and restart. The same hand fix works without upgrading; make a recovery code afterwards in Settings.
+- **Fixed in:** `v2.173.0`
+- **Code:** `src/api/signIn/accountsRoutes.ts` — `'/v1/auth/family-accounts'`; `src/orchestrator/accounts/familyAccounts.ts` — `halfMadeFamilyAccount`; `src/store/store.ts` — `localAccountNeverUsed`
+
+### After turning on accounts, "Only bots I parked" is off again, problem report drafts are gone, or budget and spending alerts stopped
+- **Check:** the install went from the shared password to accounts. The owner's agents moved to the new account, but Settings → Messaging shows **Only bots I parked** off though it was on, Report a problem lists none of the earlier drafts, and an agent's budget or "Tell me every $X" alert no longer sends its message.
+- **Cause:** the first account takes over what the shared-password owner had, from a list of tables kept by hand. The newer ones were missing from it: preferences, problem reports, budgets, spending alerts, usage warnings and a few more stayed with the old owner.
+- **Fix:** upgrade before turning on accounts: every column that names the owner is moved, and a test checks the list against the database. On an install already switched, set the preference again and set each budget or alert again (that saves it under your account); old drafts can be written again.
+- **Fixed in:** `v2.178.0`
+- **Code:** `src/store/store.ts` — `adoptLocalOwnerData`, `OWNER_COLUMNS`
+
+### After turning on accounts, the owner's first sign-in shows no agents until the service restarts
+- **Check:** the service log has "could not hand this installation's data to the first signed-in account" (from v2.178.0), or, on an older release, the agents came back only after a restart.
+- **Cause:** identity browser-cookie requests also skipped the authenticated-account hook, so a failed attempt made at sign-in never retried on normal page requests. Earlier, handing the old owner's agents to the first account failed once (a busy or damaged database), and the process never tried again: it had marked the hand-over done before trying.
+- **Fix:** upgrade: a failed hand-over is tried again on a later request from the same account, after 30 seconds, then 1 minute, 2 minutes and so on, up to an hour between tries. The first failure is logged as an error, the rest as warnings. If it keeps failing, check the disk has room (`df -h`), read the error in the log, then restart the service (`./scripts/restart.sh`). On an older release, restart the service.
+  - Only the account that tried first gets it, even after a restart, so a member who signs in meanwhile does not. In accounts mode only the machine's owner (account #1) can be that account, and what a member made before the owner signed in (an AI source, an agent) does not stop it. Nothing is held on an install that handed its data over long ago. It runs while the old owner has anything it moves, not only an agent, source or machine: with its agents deleted, its Google connections, spare pool bots, peers, command-line tokens and settings still go to that account.
+  - Once everything is handed over, nothing more goes to anyone: an agent a leftover `dev-owner` command-line token makes later stays where it is. A "This machine" host made again at start goes to the install's owner: the host owner with accounts; with Google sign-in, the recorded owner or the verified address configured in `HATCHABOT_OWNER_EMAIL`. Asset age no longer selects an owner.
+  - What you make between tries does not block it: a class with the same name as one of yours comes over as "Name (2)", with its agents. A Google connection to the same account keeps yours (the newer consent), and the old one's agents move to it. They still hold the old sign-in, so its health view says to attach them again: Disconnect and attach each one. One the old connection was never delivered to stays "never delivered". A day's usage or security snapshot you already have stays yours.
+  - An old agent with the same name as one of yours stays behind, with its budget, members and the rest. An AI source, machine or Google connection that only such agents use stays with them; one that any agent of yours uses is yours. The log says "some of this installation's agents stayed with the old owner". Rename or delete yours, then restart the service.
+  - The log says "this installation's data is held for the account that signed in first" when another account (not a member) signs in. That account takes it at its next sign-in. When the log says that account no longer exists, release the hold, then restart the service: `sqlite3 data/hatchabot.sqlite "DELETE FROM first_account"` (or the database `HATCHABOT_DB` names). A member's sign-in logs nothing.
+- **Fixed in:** `v2.178.0` for the retry latch; browser-cookie retries are fixed in `v2.185.1` (HB-0548, HB-0625).
+- **Code:** `src/api/signIn/firstAccount.ts` — `firstAccountAdoption`, `RELEASE_PIN`; `src/store/store.ts` — `pinFirstAccount`, `adoptLocalOwnerData`, `localOwnerHasAnything`, `localOwnerHasData`, `mayTakeOverInstall`, `installOwner`; `src/api/signIn/auth.ts` — `registerIdentityAuth`; `src/index.ts`
+
+### After Google could not be reached, Google sign-in says "Too many failed attempts", even with Google back
+- **Check:** identity mode. Sign-in said "Could not reach Google to verify your login." a few times, then "Too many failed attempts — try again later." (HTTP 429). The machine's network or Google had a fault shortly before.
+- **Cause:** every failed check counted as a wrong guess, even one where Google's keys could not be fetched. After 10 the address waited out the 15 minutes, or longer at the public address, where it also went on the security record as a burst of failures. It needs a fresh start or a rotated key, as keys already fetched keep working.
+- **Fix:** upgrade: failing to reach Google answers 503 with the same message and is not counted. Without upgrading, wait out the window once the network is back.
+- **Fixed in:** `v2.173.0`
+- **Code:** `src/api/signIn/identity.ts` — `IdentityUnavailableError`, `#certFor`; `src/api/signIn/auth.ts` — `'/v1/session'`, `noteFailure`
+
+### Google sign-in stalls while another signing key is being refreshed
+- **Check:** new Google sign-ins wait during a certificate endpoint outage, even though a recently used signing key is cached. Existing cookie sessions continue to work.
+- **Cause:** verification waited for an unrelated shared certificate refresh before consulting a fresh cached key; the request and response body had no application deadline.
+- **Fix:** use a build with this fix. A fresh cached key is used immediately, and the complete certificate refresh has a ten-second deadline. An unavailable certificate service is reported as unavailable rather than a bad password.
+- **Fixed in:** `v2.185.1` (HB-0687).
+- **Code:** `src/api/signIn/identity.ts` — `IdentityVerifier`, `CERT_TIMEOUT_MS`, `IdentityUnavailableError`
+
+### Invalid Google sign-in requests return a server error
+- **Check:** a malformed sign-in token, a non-text token or a null JSON header produces HTTP 500 instead of an authentication refusal.
+- **Cause:** the verifier assumed token and JSON field types and looked up signing keys on a plain object, including inherited property names.
+- **Fix:** use a build with this fix. Invalid token shapes are refused before use, and certificate lookup uses a map.
+- **Fixed in:** `v2.185.1` (HB-0688).
+- **Code:** `src/api/signIn/identity.ts` — `IdentityVerifier`, `IdentityError`
+
+### An invitation is spent by a Google account that cannot sign in
+- **Check:** an invitation becomes used, but its recipient cannot sign in because their email is unverified or excluded by the installation's allowed-email setting.
+- **Cause:** invitation redemption verified the token without applying the email admission policy used by sign-in.
+- **Fix:** use a build with this fix. Both chat-app and web-chat invitations apply the sign-in admission policy before consuming the invitation. A previously spent invitation must be replaced by its owner.
+- **Fixed in:** `v2.185.1` (HB-0689).
+- **Code:** `src/api/signIn/identity.ts` — `admittedPrincipal`, `allowedEmailProblem`; `src/api/chat/memberRoutes.ts` — `joiningAccount`
+
+### Account settings show an earlier account's owner controls
+- **Check:** overlapping account reads finish out of order during a sign-in change; Settings briefly shows the old account's identity or owner-only controls. Server authorization still applies.
+- **Cause:** the page guarded only its session identity update, while the rest of a stale account success or error still updated the account settings.
+- **Fix:** use a build with this fix. The entire stale account response is ignored, including failures.
+- **Fixed in:** `v2.185.1` (HB-0699).
+- **Code:** `web/app/signin.js` — `loadMyAccount`
+
+### A password username receives copies sent to the matching Google email
+- **Check:** a local password account has an email-shaped username and sees an agent copy sent to that address, or the recipient picker lists both accounts under that address.
+- **Cause:** password usernames were treated as verified email addresses and could bind pending shares before the Google account signed in.
+- **Fix:** use a build with this fix. Email recipients and claims use Google identity accounts only. Pending shares mistakenly bound to a password account become available to the verified Google account at its next sign-in. Already accepted copies are not automatically removed.
+- **Fixed in:** `v2.185.1` (HB-0665).
+- **Code:** `src/api/signIn/accountsAuth.ts` — `registerAccountRoutes`; `src/store/store.ts` — `ownerForEmail`, `listAccounts`, `claimSharesForEmail`, `listInbox`, `getShareFor`
+
+### Older account hand-overs leave connections or spare bots under dev-owner
+- **Check:** after an older hand-over, the local host or hand-over record identifies the owner, but connections, spare pool bots or other owner-scoped rows remain under dev-owner. Another valid identity account may own a source or agent too.
+- **Cause:** earlier hand-overs omitted ancillary rows; the guard treated another account's data as proof that adoption had completed.
+- **Fix:** upgrade to a build with this fix. A versioned startup repair transfers existing leftovers to the recorded owner without moving another account's data. It runs once; later dev-owner rows are not repeatedly swept. If ownership is unknown, configure the owner address as described below and sign in.
+- **Fixed in:** `v2.185.1` (HB-0624).
+- **Code:** `src/store/store.ts` — `runOnce`, `identityInstallOwner`, `adoptLocalOwnerData`
+
+### A member signing in first takes ownership of an identity installation
+- **Check:** the installation has no recorded hand-over owner and no already-owned local host. Earlier versions selected whoever signed in first or owned the oldest source.
+- **Cause:** identity mode had no explicit owner setting before its first hand-over.
+- **Fix:** use a build with this fix and set `HATCHABOT_OWNER_EMAIL` to the owner's Google address before switching to identity mode. Restart and have that verified account sign in. Without an established owner or this setting, the data stays under dev-owner. Existing recorded ownership is preserved; changing the setting does not transfer it.
+- **Fixed in:** `v2.185.1` (HB-0625).
+- **Code:** `src/api/signIn/firstAccount.ts` — `firstAccountAdoption`; `src/store/store.ts` — `identityInstallOwner`, `installOwner`; `src/config/envCatalog.ts` — `HATCHABOT_OWNER_EMAIL`
+
+### After a failed "Replace authenticator app", no app's codes are accepted
+- **Symptom:** after "Replace authenticator app" fails with an error, neither the old app's codes nor the new one's are accepted.
+- **Check:** Settings → You → Second factor lists no confirmed authenticator app.
+- **Cause:** the old app was deleted before the new one was saved.
+- **Fix:** upgrade, then sign in with a backup code or at the private address and add the app again.
+- **Fixed in:** `v2.191.0` (HB-1089).
+- **Code:** `src/api/signIn/secondFactor.ts` — `'/v1/second-factor/totp/confirm'`
+
+### Still locked out of sign-in after restarting Hatchabot
+- **Symptom:** sign-in still answers "Too many failed attempts — try again later." (429) after Hatchabot was restarted.
+- **Check:** the journal shows the burst of failures; a lock lasts up to a day and doubles each time it comes back.
+- **Cause:** by design since this release (the owner's choice), a lockout is kept across a restart, so a restart no longer gives a guesser more tries.
+- **Fix:** wait it out, sign in at the private address, or recover the account. Recovery clears the account's own lockout; a 429 at the public address from the same address right after is that address's lock, which ends on its own, and the private address is not affected.
+- **Fixed in:** `v2.191.0` (HB-0836).
+- **Code:** `src/api/signIn/auth.ts` — `clearFailures`, `keep`, `lockMsFor`
+
+### A password user on a Google install has no Change password
+- **Symptom:** someone signed in with a password account on an install that uses Google sign-in sees no Change password or recovery-code section in Settings.
+- **Check:** the install's sign-in mode is Google with password accounts on.
+- **Cause:** the page took everyone there for the Google owner.
+- **Fix:** upgrade. Until then the owner can send them a reset link.
+- **Fixed in:** `v2.191.0` (HB-1138).
+- **Code:** `web/app/signin.js` — `loadAccounts`
+
+### One window shows another account's agents under your name
+- **Symptom:** one window shows another account's agents under your name and settings.
+- **Check:** another window of the same browser signed in as someone else.
+- **Cause:** the account was read only on meta passes and visibility changes, and a meta pass drew the list before that read answered.
+- **Fix:** before upgrading, reload the window. After upgrading it follows the sign-in at its next poll.
+- **Fixed in:** `v2.191.0` (HB-0954).
+- **Code:** `web/app/cards.js` — `refreshNow`; `web/app/signin.js` — `loadMyAccount`, `pagePersonIs`
+
+### "Forgot password?" says a reset link was sent, but none came
+- **Symptom:** after "Forgot password?" no message arrives on Telegram, yet the log says `account.recovery_link_sent`; asking again is refused for 5 minutes (an hour at the public address).
+- **Check:** the log's `account.recovery_*` line for the account. Since the fix it is `recovery_link_sent` (with `via`, and `notTaken` or `unconfirmed` for the bots tried before it), `recovery_link_unconfirmed` (a bot timed out, lost its connection, or answered with a gateway error page: the message may yet arrive, and its link works) or `recovery_not_delivered` (every bot refused; `notTaken` gives each reason, such as `Forbidden: bot was blocked by the user`).
+- **Cause:** only a fetch that failed outright counted as not sent, so Telegram's own refusal (a 403, `ok: false`) was logged as sent, and only one bot was tried.
+- **Fix:** unblock the bot in Telegram or message it once (/start), then ask again after the wait; after `recovery_not_delivered` a link they had before still works. After upgrading, a refusal moves on to the next bot they are linked on, then to a Discord bot.
+- **Fixed in:** `v2.191.0` (HB-0950).
+- **Code:** `src/orchestrator/accounts/telegramRecovery.ts` — `createTelegramRecovery`, `sendTelegram`
+
+### The first-run setup code is refused as too many tries
+- **Symptom:** on a new install, the first-run setup code is refused as too many tries after only a few were typed, while someone else was trying sign-ins.
+- **Check:** the security log shows sign-in misses for the name `*first-run-setup*`.
+- **Cause:** a name typed at the sign-in counted against the setup code's own count.
+- **Fix:** before upgrading, wait out the lock and type the code again; after upgrading, a typed name never counts against it.
+- **Fixed in:** `v2.191.0` (HB-1434).
+- **Code:** `src/api/signIn/auth.ts` — `accountKey`, `bound`; `src/api/signIn/accountsAuth.ts` — `SETUP_BUCKET`
+
+### A password member on a Google install sees nothing under Settings → Access
+- **Symptom:** with Google sign-in and password accounts beside it, someone signed in with a password account opens Settings → Access and sees neither their own password and recovery code nor anything else; on an install with password accounts only, `Loading…` stays there.
+- **Check:** the browser's network panel shows `GET /v1/local-accounts/me` failing (a 5xx, or no answer) when the tab opens.
+- **Cause:** any failure of that read was taken to mean the Google owner, who has no password account, so the member's own section was hidden, and the roster then refused them.
+- **Fix:** open the tab again once the machine answers. After upgrading, only a 404 means the Google owner: any other failure shows their own section with `Your account could not be read just now: <why>. Open this again in a moment.`
+- **Fixed in:** `v2.193.0` (HB-1281).
+- **Code:** `web/app/signin.js` — `loadAccounts`

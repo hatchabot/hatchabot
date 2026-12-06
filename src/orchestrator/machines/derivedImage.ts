@@ -1,18 +1,19 @@
 // Building a derived runtime image: `FROM hatchabot-runtime:<base>` plus the
 // owner's own Dockerfile lines, for system packages a volume install can't
 // provide (apt, root-level setup). See docs/embedding-and-images.md → derived
-// images. This shells out to `docker build` exactly like the provider shells
-// out to `docker run` — the whole feature is host-owner gated at the API,
-// because running a Dockerfile on this box is a privilege the local-host owner
-// already has (they can run docker directly).
+// images. Its `docker build` runs in src/providers/derivedBuild.ts, as the
+// provider's `docker run` runs in its own file — the whole feature is
+// host-owner gated at the API, because running a Dockerfile on this box is a
+// privilege the local-host owner already has (they can run docker directly).
 
-import { execFileSync, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { close as fsClose, constants as fsc, existsSync, fstat, ftruncate, open as fsOpen, write as fsWrite } from 'node:fs';
+import { close as fsClose, constants as fsc, fstat, ftruncate, open as fsOpen, write as fsWrite } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Readable, Writable } from 'node:stream';
+import { derivedBuildDocker, removeImageName } from '../../providers/derivedBuild.js';
 import { IMAGE_FACTS_FORMAT, parseImageFacts, type ImageFacts } from '../../providers/provider.js';
 
 // A trailing "-" is apt's REMOVE syntax ("curl-" removes curl), so never
@@ -795,34 +796,6 @@ export interface BuildResult {
 }
 
 /**
- * Every process below `root` now, by the process table (`ps`): its children,
- * theirs, and so on. Empty when the table cannot be read. A process that has
- * left the tree (a daemon whose parent has gone) is not in it. The base
- * build's stop and a derived build's read it (HB-1186, HB-1506).
- */
-export function descendants(root: number): number[] {
-  const ps = ['/bin/ps', '/usr/bin/ps'].find((p) => existsSync(p));
-  if (!ps) return [];
-  let table: string;
-  try { table = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return []; }
-  const children = new Map<number, number[]>();
-  for (const line of table.split('\n')) {
-    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-    if (!pid || !Number.isInteger(ppid)) continue;
-    children.set(ppid!, [...(children.get(ppid!) ?? []), pid]);
-  }
-  const found: number[] = [];
-  for (let todo = [root]; todo.length;) {
-    for (const pid of children.get(todo.pop()!) ?? []) {
-      if (pid === process.pid || found.includes(pid)) continue;
-      found.push(pid);
-      todo.push(pid);
-    }
-  }
-  return found;
-}
-
-/**
  * Build the derived image, streaming docker's output to `<dataDir>/derived-builds/
  * <name>.log` (truncated first) and to `onLog`. Long by nature (apt) — the
  * default ceiling is 30 min. The Dockerfile is the caller's lines appended
@@ -899,10 +872,11 @@ export async function buildDerivedImage(opts: {
   return await new Promise<BuildResult>((resolve) => {
     let tail = '';
     let ended = false;
+    // Its docker processes (src/providers/derivedBuild.ts, HB-1629): the steps beside the build, the build, and their stop.
+    const job = derivedBuildDocker(docker, () => ended);
     /** A checked image is being given the record's tag: that is let end (nameGraceMs), so the answer says what is under the tag. */
     let naming = false;
     let late: ReturnType<typeof setTimeout> | undefined;
-    let proc: ReturnType<typeof spawn> | undefined;
     let outputs: Readable[] = [];
     /** Stop writing docker's output to the log, and let it drain unread, so docker never waits on it. */
     const letGo = () => { for (const o of outputs) { o.unpipe(out); o.resume(); } };
@@ -932,21 +906,7 @@ export async function buildDerivedImage(opts: {
       grace.unref();
       closed.then(() => { clearTimeout(grace); resolve(res); });
     };
-    /**
-     * Stop the build and all it started: docker leads a process group of its
-     * own, as the base build's script does (HB-0883). And every process below
-     * it, as the table has them just before, first, while those above them
-     * still stand: a step that starts a session of its own (setsid) is in no
-     * group of docker's, and outlived the group's kill (HB-1506, as HB-1186
-     * was for the base build).
-     */
-    const stopAll = () => {
-      const p = proc;
-      // Only while it has not been reaped: its number is its own until then.
-      const below = p?.pid && p.exitCode === null && p.signalCode === null ? descendants(p.pid) : [];
-      for (const pid of below) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone already */ } }
-      try { if (p?.pid) process.kill(-p.pid, 'SIGKILL'); else p?.kill('SIGKILL'); } catch { p?.kill('SIGKILL'); }
-    };
+    const stopAll = () => job.stopAll();
     /**
      * Stopped (a time limit, the service): all it started is ended, unless a
      * checked image is being named. Killed then, its tag may or may not have
@@ -971,18 +931,7 @@ export async function buildDerivedImage(opts: {
     if (opts.signal?.aborted) return onAbort();
 
     /** One docker command beside the build, under its time limit and stop: its output read, never logged. `failed`: docker could not be run. */
-    const step = (args: string[]) => new Promise<{ code: number | null; out: string; err: string; failed?: string }>((done) => {
-      if (ended) return done({ code: null, out: '', err: '' });
-      let p: ReturnType<typeof spawn>;
-      try { p = spawn(docker, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true }); }
-      catch (err) { const m = err instanceof Error ? err.message : String(err); return done({ code: null, out: '', err: m, failed: m }); }
-      proc = p;
-      let said = '', whined = '';
-      p.stdout?.on('data', (d: Buffer) => { said = (said + d.toString()).slice(-4000); });
-      p.stderr?.on('data', (d: Buffer) => { whined = (whined + d.toString()).slice(-4000); });
-      p.on('error', (e) => done({ code: null, out: said, err: whined || e.message, failed: e.message }));
-      p.on('close', (code) => done({ code, out: said, err: whined }));
-    });
+    const step = job.step;
     const why = (r: { code: number | null; err: string }, what: string) => r.err.trim().slice(-400) || `${what} exited ${r.code}`;
     const inspect = async (ref: string): Promise<ImageFacts | string> => {
       const r = await step(['image', 'inspect', '--format', IMAGE_FACTS_FORMAT, ref]);
@@ -1018,16 +967,15 @@ export async function buildDerivedImage(opts: {
       // not in any registry — --pull would try to fetch it and always fail. Docker
       // resolves the FROM against the local base tag, so a local base rebuild or
       // fleet promote is picked up on the next derived rebuild automatically.
-      let built: ReturnType<typeof spawn>;
+      let built: ChildProcess;
       try {
         // Labelled as a derived image (buildInputs.ts DERIVED_LABEL): never taken as a base, whatever it is tagged.
-        built = spawn(docker, ['build', '-t', building, ...Object.entries(setLabels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), contextDir], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+        built = job.build(building, setLabels, contextDir);
       } catch (err) {
         // spawn throws some errors (a bad argument, E2BIG, ENOMEM) rather than emitting them.
         const why = err instanceof Error ? err.message : String(err);
         return end({ ok: false, error: `Could not run docker: ${why}` }, `\n[spawn error] ${why}\n`);
       }
-      proc = built;
       // A docker that could not start (EMFILE) has no output streams, and emits its error.
       outputs = [built.stdout, built.stderr].filter((o): o is Readable => !!o);
       for (const o of outputs) {
@@ -1162,16 +1110,7 @@ export async function removeDerivedImage(
   opts: { docker?: string } = {},
 ): Promise<BuildResult> {
   const docker = opts.docker ?? 'docker';
-  const rmi = (ref: string) => new Promise<BuildResult>((resolve) => {
-    const proc = spawn(docker, ['rmi', ref]);
-    let tail = '';
-    proc.stderr.on('data', (d) => (tail += d.toString()));
-    proc.on('close', (code) => {
-      if (code === 0 || /No such image|reference does not exist/i.test(tail)) resolve({ ok: true });
-      else resolve({ ok: false, error: tail.trim().slice(-400) || `docker rmi exited ${code}` });
-    });
-    proc.on('error', (err) => resolve({ ok: false, error: err.message }));
-  });
+  const rmi = (ref: string): Promise<BuildResult> => removeImageName(docker, ref);
   const left = await rmi(checkTag(tag));
   return left.ok ? await rmi(tag) : left;
 }

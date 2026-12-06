@@ -43,7 +43,7 @@ const JoinClass = z.object({
  */
 export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { store, ownedAgent, ownsLocalHost, recordLedger } = ctx;
-  const { inClassQueue, classEditBegun, classEditEnded, checkClassFor, applyClassToAgent, checkEditMembers, writeClassEdit, asItsClassWroteIt } = ctx.settings.classes;
+  const { inClassQueue, classEditBegun, classEditEnded, checkClassFor, applyClassToAgent, checkEditMembers, writeClassEdit, asItsClassWroteIt, createClass, deleteClass, leaveClass } = ctx.settings.classes;
   const { limitsTold, capMovedFrom } = ctx.settings.limits;
   const { withSourceHold } = ctx.settings.sourceHolds;
 
@@ -79,8 +79,7 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const swapCheck = swapIn ? swapAllowanceProblem(swapIn, capIn ?? defaultMemoryCap(), () => ownsLocalHost(req)) : undefined;
     if (swapCheck) return reply.code(swapCheck.status).send({ error: swapCheck.error });
     const id = randomUUID();
-    store.upsertAgentClass({ id, ownerId: ownerIdOf(req), name, model: b.model?.trim() || undefined, aiProfileId: b.aiProfileId || undefined, image, memoryCap: capIn ? formatMemoryCap(parseMemoryCap(capIn)!) : undefined, swapAllowance: swapIn ? formatSwapAllowance(parseSwapAllowance(swapIn)!) : undefined });
-    return { class: store.getAgentClass(id) };
+    return { class: createClass({ id, ownerId: ownerIdOf(req), name, model: b.model?.trim() || undefined, aiProfileId: b.aiProfileId || undefined, image, memoryCap: capIn ? formatMemoryCap(parseMemoryCap(capIn)!) : undefined, swapAllowance: swapIn ? formatSwapAllowance(parseSwapAllowance(swapIn)!) : undefined }) };
   });
 
   app.put<{ Params: { id: string }; Body: { name?: string; model?: string; aiProfileId?: string; image?: string | null } }>(
@@ -191,7 +190,7 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const cls = store.getAgentClass(req.params.id);
     if (!cls || cls.ownerId !== ownerIdOf(req)) return { status: 404, body: { error: 'Not found' } };
     const members = store.listAgentsInClass(cls.id);
-    store.deleteAgentClass(cls.id); // also clears class_id on its agents (their models are left as-is)
+    deleteClass(cls.id); // also clears class_id on its agents (their models are left as-is)
     return { later: async () => {
       // Members without a cap (or swap allowance) of their own ran on the
       // class's: their containers get the limits that now apply, as a class
@@ -258,7 +257,7 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
           const capBefore = effectiveMemoryCap(agent, agent.classId ? store.getAgentClass(agent.classId) : undefined);
           const applyCap = async (when: string) => keptSaid(agent.name, await limitsTold(agent.id, { when, tellIf: capMovedFrom(capBefore) }));
           if (classId === null) {
-            if (!store.setAgentClassIf(agent.id, from, null)) return changed;
+            if (!leaveClass(agent.id, from)) return changed;
             return { later: async () => ({ classId: null, rebuild: false, ...(await applyCap('it left its class')) }) };
           }
           const cls = store.getAgentClass(classId);

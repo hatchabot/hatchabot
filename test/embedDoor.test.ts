@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { doorScript } from '../src/embedder/door.js';
 import { embedKeyHash } from '../src/embedder/embedder.js';
+import { until } from './helpers/until.js';
 
 /**
  * The embedding service's front door, run as it runs in its container
@@ -215,7 +216,18 @@ describe('the embed door\'s deadline covers the body (HB-0974)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-door-slow-'));
     const keys = join(dir, 'keys.json');
     writeFileSync(keys, JSON.stringify({ [embedKeyHash('agent-s-secret-key')]: 'agent-s' }));
-    const slow = spawn(process.execPath, ['-e', doorScript()], {
+    // The door's timers of its deadline's length on a clock the test moves, for this test only: its input says
+    // "advance <ms>", and it answers {"advanced":<ms>,"fired":<n>} once the timers then due have run. Real, the
+    // deadline raced the test on a loaded machine (HB-1631); and a wait on the wall clock alone also passed a
+    // deadline floored at 10 s, the one asked for ignored (HB-1631 review): that one fires nothing at 600 ms.
+    const clock = [
+      'const __set=setTimeout,__clear=clearTimeout,__due=new Set(),__len=Number(process.env.EMBED_TIMEOUT_MS);let __now=0;',
+      'globalThis.setTimeout=(fn,ms,...a)=>{if(ms!==__len)return __set(fn,ms,...a);const t={fn,a,at:__now+ms,ref(){return t;},unref(){return t;},hasRef(){return false;},refresh(){return t;}};__due.add(t);return t;};',
+      'globalThis.clearTimeout=(t)=>{if(!__due.delete(t))__clear(t);};',
+      'process.stdin.on("data",(d)=>{for(const l of String(d).split("\\n"))if(l.startsWith("advance ")){__now+=Number(l.slice(8));let fired=0;',
+      ' for(const t of [...__due])if(t.at<=__now){__due.delete(t);fired++;t.fn(...t.a);}console.log(JSON.stringify({advanced:__now,fired}));}});',
+    ].join('\n');
+    const slow = spawn(process.execPath, ['-e', `${clock}\n${doorScript()}`], {
       env: {
         ...process.env,
         EMBED_UPSTREAM: `http://127.0.0.1:${upstreamPort}`,
@@ -227,25 +239,38 @@ describe('the embed door\'s deadline covers the body (HB-0974)', () => {
         EMBED_DOOR_PORT: '0',
       },
     });
+    let out = '';
+    slow.stdout!.on('data', (c) => { out += c.toString(); });
     try {
       const port = await new Promise<number>((resolve, reject) => {
-        let out = '';
-        slow.stdout!.on('data', (c) => { out += c.toString(); const m = /"listening":(\d+)/.exec(out); if (m) resolve(Number(m[1])); });
+        slow.stdout!.on('data', () => { const m = /"listening":(\d+)/.exec(out); if (m) resolve(Number(m[1])); });
         slow.on('exit', (code) => reject(new Error(`door exited ${code}`)));
         setTimeout(() => reject(new Error('door did not start')), 5000);
       });
+      /** Moves the door's clock, and says how many of its timers that ran. */
+      const advance = async (ms: number) => {
+        const from = out.length;
+        slow.stdin!.write(`advance ${ms}\n`);
+        return Number((await until(`the door to move its clock by ${ms} ms`, () => /\{"advanced":\d+,"fired":(\d+)\}/.exec(out.slice(from))))![1]);
+      };
       const send = () => fetch(`http://127.0.0.1:${port}/v1/embeddings`, { method: 'POST', headers: { authorization: 'Bearer agent-s-secret-key', 'content-type': 'application/json' }, body: '{"input":"x"}' });
+      /** A call is turned away because the agent's one slot is held. */
+      const busy = async () => { const r = await send(); return r.status === 429 && ((await r.json()) as { error?: string }).error === 'busy'; };
       // Admitted, then a tenth of its body, and nothing more.
-      const stalled = new Promise<number | string>((resolve) => {
+      let ended: number | string | undefined;
+      void new Promise<number | string>((resolve) => {
         const req = httpRequest({ host: '127.0.0.1', port, method: 'POST', path: '/v1/embeddings', headers: { authorization: 'Bearer agent-s-secret-key', 'content-type': 'application/json', 'content-length': '100' } });
         req.on('response', (res) => { res.resume(); resolve(res.statusCode ?? 0); });
         req.on('error', (e) => resolve(String((e as NodeJS.ErrnoException).code ?? e)));
         req.write('{"input":');
-      });
-      await new Promise((r) => setTimeout(r, 150));
-      expect((await send()).status).toBe(429); // its one slot is held meanwhile
-      const ended = await Promise.race([stalled, new Promise((r) => setTimeout(() => r('still held'), 5000))]);
-      expect(ended).not.toBe('still held');
+      }).then((v) => { ended = v; });
+      // Its one slot is held meanwhile: asked until the stalled call is in (a call before it is let through).
+      await until("the stalled call to hold the agent's one slot (a call refused 429, busy)", busy);
+      expect(await advance(599), 'a timer ran before the deadline').toBe(0);
+      expect(await busy(), 'the slot was let go before the deadline').toBe(true);
+      expect(ended, 'the stalled call was ended before the deadline').toBeUndefined();
+      expect(await advance(1), 'the deadline did not end the stalled call').toBe(1);
+      await until('the stalled call to be ended at its deadline', () => ended !== undefined);
       expect((await send()).status).toBe(200);
     } finally {
       slow.kill();

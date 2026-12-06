@@ -1,6 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { duckDuckGoResults, isPrivateAddress, makeOpsWeb, strip } from '../src/ops/opsWeb.js';
 
+/**
+ * The CPU milliseconds of the call that `prepare` hands back, made afresh each time (nothing kept from the
+ * last), best of up to three, stopping under `budget`: a speed check, which a loaded machine's wall clock
+ * stretched (cpuMs's rule, test/helpers/cpuTime.ts, for a call that awaits; HB-1631).
+ */
+async function cpuMsOf(prepare: () => Promise<() => Promise<unknown>>, budget: number): Promise<number> {
+  let best = Infinity;
+  for (let i = 0; i < 3 && !(best < budget); i++) {
+    const call = await prepare();
+    const before = process.cpuUsage();
+    await call();
+    const spent = process.cpuUsage(before);
+    best = Math.min(best, (spent.user + spent.system) / 1000);
+  }
+  return best;
+}
+
 /** Web search for the jailed management agent: it may search, and open only
  *  what a search returned; never a private address, on any redirect hop. */
 
@@ -206,12 +223,14 @@ describe('night review, 2026-09-27', () => {
 
   it('a page of "<" with no ">", or of "<script" never closed, is read in time that grows with its size, not its square (HB-1056)', async () => {
     for (const body of ['<'.repeat(100_000), '<script'.repeat(15_000), `<p>${'<a'.repeat(50_000)}`]) {
-      const { opsWeb } = web({ [SEARCH]: results(['https://slow.example/']), 'https://slow.example/': () => page(body) });
-      await opsWeb('o', 'web_search', { query: 'slow page' });
-      const t = performance.now();
-      const r = await opsWeb('o', 'read_result', { n: 1 });
-      expect(performance.now() - t).toBeLessThan(2000);
-      expect(r.isError).toBeUndefined();
+      let r: Awaited<ReturnType<ReturnType<typeof web>['opsWeb']>> | undefined;
+      const spent = await cpuMsOf(async () => {
+        const { opsWeb } = web({ [SEARCH]: results(['https://slow.example/']), 'https://slow.example/': () => page(body) });
+        await opsWeb('o', 'web_search', { query: 'slow page' });
+        return async () => { r = await opsWeb('o', 'read_result', { n: 1 }); };
+      }, 2000);
+      expect(spent, body.slice(0, 20)).toBeLessThan(2000);
+      expect(r!.isError).toBeUndefined();
     }
   });
 });
@@ -230,10 +249,13 @@ describe("DuckDuckGo's results page (HB-1238)", () => {
   it('a page of "<a" with no ">", of links never closed, or of class marks with no ">" is read in time that grows with its size', async () => {
     // Before, each took seconds (the last, cubic: 7 s for its 21 KB), on the server's one thread.
     for (const body of ['<a '.repeat(40_000), '<a class="result__a" href="https://x.example/">t'.repeat(30_000), '<a class="result__a" '.repeat(1_000)]) {
-      const t = performance.now();
-      const r = await ddg(body)('o', 'web_search', { query: 'slow results' });
-      expect(performance.now() - t, body.slice(0, 40)).toBeLessThan(2000);
-      expect(r.text).toBe('No results.');
+      let r: Awaited<ReturnType<ReturnType<typeof ddg>>> | undefined;
+      const spent = await cpuMsOf(async () => {
+        const search = ddg(body);
+        return async () => { r = await search('o', 'web_search', { query: 'slow results' }); };
+      }, 2000);
+      expect(spent, body.slice(0, 40)).toBeLessThan(2000);
+      expect(r!.text).toBe('No results.');
     }
   });
 

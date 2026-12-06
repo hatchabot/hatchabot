@@ -7,12 +7,15 @@ import { registerAccountRoutes, sessionAccount, signInLocalByLink } from './acco
 import { registerSigninLink, SIGNIN_LINK_PATH, type LinkSignIn, type SigninLinkDeps } from './signinLink.js';
 import { clearSessionCookies, readSessionCookie, sessionValue, setSessionCookie, SIGN_OUT_NOT_SAVED, upgradeSessionCookie } from './sessionCookie.js';
 import { safeEqual } from '../../util/safeEqual.js';
+import { underWay } from '../../util/queues.js';
 import { registerOriginCheck } from '../requestOrigin.js';
 import { addressBucket, forwardedBucket, isPublic, proxiedClientAddress, publicClientAddress } from '../trust.js';
 import { registerPublicAccess } from '../publicAccess.js';
 import { publicConfig, SIGNIN_COUNTS_KEPT } from '../safeguards.js';
 import { registerSecondFactorRoutes } from './secondFactor.js';
 import type { Store } from '../../store/store.js';
+import { createSignIn, type SignIn } from '../../orchestrator/accounts/signInChanges.js';
+import type { Security } from '../../orchestrator/accounts/security.js';
 import {
 
   identityConfigFromEnv,
@@ -209,28 +212,21 @@ export function throttled(req: FastifyRequest, who?: string | SharedBucket, scop
  * few hundred guesses at an account whose limit is ten (second review,
  * 2026-10-01). A guess in flight now counts as a miss until it is released:
  * undefined means refused (answer 429); otherwise call the function returned
- * when the check is over, whatever its result.
+ * when the check is over, whatever its result (a second call does nothing).
+ * The guesses in flight per bucket are an `underWay`, a hold per guess.
  */
-const pending = new Map<string, number>();
+const pending = underWay();
 export function reserve(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa'): (() => void) | undefined {
   const keys = throttleKeys(req, who, scope);
   const now = Date.now();
   for (const k of keys) {
     const f = failures.get(k);
     if (f && now > f.until) failures.delete(k);
-    const counted = (f && now <= f.until ? f.n : 0) + (pending.get(k) ?? 0);
+    const counted = (f && now <= f.until ? f.n : 0) + pending.count(k);
     if (counted >= limitFor(k)) return undefined;
   }
-  for (const k of keys) pending.set(k, (pending.get(k) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    for (const k of keys) {
-      const n = (pending.get(k) ?? 1) - 1;
-      if (n > 0) pending.set(k, n); else pending.delete(k);
-    }
-  };
+  const held = keys.map((k) => pending.enter(k));
+  return () => { for (const release of held) release(); };
 }
 /**
  * `typed`: `who` is a name someone typed at a sign-in (POST /v1/login), so it
@@ -517,22 +513,21 @@ function cookieValue(header: string | undefined, https: boolean): string | undef
  * copy — a cookie copied off a shared device kept working for its full 14
  * days with no way to end it short of rotating the secret key (review,
  * 2026-09-29). Not auth-exempt: only a signed-in person ends their own.
+ * Ending them is the accounts service's (`security.endSessions`).
  */
-function registerLogoutEverywhere(app: FastifyInstance, store: Store | undefined, signsIn = true): void {
+function registerLogoutEverywhere(app: FastifyInstance, security: Pick<Security, 'endSessions'> | undefined, signsIn = true): void {
   app.post('/v1/logout/everywhere', async (req, reply) => {
     // The management agent's in-process reads never sign anyone out.
     if (internalPrincipal(req)) return reply.code(403).send({ error: 'Only the person themselves can sign out everywhere.' });
     const who = req.principal?.ownerId;
     if (!who) return reply.code(401).send({ error: 'auth required' });
     if (!signsIn) return reply.code(400).send({ error: 'Nobody signs in to this installation, so there are no sessions to end.' });
-    if (!store) return reply.code(503).send({ error: 'This server has no database to record the sign-out in.' });
-    store.bumpSessionEpoch(who);
-    // …and their command-line sign-ins, which never read the epoch
+    if (!security) return reply.code(503).send({ error: 'This server has no database to record the sign-out in.' });
+    // The epoch, and their command-line sign-ins, which never read it
     // (2026-09-30). A Google-signed-in CLI keeps its own refresh token on
     // that computer; the confirm tells them to run `hatchabot logout` there.
-    const cliTokens = store.revokePersonalCliTokens(who);
-    // …and the browsers the public address remembers: the next sign-in from each is announced again.
-    store.forgetDevices(who);
+    // And the browsers the public address remembers: the next sign-in from each is announced again.
+    const cliTokens = security.endSessions(who);
     if (cliTokens) app.log.warn({ owner: who, revoked: cliTokens }, 'logout_everywhere.cli_tokens_revoked');
     // Every session has ended with the epoch, and every pass with its session.
     clearSessionCookies(reply, req, true);
@@ -548,11 +543,11 @@ const CONSOLE_PATH = /^\/v1\/agents\/[^/]+\/ui(\/|$)/;
  * is set: each mode says what "sign in as this account" means for it. Spent
  * nonces live in the store, so without one there are no links.
  */
-function linkRoute(app: FastifyInstance, opts: AuthOptions, signIn: SigninLinkDeps['signIn']): void {
+function linkRoute(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined, signIn: SigninLinkDeps['signIn']): void {
   if (!process.env.HATCHABOT_SIGNIN_KEY_FILE?.trim()) return;
-  if (!opts.store) { app.log.error('signin_link: no database to record spent links in; sign-in links are off'); return; }
+  if (!opts.store || !changes) { app.log.error('signin_link: no database to record spent links in; sign-in links are off'); return; }
   // Its own count (throttleKeys): a link's misses are not the password form's.
-  registerSigninLink(app, { store: opts.store, guard: { throttled: (req) => throttled(req, undefined, 'link'), noteFailure: (req) => noteFailure(req, undefined, 'link') }, signIn });
+  registerSigninLink(app, { links: changes.security, guard: { throttled: (req) => throttled(req, undefined, 'link'), noteFailure: (req) => noteFailure(req, undefined, 'link') }, signIn });
 }
 
 export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Promise<void> {
@@ -563,18 +558,23 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
   registerOriginCheck(app);
 
   const mode: AuthMode = opts.mode ?? 'password';
+  // What the sign-in changes (accounts, second factors, the security record):
+  // the accounts service's, built here, where the sign-in is (HB-1621).
+  const changes = opts.store ? createSignIn({ store: opts.store, warn: (detail, msg) => app.log.warn(detail, msg) }) : undefined;
   // The public address's gate (publicAccess.ts), in two halves around the
   // sign-in hook: what is refused whoever asks comes before it, what depends
   // on who is asking (the second factor, the idle limit) after it.
   const publicGate = registerPublicAccess(app, { store: opts.store, secret: opts.secret, mode, throttle: { throttled, noteFailure, reserve } });
-  if (opts.store && mode !== 'password') registerSecondFactorRoutes(app, { store: opts.store, secret: opts.secret, api: publicGate });
+  if (opts.store && changes && mode !== 'password') {
+    registerSecondFactorRoutes(app, { store: opts.store, secret: opts.secret, api: publicGate, factors: changes.secondFactors, security: changes.security });
+  }
   if (mode === 'identity') {
-    await registerIdentityAuth(app, opts);
+    await registerIdentityAuth(app, opts, changes);
     publicGate.afterSignIn();
     return;
   }
   if (mode === 'accounts') {
-    registerAccountsAuth(app, opts);
+    registerAccountsAuth(app, opts, changes);
     publicGate.afterSignIn();
     return;
   }
@@ -641,11 +641,11 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
     if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, opts.store, !!opts.password);
+  registerLogoutEverywhere(app, changes?.security, !!opts.password);
 
   // Password mode has one person: a link for "owner" is a password session,
   // and a link naming anyone else names nobody here.
-  linkRoute(app, opts, (req, reply, who): LinkSignIn => {
+  linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
     if (!('owner' in who)) return { kind: 'refused', why: 'no-account' };
     if (opts.password) {
       const exp = Date.now() + TTL_MS;
@@ -711,21 +711,21 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
  * the other modes; the difference is that the cookie names WHICH account, and
  * every route then scopes to that owner id.
  */
-function registerAccountsAuth(app: FastifyInstance, opts: AuthOptions): void {
+function registerAccountsAuth(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined): void {
   const store = opts.store;
-  if (!store) throw new Error('accounts mode needs a store (registerAuth opts.store)');
+  if (!store || !changes) throw new Error('accounts mode needs a store (registerAuth opts.store)');
 
-  registerAccountRoutes(app, { store, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner }, { throttled, noteFailure, clearFailures, reserve });
+  registerAccountRoutes(app, { store, accounts: changes.localAccounts, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner }, { throttled, noteFailure, clearFailures, reserve });
 
   app.post('/v1/logout', async (req, reply) => {
     if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, store);
+  registerLogoutEverywhere(app, changes.security);
 
-  linkRoute(app, opts, (req, reply, who): LinkSignIn => {
+  linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
     const account = 'owner' in who ? store.listLocalAccounts().find((a) => a.hostOwner) : store.localAccountByUsername(who.user);
-    const r = signInLocalByLink(store, opts.secret, req, reply, account);
+    const r = signInLocalByLink(store, changes.localAccounts, opts.secret, req, reply, account);
     if (r.kind === 'session' && account) opts.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return r;
   });
@@ -797,16 +797,16 @@ function cliAllowlistProblem(opts: AuthOptions, ownerId: string): boolean {
  * to /v1/session). The control plane never sees a password — Google does the
  * authenticating, we do the verifying.
  */
-async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions): Promise<void> {
+async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined): Promise<void> {
   const verifier = opts.verifier ?? new IdentityVerifier(identityConfigFromEnv());
   // HATCHABOT_LOCAL_ACCOUNTS=1 keeps local username/password accounts alongside
   // Google sign-in: the owner signs in with Google, everyone else gets an
   // invitation link — nobody else needs a cloud project to exist.
   const localAccounts = opts.store && localAccountsEnabled();
-  if (localAccounts && opts.store) {
+  if (localAccounts && opts.store && changes) {
     registerAccountRoutes(
       app,
-      { store: opts.store, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner },
+      { store: opts.store, accounts: changes.localAccounts, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner },
       { throttled, noteFailure, clearFailures, reserve },
       { bootstrap: false }, // the host owner is the Google account; nobody bootstraps
     );
@@ -870,7 +870,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions): Pr
       // cannot become an account by signing in there (safeguard c).
       if (isPublic(req) && !(opts.store?.identityIsInvited(token.sub, token.email) ?? false)) {
         noteFailure(req);
-        opts.store?.recordSecurity('public.signin_refused', undefined, { why: 'not invited', from: publicClientAddress(req) });
+        changes?.security.record('public.signin_refused', undefined, { why: 'not invited', from: publicClientAddress(req) });
         return reply.code(403).send({ error: 'Only people who were invited can sign in at this address. Ask whoever runs this Hatchabot for an invitation.' });
       }
       const exp = Date.now() + sessionTtlMs();
@@ -891,14 +891,14 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions): Pr
     if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, opts.store);
+  registerLogoutEverywhere(app, changes?.security);
 
   // A link names the machine's owner or an email. A Google account is found
   // by the verified email its last sign-in recorded (so someone who never
   // signed in here has no account to sign in to), and answers to the
   // allowed-emails list like any session; a local account (when those are
   // on) signs in as in accounts mode.
-  linkRoute(app, opts, (req, reply, who): LinkSignIn => {
+  linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
     const store = opts.store!;
     const ownerId = 'owner' in who ? store.localHostOwnerId() : store.identityOwnerForEmail(who.user);
     if (ownerId?.startsWith('user-')) {
@@ -913,7 +913,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions): Pr
     const account = 'owner' in who
       ? (ownerId ? store.localAccount(ownerId) : undefined)
       : store.localAccountByUsername(who.user);
-    return signInLocalByLink(store, opts.secret, req, reply, account);
+    return signInLocalByLink(store, changes!.localAccounts, opts.secret, req, reply, account);
   });
 
   app.decorate('principalFromCookieHeader', (header: string | undefined, https: boolean): Principal | undefined => {

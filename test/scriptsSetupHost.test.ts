@@ -27,6 +27,7 @@ function host(label = '2026.9.8', os = 'Linux') {
   const app = join(root, 'app'), bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log');
   for (const d of [join(app, 'scripts'), join(app, 'docker'), join(app, 'node_modules', '.bin'), bin, home]) mkdirSync(d, { recursive: true });
   writeFileSync(join(app, 'scripts', 'setup-host.sh'), readFileSync('scripts/setup-host.sh'), { mode: 0o755 });
+  writeFileSync(join(app, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(app, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.8\n');
   for (const s of ['ensure-deps.sh', 'link-cli.sh', 'launchd-plist.sh']) shim(join(app, 'scripts'), s, 'exit 0');
   shim(join(app, 'scripts'), 'first-run-link.sh', `echo "first-run link on $1" >> '${log}'`);

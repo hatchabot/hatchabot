@@ -17,5 +17,10 @@ it('checks both a named UI script and each scenario without treating scenarios a
     expect(run('ui-clickthrough: home, headerDoors').status).toBe(0);
     expect(run('ui-clickthrough: home, missing').status).toBe(1);
     expect(run('missing-script: home').status).toBe(1);
+    // The click-through's scenarios are in scripts/ui/ (HB-1627).
+    mkdirSync(join(root, 'scripts/ui'));
+    writeFileSync(join(root, 'scripts/ui/phone.js'), '  const P = {\n    phoneTasksFit: async () => {},\n  };\n');
+    expect(run('ui-clickthrough: home, phoneTasksFit').status).toBe(0);
+    expect(run('ui-clickthrough: phoneMissing').status).toBe(1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

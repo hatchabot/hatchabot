@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 
 /**
  * scripts/ui-clickthrough.mjs removes its work folder however it ends (HB-1310):
@@ -27,14 +28,15 @@ function world(mode: 'report' | 'fail' | 'hang') {
   for (const real of ['docker', 'podman']) writeFileSync(join(bin, real), `#!/bin/sh\necho "${real} is a shim in this test" >&2\nexit 97\n`, { mode: 0o755 });
   const cli = join(bin, 'fake-container');
   // The trap is set before it says it has started, and stops its sleep, which would hold the harness's
-  // stderr (its own, inherited) open, and so the test's wait for it, the 30 s through.
+  // stderr (its own, inherited) open, and so the test's wait for it, the 120 s through: longer than the
+  // test is given, so a harness that waited for it never ends in time, however fast the machine.
   writeFileSync(cli, `#!/usr/bin/env bash
 trap 'kill $! 2>/dev/null; : > ${JSON.stringify(join(mark, 'stopped'))}; exit 143' TERM INT
 : > ${JSON.stringify(join(mark, 'started'))}
 case ${JSON.stringify(mode)} in
   report) printf '%s' '<html data-ui-results="[]" data-ui-done="1"><body></body></html>' ;;
   fail) exit 1 ;;
-  hang) sleep 30 >/dev/null 2>&1 & wait ;;
+  hang) sleep 120 >/dev/null 2>&1 & wait ;;
 esac
 `, { mode: 0o755 });
   const child = spawn(process.execPath, [SCRIPT], { cwd: resolve('.'), env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli }), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -46,10 +48,6 @@ esac
   return { child, ended, left, out: () => out, started: () => existsSync(join(mark, 'started')), stopped: () => existsSync(join(mark, 'stopped')) };
 }
 
-const until = async (f: () => boolean, ms = 30_000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (f()) return;
-  throw new Error(`timed out waiting for ${String(f)}`);
-};
 
 describe('the click-through harness removes its work folder however it ends (HB-1310)', () => {
   it('when every run reports, and when a run never does', async () => {
@@ -65,15 +63,14 @@ describe('the click-through harness removes its work folder however it ends (HB-
 
   it.each(['SIGTERM', 'SIGINT'] as const)('when it is stopped (%s) while Chrome runs: the Chrome run is stopped too', async (signal) => {
     const w = world('hang');
-    await until(w.started);
+    await until('the stand-in for Chrome to start', w.started, { ms: 30_000 });
     expect(w.left()).toHaveLength(1);
-    const t0 = Date.now();
     w.child.kill(signal);
+    // Ended at all: not when the stand-in's sleep would have (after the test's 60 s), so it stopped the run.
     const { code } = await w.ended;
     expect(code, w.out()).toBe(signal === 'SIGTERM' ? 143 : 130);
-    // At once, not when the stand-in's 30 s sleep would have ended.
-    expect(Date.now() - t0).toBeLessThan(10_000);
     expect(w.left()).toEqual([]);
-    await until(w.stopped);
+    // Stopped by a signal (its trap), not ended by its sleep.
+    await until('the stand-in for Chrome to be stopped', w.stopped);
   });
 });

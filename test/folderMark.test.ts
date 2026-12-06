@@ -31,7 +31,7 @@ describe("a data folder another install's database shares (HB-1151)", () => {
     expect(markFolder(one)).toEqual({ others: [] });
     expect(JSON.parse(readFileSync(folderMarkPath(one), 'utf8'))).toEqual({
       database: one,
-      note: `Hatchabot's install on this database writes this file at each start: it keeps its other files in this folder, beside the database. Another install's database in this folder would overwrite them (docs/troubleshooting.md, "Two installs share one data folder"). When this database moves to a folder of its own, the files named for it go with it, this one among them, and so does its folder ${COPIES('hatchabot.sqlite')}, if there is one. When no install uses this database any more, delete this file, or the database.`,
+      note: `Hatchabot's install on this database writes this file at each start: it keeps its other files in this folder, beside the database. Another install's database in this folder would overwrite them (docs/troubleshooting/install-and-upgrade-3.md, "Two installs share one data folder"). When this database moves to a folder of its own, the files named for it go with it, this one among them, and so does its folder ${COPIES('hatchabot.sqlite')}, if there is one. When no install uses this database any more, delete this file, or the database.`,
     });
     expect(markFolder(two)).toEqual({ others: [one] });
     // The first is told at its next start, and by its doctor, whichever started last.
@@ -137,7 +137,7 @@ console.log('MARK ' + JSON.stringify(markFolder(${JSON.stringify(p)})));`;
     expect(sharedFolderFix('/made-up/shared/two.sqlite')).toBe(`Stop this install. Move its database /made-up/shared/two.sqlite to a folder of its own, keeping its name, with the files named for it (two.sqlite-wal, two.sqlite-shm, two.sqlite-journal, two.sqlite.lock, two.sqlite.rolled-back, two.sqlite.rolled-back.prev and two.sqlite.uses-this-folder, whichever are there) and its folder ${COPIES('two.sqlite')}, if there is one (a move that was cut off left it, with an agent's tokens in it), and set HATCHABOT_DB to its new path. `
       + 'Then copy into the new folder whichever of these the old one holds: embed, embed-hosts, models, derived-builds, release-manifests, app-sources, mgmt-cli-home and limits-check.json. '
       + 'Start it, and restart each install left in the old folder: each install\'s memory search keys are rebuilt from its own database at its next start. Then Rebuild any agent whose memory search still fails. '
-      + 'If no install uses another database there any more (a copy left behind, say), delete that database, or its .uses-this-folder mark, instead. More: docs/troubleshooting.md, "Two installs share one data folder"');
+      + 'If no install uses another database there any more (a copy left behind, say), delete that database, or its .uses-this-folder mark, instead. More: docs/troubleshooting/install-and-upgrade-3.md, "Two installs share one data folder"');
     const several = doctorReport({ ...facts, db: { ...facts.db, sharedWith: { folder: '/made-up/shared', others: ['/made-up/shared/a.sqlite', '/made-up/shared/b.sqlite'] } } });
     expect(several.filter((l) => /data folder/.test(l.text)).map((l) => l.text)).toEqual([
       "Other Hatchabot installs' databases are in this install's data folder /made-up/shared: /made-up/shared/a.sqlite, /made-up/shared/b.sqlite, each marked at its install's start with a <database>.uses-this-folder file beside it. These installs keep the same files beside their databases, so each overwrites the others'. "

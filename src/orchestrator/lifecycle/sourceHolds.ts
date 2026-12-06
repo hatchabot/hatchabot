@@ -1,3 +1,5 @@
+import { underWay } from '../../util/queues.js';
+
 /**
  * AI sources an agent is being switched to, counted. A switch takes a hold in
  * the same tick as its last look at the source and lets it go when it is
@@ -23,20 +25,10 @@ export interface SourceHolds {
 }
 
 export function createSourceHolds(): SourceHolds {
-  const sourceHolds = new Map<string, Set<object>>();
-  const holdSource = (id: string): (() => void) => {
-    const hold = {};
-    const set = sourceHolds.get(id) ?? new Set();
-    sourceHolds.set(id, set.add(hold));
-    return () => {
-      set.delete(hold);
-      if (!set.size && sourceHolds.get(id) === set) sourceHolds.delete(id);
-    };
-  };
-  const sourceHeld = (id: string): boolean => (sourceHolds.get(id)?.size ?? 0) > 0;
-  const withSourceHold = async <T>(id: string | undefined, fn: () => Promise<T>): Promise<T> => {
-    const release = id ? holdSource(id) : () => {};
-    try { return await fn(); } finally { release(); }
-  };
+  // Counted per source (an underWay): two switches onto one each let go of their own.
+  const sourceHolds = underWay();
+  const sourceHeld = (id: string): boolean => sourceHolds.has(id);
+  const withSourceHold = async <T>(id: string | undefined, fn: () => Promise<T>): Promise<T> =>
+    id ? sourceHolds.whileHeld(id, fn) : fn();
   return { withSourceHold, sourceHeld };
 }

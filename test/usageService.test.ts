@@ -329,6 +329,24 @@ describe('the paused replies', () => {
     expect(looked).toHaveBeenCalledTimes(3);
   });
 
+  it('one replies sweep at a time: one asked while a sweep runs does nothing; the next after it sweeps (HB-1622)', async () => {
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    let asked = 0;
+    const w = world({ secretOf: async () => { asked++; await held; throw new Error('no token here'); } });
+    w.agent('a1', 'Garden Notes', { state: 'STOPPED' });
+    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'gardenbot', secretRef: 'chan/c1', deepLink: 'https://t.me/gardenbot', createdAt: 'now' });
+    vi.spyOn(w.store, 'listBudgetPauses').mockReturnValue([{ agentId: 'a1', kind: 'pause', alreadyStopped: false }] as never);
+    const first = w.svc.budgets.runPausedReplies();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    await w.svc.budgets.runPausedReplies();
+    expect(asked).toBe(1);
+    open();
+    await first;
+    await w.svc.budgets.runPausedReplies();
+    expect(asked).toBe(2);
+  });
+
   it('never rejects: a store that fails is logged', async () => {
     const w = world();
     vi.spyOn(w.store, 'listBudgetPauses').mockImplementation(() => { throw new Error('SQLITE_FULL: database or disk is full'); });

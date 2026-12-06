@@ -612,10 +612,13 @@ describe('sending an agent to someone\'s inbox', () => {
     expect(noAddr.statusCode).toBe(400);
     expect(noAddr.json().error).toMatch(/recipient email/);
     // A long non-address is refused before the regex sees it: the pattern was O(n²) on it (CodeQL js/polynomial-redos).
-    const t0 = Date.now();
+    // Its cost in CPU time, not the wall clock a loaded machine stretches (HB-1631): the request runs in this
+    // process (inject), so the process's CPU time is the route's, and a backtracking regex's.
+    const cpu = process.cpuUsage();
     const long = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/send`, headers: as(), payload: { toEmail: 'a@' + '!.'.repeat(100_000) + '@' } });
+    const spent = process.cpuUsage(cpu);
     expect(long.statusCode).toBe(400);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    expect((spent.user + spent.system) / 1000).toBeLessThan(2000);
     expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/send`, headers: as(), payload: { toEmail: 'a'.repeat(250) + '@b.co' } })).statusCode).toBe(400);
     const pw = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/send`, headers: as(), payload: { toEmail: 'bob@example.com' } });
     expect(pw.statusCode).toBe(400);

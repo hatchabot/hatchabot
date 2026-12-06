@@ -164,9 +164,9 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
   // Claimed before the first await: added after the log read, two requests
   // that both passed the check above ran two compactions of one conversation
   // at once (concurrency review, 2026-10-09). Let go on every way out.
-  inFlight.add(agent.id);
+  const release = inFlight.enter(agent.id);
   let loop: Awaited<ReturnType<typeof retryLoopNow>>;
-  try { loop = await retryLoopNow(deps, agent, now()); } catch (err) { inFlight.delete(agent.id); throw err; }
+  try { loop = await retryLoopNow(deps, agent, now()); } catch (err) { release(); throw err; }
   const action: TokenActionRow = {
     id: `ta_${randomBytes(8).toString('hex')}`, agentId: agent.id, ownerId: agent.ownerId, kind: 'compaction', at: new Date(now()).toISOString(),
     by: req.meta.by, via: req.meta.via, ...(req.meta.why ? { why: req.meta.why.slice(0, 400) } : {}), ...(req.meta.proposalId ? { proposalId: req.meta.proposalId } : {}),
@@ -174,7 +174,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
       ...(loop.looping ? { retryLoop: { count: loop.count, limitMs: loop.limitMs } } : {}) },
     outcome: 'running',
   };
-  try { store.addTokenAction(action); } catch (err) { inFlight.delete(agent.id); throw err; }
+  try { store.addTokenAction(action); } catch (err) { release(); throw err; }
   deps.log?.('token.compaction_started', { agentId: agent.id, mode: req.mode, retryLoop: loop.looping });
 
   const run = async (): Promise<CompactResult> => {
@@ -197,7 +197,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
       ...(r.tokensAfter !== undefined ? { afterK: Math.round(r.tokensAfter / 1000) } : {}),
       ...(r.kept !== undefined ? { keptLines: r.kept } : {}), ...(r.reason ? { reason: r.reason } : {}) };
     const outcome = r.outcome === 'nothing' ? 'ok' : r.outcome;
-    try { store.updateTokenAction(action.id, { detail, outcome }); } finally { inFlight.delete(agent.id); }
+    try { store.updateTokenAction(action.id, { detail, outcome }); } finally { release(); }
     deps.log?.('token.compaction_done', { agentId: agent.id, mode: req.mode, outcome, ...(r.tokensAfter !== undefined ? { afterK: Math.round(r.tokensAfter / 1000) } : {}) });
     return { ...action, detail, outcome };
   };
@@ -205,7 +205,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
   // in the ledger too, never one left "running" for good.
   const failed = (err: unknown, extra: Record<string, unknown> = {}) => {
     try { finish({ outcome: 'failed', reason: String((err as Error)?.message ?? err).slice(0, 200) }, extra); }
-    catch { inFlight.delete(agent.id); }
+    catch { release(); }
   };
 
   if (req.mode === 'lines') {

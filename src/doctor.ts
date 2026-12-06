@@ -12,7 +12,7 @@ import { isIP } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { applyLegacyEnv, defaultBackupsDir, defaultDbPath } from './envCompat.js';
-import { dockerNames } from './providers/dockerNames.js';
+import { dockerNames } from './domain/dockerNames.js';
 import { otherInstallsHere, sharedFolderFix, sharedFolderWords } from './store/folderMark.js';
 import { activeValues, envValue, inlineComments } from './config/envFile.js';
 import { zonedTarget } from './config/installTls.js';

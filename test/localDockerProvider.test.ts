@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -8,6 +8,30 @@ import { dockerMemoryBytes, LocalDockerProvider, remoteTarget, SEED_STEP_MARK, s
 import { createServer } from 'node:net';
 import { firstThen, heldPort, listenOnFreePort } from './helpers/ports.js';
 import { GATEWAY_TOKEN } from './support/fixtures.js';
+import { seedRunningAgent } from './support/world.js';
+import { archiveAgent, ArchiveError } from '../src/orchestrator/lifecycle/archive.js';
+import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
+import { dirs, worlds, world, tempDir } from './helpers/trackedWorlds.js';
+import { until } from './helpers/until.js';
+
+// The docker processes the provider starts, as it starts them: the real node:child_process, each execFile kept
+// with its answer and each spawn with its arguments, so a test waits for a call to have answered and asserts
+// what was started, not what a stub wrote in time (HB-1631).
+const procs = vi.hoisted(() => ({ files: [] as Array<{ argv: readonly string[]; done: Promise<unknown> }>, spawned: [] as Array<readonly string[]> }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  const { promisify } = await import('node:util');
+  const execFile = ((...a: unknown[]) => (real.execFile as (...b: unknown[]) => unknown)(...a)) as unknown as typeof real.execFile;
+  Object.assign(execFile, {
+    [promisify.custom]: (file: string, argv: readonly string[], opts: unknown) => {
+      const done = (promisify(real.execFile) as (...b: unknown[]) => Promise<unknown>)(file, argv, opts);
+      procs.files.push({ argv, done });
+      return done;
+    },
+  });
+  const spawn = ((...a: unknown[]) => { procs.spawned.push((Array.isArray(a[1]) ? a[1] : []) as string[]); return (real.spawn as (...b: unknown[]) => unknown)(...a); }) as unknown as typeof real.spawn;
+  return { ...real, execFile, spawn };
+});
 
 /**
  * The only real provider, and previously untested — mutation testing showed
@@ -950,17 +974,38 @@ describe('a remote machine that is asleep or offline answers at once (2026-10-05
   it('down: no docker call is made; status is unknown (never "gone"), exec is a timeout, streams and copies fail at once', async () => {
     let probes = 0;
     const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => { probes++; return false; } });
-    const t0 = Date.now();
-    expect(await p.reachable()).toBe(false);
-    expect((await p.status('docker://hatchabot-kitchen-helper-df918a55')).phase).toBe('unknown');
-    const r = await p.execShell('docker://hatchabot-kitchen-helper-df918a55', 'true');
-    expect(r).toMatchObject({ code: 1, timedOut: true, unreachable: true });
-    await expect(p.importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from(''))).rejects.toMatchObject({ userMessage: expect.stringContaining("isn't answering") });
-    const stream = p.streamFromVolume('docker://hatchabot-kitchen-helper-df918a55', ['cat', 'x']);
-    await expect(new Promise((_, reject) => stream.on('error', reject))).rejects.toBeTruthy();
-    expect(Date.now() - t0).toBeLessThan(2000);
+    // "At once" is without waiting on a timer: here none fires (faked, never moved), so a call that waited for
+    // its time limit would never answer, and fails after 10 s of the real clock instead, saying which. A
+    // budget of the wall clock (2 s) failed on a loaded machine for work that waits on nothing (HB-1631).
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'setImmediate'] });
+    const atOnce = <T,>(what: string, call: Promise<T>) => Promise.race([call, new Promise<never>((_, no) => { realSetTimeout(() => no(new Error(`${what} waited on a timer: it did not fail at once`)), 10_000).unref(); })]);
+    try {
+      expect(await atOnce('reachable()', p.reachable())).toBe(false);
+      expect((await atOnce('status()', p.status('docker://hatchabot-kitchen-helper-df918a55'))).phase).toBe('unknown');
+      const r = await atOnce('execShell()', p.execShell('docker://hatchabot-kitchen-helper-df918a55', 'true'));
+      expect(r).toMatchObject({ code: 1, timedOut: true, unreachable: true });
+      await expect(atOnce('importState()', p.importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from('')))).rejects.toMatchObject({ userMessage: expect.stringContaining("isn't answering") });
+      const stream = p.streamFromVolume('docker://hatchabot-kitchen-helper-df918a55', ['cat', 'x']);
+      // Its own error, not the 10 s backstop's (either would be "truthy").
+      await expect(atOnce('streamFromVolume()', new Promise((_, reject) => stream.on('error', reject)))).rejects.not.toThrow('did not fail at once');
+    } finally {
+      vi.useRealTimers();
+    }
     expect(ran()).toEqual([]);
     expect(probes).toBe(1); // remembered: one probe for all of these
+  });
+
+  it('calls that ask while a probe is out wait for that one probe and share its answer (HB-1622 review)', async () => {
+    let probes = 0;
+    let answer!: (up: boolean) => void;
+    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: () => { probes++; return new Promise<boolean>((r) => { answer = r; }); } });
+    const asks = [p.reachable(), p.reachable(), p.reachable()];
+    await vi.waitFor(() => expect(probes).toBe(1));
+    answer(false);
+    expect(await Promise.all(asks)).toEqual([false, false, false]);
+    expect(probes).toBe(1);
+    expect(ran()).toEqual([]);
   });
 
   it('back up: the next probe after the down window lets calls through', async () => {
@@ -1079,9 +1124,14 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     for await (const c of p.streamFromVolume(ref, ['cat', 'x'])) chunks.push(c as Buffer);
     expect(Buffer.concat(chunks).toString()).toBe('bytes');
     writeFileSync(log, '');
+    const [asked, started] = [procs.files.length, procs.spawned.length];
     const gone = p.streamFromVolume(ref, ['cat', 'x']);
     gone.destroy();
-    await new Promise((r) => setTimeout(r, 150));
+    // Its volume check answered, and the turn after it (where a download is started or not) gone by.
+    const check = await until("the gone reader's volume check", () => procs.files.slice(asked).find((f) => f.argv.includes('volume') && f.argv.includes('inspect')));
+    await check!.done.catch(() => {});
+    await new Promise((r) => setImmediate(r));
+    expect(procs.spawned.slice(started), 'no docker run was started for a reader gone').toEqual([]);
     expect(readFileSync(log, 'utf8')).not.toMatch(/^run /m);
   });
 
@@ -1169,6 +1219,32 @@ describe('HB-0050: info() does not run docker inspect on every poll', () => {
   });
 });
 
+describe('info() keeps only an answer, for its window from the start (HB-1622)', () => {
+  it('an inspect that failed is asked again at once; one that answered, not until twenty seconds have passed', async () => {
+    const dd = mkdtempSync(join(tmpdir(), 'acl-info-keep-'));
+    const log = join(dd, 'argv.log'), failOnce = join(dd, 'fail-once');
+    writeFileSync(failOnce, '');
+    const st = join(dd, 'docker');
+    writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncase "$1" in inspect) if [ -e ${JSON.stringify(failOnce)} ]; then rm -f ${JSON.stringify(failOnce)}; exit 1; fi; echo 'sha256:abc|2026.9.6|telegram|3|hatchabot-agents,|2026-10-20T08:00:00Z||||0|2026-10-20T08:00:01Z|0|0|abcdef123456|0';; esac\nexit 0\n`, { mode: 0o755 });
+    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const ref = 'kitchen-helper-df918a55';
+    const inspects = () => readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('inspect -f {{.Image}}')).length;
+    let now = 7_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      expect((await p.info(ref)).imageId).toBeUndefined();
+      expect((await p.info(ref)).imageId).toBe('sha256:abc');
+      expect(inspects()).toBe(2);
+      now += 19_999;
+      await p.info(ref);
+      expect(inspects()).toBe(2);
+      now += 2;
+      await p.info(ref);
+      expect(inspects()).toBe(3);
+    } finally { clock.mockRestore(); rmSync(dd, { recursive: true, force: true }); }
+  });
+});
+
 describe('HB-0278: an info() failure the caller handles does not end the process', () => {
   it('a missing docker binary rejects info() once, with no second, unhandled rejection', () => {
     const dd = mkdtempSync(join(tmpdir(), 'acl-info-nodocker-'));
@@ -1176,8 +1252,9 @@ describe('HB-0278: an info() failure the caller handles does not end the process
     const code = `import { LocalDockerProvider } from ${mod};
 const p = new LocalDockerProvider({ docker: ${JSON.stringify(join(dd, 'no-docker-here'))} });
 await p.info('kitchen-helper-df918a55').catch(() => process.stdout.write('caught\\n'));
-await new Promise((r) => setTimeout(r, 100));
-process.stdout.write('still here\\n');`;
+process.once('beforeExit', () => process.stdout.write('still here\\n'));`;
+    // "Still here" once the process has nothing left to do: whatever info() set off has ended by then, and a
+    // rejection of it nobody handled would have ended the process first. Not a time after the catch (HB-1631).
     const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: process.cwd(), env: { ...process.env, HOME: dd }, encoding: 'utf8', timeout: 30_000 });
     expect(r.stderr).not.toMatch(/Docker is not available/);
     expect(r.stdout).toBe('caught\nstill here\n');
@@ -1494,10 +1571,7 @@ exit 0
     const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host: 'tcp://runner.invalid:2376', reachProbe: async () => true, reapRetryMs: 10 });
     const lines = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []);
     const named = (kind: string) => lines().map((l) => new RegExp(`--name (hatchabot-${kind}-[0-9a-f]{12})`).exec(l)?.[1]).find(Boolean);
-    const removed = async (name: string) => {
-      for (let i = 0; i < 100 && !lines().some((l) => l.endsWith(` rm -f ${name}`)); i++) await new Promise((r) => setTimeout(r, 20));
-      return lines().some((l) => l.endsWith(` rm -f ${name}`));
-    };
+    const removed = (name: string) => until(`the one-shot ${name} to be removed by name`, () => lines().some((l) => l.endsWith(` rm -f ${name}`)));
     return { p, named, removed };
   }
   const drain = async (s: NodeJS.ReadableStream) => { let got = ''; for await (const c of s) got += String(c); return got; };
@@ -1536,5 +1610,48 @@ describe('dockerMemoryBytes reads a memory limit as Docker does', () => {
     ];
     for (const [v, b] of takes) expect([v, dockerMemoryBytes(v)]).toEqual([v, b]);
     for (const v of ['', 'g', '.', '1gi', '1ib', '1bb', '-1g', '2  g', '2gb2', 'inf', '0x10', '2x', ' 2g', '2g ', '\t2g', '2 g ', '2g\n']) expect([v, dockerMemoryBytes(v)]).toEqual([v, undefined]);
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('a paused container is not a stopped one (audit #084)', () => {
+  /** A docker stand-in on its own path: `stop` refuses a paused container, as Docker does. */
+  const pausedDocker = () => {
+    const root = tempDir('paused-');
+    const home = join(root, 'home');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('PATH', '/usr/bin:/bin');
+    const docker = join(root, 'docker');
+    writeFileSync(docker, `#!/bin/bash
+case "$1" in
+  stop) echo 'cannot stop container: container is paused, unpause it first' >&2; exit 1;;
+  inspect) printf 'paused||\\n';;
+esac
+exit 0
+`, { mode: 0o755 });
+    return new LocalDockerProvider({ docker, image: 'test-image:latest' });
+  };
+
+  it('the provider reports it as an error, not stopped', async () => {
+    expect(await pausedDocker().status('docker://hatchabot-kitchen-0000aa11')).toEqual({ phase: 'error', message: 'container state: paused' });
+  });
+
+  it('archive refuses to give its bot back while it is paused', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.setAgentRuntimeRef(id, 'docker://hatchabot-kitchen-0000aa11');
+    const released: string[] = [];
+    w.channel.release = async (accountId: string) => { released.push(accountId); };
+    const err = await archiveAgent({ store: w.store, secrets: w.secrets, provider: pausedDocker(), channel: w.channel, log: () => {} }, id).catch((e) => e);
+    expect(err).toBeInstanceOf(ArchiveError);
+    expect(released).toEqual([]);
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(w.store.getChannelForAgent(id)?.accountId).toBe('kitchenbot');
   });
 });

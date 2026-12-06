@@ -824,7 +824,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // A machine not known here (gone from the list: providerFor throws) has its agents left out, not the menu failed.
     const known = [...byHost].flatMap(([hostId, onHost]) => { try { return [{ prov: providerFor(hostId), onHost }]; } catch { return []; } });
     const listings = await Promise.all(known.map(async ({ prov, onHost }) => {
-      const listed = prov.openclawVersions ? await prov.openclawVersions(onHost.map((a) => a.runtimeRef!)).catch(() => undefined) : undefined;
+      const listed = await prov.openclawVersions(onHost.map((a) => a.runtimeRef!)).catch(() => undefined);
       return { prov, onHost, listed };
     }));
     const versions: Array<{ a: Agent; v?: string }> = listings.flatMap(({ onHost, listed }) => (listed ? onHost.map((a) => ({ a, v: listed.get(a.runtimeRef!) })) : []));

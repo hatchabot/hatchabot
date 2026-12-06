@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { execFileSync } from 'node:child_process';
@@ -12,6 +12,7 @@ import { claimFirstContact, closeKnockWindow, holdDoorForKnocks, KnockWindowErro
 import { grantChannelAccess, grantRoomAccess, inChannelConfigTurn, PRESS_WAIT_MS, setDmPolicy } from '../src/orchestrator/members/members.js';
 import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js';
 import type { Agent } from '../src/domain/types.js';
+import { until as waitUntil } from './helpers/until.js';
 
 /**
  * Access promises the app makes, each checked against what enforces it
@@ -208,6 +209,10 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
     const rig = async () => {
       forgetDmPolicy('a1');
       const w = await world();
+      // The windows' closes are timers (a window's end and half a second): the test moves a faked clock past them,
+      // so a loaded machine neither fires one early nor lets a check run before it (HB-1631).
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      onTestFinished(() => { vi.useRealTimers(); });
       const deps = { store: w.store, provider: w.provider };
       const runtimeRef = w.store.getAgent('a1')!.runtimeRef!;
       const write = w.provider.execShellOnVolume.bind(w.provider);
@@ -223,7 +228,13 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
       const rows = () => w.store.pairingWindows('a1', new Date(0));
       return { w, press, held, writes, rows };
     };
-    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    /** Move the faked clock on by `ms`, running the timers due meanwhile: no real time passes. */
+    const clockOn = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+    /**
+     * Every door write a close begun has landed: a close writes after a few turns of promises (its imports, its
+     * turn at the chat apps), never on a timer of the machine, so turns of the loop count, not time.
+     */
+    const landed = async () => { for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); };
 
     it('both presses fail, the earlier first: the window put back closes when it ends, and the door rests', async () => {
       const { w, press, held, writes, rows } = await rig();
@@ -235,9 +246,10 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
       held[1]!({ code: 1, stdout: '' });
       expect(await b).toBeInstanceOf(KnockWindowError);
       expect(rows()).toHaveLength(1); // A's, put back by B, for A's time
-      await wait(1000);
-      expect(rows()).toEqual([]);
-      expect(w.policies().at(-1)).toBe('allowlist');
+      await clockOn(700);
+      expect(rows()).toHaveLength(1); // not before its end and the half second after
+      await clockOn(300);
+      await waitUntil('the window put back to close and its door to be put back to rest', () => !rows().length && w.policies().at(-1) === 'allowlist');
     });
 
     it('a window put back has two timers, its own and the first press\'s: the door is put back to rest once, not twice (HB-1365)', async () => {
@@ -249,8 +261,9 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
       held[1]!({ code: 1, stdout: '' });
       expect(await later).toBeInstanceOf(KnockWindowError);
       expect(rows()).toHaveLength(1); // the first press's window, put back with a close of its own
-      await wait(1500);
-      expect(rows()).toEqual([]);
+      await clockOn(1500); // both timers have fired
+      await waitUntil('the window to close and its door to be put back to rest', () => !rows().length && w.policies().includes('allowlist'));
+      await landed();
       // Was: two writes back to rest, the second one's only use to land after whatever came next.
       expect(w.policies().filter((p) => p === 'allowlist')).toEqual(['allowlist']);
     });
@@ -261,7 +274,7 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
       held[0]!({ code: 0, stdout: 'set' });
       expect(await first).toMatchObject({ seat: expect.any(String) });
       const later = press(30 * 60_000); await writes(2);
-      await wait(1100); // the first press's timer fires now, sees the later window, and stands down
+      await clockOn(1100); // the first press's timer fires now, sees the later window, and stands down
       held[1]!({ code: 1, stdout: '' });
       expect(await later).toBeInstanceOf(KnockWindowError);
       expect(rows()).toEqual([]);
@@ -436,7 +449,6 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     }) as never;
     return v;
   }
-  const until = async (cond: () => boolean) => { while (!cond()) await new Promise((r) => setImmediate(r)); };
 
   it("a first-message window's end: Copy pressed while its door is put back to rest leaves the door open for that press's window", async () => {
     forgetDmPolicy('a1');
@@ -448,7 +460,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     // An invitee's window that nobody answers: it ends, and its door is put back to rest.
     w.store.insertMembership({ id: 'm9', agentId: 'a1', userId: 'member-invitee', role: 'user', status: 'active', displayName: 'Invitee' } as never);
     const watching = claimFirstContact({ store: w.store, provider: w.provider, sleep: async () => {} }, { agentId: 'a1', runtimeRef, accountId: 'TaxBot', forUserId: 'member-invitee', timeoutMs: 5 });
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     // Its window opens at once; its write of the door waits for the rest's (HB-1554).
     const pressing = holdDoorForKnocks(deps, { agentId: 'a1', runtimeRef, accountId: 'TaxBot', key: 'inv-1', noTimer: true });
     await new Promise((r) => setTimeout(r, 20));
@@ -468,7 +480,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     w.store.setAllowKnocks('a1', true);
     const v = heldDoor(w, (p) => p === 'allowlist');
     const off = w.f.inject({ method: 'POST', url: '/v1/agents/a1/allow-knocks', headers: H, payload: { on: false } });
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     const pressing = holdDoorForKnocks(deps, { agentId: 'a1', runtimeRef, accountId: 'TaxBot', key: 'inv-1', noTimer: true });
     await new Promise((r) => setTimeout(r, 20));
     v.letGo();
@@ -489,7 +501,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     // The close's write to rest is held; a second invite's Copy lands during it.
     let v = heldDoor(w, (p) => p === 'allowlist');
     const closing = closeKnockWindow(deps, 'a1', first.seat);
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     // Its window opens at once; its write of the door waits for the close's (HB-1554).
     const pressing = press('inv-2');
     await new Promise((r) => setTimeout(r, 20));
@@ -498,7 +510,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     const resting = v;
     v = heldDoor(w, (p) => p === 'pairing');
     resting.letGo();
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     const closingSecond = closeKnockWindow(deps, 'a1', secondSeat);
     v.letGo();
     expect(await pressing).toMatchObject({ seat: secondSeat });
@@ -514,7 +526,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     const w = await world();
     const v = heldDoor(w, (p) => p === 'pairing');
     const on = w.f.inject({ method: 'POST', url: '/v1/agents/a1/allow-knocks', headers: H, payload: { on: true } });
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     // Turned off during it: its rest waits for that write to land (HB-1554).
     const off = w.f.inject({ method: 'POST', url: '/v1/agents/a1/allow-knocks', headers: H, payload: { on: false } });
     await new Promise((r) => setTimeout(r, 20));
@@ -538,7 +550,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     // A rest of the door, on a machine that answers slowly.
     const v = heldDoor(w, (p) => p === 'allowlist');
     const slow = setDmPolicy({ store: w.store, provider: w.provider }, { agentId: 'a1', runtimeRef, kind: 'telegram', accountId: 'TaxBot', policy: 'allowlist', allowFrom: [tgId(1)] });
-    await until(() => v.held);
+    await waitUntil('the held door write to begin', () => v.held);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let res: Awaited<ReturnType<typeof w.f.inject>>;
     try {
@@ -594,7 +606,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     letSlowGo();
     await slow;
     expect((await on).json()).toEqual({ allowKnocks: true });
-    await until(() => landed.includes('pairing'));
+    await waitUntil('the door written open', () => landed.includes('pairing'));
     await new Promise((r) => setTimeout(r, 30));
     // Was: the rest, asked for while it was off, shut the door though it was on by then; only its look again opened
     // it, and when that write failed Allow knocks showed on with the door shut.
@@ -612,7 +624,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     try {
       let answered: typeof res | undefined;
       const pressed = w.f.inject({ method: 'POST', url: '/v1/agents/a1/allow-knocks', headers: H, payload: { on: true } }).then((r) => { answered = r; return r; });
-      await until(() => v.held);
+      await waitUntil('the held door write to begin', () => v.held);
       // A slow change to its chat apps asked for meanwhile (a removal on a machine that answers slowly), and Allow
       // knocks turned off again by the time the door's write lands: its look again must write the door back to rest.
       slow = inChannelConfigTurn(w.store, 'a1', () => new Promise<void>((r) => { letSlowGo = r; }));
@@ -631,7 +643,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     letSlowGo();
     await slow;
     // Gone on by itself: the door at rest once the slow change is done.
-    await until(() => v.door === 'allowlist');
+    await waitUntil('the door put back to rest', () => v.door === 'allowlist');
     expect(v.landed).toEqual(['pairing', 'allowlist']);
   });
 
@@ -644,7 +656,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
       // A window's write of the door open, on a machine that answers slowly.
       const v = heldDoor(w, (p) => p === 'pairing');
       const slow = setDmPolicy({ store: w.store, provider: w.provider }, { agentId: 'a1', runtimeRef, kind: 'telegram', accountId: 'TaxBot', policy: 'pairing' });
-      await until(() => v.held);
+      await waitUntil('the held door write to begin', () => v.held);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       let res: Awaited<ReturnType<typeof w.f.inject>>;
       try {
@@ -669,7 +681,7 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
       v.letGo();
       await slow;
       // The rest left waiting on its own lands after it: the door ends at rest either way.
-      await until(() => v.door === 'allowlist');
+      await waitUntil('the door put back to rest', () => v.door === 'allowlist');
       expect(v.landed, press).toEqual(['pairing', 'allowlist']);
     }
   });

@@ -1,3 +1,4 @@
+import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import { controlUiHtmlAttributes, controlUiHtmlTags, controlUiScriptInsertionPoint } from './controlUiHtml.js';
 
 /**
@@ -21,7 +22,7 @@ import { controlUiHtmlAttributes, controlUiHtmlTags, controlUiScriptInsertionPoi
  * so the page's CSP hashes still match.
  */
 export function rebaseControlUi(html: string, prefix: string): string {
-  const p = prefix.replace(/\/+$/, '').replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+  const p = withoutTrailingSlashes(prefix).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const edits: Array<{ at: number; text: string }> = [];
   for (const tag of controlUiHtmlTags(html)) {
@@ -101,7 +102,7 @@ export const TALK_PROXY_SCRIPT = String.raw`(() => {
 /** Like the guest view, load before the gateway's app without changing its
  * existing inline scripts (whose hashes appear in its CSP). */
 export function withTalkProxy(html: string, prefix: string): string {
-  const src = `${prefix.replace(/\/+$/, '')}${TALK_PROXY_SCRIPT_PATH}`
+  const src = `${withoutTrailingSlashes(prefix)}${TALK_PROXY_SCRIPT_PATH}`
     .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   const tag = `<script src="${src}"></script>`;
   const { at } = controlUiScriptInsertionPoint(html);

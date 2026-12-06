@@ -65,10 +65,11 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
     // source is out of credits / expired / unreachable, the turn fails and
     // NOTHING is written — report that honestly instead of a false "Saved".
     // A turn in flight, as an ask is: the idle sweep and a second ask wait.
-    if (!turns.take(agent.id)) return refused(429, 'It is already answering something — try again when that finishes.');
+    const turn = turns.take(agent.id);
+    if (!turn) return refused(429, 'It is already answering something — try again when that finishes.');
     let r: Awaited<ReturnType<typeof checkpointMemory>>;
     try { r = await checkpointMemory(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, trace(agent.id)); }
-    finally { turns.release(agent.id); }
+    finally { turn(); }
     if (!r.ok) {
       return said({
         ok: false, saved: false,
@@ -110,7 +111,8 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
     if (isBusy(agent.id)) return refused(409, 'It is busy (rebuilding or moving) — try again shortly.');
     // One turn at a time, shared with agent-to-agent consults: two turns racing
     // into one conversation interleave.
-    if (!turns.take(agent.id)) return refused(429, 'It is already answering something — try again when that finishes.');
+    const turn = turns.take(agent.id);
+    if (!turn) return refused(429, 'It is already answering something — try again when that finishes.');
     try {
       trace(agent.id)('owner.ask', { chars: text.length, via });
       // Judged before the turn: what was unread then, the owner has still not seen (HB-1337).
@@ -129,7 +131,7 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
       if (hadUnread === false) store.setAgentSeen(ownerId, agent.id, Date.now());
       return said({ reply: res.stdout.trim().slice(0, 50_000) || '(no reply)' });
     } finally {
-      turns.release(agent.id);
+      turn();
     }
   };
 

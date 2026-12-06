@@ -12,6 +12,7 @@ import { generateDeployKey, isPublicGitUrl, normalizeGitUrl, probeGitSource, PUB
 import { hostPathTargetProblem, sharePathProblem } from '../../domain/sharePaths.js';
 import { scrubRemovedDataSources, syncGitDataSources } from './gitDataSources.js';
 import { syncDataSourceDocs } from '../files/agentsMd.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * An agent's data sources (HB-0808;
@@ -25,8 +26,9 @@ import { syncDataSourceDocs } from '../files/agentsMd.js';
  * Its state, both locks (docs/architecture.md, "In-memory state,
  * sorted"):
  *  - `addingSources`: the names being added this moment, per agent, held from
- *    the clash check to the row (a private repo's key is saved in between);
- *  - `dataSourceChecks`: one Test of a repo at a time.
+ *    the clash check to the row (a private repo's key is saved in between), an
+ *    `underWay` held under the agent (how many) and under its name (which);
+ *  - `dataSourceChecks`: one Test of a repo at a time (an `underWay`).
  * No timer.
  *
  * Nothing here knows about HTTP: a route checks the agent and reads its
@@ -116,21 +118,22 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
   // saved before its row, and two adds of one name (two tabs) both passed
   // the clash check during that wait — two repos then shared one clone and
   // one deploy key path (audit #073).
-  const addingSources = new Map<string, Set<string>>();
+  /** Held per add: under the agent's id (how many) and under `id\nname` (which). */
+  const addingSources = underWay();
+  const addingName = (agentId: string, name: string) => `${agentId}\n${name}`;
   const add = async (agent: Agent, body: NewDataSource, ownsMachine: () => boolean): Promise<SourceRefusal | undefined> => {
     const { kind, access } = body;
 
     // Reject a mount-name clash across legacy folders + every data source,
     // and any being added this moment.
-    const adding = addingSources.get(agent.id) ?? new Set<string>();
     const clashes = (name: string) =>
-      adding.has(name) || new Set([
+      addingSources.has(addingName(agent.id, name)) || new Set([
         ...(agent.sharedPaths ?? []).map((x) => basename(x.replace(/\/+$/, ''))),
         ...store.listDataSources(agent.id).map((d) => d.mountName),
       ]).has(name);
     // No more than a template or a full copy can carry: the agent's own export
     // must read back (audit #070).
-    if (store.listDataSources(agent.id).length + adding.size >= MAX_DATA_SOURCES) {
+    if (store.listDataSources(agent.id).length + addingSources.count(agent.id) >= MAX_DATA_SOURCES) {
       return conflict(`"${agent.name}" already has ${MAX_DATA_SOURCES} data sources, the most one agent can hold. Remove one first.`);
     }
 
@@ -238,8 +241,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
     // a key nothing names, and the next start deletes it before anything is
     // served (Store.sweepOrphanAgentSecrets, from src/index.ts; HB-0853).
     // The name is held from the clash check to the row, across the key's save.
-    adding.add(git.repoName);
-    addingSources.set(agent.id, adding);
+    const held = [addingSources.enter(agent.id), addingSources.enter(addingName(agent.id, git.repoName))];
     try {
       await secrets.put(secretRef, key.privateKey);
       if (agentGone(agent.id)) {
@@ -251,8 +253,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
         repoUrl: git.sshUrl, secretRef, pubKey: key.publicKey, createdAt: new Date().toISOString(),
       });
     } finally {
-      adding.delete(git.repoName);
-      if (!adding.size && addingSources.get(agent.id) === adding) addingSources.delete(agent.id);
+      for (const letGo of held) letGo();
     }
     return undefined;
   };
@@ -262,7 +263,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
   // agent may). A repo: `git ls-remote` from this machine with the source's own
   // deploy key, so a key not yet added to the repo is found before a Rebuild
   // fails to clone. Nothing is changed by a check; one runs per source at a time.
-  const dataSourceChecks = new Set<string>();
+  const dataSourceChecks = underWay();
   const check = async (agent: Agent, src: DataSource): Promise<SourceCheck | SourceRefusal> => {
     if (src.kind === 'folder') {
       const p = src.hostPath ?? '';
@@ -279,8 +280,8 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
       const where = src.mountAtHostPath ? p : `/data/${src.mountName}`;
       return { ok: true, message: `The folder is there and ${src.access === 'rw' ? 'readable and writable' : 'readable'}. The agent sees it at ${where} after its next Rebuild.` };
     }
-    if (dataSourceChecks.has(src.id)) return conflict('This repo is being checked already.');
-    dataSourceChecks.add(src.id);
+    const checking = dataSourceChecks.tryEnter(src.id);
+    if (!checking) return conflict('This repo is being checked already.');
     try {
       let privateKey: string | undefined;
       if (!isPublicGitUrl(src.repoUrl) && src.secretRef) {
@@ -289,7 +290,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
       const r = await probeGitSource({ repoUrl: src.repoUrl ?? '', privateKey, access: src.access });
       trace(agent.id)('data_source.checked', { id: src.id, kind: 'git', ok: r.ok, ...(r.reason ? { reason: r.reason } : {}) });
       return { ...r, ...(r.ok ? { message: `${r.message} The agent clones it to ~/.openclaw/${src.mountName} on its next Rebuild.` } : {}) };
-    } finally { dataSourceChecks.delete(src.id); }
+    } finally { checking(); }
   };
 
   const remove = async (agent: Agent, src: DataSource): Promise<SourceRemoved | SourceRefusal> => {

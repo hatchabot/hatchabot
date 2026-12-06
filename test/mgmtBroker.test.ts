@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { Broker, type AgentSummary, type ApiClient } from '../src/mgmt/broker.js';
-import { PendingStore } from '../src/mgmt/pendingStore.js';
+import { PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
+import { Store } from '../src/store/store.js';
+import Database from 'better-sqlite3';
+import Fastify from 'fastify';
+import { registerMgmtChat } from '../src/api/ops/mgmtChat.js';
+import { createMgmtCards } from '../src/orchestrator/ops/mgmtCards.js';
+import { MemSecrets, as } from './support/world.js';
 
 /** A fake owner-scoped /v1 client that records the mutations it's asked to do. */
 class FakeApi implements ApiClient {
@@ -846,5 +852,32 @@ describe('night review, 2026-09-27: what a card shows is what runs', () => {
     expect(bad).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     await confirm(broker, r);
     expect(api.calls).toEqual(['approve:a1:ABCD1234']);
+  });
+});
+
+describe('proposals: a waiting card is not pushed out by a busy day (audit #080)', () => {
+  it('stays in the list, and in the open-card count, behind 50 newer resolved ones', async () => {
+    const store = new Store(new Database(':memory:'));
+    const now = Date.now();
+    const card = (id: string, createdAtMs: number): PendingConfirm => ({ id, ownerId: 'user-owner', chatId: 0, fromUserId: 0, messageId: 0, tool: 'stop_agent', resolved: { agentId: 'a1', agentName: 'Kitchen' }, summary: 'Stop Kitchen', createdAtMs, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent' });
+    for (let i = 0; i < 3; i++) store.putMgmtProposal(card(`waiting-${i}`, now - 100_000 + i));
+    for (let i = 0; i < 50; i++) {
+      store.putMgmtProposal(card(`done-${i}`, now - 50_000 + i));
+      store.resolveMgmtProposal(`done-${i}`, 'confirmed', now - 49_000 + i);
+      store.setMgmtProposalOutcome(`done-${i}`, 'Stopped.');
+    }
+    const listed = store.listMgmtProposals<PendingConfirm>('user-owner', now);
+    expect(listed.filter((p) => p.status === 'pending').map((p) => p.id)).toEqual(['waiting-2', 'waiting-1', 'waiting-0']);
+    expect(listed.filter((p) => p.status !== 'pending')).toHaveLength(50);
+    expect(listed[0]!.id).toBe('done-49'); // newest first, as before
+
+    const f = Fastify();
+    try {
+      registerMgmtChat(f, { store, cards: createMgmtCards({ store }), secrets: new MemSecrets() });
+      const res = await f.inject({ method: 'GET', url: '/v1/proposals', headers: as() });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().pending.map((p: { confirmId: string }) => p.confirmId)).toEqual(['waiting-2', 'waiting-1', 'waiting-0']);
+      expect(res.json().recent).toHaveLength(10);
+    } finally { await f.close(); }
   });
 });

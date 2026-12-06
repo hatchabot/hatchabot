@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll } from 'vitest';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -320,5 +320,28 @@ describe('applyWorkspace', () => {
     w.provider.importWorkspace = async () => { throw new Error('broken pipe'); };
     await expect(applyWorkspace(w.deps as any, 'a1', ws)).rejects.toThrow(/left stopped/);
     expect(w.store.getAgent('a1')!.state).toBe('STOPPED');
+  });
+});
+
+// Night review, 2026-09-27: regressions for the fixes made that night.
+
+function sources(dir: string): string[] {
+  return readdirSync(dir).flatMap((n) => {
+    const p = join(dir, n);
+    return statSync(p).isDirectory() ? sources(p) : p.endsWith('.ts') ? [p] : [];
+  });
+}
+
+describe('Telegram probes never confirm the queue', () => {
+  it('the poll probe sends no offset (a negative one forgets every earlier update)', async () => {
+    const urls: string[] = [];
+    const f = (async (u: any) => { urls.push(String(u)); return new Response('{"ok":true,"result":[]}'); }) as unknown as typeof fetch;
+    expect(await botPollState('123:fake', f)).toBe('quiet');
+    expect(urls[0]).not.toMatch(/offset=/);
+  });
+  it('no source file asks getUpdates with a negative offset', () => {
+    for (const file of sources('src')) {
+      expect(readFileSync(file, 'utf8'), file).not.toMatch(/getUpdates\?[^'"`]*offset=-/);
+    }
   });
 });

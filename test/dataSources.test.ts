@@ -14,6 +14,7 @@ import { scrubRemovedDataSources, syncGitDataSources } from '../src/orchestrator
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { createDataSources } from '../src/orchestrator/apps/dataSources.js';
+import { routesWorld } from './helpers/routesWorld.js';
 
 /**
  * Adding/removing data sources (Slice A: folders, ro/rw). Host-folder mounts are
@@ -639,5 +640,35 @@ describe('a public repo added to a running agent syncs only itself (HB-1126)', (
     const mark = provider.execLog.length;
     await syncGitDataSources({ store: w.store, secrets: w.secrets, provider } as any, 'a1', runtimeRef, () => {});
     expect(provider.execLog.slice(mark).filter((c) => c[0] === 'sh' && String(c[1]).includes('remote set-url origin'))).toHaveLength(3);
+  });
+});
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+describe('folders are this machine\'s: not for an agent on a runner (lifecycle #2)', () => {
+  it('adding a folder to an agent on a runner is refused; moving an agent with folders to a runner is refused', async () => {
+    const w = await routesWorld();
+    w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'runner', settings: {}, createdAt: 'now' });
+    w.agent('far', { hostId: 'h2' });
+    const dir = mkdtempSync(join(tmpdir(), 'aud-'));
+    try {
+      const r = await w.f.inject({ method: 'POST', url: '/v1/agents/far/data-sources', headers: H, payload: { kind: 'folder', access: 'ro', path: dir } });
+      expect(r.statusCode).toBe(400);
+      expect(r.json().error).toMatch(/runs on another machine/);
+      expect(w.store.listDataSources('far')).toHaveLength(0);
+      // Here: a folder is fine, but then the agent cannot move to the runner with it.
+      w.agent('near', { state: 'STOPPED' });
+      const ok = await w.f.inject({ method: 'POST', url: '/v1/agents/near/data-sources', headers: H, payload: { kind: 'folder', access: 'ro', path: dir } });
+      expect(ok.statusCode).toBe(200);
+      const mv = await w.f.inject({ method: 'POST', url: '/v1/agents/near/move-host', headers: H, payload: { hostId: 'h2' } });
+      expect(mv.statusCode).toBe(409);
+      expect(mv.json()).toMatchObject({ code: 'folders_stay_here' });
+      expect(w.store.getAgent('near')!.hostId).toBe('h1');
+      // The Test button on a folder of an agent that IS on a runner (an older install) says it is not mounted.
+      const ds = w.store.listDataSources('near')[0]!;
+      w.store.insertDataSource({ ...ds, id: 'far-folder', agentId: 'far' });
+      const chk = await w.f.inject({ method: 'POST', url: '/v1/agents/far/data-sources/far-folder/check', headers: H });
+      expect(chk.json()).toMatchObject({ ok: false, reason: 'remote' });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

@@ -12,6 +12,7 @@ import { ICON_PALETTE, IDEA_COUNT, WANT_MAX, colorFor, keywordIcon, parseChoices
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { Agent, AIProfile } from '../src/domain/types.js';
 import { readPage } from '../scripts/page-source.mjs';
+import { cpuMs } from './helpers/cpuTime.js';
 
 class MemSecrets implements SecretStore {
   map = new Map<string, string>();
@@ -264,10 +265,11 @@ describe('icon ideas (the icon dialog)', () => {
       expect(parseIdeas('["<b>","ab","🐂🐝",{"emoji":"<img>"},{"icon":"x","emoji":"🐝","color":"url(x)"},7]')).toEqual([{ icon: '🐝', color: '' }]);
     });
     it('a pathological reply costs no time to speak of', () => {
-      const started = Date.now();
-      expect(parseIdeas('[{'.repeat(2_000_000))).toEqual([]);
-      expect(parseIdeas('[' + '{"},'.repeat(2_000_000))).toEqual([]);
-      expect(Date.now() - started).toBeLessThan(5_000);
+      // CPU time, not the wall clock: at load 40 to 130 that is the test's wait for a core (HB-1631).
+      expect(cpuMs(() => {
+        expect(parseIdeas('[{'.repeat(2_000_000))).toEqual([]);
+        expect(parseIdeas('[' + '{"},'.repeat(2_000_000))).toEqual([]);
+      }, 5_000)).toBeLessThan(5_000);
     });
   });
   it('parseIdeas keeps one emoji each and palette colours only', () => {

@@ -23,11 +23,13 @@ import { reconcileAgents, reconcileEventLog } from '../src/orchestrator/lifecycl
 import { clearBusy } from '../src/orchestrator/coordination/busy.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import {
-  beginOperation, markInterrupted, newBootForTests, operationRefusal, setStepHookForTests, SimulatedCrash, STEPS,
+  beginOperation, markInterrupted, newBootForTests, operationRefusal, setStepHookForTests, SimulatedCrash, STEPS, handleFor,
 } from '../src/orchestrator/coordination/operations.js';
-import { recoverOperation, resumeOperations, retryHeldOperations, type ResumeContext } from '../src/orchestrator/lifecycle/operationsResume.js';
+import { recoverOperation, resumeOperations, retryHeldOperations, startOperationRetryLoop, type ResumeContext } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { Store } from '../src/store/store.js';
 import { MemSecrets, makeWorld, seedRunningAgent, viaGlobalFetch } from './support/world.js';
+import { rmSync } from 'node:fs';
+import { dirs, closers, world } from './helpers/agentRoutesWorld.js';
 
 afterEach(() => {
   setStepHookForTests(undefined);
@@ -571,6 +573,41 @@ describe('migrate: killed at every step, then a restart', () => {
     });
   }
 
+  it('the retry loop runs one pass at a time: a tick while a pass waits does nothing; the one after it passes again (HB-1622)', async () => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    m.peer.answers = 'down';
+    await resumeOperations(m.ctx);
+    expect(m.store.listOperations(['a1'])[0]!.status).toBe('held');
+    let asks = 0;
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    const ctx: ResumeContext = { ...m.ctx, peerFetch: (async (...a: unknown[]) => { asks++; await held; return (m.ctx.peerFetch as (...b: unknown[]) => Promise<unknown>)(...a); }) as never };
+    // Only the loop's interval is the test's to move on.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const timer = startOperationRetryLoop(ctx, 20);
+    const ticks = async (n: number, until: () => boolean = () => false) => {
+      for (let i = 0; i < n && !until(); i++) { await vi.advanceTimersByTimeAsync(20); await new Promise((r) => setImmediate(r)); }
+    };
+    const passes = vi.spyOn(m.store, 'operationsWithStatus');
+    try {
+      await ticks(50, () => asks > 0);
+      expect(asks).toBe(1);
+      const before = passes.mock.calls.length;
+      await ticks(5);
+      expect(asks).toBe(1);
+      expect(passes.mock.calls.length).toBe(before); // no pass began meanwhile
+      open();
+      await ticks(50, () => asks > 1);
+      expect(asks).toBeGreaterThan(1);
+    } finally {
+      clearInterval(timer);
+      vi.useRealTimers();
+    }
+  });
+
   it('held: the owner may say it is not there, and it is started here again', async () => {
     const m = await migrateWorld();
     crashAt('answered');
@@ -735,5 +772,50 @@ describe('small fixes', () => {
     log('reconcile.loop_error', { error: 'x' });
     expect(journal).toEqual(['reconcile.marked_stopped', 'reconcile.unhealthy', 'reconcile.unhealthy', 'reconcile.loop_error']);
     expect(w.store.listEvents([id], 10).map((e) => e.event).reverse()).toEqual(['reconcile.marked_stopped', 'reconcile.unhealthy']);
+  });
+});
+
+afterEach(async () => {
+  for (const c of closers.splice(0)) await c();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('a rebuild cut off after its container came up (HB-0301)', () => {
+  it('runs its steps after health on recovery: its parked schedules go in', async () => {
+    const w = await world();
+    await w.agent('resume', { state: 'REBUILDING' });
+    w.store.setPendingSchedules('resume', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
+    const op = beginOperation(w.store, 'rebuild', 'resume', {});
+    newBootForTests();
+    await resumeOperations({ store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} });
+    expect(w.store.getAgent('resume')?.state).toBe('RUNNING');
+    expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/rest of its rebuild ran again/) });
+    expect(w.store.getPendingSchedules('resume')).toHaveLength(0);
+    expect(w.provider.execLog.some((a) => a[0] === 'cron' && a[1] === 'add')).toBe(true);
+  });
+
+  it('"Try again" on one held after a failed recovery settles it: the owner\'s choice holds the busy flag already', async () => {
+    const w = await world();
+    await w.agent('held', { state: 'REBUILDING' });
+    w.store.setPendingSchedules('held', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
+    const op = beginOperation(w.store, 'rebuild', 'held', {});
+    // What resumeOne leaves when putting it right threw (a runner that did not answer).
+    handleFor(w.store, op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+    const ctx = { store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    await recoverOperation(ctx, op.id, 'retry');
+    expect(w.store.getAgent('held')?.state).toBe('RUNNING');
+    expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
+    expect(w.store.getPendingSchedules('held')).toHaveLength(0);
+  });
+
+  it('a held setup whose container is up settles on "Try again" too', async () => {
+    const w = await world();
+    await w.agent('setup', { state: 'PROVISIONING' });
+    const op = beginOperation(w.store, 'provision', 'setup', {});
+    handleFor(w.store, op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+    const ctx = { store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    await recoverOperation(ctx, op.id, 'retry');
+    expect(w.store.getAgent('setup')?.state).toBe('RUNNING');
+    expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
   });
 });

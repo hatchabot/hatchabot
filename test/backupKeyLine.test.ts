@@ -8,7 +8,7 @@
  * PATH whose docker is a shim, git hooks off. Every key is made up.
  */
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -18,20 +18,28 @@ import { parseEnv } from 'node:util';
 import Database from 'better-sqlite3';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { Store } from '../src/store/store.js';
+import { startBackup } from '../src/orchestrator/backups/backupFiles.js';
 import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { bounded } from './helpers/scriptRun.js';
+import { until } from './helpers/until.js';
 
-// Real backup/drill subprocesses, tsx startup and passphrase stretching exceeded
-// 5 s on the shared CI runner (PR #122). Match restoreDrill.test.ts's bounded
-// integration-test allowance; keep the real scripts and crypto assertions.
-vi.setConfig({ testTimeout: 30_000 });
+/**
+ * Each run of a script here is bounded (`bounded`): under half a second with the machine idle, a
+ * backup or a drill (tsx's start and the passphrase's stretching in it); at 25 s, inside a test's
+ * thirty, one that hangs fails there, named, where spawnSync, holding the thread, kept the test from
+ * its own timeout (HB-1631).
+ */
+const RUN_MS = 25_000;
 
 const repo = resolve(import.meta.dirname, '..');
 /**
- * The files that keep a copy of the reader of .env by systemd's rules on
- * Linux (HB-1457), for every script that reads it so: upgrade.sh and
- * deploy-release.sh read the one in scripts/upgrade-helpers.sh (HB-0636).
+ * The scripts that read .env by systemd's rules on Linux (HB-1457) from
+ * scripts/service-env.sh, beside them: the one copy of the reader, of what
+ * asks the machine's systemd and of env_named (HB-1634). upgrade.sh and
+ * deploy-release.sh read it by its git blob id (test/upgradeHelpers.test.ts).
  */
-const READERS = ['backup-volumes.sh', 'restore-drill.sh', 'uninstall.sh', 'setup-host.sh', 'upgrade-helpers.sh', 'restart.sh', 'first-run-link.sh'];
+const READERS = ['backup-volumes.sh', 'restore-drill.sh', 'uninstall.sh', 'setup-host.sh', 'restart.sh', 'first-run-link.sh'];
+const SERVICE_ENV = join(repo, 'scripts', 'service-env.sh');
 /** The reader of systemd's rules in `script`, to call: `ver` is what systemd_major found (the first number of `systemctl --version`). */
 const readerOf = (script: string) => {
   const src = readFileSync(join(repo, 'scripts', script), 'utf8');
@@ -46,7 +54,7 @@ function sandbox() {
   const root = mkdtempSync(join(tmpdir(), 'hb-keyline-')); dirs.push(root);
   const install = join(root, 'install'); const bin = join(root, 'bin'); const home = join(root, 'home'); const backups = join(root, 'backups');
   for (const d of [join(install, 'scripts'), join(install, 'data'), bin, home]) mkdirSync(d, { recursive: true });
-  for (const s of ['backup-volumes.sh', 'restore-drill.sh', 'backup-owner.sh']) writeFileSync(join(install, 'scripts', s), readFileSync(join(repo, 'scripts', s)), { mode: 0o755 });
+  for (const s of ['backup-volumes.sh', 'restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', s), readFileSync(join(repo, 'scripts', s)), { mode: 0o755 });
   // The drill's key check imports the secret store through tsx.
   symlinkSync(join(repo, 'node_modules'), join(install, 'node_modules'));
   symlinkSync(join(repo, 'src'), join(install, 'src'));
@@ -63,13 +71,13 @@ function sandbox() {
     await new LocalSecretStore(db, LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: key })).put('fixture/credential', 'made-up secret value');
     db.close();
   };
-  const backup = (key: string) => spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, HATCHABOT_SECRET_KEY: key } });
+  const backup = (key: string) => bounded('backup-volumes.sh', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, HATCHABOT_SECRET_KEY: key }, timeout: RUN_MS }));
   /** A run by hand: no key in the environment, only the install's .env; `mac`: uname says Darwin; `extra`: what the shell also exports. */
   const byHand = (mac = false, extra: Record<string, string> = {}) => {
     if (mac) writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
-    return spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, ...extra } });
+    return bounded('backup-volumes.sh by hand', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, ...extra }, timeout: RUN_MS }));
   };
-  const drill = (set: string) => spawnSync('bash', [join(install, 'scripts', 'restore-drill.sh'), set], { encoding: 'utf8', env });
+  const drill = (set: string) => bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'restore-drill.sh'), set], { encoding: 'utf8', env, timeout: RUN_MS }));
   const setDir = () => join(backups, readdirSync(backups).filter((n) => /^20\d\d-/.test(n)).sort().pop()!);
   return { install, backups, registry, backup, byHand, drill, setDir };
 }
@@ -244,7 +252,6 @@ describe('a backup run by hand saves the key the service reads from .env (HB-106
   });
 
   it('"Back up now" marks its run as the app\'s own (HB-1065 review)', async () => {
-    const { startBackup } = await import('../src/orchestrator/backups/backupFiles.js');
     const dir = mkdtempSync(join(tmpdir(), 'hb-bk-byapp-')); dirs.push(dir);
     // A stand-in, never the real script: the test process's environment is the machine's.
     const script = join(dir, 'backup.sh');
@@ -254,7 +261,7 @@ describe('a backup run by hand saves the key the service reads from .env (HB-106
     try {
       let done: { status: string; summary?: string } | undefined;
       startBackup(Date.now(), (st) => { done = st; });
-      await vi.waitFor(() => expect(done).toBeTruthy(), { timeout: 10_000, interval: 50 });
+      await until('the app\'s backup run to end', () => done);
       expect(done).toMatchObject({ status: 'ok', summary: 'by app: 1' });
       expect(process.env.HATCHABOT_BACKUP_BY_APP).toBeUndefined(); // the run's alone, not the app's
     } finally { if (saved !== undefined) process.env.HATCHABOT_BACKUP_SCRIPT = saved; else delete process.env.HATCHABOT_BACKUP_SCRIPT; }
@@ -278,7 +285,7 @@ describe('a backup run by hand saves the key the service reads from .env (HB-106
   });
 
   it('the reader of systemd\'s rules ends the file as systemd does, a value still quoted or a backslash last kept as far as it went, and takes only spaces and tabs for blanks (review of HB-0840)', () => {
-    const systemd = readerOf('upgrade-helpers.sh');
+    const systemd = readerOf('service-env.sh');
     // As parse_env_file_internal (systemd's env-file.c) reads each: WHITESPACE is " \t\n\r", and at the end of
     // the file a key in a value state is pushed with what it has.
     const cases: Array<[string, Record<string, string>]> = [
@@ -300,36 +307,25 @@ describe('a backup run by hand saves the key the service reads from .env (HB-106
     for (const [text, want] of cases) expect(systemd(text), JSON.stringify(text)).toEqual(want);
   });
 
-  it('the reader of systemd\'s rules is the same in backup-volumes.sh, uninstall.sh, restore-drill.sh, setup-host.sh, upgrade.sh, deploy-release.sh, restart.sh and first-run-link.sh, and so is what asks the machine\'s systemd (HB-1231, HB-1457, HB-1529, and the review of HB-1109 and HB-1210)', () => {
-    const reader = (script: string) => {
-      const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const at = src.indexOf('const systemd = (t, ver) => {');
-      expect(at, script).toBeGreaterThan(0);
-      return src.slice(at, src.indexOf('\n    };\n', at)).split('\n').map((l) => l.trim()).join('\n');
-    };
-    const asks = (script: string) => {
-      const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const at = src.indexOf('\nsystemd_major() {\n');
-      expect(at, script).toBeGreaterThan(0);
-      // With what it says of itself above it: the comment is the copy's too.
-      return src.slice(src.lastIndexOf('\n# systemd_major FILE:', at), src.indexOf('\n}\n', at));
-    };
-    for (const script of READERS) {
-      expect(reader(script), script).toBe(reader('backup-volumes.sh'));
-      expect(asks(script), script).toBe(asks('backup-volumes.sh'));
+  it('the reader of systemd\'s rules, what asks the machine\'s systemd, env_named and service_port have one copy, scripts/service-env.sh, which every script that reads .env so reads (HB-1634; HB-1231, HB-1457, HB-1529)', () => {
+    const svc = readFileSync(SERVICE_ENV, 'utf8');
+    expect(svc.split('const systemd = (t, ver) => {').length - 1).toBe(1);
+    const own = ['systemd_major', 'env_named', 'service_port', 'rolled_back_note', 'mark_rolled_back'];
+    for (const name of own) expect(svc, name).toMatch(new RegExp(`^${name}\\(\\) \\{$`, 'm'));
+    const all = ['install.sh', ...readdirSync(join(repo, 'scripts')).filter((f) => f.endsWith('.sh') && f !== 'service-env.sh').map((f) => `scripts/${f}`)];
+    for (const f of all) {
+      const src = readFileSync(join(repo, f), 'utf8');
+      // No copy of its own: a fix to how .env is read is made once.
+      expect(src.includes('const systemd = (t, ver) => {'), `${f} has its own reader of systemd's rules: use SYSTEMD_ENV_JS (scripts/service-env.sh)`).toBe(false);
+      for (const name of own) expect(src, `${f} defines ${name}: it is scripts/service-env.sh's`).not.toMatch(new RegExp(`^\\s*${name}\\(\\) \\{`, 'm'));
     }
-    // And setup and the upgrade read the image settings with one function, so they never fetch two images (review of HB-1210).
-    const envNamed = (script: string) => {
+    // Each reader reads it from beside it, and stops (or, the drill, goes on without .env) when it cannot.
+    for (const script of READERS) {
       const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const at = src.indexOf('\nenv_named() {\n');
-      expect(at, script).toBeGreaterThan(0);
-      return src.slice(at, src.indexOf('\n}\n', at));
-    };
-    expect(envNamed('upgrade-helpers.sh')).toBe(envNamed('setup-host.sh'));
-    // And the note of a rollback goes beside the database the service opens, read the same way (review of HB-0840).
-    expect(envNamed('restart.sh')).toBe(envNamed('upgrade-helpers.sh'));
-    // And the installer's last word asks the listener the service has, read the same way (HB-1529).
-    expect(envNamed('first-run-link.sh')).toBe(envNamed('upgrade-helpers.sh'));
+      expect(src, script).toMatch(/\[ -r "?(\$HERE\/)?scripts\/service-env\.sh"? \] && \. "?(\$HERE\/)?scripts\/service-env\.sh"? && declare -F service_env_end >\/dev\/null/);
+    }
+    // The ones that read a whole .env put the reader ahead of their own lines.
+    for (const script of ['backup-volumes.sh', 'restore-drill.sh', 'uninstall.sh']) expect(readFileSync(join(repo, 'scripts', script), 'utf8'), script).toContain(`node -e "$SYSTEMD_ENV_JS"'`);
   });
 });
 
@@ -344,7 +340,7 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   const noSystemctl = (bin: string) => `${bin}:${systemPathWithout(join(dirname(bin), 'sys'), ['systemctl'])}`;
 
   it('the reader: before v254 the line after it goes on the comment; from v254, and with no systemctl to ask, it is read', () => {
-    const systemd = readerOf('upgrade-helpers.sh');
+    const systemd = readerOf('service-env.sh');
     const text = '# the old path was C:\\data\\\nHATCHABOT_DB=/srv/hb.sqlite\n';
     for (const ver of ['249', '252', '253']) expect(systemd(text, ver), ver).toEqual({});
     for (const ver of ['254', '255', '', undefined]) expect(systemd(text, ver), String(ver)).toEqual({ HATCHABOT_DB: '/srv/hb.sqlite' });
@@ -403,7 +399,7 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
     const bin = join(dirname(s.install), 'bin'), home = join(dirname(s.install), 'home');
     systemctl(bin, NEW, join(dirname(s.install), 'systemctl.log'));
     const env: Record<string, string> = { HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, SYSTEMD_MAJOR: '252', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' };
-    const r = spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install });
+    const r = bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install, timeout: RUN_MS }));
     expect(r.stderr, r.stdout + r.stderr).toContain(`No backups directory at ${folder}`);
   });
 
@@ -415,21 +411,20 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
       const bin = join(dirname(s.install), 'bin'), home = join(dirname(s.install), 'home');
       if (says) systemctl(bin, says, join(dirname(s.install), 'systemctl.log'));
       const env: Record<string, string> = { HOME: home, PATH: says ? `${bin}:${dirname(process.execPath)}:/usr/bin:/bin` : noSystemctl(bin), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' };
-      const r = spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install });
+      const r = bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install, timeout: RUN_MS }));
       expect(r.stderr, `${says}: ${r.stdout}${r.stderr}`).toContain(`No backups directory at ${named ? folder : join(home, 'hatchabot-backups')}`);
     }
   });
 
-  it('env_named, the reading four scripts keep the same, asks systemctl once a run, and only of a .env with a backslash at the end of a line', () => {
-    const src = readFileSync(join(repo, 'scripts', 'restart.sh'), 'utf8');
-    const fns = ['systemd_major', 'env_named'].map((name) => { const at = src.indexOf(`\n${name}() {\n`); return src.slice(at + 1, src.indexOf('\n}\n', at) + 2); }).join('\n');
+  it('env_named, the reading in scripts/service-env.sh, asks systemctl once a run, and only of a .env with a backslash at the end of a line', () => {
+    const fns = `. ${JSON.stringify(SERVICE_ENV)}`;
     const read = (envText: string, says: string) => {
       const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-')); dirs.push(root);
       const bin = join(root, 'bin'), log = join(root, 'systemctl.log'); mkdirSync(bin);
       systemctl(bin, says, log);
       writeFileSync(join(root, '.env'), envText);
-      const r = spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB; echo "[$ENV_HATCHABOT_DB]"\nenv_named HATCHABOT_DB PORT; echo "[$ENV_HATCHABOT_DB]"`, '_', root],
-        { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`) });
+      const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB; echo "[$ENV_HATCHABOT_DB]"\nenv_named HATCHABOT_DB PORT; echo "[$ENV_HATCHABOT_DB]"`, '_', root],
+        { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), timeout: RUN_MS }));
       expect(r.status, r.stdout + r.stderr).toBe(0);
       return { out: r.stdout.trim().split('\n'), asked: asked(log) };
     };
@@ -440,17 +435,16 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   });
 
   it('env_named reads a HATCHABOT_ name under its name from before the rename too, as the service takes it when the new one is not set, on Linux and a Mac (HB-1379)', () => {
-    for (const script of ['restart.sh', 'upgrade-helpers.sh', 'setup-host.sh', 'first-run-link.sh']) {
-      const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const fns = ['systemd_major', 'env_named'].map((name) => { const at = src.indexOf(`\n${name}() {\n`); return src.slice(at + 1, src.indexOf('\n}\n', at) + 2); }).join('\n');
+    for (const script of ['service-env.sh']) {
+      const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
       for (const mac of [false, true]) {
         const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-old-')); dirs.push(root);
         const bin = join(root, 'bin'); mkdirSync(bin);
         if (mac) writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
         // The old name alone; both names (the new one wins, though it is empty); and a name with no old one.
         writeFileSync(join(root, '.env'), 'AGENTCLAW_IMAGE=made-up-runtime:latest\nAGENTCLAW_BIND=192.0.2.10\nHATCHABOT_BIND=\nPORT=9137\n');
-        const r = spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_IMAGE HATCHABOT_BIND HATCHABOT_TLS_CERT PORT; echo "[$ENVSET_HATCHABOT_IMAGE:$ENV_HATCHABOT_IMAGE] [$ENVSET_HATCHABOT_BIND:$ENV_HATCHABOT_BIND] [$ENVSET_HATCHABOT_TLS_CERT:$ENV_HATCHABOT_TLS_CERT] [$ENV_PORT]"`, '_', root],
-          { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`) });
+        const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_IMAGE HATCHABOT_BIND HATCHABOT_TLS_CERT PORT; echo "[$ENVSET_HATCHABOT_IMAGE:$ENV_HATCHABOT_IMAGE] [$ENVSET_HATCHABOT_BIND:$ENV_HATCHABOT_BIND] [$ENVSET_HATCHABOT_TLS_CERT:$ENV_HATCHABOT_TLS_CERT] [$ENV_PORT]"`, '_', root],
+          { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), timeout: RUN_MS }));
         const label = `${script} ${mac ? 'Mac' : 'Linux'}`;
         expect(r.status, label + r.stdout + r.stderr).toBe(0);
         expect(r.stdout.trim(), label).toBe('[1:made-up-runtime:latest] [1:] [:] [9137]');
@@ -471,17 +465,16 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
       ['PORT=9137\f\nHATCHABOT_BIND=\v192.0.2.10\n', true],                          // kept, as systemd keeps them
       ['PORT\t=\t9137\t\n HATCHABOT_BIND = 192.0.2.10 \n', true],
     ];
-    for (const script of ['restart.sh', 'upgrade-helpers.sh', 'setup-host.sh', 'first-run-link.sh']) {
-      const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const fns = ['systemd_major', 'env_named'].map((name) => { const at = src.indexOf(`\n${name}() {\n`); return src.slice(at + 1, src.indexOf('\n}\n', at) + 2); }).join('\n');
+    for (const script of ['service-env.sh']) {
+      const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
       for (const [envText, readable] of cases) {
         const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-nonode-')); dirs.push(root);
         const withNode = join(root, 'with'), without = join(root, 'without'); mkdirSync(withNode); mkdirSync(without);
         symlinkSync(process.execPath, join(withNode, 'node'));
         writeFileSync(join(root, '.env'), envText);
         const read = (path: string) => {
-          const r = spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named PORT HATCHABOT_BIND; printf '[%s] [%s:%q] [%s:%q]\\n' "$ENV_READ" "$ENVSET_PORT" "$ENV_PORT" "$ENVSET_HATCHABOT_BIND" "$ENV_HATCHABOT_BIND"`, '_', root],
-            { encoding: 'utf8', env: scriptEnv(join(root, 'home'), path) });
+          const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named PORT HATCHABOT_BIND; printf '[%s] [%s:%q] [%s:%q]\\n' "$ENV_READ" "$ENVSET_PORT" "$ENV_PORT" "$ENVSET_HATCHABOT_BIND" "$ENV_HATCHABOT_BIND"`, '_', root],
+            { encoding: 'utf8', env: scriptEnv(join(root, 'home'), path), timeout: RUN_MS }));
           expect(r.status, script + r.stdout + r.stderr).toBe(0);
           expect(r.stderr, script).toBe('');
           return r.stdout.trim();
@@ -496,16 +489,15 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   });
 
   it('env_named on a Mac sources .env as the launchd job does: a setting only the shell has reads empty, its variables are not seen, and its input is not read (HB-1381)', () => {
-    for (const script of ['restart.sh', 'upgrade-helpers.sh', 'setup-host.sh', 'first-run-link.sh']) {
-      const src = readFileSync(join(repo, 'scripts', script), 'utf8');
-      const fns = ['systemd_major', 'env_named'].map((name) => { const at = src.indexOf(`\n${name}() {\n`); return src.slice(at + 1, src.indexOf('\n}\n', at) + 2); }).join('\n');
+    for (const script of ['service-env.sh']) {
+      const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
       const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-mac-')); dirs.push(root);
       const bin = join(root, 'bin'); mkdirSync(bin);
       writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
       // The launchd job has HOME but no FIXTURE_PART, and nothing on its input: a read there gets nothing.
       writeFileSync(join(root, '.env'), 'HATCHABOT_DB="$HOME/${FIXTURE_PART:-launchd}.sqlite"\nread -r FIXTURE_LINE; HATCHABOT_IMAGE="made-up-runtime:${FIXTURE_LINE:-none}${FIXTURE_SHELL_ONLY:-}"\n');
-      const r = spawnSync('bash', ['-c', `set -euo pipefail\nFIXTURE_SHELL_ONLY=-shell\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB HATCHABOT_IMAGE; echo "[$ENV_HATCHABOT_DB] [$ENV_HATCHABOT_IMAGE] [$ENV_READ]"`, '_', root],
-        { encoding: 'utf8', input: 'from-the-input\n', env: { ...scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), FIXTURE_PART: 'shell-profile' } });
+      const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\nFIXTURE_SHELL_ONLY=-shell\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB HATCHABOT_IMAGE; echo "[$ENV_HATCHABOT_DB] [$ENV_HATCHABOT_IMAGE] [$ENV_READ]"`, '_', root],
+        { encoding: 'utf8', input: 'from-the-input\n', env: { ...scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), FIXTURE_PART: 'shell-profile' }, timeout: RUN_MS }));
       expect(r.status, script + r.stdout + r.stderr).toBe(0);
       expect(r.stdout.trim(), script).toBe(`[${join(root, 'home')}/launchd.sqlite] [made-up-runtime:none] [1]`);
     }

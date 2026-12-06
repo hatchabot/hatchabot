@@ -5,6 +5,7 @@ import { isPublic, markProxySocket, viaProxy } from './trust.js';
 import { proxyPort, type ProxyListenerState } from '../ops/tailnet.js';
 import { believePeer, capLookups, machineLookup, socketInode, trustedUids, type PeerUser, type PeerUserLookup } from '../ops/peerUser.js';
 import { publicConfig } from './safeguards.js';
+import { underWay } from '../util/queues.js';
 
 /**
  * The proxy's own listener (HB-1239): a second door into the same app, on
@@ -215,19 +216,21 @@ export interface AppPortWatchOptions {
   now?: () => number;
 }
 export function watchForwardedOnAppPort(app: FastifyInstance, o: AppPortWatchOptions): { arm(): void } {
-  let armed = false, asking = false;
+  let armed = false;
+  /** The lookup under way: one at a time, and the requests meanwhile are not looked up (an `underWay`, one key). */
+  const asking = underWay();
   const own = o.own ?? process.getuid?.();
   const trusted = trustedUids(o.env);
   const lookup = o.lookup ?? machineLookup({ port: o.main, own, trusted });
   const now = o.now ?? Date.now;
   app.addHook('onRequest', async (req) => {
-    if (!armed || asking || req.headers['x-forwarded-for'] === undefined) return;
+    if (!armed || asking.has() || req.headers['x-forwarded-for'] === undefined) return;
     if (viaProxy(req) || isPublic(req) || !LOOPBACK.test(req.socket?.remoteAddress ?? '')) return;
     const socket = req.raw.socket;
-    asking = true;
+    const asked = asking.enter();
     void lookup({ address: socket.remoteAddress ?? '', port: socket.remotePort ?? 0 }, { address: socket.localAddress ?? '127.0.0.1', port: socket.localPort ?? o.main }, socketInode(socket))
       .then((peer) => {
-        asking = false;
+        asked();
         if (!believePeer(peer, own, trusted)) return;
         const t = now();
         onAppPort = { at: onAppPort && t - onAppPort.lastSeen < ON_APP_PORT_SHOWN_MS ? onAppPort.at : t, lastSeen: t, port: o.main, proxyPort: o.proxy };
@@ -235,7 +238,7 @@ export function watchForwardedOnAppPort(app: FastifyInstance, o: AppPortWatchOpt
         saidOnAppPort = true;
         app.log.warn({ port: o.main, proxyPort: o.proxy }, forwardedOnAppPortWords(o.main, o.proxy));
       })
-      .catch(() => { asking = false; });
+      .catch(() => { asked(); });
   });
   return { arm: () => { armed = true; } };
 }

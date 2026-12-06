@@ -10,6 +10,7 @@ import { readSkillsStatus } from '../src/orchestrator/skills/skillsStatus.js';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import type { Agent } from '../src/domain/types.js';
 import { dayKey, machineTz, monthKey, monthSpend } from '../src/orchestrator/usage/budgets.js';
+import { midMonthClock } from './helpers/clock.js';
 
 vi.mock('../src/orchestrator/skills/skillFiles.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/orchestrator/skills/skillFiles.js')>(),
@@ -127,6 +128,29 @@ describe('the status read', () => {
     expect(readSkillsStatus).toHaveBeenCalledTimes(2);
   });
 
+  it('a read in another context is its own, and the older one ending leaves it be (HB-1622)', async () => {
+    const w = world();
+    const a = w.agent();
+    const finish: Array<(v: unknown) => void> = [];
+    vi.mocked(readSkillsStatus).mockImplementation(() => new Promise((r) => { finish.push(r as never); }));
+    const older = w.skills.status(a, w.caller);
+    await new Promise((r) => setTimeout(r, 0));
+    const moved = { ...a, updatedAt: 'a moment later' } as Agent;
+    const newer = w.skills.status(moved, w.caller);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(readSkillsStatus).toHaveBeenCalledTimes(2);
+    const joins = w.skills.status(moved, w.caller);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(readSkillsStatus).toHaveBeenCalledTimes(2);
+    finish[0]!({ status: 'checked', skills: [] });
+    await older;
+    const stillJoins = w.skills.status(moved, w.caller);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(readSkillsStatus).toHaveBeenCalledTimes(2);
+    finish[1]!({ status: 'checked', skills: [] });
+    await Promise.all([newer, joins, stillJoins]);
+  });
+
   it('checks the session and the agent again after the read', async () => {
     const w = world();
     const a = w.agent();
@@ -186,6 +210,7 @@ describe('a skill file and practice', () => {
   });
 
   it('practice: what the run spent is recorded before it answers, and left out of the answer (HB-0933)', async () => {
+    midMonthClock();
     const w = world();
     const a = w.agent();
     const spent = [{ model: 'claude-opus-4-8', calls: 2, input: 900, output: 120, cacheRead: 3_000, cacheWrite: 400 }];
@@ -214,6 +239,7 @@ describe('a skill file and practice', () => {
   });
 
   it('practice waits while the agent is paused by its budget, and costs nothing (HB-0933)', async () => {
+    midMonthClock();
     const w = world();
     const a = w.agent();
     const month = monthKey(Date.now(), machineTz());
@@ -233,6 +259,7 @@ describe('a skill file and practice', () => {
   });
 
   it('practice waits as soon as its own pause budget is reached, before the pause is made, and costs nothing (HB-0933 review)', async () => {
+    midMonthClock();
     const w = world();
     const a = w.agent();
     const now = new Date().toISOString();

@@ -56,7 +56,7 @@ export function createDefaults(deps: DefaultsDeps): Defaults {
     async view() {
       // Compressed swap: whether this machine has it, beside the setting.
       const localId = store.localHostId();
-      const sw = localId ? await (async () => providerFor(localId).compressedSwap?.())().catch(() => undefined) : undefined;
+      const sw = localId ? await (async () => providerFor(localId).resources?.compressedSwap())().catch(() => undefined) : undefined;
       return { defaults: readMachineDefaults().map((d) => d.key === 'agentSwap' && sw ? { ...d, note: swapNote(sw) } : d) };
     },
     async set(key, value) {
@@ -93,8 +93,9 @@ export function createDefaults(deps: DefaultsDeps): Defaults {
               ? parseMemoryCap(now.memoryCap) || parseMemoryCap(cls?.memoryCap)
               : parseSwapAllowance(now.swapAllowance) !== undefined || parseSwapAllowance(cls?.swapAllowance) !== undefined) return;
             const prov = providerFor(now.hostId), lim = agentMemoryLimits(store, now);
-            if (!prov.updateMemory) return;
-            try { await prov.updateMemory(now.runtimeRef, lim.memory, lim.swap); applied++; }
+            const res = prov.resources;
+            if (!res) return;
+            try { await res.updateMemory(now.runtimeRef, lim.memory, lim.swap); applied++; }
             catch { if (now.hostId !== local) unreachable.add(now.hostId); return; }
             return spec.key === 'agentMemory' && now.state === 'RUNNING' ? now : undefined;
           });

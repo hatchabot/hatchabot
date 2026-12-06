@@ -1,7 +1,10 @@
-// web/app/connections.js: an agent's notices and its Telegram token, starting and stopping it (act), the edit dialog (openEdit) and its panes: core files and logs, peers, connections, snapshots, the model and source, git and data sources, environment values, and the buttons a save holds (sheetSave); platform connections (Settings → Connections).
+// web/app/connections.js: an agent's notices and its Telegram token, starting and stopping it (act), the edit dialog (openEdit) and its panes: core files and logs, peers, connections, snapshots, the model and source, git and data sources, environment values; platform connections (Settings → Connections). The forms' handles and the buttons a save holds are web/app/sheetstate.js's.
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: act, agentNotices, botOf, editAgentId, editLoaded, loadConnections, loadEditFile, loadPeers, loadSnapshots,
+   peerCandidates, peersCurrent, peersLoadedFor, prepareEdit, renderConnections, renderModelPickerForAgent,
+   sourceAsSaved, TEMPLATE_WHY, templateUnfilled, tokenForm */
 
 // ---- an agent's notices -----------------------------------------------------
 
@@ -120,7 +123,7 @@ function agentNotices(a, opts = {}) {
 
 /** The pool is empty and there is no spare token: finish the agent without a bot. */
 async function skipTelegram(id, name) {
-  if (!confirm(`Finish "${name}" without Telegram?\n\nYou talk to it here in Hatchabot; a bot can be attached later from its Telegram tab.`)) return;
+  if (!await askConfirm(`Finish "${name}" without Telegram?\n\nYou talk to it here in Hatchabot; a bot can be attached later from its Telegram tab.`)) return;
   try { await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body: { webOnly: true } }); toast(`${name} is finishing without Telegram`); await refresh(false); }
   catch (e) { toast(e.message, 12000); }
 }
@@ -177,11 +180,11 @@ let editLoaded = null;
  * unless it is let go. Picking one went straight to loadEditFile, which put
  * the other file over it without a word (HB-0936).
  */
-function pickEditFile() {
+async function pickEditFile() {
   const sel = $('editFile'), box = $('editContent');
   const shown = v2SheetNotes.get(sel), drawn = v2SheetNotes.get(box);
   if (shown !== undefined && shown !== sel.value && drawn !== undefined && box.value !== drawn
-      && !confirm(`Your changes to ${shown} are not saved. Open ${sel.value} and lose them?`)) {
+      && !await askConfirm(`Your changes to ${shown} are not saved. Open ${sel.value} and lose them?`)) {
     sel.value = shown;
     return;
   }
@@ -234,7 +237,7 @@ async function saveEditFile() {
       method: 'PUT', body: { content: $('editContent').value },
     });
     f.say(`${file} saved`);
-    if (editLoaded === loaded) { f.saved(); editDlg.close(); }
+    if (editLoaded === loaded) { f.saved(); $('editDlg').close(); }
   } catch (e) {
     if (editLoaded === loaded) f.fail(e);
     else f.say(`${file} was not saved: ${e.message}`, 8000);
@@ -386,12 +389,12 @@ async function savePeers() {
   if (!peer) { f.say('Pick one of your agents first.'); return; }
   const page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
   const allowActions = $('peerActs').checked, asksBack = !$('peerAsksBackRow').hidden && $('peerAsksBack').checked;
-  if (allowActions && !confirm(
+  if (allowActions && !await askConfirm(
     `"${me}" will be allowed to ask "${peer.name}" to ACT — send mail, change files, run its tools — not just answer ` +
     `questions.\n\nOnly do this for agents you drive on purpose. Anything that can steer "${me}" (an injected email, a ` +
     `message from someone in its chat) can then reach into "${peer.name}".\n\nContinue?`)) return;
   // Its asking back taken away takes the acting its own sheet gave it: said first (HB-1582 review).
-  if (!asksBack && peer.asksBack && peer.asksBackActs && !confirm(
+  if (!asksBack && peer.asksBack && peer.asksBackActs && !await askConfirm(
     `"${peer.name}" will no longer ask "${me}", nor have it act on what it asks (set on ${peer.name}'s own sheet).\n\nContinue?`)) return;
   await peerSend(f, page, peer.id, { method: 'PUT', body: { allowActions, asksBack } },
     `Saved: ${peer.name} ${allowActions ? `acts on what ${me} asks` : `answers ${me}'s questions`}${asksBack ? `, and can ask ${me} too` : ', one way'}.`);
@@ -403,7 +406,7 @@ async function removePeer(peerId, name) {
   if ($('peerApplyBtn').disabled) return; // a change to its list still out: its ×s are off with Apply (peerSend)
   const c = peerCandidates.find(x => x.id === peerId), page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
   const stops = [`${me} stops asking ${name}${c?.allowActions ? ', and having it act' : ''}`].concat(c?.asksBack ? [`${name} stops asking ${me}${c.asksBackActs ? ', and having it act' : ''}`] : []);
-  if (!confirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`)) return;
+  if (!await askConfirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`)) return;
   await peerSend(f, page, peerId, { method: 'DELETE' }, `Removed: ${stops.join('; ')}.`);
 }
 /**
@@ -449,7 +452,7 @@ async function peerRebuilds(f, page, r, saved) {
   if (!due.length) { f.say([saved, later, r.note].filter(Boolean).join(' '), note || later ? 12000 : undefined); return; }
   const names = due.map(a => a.name), list = and(names.map(n => `"${n}"`));
   const take = due.length > 1 ? 'both take' : 'it takes';
-  if (!confirm(`${saved}\n\nRebuild ${list} now so ${take} the change? The list of agents an agent can ask, and its call-agent tool, are put in at a rebuild (memory kept, briefly offline). Without one a new link can't be used yet; one taken away is refused already.${later ? `\n\n${later}` : ''}${r.note ? `\n\n${r.note}` : ''}`)) {
+  if (!await askConfirm(`${saved}\n\nRebuild ${list} now so ${take} the change? The list of agents an agent can ask, and its call-agent tool, are put in at a rebuild (memory kept, briefly offline). Without one a new link can't be used yet; one taken away is refused already.${later ? `\n\n${later}` : ''}${r.note ? `\n\n${r.note}` : ''}`)) {
     f.say(`${saved} Rebuild ${and(names)} for it to take effect.${later ? ` ${later}` : ''}${note}`, 9000);
     return;
   }
@@ -472,7 +475,7 @@ async function peerRebuilds(f, page, r, saved) {
     asleep.length ? `${and(asleep)} ${asleep.length > 1 ? 'are' : 'is'} not running, so ${asleep.length > 1 ? 'they stay' : 'it stays'} that way and ${asleep.length > 1 ? 'take' : 'takes'} the change at ${asleep.length > 1 ? 'their' : 'its'} next start.` : '',
     ...refused, later]
     .filter(Boolean).join(' '), refused.length ? 15000 : 9000);
-  f.draw(() => editDlg.close());
+  f.draw(() => $('editDlg').close());
 }
 
 async function renderConnections() {
@@ -515,14 +518,14 @@ async function testAgentGmail(btn, email, i) {
   // or out of sight, it is said in a toast with its agent's name, as the folder and search tests (HB-1486).
   // Nothing once the page is another person's, or signed out (HB-1486 review).
   const f = sheetSave(), out = $(`connGmailOut${i}`), page = sharingPage();
-  btn.disabled = true;
   out.textContent = 'Testing…';
   let said;
-  try {
-    const r = await api(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}/test`, { method: 'POST' });
-    said = `${r.ok ? '✓' : '⚠'} ${r.detail}`;
-  } catch (e) { said = `⚠ ${e.message}`; }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await api(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}/test`, { method: 'POST' });
+      said = `${r.ok ? '✓' : '⚠'} ${r.detail}`;
+    } catch (e) { said = `⚠ ${e.message}`; }
+  });
   if (!page()) return;
   const drawn = f.draw(() => { if (!out?.isConnected) return false; out.textContent = said; return true; });
   if (!drawn || !f.shown()) f.say(said, 9000);
@@ -686,7 +689,7 @@ async function saveOAuthClient() {
       // A different client breaks the connections the old one made: the
       // server names how many, and saves only when that is what's wanted.
       if (e.code !== 'google_client_change') throw e;
-      if (!confirm(`${e.message}\n\nSave this client anyway?`)) return;
+      if (!await askConfirm(`${e.message}\n\nSave this client anyway?`)) return;
       r = await api('/v1/google-oauth/client', { method: 'PUT', body: { ...body, confirm: true } });
     }
     toast(r?.reconnect
@@ -699,7 +702,7 @@ async function saveOAuthClient() {
 }
 
 async function removeOAuthClient() {
-  if (!confirm('Remove the Google OAuth client?\n\nNew connects stop working until one is configured again. Put the same client back to keep the accounts already connected: a different one means each must be connected again.')) return;
+  if (!await askConfirm('Remove the Google OAuth client?\n\nNew connects stop working until one is configured again. Put the same client back to keep the accounts already connected: a different one means each must be connected again.')) return;
   try { await api('/v1/google-oauth/client', { method: 'DELETE' }); await loadConnections(); } catch (e) { toast(e.message, 10000); }
 }
 
@@ -713,7 +716,7 @@ async function startGoogleConnect() {
 }
 
 async function removeConnection(id, email) {
-  if (!confirm(`Remove ${email} from this server?\n\nEvery agent it's attached to loses access, and the token is revoked at Google.`)) return;
+  if (!await askConfirm(`Remove ${email} from this server?\n\nEvery agent it's attached to loses access, and the token is revoked at Google.`)) return;
   try {
     const r = await api(`/v1/connections/${id}`, { method: 'DELETE' });
     const later = r?.pendingOn ? ` ${r.pendingOn} agent${r.pendingOn === 1 ? '' : 's'} not running now lose${r.pendingOn === 1 ? 's' : ''} it at the next start.` : '';
@@ -729,8 +732,8 @@ async function removeConnection(id, email) {
 }
 
 async function disconnectAccount(email) {
-  if (!confirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`)) return;
-  const f = sheetSave();
+  const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
+  if (!await askConfirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`)) return;
   try {
     // The server tells the two apart: a platform-attached account is DETACHED
     // (removing only the container copy re-imported it on the next rebuild),
@@ -823,10 +826,11 @@ async function loadSnapshots() {
 }
 
 async function takeSnapshot() {
-  const label = prompt('Name this snapshot (optional):', '');
-  if (label === null) return;
+  // Taken and held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
   const f = sheetSave().hold('snapBtn');
   try {
+    const label = await askText('Name this snapshot (optional):', { value: '' });
+    if (label === null) return;
     await api(`/v1/agents/${f.id}/snapshots`, { method: 'POST', body: { label } });
     f.say('Snapshot saved');
     await f.draw(loadSnapshots);
@@ -835,8 +839,8 @@ async function takeSnapshot() {
 }
 
 async function deleteSnapshot(snapId, label) {
-  if (!confirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`)) return;
-  const f = sheetSave();
+  const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
+  if (!await askConfirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`)) return;
   try {
     await api(`/v1/agents/${f.id}/snapshots/${snapId}`, { method: 'DELETE' });
     f.say('Snapshot deleted');
@@ -850,8 +854,8 @@ async function deleteSnapshot(snapId, label) {
 const editReverting = new Set();
 const EDIT_REVERTING = 'Reverting… the editor reloads when it is done.';
 async function revertSnapshot(snapId, label) {
-  if (!confirm(`Revert to "${label}"? The agent's SOUL, AGENTS and MEMORY files go back to that point. Its current files are snapshotted first, so this is undoable. Applies to new conversations (send /new in its chat).`)) return;
-  const f = sheetSave();
+  const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
+  if (!await askConfirm(`Revert to "${label}"? The agent's SOUL, AGENTS and MEMORY files go back to that point. Its current files are snapshotted first, so this is undoable. Applies to new conversations (send /new in its chat).`)) return;
   try {
     const res = await api(`/v1/agents/${f.id}/snapshots/${snapId}/restore`, { method: 'POST', body: {} });
     // Since v2.156.0 a 202 with its operation: followed, its end said in a toast.
@@ -976,9 +980,10 @@ async function switchProfile() {
   // to that other agent, with its box (audit #047).
   const f = sheetSave('editProfile', 'editCheckpoint'), checkpoint = $('editCheckpoint').checked;
   const chosen = profiles.find(p => p.id === id);
-  if (!confirm(`Use "${chosen?.name}" (${chosen?.model}) for this agent?\n\nApplies on the next Rebuild — its memory is kept.${localClashWarning(chosen, f.id)}`)) return;
+  // Held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
   f.hold('profileBtn');
   try {
+    if (!await askConfirm(`Use "${chosen?.name}" (${chosen?.model}) for this agent?\n\nApplies on the next Rebuild — its memory is kept.${localClashWarning(chosen, f.id)}`)) return;
     const saved = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { aiProfileId: id } });
     f.saved();
     // The agent as saved, in the page's own record now: the poll below can fail, and the model
@@ -988,14 +993,14 @@ async function switchProfile() {
     if (a && saved?.aiProfileId) for (const k of ['aiProfileId', 'profileModels', 'profileDefaultModel', 'modelOverride']) a[k] = saved[k];
     else if (a) a.aiProfileId = id;
     const name = a?.name || 'this agent';
-    if (confirm(`Saved. Rebuild "${name}" now to start using it?\n\nThe agent restarts (memory kept) and is briefly offline; one that is not running stays that way and uses it from its next start. Tip: send /new in its chat afterwards — a fresh conversation suits a new model.`)) {
+    if (await askConfirm(`Saved. Rebuild "${name}" now to start using it?\n\nThe agent restarts (memory kept) and is briefly offline; one that is not running stays that way and uses it from its next start. Tip: send /new in its chat afterwards — a fresh conversation suits a new model.`)) {
       const r = await api(`/v1/agents/${f.id}/rebuild`, {
         method: 'POST', body: { checkpoint, stoppedWaits: true },
       });
       f.say(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it starts on the new AI source next time.'
         : checkpoint ? 'Saving conversation to memory, then rebuilding…'
         : 'Rebuilding with the new AI source');
-      f.draw(() => editDlg.close());
+      f.draw(() => $('editDlg').close());
     } else {
       f.say('Saved — Rebuild to apply it');
     }
@@ -1079,197 +1084,6 @@ async function addGitSource() {
   } catch (e) { f.fail(e); }
   finally { f.done(); }
 }
-/**
- * "Its name: " before what is said about an agent that is not the one shown (the agent's
- * sheet, or the classic edit dialog); nothing for the one shown. An answer that comes back
- * after another agent was opened says whose it is (HB-0584, HB-0587, HB-0590).
- */
-function agentPrefix(id) {
-  const shown = $('v2AgentDlg').open ? v2AgentId : editDlg.open ? editAgentId : null;
-  return shown === id ? '' : `${agents.find(x => x.id === id)?.name || 'The agent'}: `;
-}
-/**
- * The agent sheet's view state (HB-0644). One set of edit forms serves every agent: the sheet's
- * tabs borrow them, and the classic edit dialog shows them. Whose they are, and which answers may
- * still go into them, is kept in three places and asked in one, forAgent:
- *   editAgentId   the agent they are filled for (prepareEdit fills them, and sets it);
- *   a request generation, per thing read into them: a later read of it refuses the answer to an
- *                 earlier one (sheetRead: sheetReads by name, or a read's own turn, latest('editFile'));
- *   a form revision, per control: its fills, counted (v2SheetFills), so a save notes what it sent
- *                 as saved only where nothing filled the control after the press (v2SheetSaving).
- * Every save in the forms starts with sheetSave() (forAgent, for an agent it is given) and every
- * read with sheetRead(): each reads editAgentId once, at the press, into its handle (its id).
- * scripts/sheet-state.mjs holds the page's scripts to this where it can see: no async function,
- * nor a function run later, reads editAgentId; after an await, nothing calls sheetFill or a
- * function that fills the forms, or touches the shared error box, but in a handle's draw or fill;
- * only sheetFill notes a baseline. The click-through races each save and read, and each other
- * async function that touches the forms, against another agent's sheet opened meanwhile
- * (sheetSavesStayWithTheirAgent, sheetReadsStayWithTheirAgent). So HB-0584 (one agent's folders
- * sent to another) and HB-0590 (one agent's model menu drawn for another), written again in those
- * shapes, fail a gate; what neither sees (an element taken before the await and written after, a
- * helper that picks the agent shown itself: the list is at the top of sheet-state.mjs) is for review.
- */
-const sheetReads = new Map();
-/**
- * What comes back from a change pressed in an agent's edit forms (its sheet's tabs of them, or
- * the classic edit dialog) is for the agent it was pressed for. By then another agent may be
- * open, another tab of its sheet, or nothing. Drawn into whichever forms were open, a legacy
- * folder's removal sent one agent's folders to another (HB-0584); written under forms out of
- * sight, an error was never seen. Every save and read asks this one helper, the one place an
- * answer is refused:
- *   id       the agent;
- *   mine()   the edit forms are still filled for it (no other agent's have been drawn in them),
- *            and, for a read, no later read of the same thing was asked (`latest`);
- *   shown()  and the person sees them: its sheet on a tab of them, or the classic dialog;
- *   draw(fn) fn draws the answer into its forms, only while they are its (and returns what fn does);
- *   fill(where, fn) the same, and what `where` then holds is as filled, not an edit (sheetFill);
- *   say(text, ms) a toast, its name before it unless it is the agent shown;
- *   fail(e)  under the forms while they are in sight, else said in a toast as say() is.
- */
-function forAgent(forId, latest = null) {
-  const mine = () => editAgentId === forId && (!latest || latest());
-  const shown = () => mine() && ($('v2AgentDlg').open ? v2AgentId === forId && $('v2Pane').contains($('editErr')) : editDlg.open);
-  const say = (text, ms) => toast(agentPrefix(forId) + text, ms);
-  return {
-    id: forId, mine, shown, say,
-    draw: (fn) => mine() ? fn() : undefined,
-    fill: (where, fn) => mine() ? sheetFill(where, fn) : undefined,
-    fail: (e, ms = 9000) => { if (shown()) $('editErr').textContent = e.message; else say(e.message, ms); },
-  };
-}
-/**
- * A press in the edit forms (a save, or a test): its handle (forAgent) for the agent they are
- * filled for now, and, in `where`, the controls whose values it sends. Once the save has worked,
- * f.saved() notes those values as saved, for that agent only and only where no fill came after
- * the press (v2SheetSaving). Not for a save whose success draws its controls again: that drawing
- * notes them. f.hold(button) turns the forms' button off while its request is out, and f.done(),
- * in its finally, gives it back (sheetPress): returns f.
- * f.redraws(list): the save's answer is the agent's whole `list` (its folders and repos, 'data';
- * its variables, 'env'), and its f.draw and f.fill draw nothing once a later save of that list
- * for the agent has answered first: else an older list was drawn over the newer (HB-1485). Out
- * until f.done(); f.busy(list) says whether a save of it is out for the agent. Returns f.
- */
-function sheetSave(...where) {
-  const f = forAgent(editAgentId), saved = v2SheetSaving(...where), ends = [];
-  f.saved = () => saved(f.id);
-  f.hold = (button) => { ends.push(sheetPress(button, f.id)); return f; };
-  f.done = () => { for (const end of ends.splice(0)) end(f.mine()); };
-  f.busy = (list) => (sheetListSaves.get(`${list} ${f.id}`)?.out ?? 0) > 0;
-  f.redraws = (list) => {
-    const key = `${list} ${f.id}`, s = sheetListSaves.get(key) ?? { pressed: 0, answered: 0, out: 0 };
-    sheetListSaves.set(key, s);
-    const gen = ++s.pressed;
-    s.out++;
-    let out = true;
-    // None out: no older answer can come, and the list starts again.
-    ends.push(() => { if (!out) return; out = false; if (--s.out === 0 && sheetListSaves.get(key) === s) sheetListSaves.delete(key); });
-    // Its answer is newer than any of the list's answered so far: worked out once, when it is first drawn.
-    let newest;
-    const answered = () => { if (newest === undefined) { newest = gen > s.answered; s.answered = Math.max(s.answered, gen); } return newest; };
-    const { draw, fill } = f;
-    f.draw = (fn) => (answered() ? draw(fn) : undefined);
-    f.fill = (where, fn) => (answered() ? fill(where, fn) : undefined);
-    return f;
-  };
-  return f;
-}
-/** Per agent and list its saves draw again (f.redraws): how many were pressed, the newest answered, and how many are out. */
-const sheetListSaves = new Map();
-/**
- * The forms' buttons are shared too (HB-1484): one Rename, one Use this, one Add serve every agent.
- * A press turns its button off while its request is out; given back by hand in its finally, A's
- * answer turned it on under B's forms, opened meanwhile: B's model button came on over its "Apply
- * the source change first" (audit #050), and B's own save, still out, could be pressed again. So:
- *   a button's state is its agent's: off while a press of it for the agent the forms are filled
- *     for is out (sheetPresses, counted by button and agent), or while its own lock holds
- *     (SHEET_BUTTONS); on otherwise (sheetButton);
- *   a press notes itself and turns its button off (f.hold, sheetPress); its end takes its note
- *     away and sets the button as above only while the forms are still its agent's (f.done: f.mine()),
- *     so under B's forms A's answer leaves B's button as B has it: its lock, or B's own press;
- *   every fill for an agent sets each button as above for that agent (prepareEdit; the Schedule
- *     form's, prepareCrons), and so does each read that arms one (loadEditFile, loadPeers, the
- *     account picker, onEditProfileChange): B's sheet, opened while A's press is out, has its
- *     buttons on, not stuck off by A's press; A's opened again has its button off until A's answer;
- *   a lock is worked out from what the forms hold and what the agent has, never read back from the
- *     button, and its hint (SHEET_HINTS) is set with it.
- * scripts/sheet-state.mjs fails, after an await outside a handle's draw or fill, a button of the
- * edit dialog turned on or off by hand and a hold or a sheetButton() call; a hold or a press of
- * a button SHEET_BUTTONS does not list; and a hold that no finally of its function gives back.
- */
-const sheetPresses = new Map();
-const MODEL_WAITS_ON_SOURCE = 'Apply the source change first (Use this, above), then pick a model.';
-/**
- * Each of the forms' buttons a press holds, and its own lock: why it stays off for the agent
- * (`id`) whose forms are filled, with none of its presses out (null: none).
- */
-const SHEET_BUTTONS = {
-  renameBtn: null, descBtn: null, paramSaveBtn: null, snapBtn: null, profileBtn: null,
-  pathAddBtn: null, repoAddBtn: null, envAddBtn: null, agentSearchTestBtn: null,
-  // A source picked in the menu and not applied: a model is pinned against the agent's current source (audit #050).
-  modelBtn: (id) => !sourceAsSaved(id),
-  // Its file has not loaded for this agent: an empty or older editor's Save wrote over the file (night review, 2026-09-27).
-  editSaveBtn: (id) => editLoaded?.agentId !== id,
-  // No account left to attach, or the list still loading.
-  connAttachBtn: () => !$('connAttachPick').value,
-  // Its list of agents to ask not loaded, or read again since: its ticks would not be a link as it is (HB-1582).
-  peerApplyBtn: (id) => peersLoadedFor !== id || !peersCurrent?.(),
-  // Nobody of this agent's to share it with read, or that read not the latest (loadWebChatPeople, HB-1489).
-  tgShareBtn: (id) => sharePeopleFor?.id !== id || !sharePeopleFor.current(),
-};
-/** The hint a button shows while its lock holds, and none while it does not: set with the lock, never by hand. */
-const SHEET_HINTS = { modelBtn: MODEL_WAITS_ON_SOURCE };
-/** A shared button as the agent `id` has it: off while a press of it for that agent is out, or while its lock holds. */
-function sheetButton(button, id) {
-  const el = $(button);
-  if (!el) return;
-  const locked = !!SHEET_BUTTONS[button]?.(id);
-  el.disabled = (sheetPresses.get(`${button} ${id}`) ?? 0) > 0 || locked;
-  if (button in SHEET_HINTS) el.title = locked ? SHEET_HINTS[button] : '';
-}
-/**
- * A press of a shared button for agent `id`: noted, and the button off. What it returns ends it
- * once its answer came, the note taken away; `shown`: the forms (or the Schedule form) are still
- * that agent's, and the button is set for it (sheetButton), else left as the agent shown has it.
- */
-function sheetPress(button, id) {
-  const key = `${button} ${id}`;
-  sheetPresses.set(key, (sheetPresses.get(key) ?? 0) + 1);
-  const el = $(button);
-  if (el) el.disabled = true;
-  let out = true;
-  return (shown) => {
-    if (!out) return;
-    out = false;
-    const left = sheetPresses.get(key) - 1;
-    if (left > 0) sheetPresses.set(key, left); else sheetPresses.delete(key);
-    if (shown) sheetButton(button, id);
-  };
-}
-/**
- * A read into the edit forms: its handle (forAgent) for the agent they are filled for now, whose
- * answer goes in only while it is the latest of its kind. `latest` names what is read (numbered
- * here, in sheetReads), or is a test of its own that no later read of it was asked (a turn's ok:
- * latest('editFile'), latest('imagePicker')), or is the sharing list read into (an element: its sharingRead, for this agent).
- */
-function sheetRead(latest) {
-  if (typeof latest === 'string') {
-    const what = latest, gen = (sheetReads.get(what) ?? 0) + 1;
-    sheetReads.set(what, gen);
-    latest = () => sheetReads.get(what) === gen;
-  } else if (latest && typeof latest === 'object') latest = sharingRead(latest, editAgentId); // the list's element
-  return forAgent(editAgentId, latest);
-}
-/**
- * A fill of the sheet's forms: fn puts the page's values in, and what `where` (ids or elements,
- * of controls or of what holds them) then holds is as filled: its baseline, not an edit, and its
- * form revision moves on (v2SheetBaseline). Every fill notes its baseline this way, on every path
- * fn takes; an answer drawn in goes through a handle's fill, which refuses a stale one first.
- */
-function sheetFill(where, fn) {
-  const r = fn();
-  v2SheetBaseline(...where);
-  return r;
-}
 
 function showDeployKey(id) { showDeployKeyForSource(editData.find(d => d.id === id)); }
 
@@ -1298,14 +1112,14 @@ async function checkDataSource(id, btn) {
   // Whose folder or repo it is: the answer goes under its row only while the forms are still
   // that agent's (and the row with them); otherwise in a toast with its name, as the search test.
   const f = sheetSave();
-  if (btn) btn.disabled = true;
   if (out) { out.style.color = ''; out.textContent = 'Checking…'; }
   let r, said, color;
-  try {
-    r = await api(`/v1/agents/${f.id}/data-sources/${encodeURIComponent(id)}/check`, { method: 'POST', body: {} });
-    said = `${r.ok ? '✅' : '⚠️'} ${r.message}`; color = r.ok ? '' : 'var(--warn)';
-  } catch (e) { said = `⚠️ ${e.message}`; color = 'var(--bad)'; }
-  finally { if (btn) btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      r = await api(`/v1/agents/${f.id}/data-sources/${encodeURIComponent(id)}/check`, { method: 'POST', body: {} });
+      said = `${r.ok ? '✅' : '⚠️'} ${r.message}`; color = r.ok ? '' : 'var(--warn)';
+    } catch (e) { said = `⚠️ ${e.message}`; color = 'var(--bad)'; }
+  });
   const drawn = f.draw(() => { if (!out?.isConnected) return false; out.textContent = said; out.style.color = color; return true; });
   if (!drawn || !f.shown()) f.say(said, 9000);
   // A key the host refused: show it again, right here, so the next step is in view.
@@ -1316,9 +1130,11 @@ async function addDataSource() {
   const p = $('pathNew').value.trim();
   if (!p) return;
   const access = $('pathAccess').value;
-  if (access === 'rw' && !confirm(`Give the agent WRITE access to ${p}?\n\nIt can change or delete files there, and anyone who can message it can trigger that. Only do this for data you're comfortable it editing.`)) return;
-  const f = sheetSave('pathAccess').hold('pathAddBtn').redraws('data');
+  // Taken and held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
+  const f = sheetSave('pathAccess').hold('pathAddBtn');
   try {
+    if (access === 'rw' && !await askConfirm(`Give the agent WRITE access to ${p}?\n\nIt can change or delete files there, and anyone who can message it can trigger that. Only do this for data you're comfortable it editing.`)) return;
+    f.redraws('data');
     const updated = await api(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'folder', access, path: p } });
     f.draw(() => {
       sheetFill(['pathNew'], () => { $('pathNew').value = ''; }); f.saved(); // the box is empty again, and that is as filled; the access stays as chosen
@@ -1333,12 +1149,13 @@ async function addDataSource() {
 async function setDataAccess(id, access) {
   const src = editData.find(d => d.id === id);
   if (!src) return;
+  const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
   // Be straight about what each kind's flag actually controls.
   if (src.kind === 'git' && access === 'rw' &&
-      !confirm(`Mark "${src.mountName}" writable?\n\nThis tells the agent it may change and commit in that checkout. Whether a PUSH is accepted is set by the deploy key's permission on the repo host — grant the key write access there too.`)) return;
+      !await askConfirm(`Mark "${src.mountName}" writable?\n\nThis tells the agent it may change and commit in that checkout. Whether a PUSH is accepted is set by the deploy key's permission on the repo host — grant the key write access there too.`)) return;
   if (src.kind === 'folder' && access === 'rw' &&
-      !confirm(`Let this agent WRITE to ${src.hostPath}?\n\nIt runs without permission prompts and is reachable by everyone in it, so one bad instruction could change or delete files here.`)) return;
-  const f = sheetSave().redraws('data');
+      !await askConfirm(`Let this agent WRITE to ${src.hostPath}?\n\nIt runs without permission prompts and is reachable by everyone in it, so one bad instruction could change or delete files here.`)) return;
+  f.redraws('data');
   try {
     const updated = await api(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'PATCH', body: { access } });
     f.draw(() => renderDataList(updated.dataSources));
@@ -1360,7 +1177,7 @@ async function removeDataSource(id) {
   // out, that list is not yet the agent's, and a second quick × sent back the folder the first removed (HB-1485). api()
   // has no time limit: a change whose request never ends keeps this refused until the page is loaded again.
   if (src.legacy && f.busy('data')) { f.say('Wait for the last change to its folders to be saved, then press × again.', 9000); return; }
-  if (!confirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`)) return;
+  if (!await askConfirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`)) return;
   f.redraws('data');
   try {
     let updated;
@@ -1409,9 +1226,10 @@ async function addEnvVar() {
 }
 
 async function removeEnvVar(id, name) {
-  if (!confirm(`Remove ${name}? The agent loses this variable on its next rebuild.`)) return;
-  $('editErr').textContent = '';
-  const f = sheetSave().redraws('env'); // removed from the agent pressed for: its list only is drawn again
+  const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
+  if (!await askConfirm(`Remove ${name}? The agent loses this variable on its next rebuild.`)) return;
+  f.draw(() => { $('editErr').textContent = ''; });
+  f.redraws('env'); // removed from the agent pressed for: its list only is drawn again
   try {
     const updated = await api(`/v1/agents/${f.id}/env/${encodeURIComponent(id)}`, { method: 'DELETE' });
     f.draw(() => renderEnvList(updated.envVars));

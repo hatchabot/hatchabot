@@ -5,6 +5,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
+import { until } from './helpers/until.js';
 
 /**
  * Rebuilding the fleet is a queue: several at a time, and the ones waiting say
@@ -48,7 +49,12 @@ async function fleet(n: number, env: Record<string, string> = {}) {
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
     } as never);
   }
-  return { store, f, ids, provider, peak: () => peak, releaseAll: () => release.splice(0).forEach((r) => r()) };
+  /** How many the app lists as waiting their turn. */
+  const queued = async () => ((await f.inject({ method: 'GET', url: '/v1/agents', headers: H })).json() as Array<{ queuedForRebuild?: boolean }>)
+    .filter((a) => a.queuedForRebuild).length;
+  /** The rebuild.skipped reasons of these agents, sorted. */
+  const skipped = (of: string[]) => store.listEvents(of).filter((e) => e.event === 'rebuild.skipped').map((e) => (e.detail as { why?: string }).why).sort();
+  return { store, f, ids, provider, peak: () => peak, running: () => running, queued, skipped, releaseAll: () => release.splice(0).forEach((r) => r()) };
 }
 
 describe('rebuilding the fleet', () => {
@@ -56,10 +62,12 @@ describe('rebuilding the fleet', () => {
     const w = await fleet(8, { HATCHABOT_REBUILD_CONCURRENCY: '3' });
     try {
       for (const id of w.ids) await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: {} });
-      await new Promise((r) => setTimeout(r, 100));
+      // Every rebuild is held where it got to, so this is where they stay: three
+      // at the provider, five in the queue. A gate of four never lists five
+      // waiting; one of eight never lists any (HB-1631: was 100 ms of sleep).
+      await until('three rebuilds at the provider and five listed as waiting', async () => w.running() === 3 && await w.queued() === 5);
       expect(w.peak()).toBe(3);                       // three at a time, not one, not all eight
-      const list = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: H })).json() as Array<{ queuedForRebuild?: boolean }>;
-      expect(list.filter((a) => a.queuedForRebuild).length).toBe(5); // the rest say they are waiting
+      expect(await w.queued()).toBe(5); // the rest say they are waiting
     } finally {
       w.releaseAll();
       delete process.env.HATCHABOT_REBUILD_CONCURRENCY;
@@ -80,13 +88,17 @@ describe('rebuilding the fleet', () => {
     });
     try {
       for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: { checkpoint: true } })).statusCode).toBe(202);
-      await new Promise((r) => setTimeout(r, 100));
+      // Held where they got to: two in their checkpoint turn (each past both
+      // gates), four waiting for a checkpoint slot and listed as waiting. A
+      // checkpoint gate of three never lists four (HB-1631: was 100 ms of sleep).
+      await until('two checkpoint turns held and four rebuilds listed as waiting', async () => turns === 2 && await w.queued() === 4);
       expect(turnPeak).toBe(2); // the AI source is the scarce thing here
       expect(w.peak()).toBe(0);  // nothing past its checkpoint yet
-      for (let i = 0; i < 6 && w.peak() < 6; i++) {
+      // Each look lets the turns held so far end, until all six are at the provider.
+      await until('all six rebuilding at once once their checkpoints ended', () => {
         turnRelease.splice(0).forEach((r) => r());
-        await new Promise((r) => setTimeout(r, 150));
-      }
+        return w.peak() === 6;
+      });
       expect(turnPeak).toBe(2);
       expect(w.peak()).toBe(6); // all six rebuild at once once their checkpoints are done
     } finally {
@@ -100,15 +112,15 @@ describe('rebuilding the fleet', () => {
     const w = await fleet(3, { HATCHABOT_REBUILD_CONCURRENCY: '1' });
     try {
       for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: {} })).statusCode).toBe(202);
-      await new Promise((r) => setTimeout(r, 50));
+      await until('the first rebuild at the provider and two waiting', async () => w.running() === 1 && await w.queued() === 2);
       expect(w.peak()).toBe(1);
       const [, stopped, moved] = w.ids as [string, string, string];
       w.store['db'].prepare(`UPDATE agents SET state = 'STOPPED' WHERE id = ?`).run(stopped);
       w.store.setAgentMigratedTo(moved, 'Desktop (2026-09-28)');
-      for (let i = 0; i < 4; i++) { w.releaseAll(); await new Promise((r) => setTimeout(r, 80)); }
+      // Each look lets go what reached the provider; both that waited are judged at their turn.
+      await until('both waiting rebuilds judged at their turn', () => { w.releaseAll(); return w.skipped([stopped, moved]).length === 2; });
       expect(w.peak()).toBe(1);
-      const why = w.store.listEvents([stopped, moved]).filter((e) => e.event === 'rebuild.skipped').map((e) => (e.detail as { why?: string }).why);
-      expect(why.sort()).toEqual(['moved to another Hatchabot', 'stopped by its owner']);
+      expect(w.skipped([stopped, moved])).toEqual(['moved to another Hatchabot', 'stopped by its owner']);
       expect(w.store.getAgent(stopped)!.state).toBe('STOPPED');
     } finally {
       w.releaseAll();
@@ -122,14 +134,13 @@ describe('rebuilding the fleet', () => {
       const [, held] = w.ids as [string, string];
       w.store['db'].prepare(`UPDATE agents SET state = 'STOPPED' WHERE id = ?`).run(held);
       for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: {} })).statusCode).toBe(202);
-      await new Promise((r) => setTimeout(r, 50));
+      await until('the first rebuild at the provider and the stopped one waiting', async () => w.running() === 1 && await w.queued() === 1);
       // While it waits, a move to another Hatchabot begins and ends held: the copy stays stopped.
       beginOperation(w.store, 'migrate', held, { to: 'Desktop' })
         .hold('The other Hatchabot did not answer.', { actions: [{ action: 'retry', label: 'Ask again' }], recommended: 'retry' });
       const startSpy = vi.spyOn(w.provider, 'start');
-      for (let i = 0; i < 4; i++) { w.releaseAll(); await new Promise((r) => setTimeout(r, 80)); }
-      const why = w.store.listEvents([held]).filter((e) => e.event === 'rebuild.skipped').map((e) => (e.detail as { why?: string }).why);
-      expect(why).toEqual(['Move to another Hatchabot is not over']);
+      await until('the waiting rebuild judged at its turn', () => { w.releaseAll(); return w.skipped([held]).length > 0; });
+      expect(w.skipped([held])).toEqual(['Move to another Hatchabot is not over']);
       expect(startSpy.mock.calls.some(([ref]) => ref === `docker://${held}`)).toBe(false);
       expect(w.store.getAgent(held)!.state).toBe('STOPPED');
     } finally {

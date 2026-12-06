@@ -18,8 +18,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Store } from '../../store/store.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
-import { DEFAULT_PREFIX, dockerNames } from '../../providers/dockerNames.js';
+import type { AgentBrowsers, RuntimeProvider } from '../../providers/provider.js';
+import { DEFAULT_PREFIX, dockerNames } from '../../domain/dockerNames.js';
+import { coalescer, type Coalescer } from '../../util/queues.js';
 
 let cached: { dockerfile: string; image: string } | undefined;
 /** The browser image: tagged by its Dockerfile's hash, so a change builds a new one. */
@@ -45,9 +46,9 @@ export function browserRefreshDate(dockerfile: string = browserImage().dockerfil
  * A provider without one: docker's rule (dockerNames) for a docker:// ref,
  * else the ref's name.
  */
-export const containerOf = (runtimeRef: string | undefined, p?: Pick<RuntimeProvider, 'containerName'>): string | undefined => {
+export const containerOf = (runtimeRef: string | undefined, p?: Pick<RuntimeProvider, 'containers'>): string | undefined => {
   if (!runtimeRef) return undefined;
-  if (p?.containerName) return p.containerName(runtimeRef);
+  if (p?.containers) return p.containers.containerName(runtimeRef);
   if (/^docker:\/\/./.test(runtimeRef)) return dockerNames(runtimeRef, process.env.HATCHABOT_PREFIX || DEFAULT_PREFIX).container;
   return /^[a-z]+:\/\/(.+)$/.exec(runtimeRef)?.[1];
 };
@@ -61,14 +62,14 @@ export const containerOf = (runtimeRef: string | undefined, p?: Pick<RuntimeProv
  * (1 minute, doubling to an hour): every agent logged a failure every minute.
  */
 export interface BrowserSweepState {
-  /** The sweep under way on each machine. */
-  sweeping: Map<string, Promise<unknown>>;
+  /** The sweep under way on each machine (a coalescer): one that waits its turn follows it, and takes its place. */
+  sweeping: Coalescer<void>;
   /** `<host>|<image>` → when a build may be tried again, and how many have failed. */
   buildFailed: Map<string, { until: number; fails: number }>;
   /** A kept profile's size: when it was last measured, and last said to be large. */
   sizes?: Map<string, { at: number; warnedAt?: number }>;
 }
-const sharedState: BrowserSweepState = { sweeping: new Map(), buildFailed: new Map(), sizes: new Map() };
+const sharedState: BrowserSweepState = { sweeping: coalescer(), buildFailed: new Map(), sizes: new Map() };
 const SIZE_EVERY_MS = 3600_000;
 const SIZE_WARN_EVERY_MS = 24 * 3600_000;
 const BUILD_BACKOFF_MS = 60_000;
@@ -98,14 +99,14 @@ export async function browserSweep(deps: {
   const sweepOne = async (hostId: string, waitTurn: boolean) => {
     const busy = st.sweeping.get(hostId);
     if (busy && !waitTurn) return;
-    const run = (async () => {
+    // One that waits its turn is the machine's sweep from now, after the one under way.
+    st.sweeping.forget(hostId);
+    const run = st.sweeping.run(hostId, async () => {
       if (busy) await busy.catch(() => {});
       await sweepHost(deps, st, hostId, out, only);
-    })();
-    st.sweeping.set(hostId, run);
+    });
     try { await run; }
     catch (cause) { hostFailures.push(new Error(`Browser sweep failed on machine ${hostId}`, { cause })); }
-    finally { if (st.sweeping.get(hostId) === run) st.sweeping.delete(hostId); }
   };
   const hosts = deps.hostIds();
   const own = only ? deps.store.getAgent(only)?.hostId : undefined;
@@ -126,14 +127,15 @@ async function sweepHost(
   only?: string,
 ): Promise<void> {
   const p = deps.providerFor(hostId);
-  if (!p.ensureBrowser || !p.listBrowsers || !p.stopBrowser) return;
+  const browsers = p.agentBrowsers;
+  if (!browsers) return;
   const host = deps.store.getHost(hostId);
   const hostStillCurrent = () => {
     const current = deps.store.getHost(hostId);
     return current?.ownerId === host?.ownerId && current?.provider === host?.provider
       && JSON.stringify(current?.settings) === JSON.stringify(host?.settings);
   };
-  if (p.reachable && !(await p.reachable().catch(() => false))) return;
+  if (p.runner && !(await p.runner.reachable().catch(() => false))) return;
   const wanted = () => {
     const want = new Map<string, { agentId: string; logins?: string; stillWanted: () => boolean }>();
     for (const a of deps.store.listAllActiveAgents()) {
@@ -162,11 +164,11 @@ async function sweepHost(
     const a = id ? deps.store.getAgent(id) : undefined;
     return !!a && a.hostId === hostId && a.browser === true && a.state === 'RUNNING' && containerOf(a.runtimeRef, p) === c;
   };
-  const have = await p.listBrowsers().catch(() => []);
+  const have = await browsers.listBrowsers().catch(() => []);
   for (const b of have) {
     if (!hostStillCurrent()) return;
     if (wantedNow(b.agentContainer)) continue;
-    try { await p.stopBrowser(b.agentContainer); out.removed.push(b.name); deps.log?.(undefined, 'browser.removed', { container: b.name }); }
+    try { await browsers.stopBrowser(b.agentContainer); out.removed.push(b.name); deps.log?.(undefined, 'browser.removed', { container: b.name }); }
     catch { out.failed.push(b.name); }
   }
   const img = browserImage();
@@ -179,15 +181,15 @@ async function sweepHost(
     const failed = st.buildFailed.get(key);
     if (failed && now() < failed.until) { out.failed.push(c); continue; }
     try {
-      const r = await p.ensureBrowser({ agentContainer: c, agentId, ...(logins ? { logins } : {}), ...img, memory: deps.memory ?? (process.env.HATCHABOT_BROWSER_MEMORY?.trim() || '1g'), stillWanted });
-      if (!stillWanted()) { await p.stopBrowser(c); continue; }
+      const r = await browsers.ensureBrowser({ agentContainer: c, agentId, ...(logins ? { logins } : {}), ...img, memory: deps.memory ?? (process.env.HATCHABOT_BROWSER_MEMORY?.trim() || '1g'), stillWanted });
+      if (!stillWanted()) { await browsers.stopBrowser(c); continue; }
       st.buildFailed.delete(key);
       if (r === 'started') { out.started.push(c); deps.log?.(agentId, 'browser.started', {}); }
     } catch (err) {
       // A cancelled request is expected, but confirm a possibly started stale
       // browser is gone before suppressing its failure.
       if (!stillWanted()) {
-        try { await p.stopBrowser(c); } catch { out.failed.push(c); }
+        try { await browsers.stopBrowser(c); } catch { out.failed.push(c); }
         continue;
       }
       out.failed.push(c);
@@ -203,7 +205,7 @@ async function sweepHost(
       }
     }
   }
-  if (hostStillCurrent()) await sweepLogins(deps, st, hostId, p, wanted(), out, now, hostStillCurrent);
+  if (hostStillCurrent()) await sweepLogins(deps, st, hostId, p, browsers, wanted(), out, now, hostStillCurrent);
 }
 
 /**
@@ -218,34 +220,32 @@ async function sweepLogins(
   st: BrowserSweepState,
   hostId: string,
   p: RuntimeProvider,
+  browsers: AgentBrowsers,
   want: Map<string, { agentId: string; logins?: string }>,
   out: { removed: string[] },
   now: () => number,
   hostStillCurrent: () => boolean,
 ): Promise<void> {
-  if (p.listBrowserLogins && p.removeBrowserLogins) {
-    for (const v of await p.listBrowserLogins().catch(() => [])) {
-      if (!hostStillCurrent()) return;
-      const a = v.agentId ? deps.store.getAgent(v.agentId) : undefined;
-      const c = a ? containerOf(a.runtimeRef, p) : undefined;
-      const why = !a || a.state === 'DELETED' ? 'agent gone'
-        : a.hostId !== hostId ? 'moved'
-        : a.state === 'ARCHIVED' ? 'archived'
-        : a.browser !== true ? 'browser off'
-        : a.browserLogins !== v.logins ? (a.browserLogins ? 'forgotten' : 'switched off')
-        : c && c !== v.agentContainer ? 'another container'
-        : undefined;
-      if (!why) continue;
-      if (await p.removeBrowserLogins(v.name).catch(() => false)) { out.removed.push(v.name); deps.log?.(a?.id, 'browser.logins_removed', { why }); }
-    }
+  for (const v of await browsers.listBrowserLogins().catch(() => [])) {
+    if (!hostStillCurrent()) return;
+    const a = v.agentId ? deps.store.getAgent(v.agentId) : undefined;
+    const c = a ? containerOf(a.runtimeRef, p) : undefined;
+    const why = !a || a.state === 'DELETED' ? 'agent gone'
+      : a.hostId !== hostId ? 'moved'
+      : a.state === 'ARCHIVED' ? 'archived'
+      : a.browser !== true ? 'browser off'
+      : a.browserLogins !== v.logins ? (a.browserLogins ? 'forgotten' : 'switched off')
+      : c && c !== v.agentContainer ? 'another container'
+      : undefined;
+    if (!why) continue;
+    if (await browsers.removeBrowserLogins(v.name).catch(() => false)) { out.removed.push(v.name); deps.log?.(a?.id, 'browser.logins_removed', { why }); }
   }
-  if (!p.browserProfileBytes) return;
   const sizes = st.sizes ?? (st.sizes = new Map());
   for (const [c, { agentId, logins }] of want) {
     if (!logins) continue;
     const seen = sizes.get(c);
     if (seen && now() - seen.at < SIZE_EVERY_MS) continue;
-    const bytes = await p.browserProfileBytes(c).catch(() => undefined);
+    const bytes = await browsers.browserProfileBytes(c).catch(() => undefined);
     const warn = bytes !== undefined && bytes > BROWSER_PROFILE_WARN_BYTES && (!seen?.warnedAt || now() - seen.warnedAt >= SIZE_WARN_EVERY_MS);
     sizes.set(c, { at: now(), ...(warn ? { warnedAt: now() } : seen?.warnedAt ? { warnedAt: seen.warnedAt } : {}) });
     if (warn) deps.log?.(agentId, 'browser.profile_large', { mb: Math.round(bytes / 1048576) });

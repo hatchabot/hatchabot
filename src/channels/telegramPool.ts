@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { SecretStore } from '../secrets/secretStore.js';
 import { setTelegramDisplayName } from './telegramName.js';
-import { keyedLock } from '../util/queues.js';
+import { keyedLock, underWay } from '../util/queues.js';
 import type {
   ChannelProvisioner,
   ChannelProvisionRequest,
@@ -300,30 +300,20 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * A count per bot, not a mark: two releases of one bot at once (two
    * agents' rows naming it) each hold it, and the first to finish let go of
    * the other's hold too, so the bot was leased while a farewell was still
-   * out (HB-1265). `over` settles when the last of them ends: a lease that
-   * finds only bots saying goodbye waits for it (HB-1266).
+   * out (HB-1265). The last of them to end tells `#spareFreed`: a lease
+   * that finds only bots saying goodbye waits for it (HB-1266).
    */
-  readonly #sayingGoodbye = new Map<string, { holds: number; over: Promise<void>; end: () => void }>();
+  readonly #sayingGoodbye = underWay();
 
   /** Hold this bot while a farewell goes out; what it returns lets go of this hold (once). */
   #holdForGoodbye(key: string): () => void {
-    let held = this.#sayingGoodbye.get(key);
-    if (!held) {
-      let end!: () => void;
-      const over = new Promise<void>((r) => { end = r; });
-      held = { holds: 0, over, end };
-      this.#sayingGoodbye.set(key, held);
-    }
-    held.holds++;
-    const mine = held;
+    const release = this.#sayingGoodbye.enter(key);
     let done = false;
     return () => {
       if (done) return;
       done = true;
-      if (--mine.holds > 0) return;
-      if (this.#sayingGoodbye.get(key) === mine) this.#sayingGoodbye.delete(key);
-      mine.end();
-      this.#aSpareFreed();
+      release();
+      if (!this.#sayingGoodbye.has(key)) this.#aSpareFreed();
     };
   }
 
@@ -423,11 +413,11 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       // Only bots on their way out (a farewell, or the row of the agent it
       // left): the first to be out is free, so wait for it, then look again
       // (another lease may take it first), rather than call the pool empty
-      // (HB-1266). Bounded: a farewell is, in all. A row the release's
+      // (HB-1266): the last farewell of a bot to end tells #spareFreed.
+      // Bounded: a farewell is, in all. A row the release's
       // caller is about to remove is looked for every ROW_GONE_POLL_MS:
       // leased while it was there, the attach was told the bot "already
       // belongs to" the agent it left.
-      const goodbyes = candidates.flatMap((r) => this.#sayingGoodbye.get(r.username.toLowerCase())?.over ?? []);
       const rowsToGo = candidates.some((r) => !this.#sayingGoodbye.has(r.username.toLowerCase()));
       // Any spare freed meanwhile (#spareFreed) is looked at too, and once
       // the time is up the pool is looked at once more, without waiting:
@@ -436,7 +426,6 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       if (candidates.length && left > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
-          ...goodbyes,
           this.#spareFreed.at,
           new Promise<void>((r) => {
             timer = setTimeout(r, rowsToGo ? Math.min(ROW_GONE_POLL_MS, left) : left);

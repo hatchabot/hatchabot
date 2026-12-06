@@ -699,7 +699,8 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
   const dir = `${p.releases}/${short}`;
   const stage = `${p.root}/staging/${short}`;
   const log = d.log ?? (() => {});
-  if (!d.provider.writeToVolume) throw new AppError('This machine cannot copy files into agents (no writeToVolume).');
+  const files = d.provider.files;
+  if (!files) throw new AppError('This machine cannot copy files into agents (no writeToVolume).');
   const previousLink = await currentLink(d, m.app);
   const previousSha = shaOf(previousLink);
   // The tasks the live release scheduled come off by its manifest, so it is
@@ -772,7 +773,7 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
       ? await sh(d, `{ test -d ${sq(dir)} || { echo "its live release folder ${dir} is missing" >&2; exit 1; }; } && ${folders}`)
       // Unpacked beside it and moved in whole; one that fails (a full disk)
       // takes its half-unpacked folder with it (HB-1301).
-      : await d.provider.writeToVolume(d.runtimeRef,
+      : await files.writeToVolume(d.runtimeRef,
         ['sh', '-c', `rm -rf ${sq(dir)}.tmp && { mkdir -p ${sq(dir)}.tmp && tar -x -C ${sq(dir)}.tmp && rm -rf ${sq(dir)} && mv ${sq(dir)}.tmp ${sq(dir)} || { s=$?; rm -rf ${sq(dir)}.tmp; exit $s; }; } && ${folders}`],
         rel.tar);
     if (un.code !== 0) throw new AppError(`Could not unpack the code: ${errText(un)}`);
@@ -780,7 +781,7 @@ export async function installRelease(d: InstallDeps, rel: Resolved, values: Reco
 
     // 3. the config, staged beside the live one
     if (stagedConfig) {
-      const w = await d.provider.writeToVolume(d.runtimeRef, ['sh', '-c', `umask 077 && cat > ${sq(staged)}`], stagedConfig);
+      const w = await files.writeToVolume(d.runtimeRef, ['sh', '-c', `umask 077 && cat > ${sq(staged)}`], stagedConfig);
       if (w.code !== 0) throw new AppError(`Could not write ${staged}.`);
     }
     step('configured');
@@ -1034,8 +1035,9 @@ async function readTaskOrigins(d: InstallDeps, app: string): Promise<TaskOrigin[
 }
 
 async function writeTaskRecord(d: InstallDeps, app: string, file: string, rec: unknown): Promise<void> {
-  if (!d.provider.writeToVolume) throw new AppError('This machine cannot record scheduled-task transitions (no writeToVolume). No scheduled tasks were changed.');
-  const r = await d.provider.writeToVolume(d.runtimeRef,
+  const files = d.provider.files;
+  if (!files) throw new AppError('This machine cannot record scheduled-task transitions (no writeToVolume). No scheduled tasks were changed.');
+  const r = await files.writeToVolume(d.runtimeRef,
     ['sh', '-c', `umask 077 && mkdir -p ${sq(appPaths(app).root)} && cat > ${sq(`${file}.tmp`)} && mv -f ${sq(`${file}.tmp`)} ${sq(file)}`],
     Buffer.from(JSON.stringify(rec) + '\n'));
   if (r.code !== 0) throw new AppError(`Could not record ${app}'s scheduled-task recovery information: ${errText(r)}.`);

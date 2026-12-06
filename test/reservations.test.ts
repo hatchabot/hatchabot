@@ -6,6 +6,7 @@ import { isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/bu
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { workspacePath } from '../src/orchestrator/files/snapshots.js';
 import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { until } from './helpers/until.js';
 
 /**
  * One reservation per agent (src/orchestrator/coordination/reservations.ts,
@@ -248,7 +249,8 @@ describe('a reservation held when the process ends', () => {
     forgetReservation(id);
     return next;
   };
-  const settle = async (done: () => boolean, ms = 4000) => { for (let i = 0; i < ms / 10 && !done(); i++) await new Promise((r) => setTimeout(r, 10)); };
+  /** Until `done`, failing with its code if it never comes (test/helpers/until.ts). */
+  const settle = (done: () => boolean) => until(String(done).replace(/\s+/g, ' '), done);
 
   it('a Stop cut off in its docker stop: reconcile, at the start, records the stopped container, and Start takes the agent', async () => {
     let w = await makeWorld();

@@ -1,7 +1,7 @@
 import type { AIProfile, Agent, AgentClass } from '../../domain/types.js';
 import { effectiveSwapAllowance } from '../../domain/swap.js';
 import type { Store } from '../../store/store.js';
-import { keyedLock, semaphore, sixAtATime } from '../../util/queues.js';
+import { keyedLock, semaphore, sixAtATime, underWay } from '../../util/queues.js';
 import { isBusy } from '../coordination/busy.js';
 import { snapshotModels } from '../usage/modelLedger.js';
 import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, machineTz, monthKey } from '../usage/budgets.js';
@@ -28,7 +28,8 @@ import { machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules
  *    store too (`agent_holds`, 'class-detach'), and one a restart cut off is
  *    decided as the next process builds this service (HB-0820).
  *  - `detachWaits`, how many such decisions each agent still waits for, per
- *    class: an in-process lock (its stored mark goes with the last).
+ *    class: an in-process lock, an `underWay` (its stored mark goes with the
+ *    last). Each wait lets go of its own hold as its decision is made.
  *  - `classWrote`, what each agent ran once a class was last written to it:
  *    a cache, read only by a join that retries within one request.
  * Not in memory: a class's model waiting for the image that can run it is
@@ -122,6 +123,14 @@ export type ClassEdit = { cls: AgentClass; row: string; name: string; model?: st
 export type ModelsBefore = Map<string, string | undefined>;
 
 /** What class changes need from the process they run in. */
+/** The limits a restart owed (limitsAfterRestart): what waits for them, by agent, and the end of them all. */
+export interface LimitsOwed {
+  /** An agent's limits on, when it was owed some (never rejects); else what `ready` gives for it. */
+  before(agentId: string): Promise<void>;
+  /** Every owed agent's limits on, or given up on. Never rejects. */
+  readonly done: Promise<void>;
+}
+
 export interface ClassChangesDeps {
   store: Store;
   /** A line to the log and to the agent's timeline. */
@@ -160,6 +169,12 @@ export interface ClassChanges {
   writeClassEdit(e: ClassEdit, checks: Map<string, ClassCheck>, last: boolean, ledger: (before: ModelsBefore) => void): ClassStep | { again: true };
   /** It runs what a class last wrote to it: a change found since a check was its class's, not its owner's. */
   asItsClassWroteIt(agentId: string): boolean;
+  /** A new class, as its route checked it (HB-1621): stored, and read back as stored. */
+  createClass(c: { id: string; ownerId: string; name: string; model?: string; aiProfileId?: string; image?: string; memoryCap?: string; swapAllowance?: string }): AgentClass | undefined;
+  /** A class deleted, in its queue: the class tag comes off its members with it, their models left as they are (HB-1621). */
+  deleteClass(classId: string): void;
+  /** An agent out of its class, only while it is still in `from`, the class the caller read: false, and nothing written, when another change moved it first (HB-1621). */
+  leaveClass(agentId: string, from: string | null): boolean;
   /** The class's model this agent waits to run until the image that can run it is on (publicAgent's rebuildWaits). */
   modelWaitingForImage(agentId: string): string | undefined;
   /** An agent deleted, or one whose making failed: what was kept for it here goes. */
@@ -168,12 +183,13 @@ export interface ClassChanges {
    * After a restart: the limits of each agent taken out of its class as this
    * service was built (a detach an earlier process had left to be decided),
    * put on its container once `ready` says the agent is (its own operations
-   * the start settles are settled, HB-0839). Each agent's on its own: by
-   * agent, when its limits are on (what waits for them, its model and its
-   * budget). One at a time among those that are ready, as before (each is a
-   * docker update of a container). Each never rejects.
+   * the start settles are settled, HB-0839). Each agent's on its own:
+   * `before` an agent's model and its budget are told, its limits are on;
+   * an agent owed none waits only for `ready`. One at a time among those
+   * that are ready, as before (each is a docker update of a container).
+   * Never rejects.
    */
-  limitsAfterRestart(ready?: (agentId: string) => Promise<void>): Map<string, Promise<void>>;
+  limitsAfterRestart(ready?: (agentId: string) => Promise<void>): LimitsOwed;
 }
 
 export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
@@ -202,7 +218,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * in the store ('class-detach', which names that class) goes with the
    * last of them.
    */
-  const detachWaits = new Map<string, number>();
+  const detachWaits = underWay();
   const detachKey = (agentId: string, classId: string): string => `${agentId}\n${classId}`;
   const classEditBegun = (classId: string): void => {
     const e = classEditsUnderWay.get(classId) ?? { n: 0, idle: [] };
@@ -283,12 +299,11 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     if (c && classEditsUnderWay.has(classId)) {
       store.setAgentHold(agentId, 'class-detach', classId);
       const waits = detachKey(agentId, classId);
-      detachWaits.set(waits, (detachWaits.get(waits) ?? 0) + 1);
+      const waiting = detachWaits.enter(waits);
       void classEditsDone(classId).then(() => inClassQueue([classId], async () => {
-        const left = (detachWaits.get(waits) ?? 1) - 1;
-        if (left > 0) detachWaits.set(waits, left); else detachWaits.delete(waits);
+        waiting();
         // Still in that class, and still not what it asks for, once its change is written.
-        return decideDetach(agentId, classId, 'once the class change under way was done', left <= 0);
+        return decideDetach(agentId, classId, 'once the class change under way was done', !detachWaits.has(waits));
       })).then((limits) => (limits ? limitsAfterDetach(agentId) : undefined))
         .catch((err) => trace(agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) }));
       return { detached: 'pending' };
@@ -750,22 +765,29 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       trace(left.agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) });
     }
   }
-  const limitsAfterRestart = (ready: (agentId: string) => Promise<void> = async () => undefined): Map<string, Promise<void>> => {
+  const limitsAfterRestart = (ready: (agentId: string) => Promise<void> = async () => undefined): LimitsOwed => {
     // Was all at once since HB-0839, which made them wait each on its own (HB-0839 review).
     const one = semaphore(1);
-    return new Map(limitsOwed.splice(0).map((agentId) => [agentId, ready(agentId).catch(() => undefined)
+    // This call's answer, by agent (a memo of the one pass at a start, gone with it).
+    const on = new Map<string, Promise<void>>(limitsOwed.splice(0).map((agentId) => [agentId, ready(agentId).catch(() => undefined)
       .then(async () => { await one.acquire(); try { await limitsAfterDetach(agentId); } finally { one.release(); } })
-      .then(() => undefined, () => undefined)] as const));
+      .then(() => undefined, () => undefined)]));
+    return {
+      before: (agentId) => on.get(agentId) ?? ready(agentId),
+      done: Promise.all(on.values()).then(() => undefined),
+    };
   };
 
   return {
     detachClassIfDrifted, inClassQueue, classEditBegun, classEditEnded,
     checkClassFor, applyClassToAgent, checkEditMembers, writeClassEdit,
     asItsClassWroteIt: (agentId) => { const byClass = classWrote.get(agentId); return !!byClass && !changedSince(agentId, byClass); },
+    createClass: (c) => { store.upsertAgentClass(c); return store.getAgentClass(c.id); },
+    deleteClass: (classId) => store.deleteAgentClass(classId), // also clears class_id on its agents
+    leaveClass: (agentId, from) => store.setAgentClassIf(agentId, from, null),
     modelWaitingForImage,
     forgetAgent: (agentId) => {
       classWrote.delete(agentId);
-      for (const waits of [...detachWaits.keys()]) if (waits.startsWith(`${agentId}\n`)) detachWaits.delete(waits);
       store.clearAgentHold(agentId, 'model-waits-image'); store.clearAgentHold(agentId, 'class-detach');
     },
     limitsAfterRestart,

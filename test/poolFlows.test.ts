@@ -7,8 +7,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
-import { makeWorld, seedRunningAgent, as } from './support/world.js';
+import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
 import { urlHost } from './helpers/urlHost.js';
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
+import Database from 'better-sqlite3';
+import { leaveBotToCopy } from '../src/orchestrator/lifecycle/archive.js';
+import { worlds, world } from './helpers/trackedWorlds.js';
 
 /**
  * Telegram as the routes are handed it (HB-1447): getMe names the bot `says`
@@ -212,5 +216,43 @@ describe('delete-time recycle — parking the bot is the DEFAULT', () => {
     await seedRunningAgent(w, { accountId: 'kitchenbot' });
     const list = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() })).json();
     expect(list[0]).toMatchObject({ botUsername: 'kitchenbot', botPooled: false });
+  });
+});
+
+afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
+
+describe('a pool bot leaving with its agent goes in one step (HB-0065)', () => {
+  function realPool(w: World) {
+    const pool = new TelegramPoolProvisioner((w.store as unknown as { db: Database.Database }).db, w.secrets, {
+      fetchImpl: (async () => new Response('{"ok":true,"result":true}', { headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
+      renameBackoffMs: [],
+    });
+    return pool;
+  }
+  it('removeFromPool with leasedTo takes a bot leased to that agent, and still refuses one leased to another', async () => {
+    const w = await world();
+    const pool = realPool(w);
+    await pool.addToPool('kitchenpoolbot', 'fixture-pool-bot-value', w.owner);
+    await pool.addToPool('gardenpoolbot', 'fixture-pool-bot-value-2', w.owner);
+    await pool.provision({ agentId: 'kitchen', agentName: 'Kitchen', slug: 'kitchen', ownerId: w.owner, exclude: ['gardenpoolbot'] });
+    await pool.provision({ agentId: 'garden', agentName: 'Garden', slug: 'garden', ownerId: w.owner });
+    await expect(pool.removeFromPool('gardenpoolbot', { leasedTo: 'kitchen' })).rejects.toThrow(/leased to an agent/);
+    await pool.removeFromPool('kitchenpoolbot', { leasedTo: 'kitchen' });
+    expect(pool.list().map((e) => e.username)).toEqual(['gardenpoolbot']);
+  });
+  it('a bot left to a downloaded copy is never free for a lease between its release and its removal', async () => {
+    const w = await world();
+    const pool = realPool(w);
+    await pool.addToPool('kitchenpoolbot', 'fixture-pool-bot-value', w.owner);
+    await pool.provision({ agentId: 'kitchen', agentName: 'Kitchen', slug: 'kitchen', ownerId: w.owner });
+    // A create leases whatever is free the moment a release frees it.
+    let stolen: string | undefined;
+    const release = async (name: string, opts: unknown) => {
+      await pool.release(name, opts as never);
+      stolen = (await pool.provision({ agentId: 'next', agentName: 'Next', slug: 'next', ownerId: w.owner }).catch(() => undefined))?.accountId;
+    };
+    await leaveBotToCopy({ pool, release } as never, 'kitchenpoolbot', 'kitchen', () => {});
+    expect(stolen).toBeUndefined();
+    expect(pool.list()).toEqual([]);
   });
 });

@@ -234,7 +234,7 @@ export async function ensureImageOn(
     // another base or other packages, or a copy built on another OpenClaw or
     // engine under the same base name (HB-1325 review: `:latest` moves).
     if (there.recipe === recipeStamp(r.base, r.lines ?? '', r.packages) && !derivedOn(there, r)) return { ok: true, built: false };
-    if (!target.ensureBaseImage || !target.buildImage) return { ok: false, problem: 'this machine cannot build images on that one' };
+    if (!target.images) return { ok: false, problem: 'this machine cannot build images on that one' };
     const built = await buildRecipeOn(target, r, { where, here: recordsThere });
     // One from before the stamp is built again once, which stamps it; when
     // that cannot run just now (offline, apt failing) it is taken by name, as
@@ -243,7 +243,7 @@ export async function ensureImageOn(
     if (!built.ok && !there.recipe && !built.refused) return { ok: true, built: false };
     return built;
   }
-  if (!target.ensureBaseImage || !target.buildImage) return { ok: false, problem: 'this machine cannot build images on that one' };
+  if (!target.images) return { ok: false, problem: 'this machine cannot build images on that one' };
   const r = await recipeFor(source, tag, derived);
   if ('problem' in r) return { ok: false, problem: r.problem };
   // This machine is the one whose records they are (a move back here): its
@@ -458,7 +458,8 @@ async function buildRecipeNow(
   r: ImageRecipe,
   o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean },
 ): Promise<RecipeBuilt> {
-  if (!target.ensureBaseImage || !target.buildImage) return { ok: false, problem: 'this machine cannot build images on that one' };
+  const images = target.images;
+  if (!images) return { ok: false, problem: 'this machine cannot build images on that one' };
   const where = o.where ?? 'that machine';
   const tag = r.tag;
   const repo = imageRepository(tag);
@@ -482,7 +483,7 @@ async function buildRecipeNow(
     let pick = pickStandIn(tags, want, how);
     const changed = { ok: false as const, problem: `${where}'s images changed just now — try again` };
     if ('why' in pick && want.inputs) {
-      if (await target.ensureBaseImage(`${repo}:${want.inputs.openclaw}`)) {
+      if (await images.ensureBaseImage(`${repo}:${want.inputs.openclaw}`)) {
         tags = await listed();
         if (!tags) return { ok: false, problem: `${where}'s images could not be read just now — try again` };
         pick = pickStandIn(tags, want, how);
@@ -523,7 +524,7 @@ async function buildRecipeNow(
       || (base.openclawVersion !== undefined && base.openclawVersion !== want.inputs?.openclaw))) return changed;
   }
   if (!base) {
-    if (!(await target.ensureBaseImage(r.base))) {
+    if (!(await images.ensureBaseImage(r.base))) {
       return { ok: false, problem: `the base ${r.base} is not on that machine and has no published copy to pull` };
     }
     base = (await listed())?.find((t) => t.tag === r.base) ?? { tag: r.base, imageId: '' };
@@ -554,8 +555,7 @@ async function buildRecipeNow(
   // The base as it is now, which must still be the image chosen above: a
   // promote there in between built on another OpenClaw, and the check after
   // the build, against the base as read here, passed it (HB-0986 review).
-  if (!target.inspectImage) return { ok: false, problem: `${where} cannot check the images it builds` };
-  const baseFacts = await target.inspectImage(base.tag).catch(() => undefined);
+  const baseFacts = await images.inspectImage(base.tag).catch(() => undefined);
   if (!baseFacts) return { ok: false, problem: `${where}'s image ${base.tag} could not be read just now — try again` };
   const moved = base.imageId ? short(baseFacts.id) !== short(base.imageId) : !!base.layers?.length && chainId(base.layers) !== chainId(baseFacts.layers);
   if (moved) return { ok: false, problem: `${where}'s image ${base.tag} changed just now — try again` };
@@ -586,10 +586,10 @@ async function buildRecipeNow(
     'org.hatchabot.rebuilt-from-recipe': '1',
     ...(name.startsWith(DERIVED_TAG_PREFIX) ? { [DERIVED_LABEL]: name.slice(DERIVED_TAG_PREFIX.length), [RECIPE_LABEL]: stamp } : {}),
   };
-  const built = await target.buildImage(building, recipeDockerfile({ ...r, base: base.tag, packages: laid }), set);
+  const built = await images.buildImage(building, recipeDockerfile({ ...r, base: base.tag, packages: laid }), set);
   if (!built.ok) return { ok: false, problem: `the rebuild failed: ${built.error ?? 'unknown error'}` };
   const said = (err: unknown) => String(err instanceof ProviderError ? err.userMessage : err instanceof Error ? err.message : err).slice(0, 300);
-  const inspect = target.inspectImage.bind(target);
+  const inspect = images.inspectImage.bind(images);
   const used = await useBuiltImage({
     inspect: (ref) => inspect(ref).then((f) => f, said),
     name: (id, to) => target.tagImage(id, to).then(() => null, said),
@@ -602,7 +602,7 @@ async function buildRecipeNow(
   // lines refused (HB-1448). Any other refusal (run as root, a hidden label)
   // stays one. Not read is not a change.
   if (used.refused && used.error === builtOnProblem([], ['-'], base.tag)) {
-    const now = await target.inspectImage(base.tag).catch(() => undefined);
+    const now = await images.inspectImage(base.tag).catch(() => undefined);
     if (now && short(now.id) !== short(baseFacts.id)) return { ok: false, problem: `${where}'s image ${base.tag} changed just now — try again` };
   }
   return { ok: false, problem: `the rebuild failed: ${used.error}`, ...(used.refused ? { refused: true as const } : {}) };

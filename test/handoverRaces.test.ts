@@ -10,11 +10,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { until } from './helpers/until.js';
 
-const settle = async (until: () => boolean, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (!until() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
-};
+/** Until `done`, failing with its code if it never comes (test/helpers/until.ts). */
+const settle = (done: () => boolean) => until(String(done).replace(/\s+/g, ' '), done);
 
 /** A world with two spare pool bots and a recorded lease/release. */
 async function swapWorld(): Promise<{ w: World; id: string; released: string[] }> {

@@ -12,14 +12,34 @@ permissions:
   contents: read
 
 # Where it runs: on hatchabot/hatchabot, GitHub's hosted runners. In the
-# private dev repo, its own runners (label hatchabot-dev, on the
-# maintainer's machine as a user with no docker and no access to the live
-# install), except `ui` (docker), which runs hosted and only for pull
-# requests; `privacy` runs on the public repo only (docs/releasing.md).
+# private dev repo, every job on its own runners (label hatchabot-dev, on
+# the maintainer's machine as a user with no docker and no access to the
+# live install), `ui` too, with rootless podman for its Chrome container;
+# `privacy` runs on the public repo only (docs/releasing.md).
 jobs:
+  # The suite in shards, `vitest run --shard=N/TOTAL`, one job each: four on
+  # GitHub's runners, one (the whole suite, the job named `test`) on the dev
+  # repo's (HB-1640). A hosted runner has four vCPUs, so Vitest runs three
+  # workers there, and the whole suite did not fit in one job: v2.201.0's run
+  # had finished 74 of 491 files when its ten minutes ran out. By each file's
+  # time there, or its CPU time here, the suite is about 50 minutes of one
+  # worker on such a runner: a quarter is about five minutes on its three, the
+  # largest an estimated 290 s. The dev repo's runners are the maintainer's
+  # machine, where the whole suite runs on 19 workers: shards there would only
+  # run four starts of the suite on the same cores, and hold four runners.
+  # test/ciShards.test.ts holds the shards to 1..TOTAL, so none is left out.
   test:
+    name: ${{ strategy.job-total > 1 && format('test ({0}/{1})', matrix.shard, strategy.job-total) || 'test' }}
     runs-on: ${{ github.repository == 'hatchabot/hatchabot' && 'ubuntu-latest' || 'hatchabot-dev' }}
-    timeout-minutes: 10
+    strategy:
+      # Every shard runs to its end: one failing says nothing of the others.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.repository == 'hatchabot/hatchabot' && '[1, 2, 3, 4]' || '[1]') }}
+    # Twenty: the whole suite alone took 322 to 601 s on the dev repo's runner
+    # at load 40 to 105 (vitest.config.ts), and a job of ten minutes was cut off
+    # one second after its tests passed (HB-1631).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,16 +49,29 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      # `npm test` also syntax-checks the single-file web app.
-      - run: npm test
-      - name: release consistency (lock version, scripts parse)
+      # What is not split runs in the first shard alone.
+      - if: matrix.shard == 1
+        run: npm run typecheck
+      # `npm test` also checks the web app's scripts (check-web), in each shard.
+      - run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+      # A failed run's JUnit report (vitest.config.ts): every failed test's name
+      # and whole message, which a log cut to its last lines loses (HB-1631).
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.shard }}
+          path: test-results/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+      - if: matrix.shard == 1
+        name: release consistency (lock version, scripts parse)
         run: |
           node -e 'const p=require("./package.json"),l=require("./package-lock.json");if(l.version!==p.version||l.packages[""].version!==p.version){console.error(`package-lock.json says ${l.version}, package.json says ${p.version}`);process.exit(1)}'
           for f in install.sh scripts/*.sh; do bash -n "$f"; done
       # Whole provision/rollback loop in-process against the mock provider —
       # sub-second, no docker, no network, no secrets.
-      - run: npm run e2e
+      - if: matrix.shard == 1
+        run: npm run e2e
 
   # The real web page, clicked through in headless Chrome against a stubbed
   # API (scripts/ui-clickthrough.mjs). It is one of the required gates

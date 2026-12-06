@@ -64,7 +64,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
       if (!h) return;
       const local = h.kind === 'local';
       // The provider's cached probe, as the machine line reads it.
-      const reachable = local ? undefined : await (async () => (await providerFor(id).reachable?.()) ?? true)().catch(() => undefined);
+      const reachable = local ? undefined : await (async () => (await providerFor(id).runner?.reachable()) ?? true)().catch(() => undefined);
       hostView.set(id, { name: h.name, local, ...(reachable !== undefined ? { reachable } : {}) });
     }));
     const drills = listDrills();

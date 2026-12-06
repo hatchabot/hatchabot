@@ -1,8 +1,10 @@
+import { envNumber } from '../../config/envNumber.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { isBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from './answers.js';
 import { createPeers, type Peers, type PeersDeps } from './peers.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * The one turn an agent takes at a time (`a2aInFlight`): answering a
@@ -15,10 +17,12 @@ import { createPeers, type Peers, type PeersDeps } from './peers.js';
 export interface AgentTurns {
   /** Is a turn in flight in this agent (or is it waiting on a consult of its own)? */
   inFlight(agentId: string): boolean;
-  /** Take its turn: false, and nothing taken, when one is in flight already. */
-  take(agentId: string): boolean;
-  /** The turn taken with `take` is over. */
-  release(agentId: string): void;
+  /**
+   * Take its turn: what lets go of it once the turn is over (once, however
+   * often it is called), or undefined, and nothing taken, when one is in
+   * flight already.
+   */
+  take(agentId: string): (() => void) | undefined;
 }
 
 /**
@@ -78,6 +82,19 @@ export interface ConsultsDeps extends PeersDeps {
   alsoAnswering?: (agentId: string) => boolean;
 }
 
+/**
+ * The agent-to-agent guards' limits as the environment sets them, read once
+ * as the service is built (registerRoutes read them itself before HB-1619):
+ * at least one consult at once and one an hour, and ten seconds to answer.
+ */
+export function consultLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): Pick<ConsultsDeps, 'maxConcurrent' | 'perHour' | 'timeoutMs'> {
+  return {
+    maxConcurrent: Math.max(1, envNumber('HATCHABOT_A2A_MAX_CONCURRENT', 8, env)),
+    perHour: Math.max(1, envNumber('HATCHABOT_A2A_PER_HOUR', 60, env)),
+    timeoutMs: Math.max(10_000, envNumber('HATCHABOT_A2A_TIMEOUT_MS', 120_000, env)),
+  };
+}
+
 export function createConsults(deps: ConsultsDeps): Consults {
   const { store, providerFor, trace, ensureAwake, unreadFor } = deps;
   const A2A_MAX_CONCURRENT = deps.maxConcurrent;
@@ -93,7 +110,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
   //    hold every docker exec slot.
   //  - a2aRateOk: per-caller consults/hour — each consult is a paid model turn
   //    on the peer, and a prompt-injected loop would burn the budget serially.
-  const a2aInFlight = new Set<string>();
+  const a2aInFlight = underWay();
   /**
    * How many consults each caller is waiting on. Its own hold, apart from
    * the turn in a2aInFlight: B answering A's consult while it waits on its
@@ -102,29 +119,22 @@ export function createConsults(deps: ConsultsDeps): Consults {
    * could start in B, while B still waited on C (HB-1088). Each role lets go
    * of its own hold only.
    */
-  const a2aCallerHolds = new Map<string, number>();
+  const a2aCallerHolds = underWay();
   /** In a turn (a2aInFlight, or a recovery's), or waiting on a consult of its own. */
-  const held = (id: string): boolean => a2aInFlight.has(id) || (a2aCallerHolds.get(id) ?? 0) > 0 || !!deps.alsoAnswering?.(id);
-  const a2aOwnerLive = new Map<string, number>();
+  const held = (id: string): boolean => a2aInFlight.has(id) || a2aCallerHolds.has(id) || !!deps.alsoAnswering?.(id);
+  const a2aOwnerLive = underWay();
   // Consults admitted but not yet sent. A refusal after waking spends no
   // model turn; its reservation still prevents parallel wakes exceeding the
   // hourly cap. A restart may discard these: no exec has begun yet.
-  const a2aRateWaiting = new Map<string, number>();
+  const a2aRateWaiting = underWay();
   // Kept in SQLite (rate_hits) since 2026-09-30: in memory, every restart
   // (every deploy) reset the hour.
   const a2aRateOk = (callerId: string): { commit(): void; release(): void } | undefined => {
     const now = Date.now();
     const bucket = `a2a:${callerId}`;
-    const waiting = a2aRateWaiting.get(callerId) ?? 0;
-    if (store.rateHitsSince(bucket, now - 3_600_000 + 1).length + waiting >= A2A_PER_HOUR) return undefined;
-    a2aRateWaiting.set(callerId, waiting + 1);
-    let reserved = true;
-    const release = () => {
-      if (!reserved) return;
-      reserved = false;
-      const left = (a2aRateWaiting.get(callerId) ?? 1) - 1;
-      if (left > 0) a2aRateWaiting.set(callerId, left); else a2aRateWaiting.delete(callerId);
-    };
+    if (store.rateHitsSince(bucket, now - 3_600_000 + 1).length + a2aRateWaiting.count(callerId) >= A2A_PER_HOUR) return undefined;
+    // Given back once, however often it is asked to be.
+    const release = a2aRateWaiting.enter(callerId);
     return { release, commit: () => { store.addRateHit(bucket, Date.now()); release(); } };
   };
   const recoveryRefusal = (id: string) => deps.alsoAnswering?.(id)
@@ -132,12 +142,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
 
   const turns: AgentTurns = {
     inFlight: held,
-    take: (id) => {
-      if (held(id)) return false;
-      a2aInFlight.add(id);
-      return true;
-    },
-    release: (id) => { a2aInFlight.delete(id); },
+    take: (id) => (held(id) ? undefined : a2aInFlight.enter(id)),
   };
 
   /** Agent-to-agent message: authenticated by the CALLER AGENT's call token
@@ -163,7 +168,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
     if (held(target.id)) {
       return refused(429, 'That agent is already answering a consult, or waiting on one of its own — refusing (this also breaks consult loops).');
     }
-    if ((a2aOwnerLive.get(caller.ownerId) ?? 0) >= A2A_MAX_CONCURRENT) {
+    if (a2aOwnerLive.count(caller.ownerId) >= A2A_MAX_CONCURRENT) {
       return refused(429, 'Too many consults in flight for this account — try again shortly.');
     }
     const rate = a2aRateOk(caller.agentId);
@@ -173,13 +178,12 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // The owner's place is taken with the check, before the first wait: two
     // consults at once both passed the check before either was counted, and
     // the account ran more than its limit (HB-0885). Given back on every way out.
-    a2aOwnerLive.set(caller.ownerId, (a2aOwnerLive.get(caller.ownerId) ?? 0) + 1);
+    const live = a2aOwnerLive.enter(caller.ownerId);
     try {
       return await consultHeld(bearer, caller, target, text, rate.commit);
     } finally {
       rate.release();
-      const n = (a2aOwnerLive.get(caller.ownerId) ?? 1) - 1;
-      if (n <= 0) a2aOwnerLive.delete(caller.ownerId); else a2aOwnerLive.set(caller.ownerId, n);
+      live();
     }
   };
 
@@ -210,12 +214,12 @@ export function createConsults(deps: ConsultsDeps): Consults {
     if (held(target.id)) {
       return refused(429, 'That agent is already answering a consult — refusing (this also breaks consult loops).');
     }
-    a2aInFlight.add(target.id);
+    const answering = a2aInFlight.enter(target.id);
     // The caller too, while it waits: B consulting A back while A waits on B
     // was admitted (only targets were held), an A→B→A loop (night review).
     // Counted: one caller may wait on two consults at once, and the first to
     // finish must not un-hold it while the second still waits (regression review).
-    a2aCallerHolds.set(caller.agentId, (a2aCallerHolds.get(caller.agentId) ?? 0) + 1);
+    const waiting = a2aCallerHolds.enter(caller.agentId);
     try {
       // A consult lands in the peer's main conversation. It is machine talk:
       // if the owner had nothing unread there, keep it that way afterwards.
@@ -276,10 +280,8 @@ export function createConsults(deps: ConsultsDeps): Consults {
     } catch (err) {
       return refused(502, `Consult failed: ${String((err as Error).message ?? err).slice(0, 200)}`);
     } finally {
-      a2aInFlight.delete(target.id);
-      const left = (a2aCallerHolds.get(caller.agentId) ?? 1) - 1;
-      if (left > 0) a2aCallerHolds.set(caller.agentId, left);
-      else a2aCallerHolds.delete(caller.agentId);
+      answering();
+      waiting();
     }
   };
 

@@ -7,6 +7,7 @@ import { chainId } from '../src/orchestrator/machines/buildInputs.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { parseImageFacts, ProviderError, runConfigId } from '../src/providers/provider.js';
+import { until } from './helpers/until.js';
 
 const dirs: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -276,9 +277,11 @@ describe("a recipe's build is used only once it runs as node, on its base (HB-10
     m.inspectImage = async (ref) => (ref === V ? Promise.reject(new Error('docker did not answer')) : real(ref));
     expect(await buildRecipeOn(m, recipe)).toEqual({ ok: false, problem: `that machine's image ${V} could not be read just now — try again` });
     expect(m.built).toEqual([]);
+    // Images are built and inspected by one capability (provider.ts, HB-1629):
+    // a machine that cannot inspect them builds none either.
     const blind = machine();
-    (blind as { inspectImage?: unknown }).inspectImage = undefined;
-    expect(await buildRecipeOn(blind, recipe, { where: 'the shed runner' })).toEqual({ ok: false, problem: 'the shed runner cannot check the images it builds' });
+    blind.images = undefined;
+    expect(await buildRecipeOn(blind, recipe, { where: 'the shed runner' })).toEqual({ ok: false, problem: 'this machine cannot build images on that one' });
     expect(blind.built).toEqual([]);
   });
 
@@ -494,28 +497,33 @@ describe("two builds of one recipe's tag at once (HB-1322)", () => {
     // one check name: two moves or imports at once built there together.
     const V = 'hatchabot-runtime:2026.9.6', CHECK = 'hatchabot-runtime-check:2026.9.6';
     let building = 0, most = 0;
-    const gates: Array<() => void> = [];
+    const gates: Array<{ on: MockProvider; go: () => void }> = [];
     class Slow extends MockProvider {
       override async buildImage(tag: string, dockerfile: string, labels: Record<string, string>) {
-        building++;
-        most = Math.max(most, building);
-        await new Promise<void>((r) => gates.push(r));
-        try { return await super.buildImage(tag, dockerfile, labels); } finally { building--; }
+        const counted = this === m; // this machine's builds; the other machine's is only a clock (below)
+        if (counted) { building++; most = Math.max(most, building); }
+        await new Promise<void>((r) => gates.push({ on: this, go: r }));
+        try { return await super.buildImage(tag, dockerfile, labels); } finally { if (counted) building--; }
       }
     }
-    const m = new Slow();
-    m.publishedBases.add(V);
+    const m = new Slow(), elsewhere = new Slow();
+    for (const p of [m, elsewhere]) p.publishedBases.add(V);
     const recipe = { tag: V, base: V, packages: ['jq'], channels: [] };
     let done = 0;
     const both = [buildRecipeOn(m, recipe), buildRecipeOn(m, recipe)].map((p) => p.finally(() => { done++; }));
-    for (const t0 = Date.now(); !gates.length && Date.now() - t0 < 2000;) await new Promise((r) => setTimeout(r, 10));
-    await new Promise((r) => setTimeout(r, 100));
-    expect(gates).toHaveLength(1); // the second waits for the first
-    // Each build let through as it comes, until both have ended.
-    for (let let_ = 0, t0 = Date.now(); done < 2 && Date.now() - t0 < 5000;) {
-      if (gates.length > let_) gates[let_++]!();
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    // The same build on another machine, asked after both: it has a turn of its own (the next test), so it comes
+    // to its build at once, by the same steps. Once it has, the second here would have too, were it not waiting
+    // for the first: a later event to wait for, not a time (HB-1631).
+    const there = buildRecipeOn(elsewhere, recipe);
+    const here = () => gates.filter((g) => g.on === m);
+    await until('the first build here, and the one on the other machine, at their builds', () => here().length > 0 && gates.some((g) => g.on === elsewhere));
+    expect(here()).toHaveLength(1); // the second waits for the first
+    gates.find((g) => g.on === elsewhere)!.go();
+    // Each build here let through as it comes, until both have ended.
+    here()[0]!.go();
+    await until('the second build here to end, or to come to its build', () => done === 2 || here().length === 2);
+    here()[1]?.go();
+    expect(await there).toMatchObject({ ok: true });
     const [first, second] = await Promise.all(both);
     expect(first).toMatchObject({ ok: true, built: true });
     expect(second).toMatchObject({ ok: true });
@@ -540,10 +548,20 @@ describe("two builds of one recipe's tag at once (HB-1322)", () => {
     for (const m of [a, b]) m.publishedBases.add(V);
     const recipe = { tag: V, base: V, packages: ['jq'], channels: [] };
     const both = Promise.all([buildRecipeOn(a, recipe), buildRecipeOn(b, recipe)]);
-    for (const t0 = Date.now(); gates.length < 2 && Date.now() - t0 < 2000;) await new Promise((r) => setTimeout(r, 10));
+    await until('both builds at their builds', () => gates.length >= 2);
     expect(gates).toHaveLength(2); // neither waits for the other
     expect(most).toBe(2);
     for (const g of gates) g();
     expect(await both).toMatchObject([{ ok: true, built: true }, { ok: true, built: true }]);
+  });
+});
+
+describe('image recipes (night review)', () => {
+  it('a derived image whose edit has not built gives no recipe (its lines are not what the agent runs)', async () => {
+    const { recipeFor } = await import('../src/orchestrator/machines/imageRecipe.js');
+    const source = { listImageTags: async () => [] } as never;
+    const rec = (status: string) => ({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:2026.9.6', dockerfile: 'RUN true', status }) as never;
+    expect(await recipeFor(source, 'hatchabot-runtime:derived-media', () => rec('FAILED'))).toMatchObject({ problem: expect.stringMatching(/has not built/) });
+    expect(await recipeFor(source, 'hatchabot-runtime:derived-media', () => rec('READY'))).toMatchObject({ base: 'hatchabot-runtime:2026.9.6', lines: 'RUN true' });
   });
 });

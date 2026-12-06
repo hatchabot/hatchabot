@@ -181,7 +181,7 @@ curl -fsSL https://hatchabot.com/install.sh | bash
 The script makes sure Docker is there (and adds you to its group without a log-out), downloads the release's prebuilt bundle where one fits — Hatchabot with its own Node and database driver, nothing to compile ([docs/install-bundle.md](docs/install-bundle.md)) — or else clones it and installs dependencies, generates a `.env`
 (asking how people will sign in — an account for each person is the default, a single shared password the other choice), pulls the pre-built agent runtime image (or builds it if the pull fails),
 installs a background service, links the `hatchabot` CLI (also `hbt`, when that name is free), and ends with the link to open — and a QR code for your phone. `hatchabot doctor` checks the result. It's safe to
-re-run. To **upgrade** later: `hatchabot upgrade` (the newest release on your channel; `hatchabot upgrade v2.31.3` rolls back). When a release moves to a newer OpenClaw, the upgrade also fetches that runtime image and agents move to it on their next rebuild (`HATCHABOT_UPGRADE_IMAGE=0` to skip; Settings → Advanced → Runtime images does the same on demand).
+re-run. To **upgrade** later: `hatchabot upgrade` (the newest release on your channel; `hatchabot upgrade v2.31.3` rolls back). When a release moves to a newer OpenClaw, the upgrade also fetches that runtime image and agents move to it on their next rebuild (`HATCHABOT_UPGRADE_IMAGE=0` to skip; Settings → Advanced → Runtime images does the same on demand). A release that changes the database in a way the one before it cannot read saves a copy of the database beside it at its first start, before it changes anything (`hatchabot.sqlite.from-<release>.<time>`, the newest three kept), and its log says where; going back to the release before starts from that copy (docs/troubleshooting/install-and-upgrade-2.md, "Going back past an upgrade that changed the database's form").
 
 **Release channels.** The installer takes the **`stable`** release unless told
 otherwise, and remembers the channel so an upgrade stays on it:
@@ -439,7 +439,8 @@ Design decisions worth knowing before you read the code:
    Gemini CLI or Cursor in your Hatchabot folder (`~/hatchabot`) and describe
    the problem. `AGENTS.md` points it at the playbook of known problems
    (`docs/troubleshooting.md`) and the map of the code
-   (`docs/architecture-map.md`).
+   (`docs/architecture-map.md`, the index of the sections in
+   `docs/architecture-map/`).
 4. **A bug in Hatchabot itself:** **Report a problem** (the link at the foot of
    the home screen) turns it into a GitHub issue, with your private details
    masked and nothing sent until you press Submit

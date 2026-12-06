@@ -42,8 +42,12 @@ function world(opts: { jail?: boolean; driftEveryMs?: number; base?: string; tag
     answer: () => ({ code: 0, stdout: 'ok', stderr: '' }) } as unknown as World;
   const provider = {
     exec: async (_ref: string, argv: string[]) => { w.execs.push(argv); return w.answer(); },
-    ...(opts.jail === false ? {} : { ensureOpsJail: async () => {} }),
-    doormanAddresses: async () => { if (!w.doormen) throw new Error('no doormen here'); return w.doormen; },
+    // Its ops jails (provider.ts): the jail, its removal and its doormen, or none of them.
+    ...(opts.jail === false ? {} : { opsJails: {
+      ensureOpsJail: async () => {},
+      removeOpsJail: async () => {},
+      doormanAddresses: async () => { if (!w.doormen) throw new Error('no doormen here'); return w.doormen; },
+    } }),
     listImageTags: async () => opts.tags ?? [
       { tag: 'hatchabot-runtime:latest', imageId: 'sha256:abc123def4567890' },
       { tag: 'hatchabot-runtime:2026.9.8', imageId: 'sha256:abc123def4567890' },

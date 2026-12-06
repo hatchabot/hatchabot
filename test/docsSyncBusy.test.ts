@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import type { MockProvider } from '../src/providers/mockProvider.js';
+import { until } from './helpers/until.js';
 
 /**
  * HB-0230 (follow-up to audit #096): the AGENTS.md docs sync reads the file,
@@ -34,7 +35,7 @@ function pauseSync(provider: MockProvider) {
   return { entered, release };
 }
 
-const settle = async (id: string) => { for (let i = 0; i < 100 && isBusy(id); i++) await new Promise((r) => setTimeout(r, 5)); };
+const settle = (id: string) => until(`${id} no longer busy with its docs sync`, () => !isBusy(id));
 
 /** While the sync is paused the agent is busy, and a save of AGENTS.md is refused; after, it is free. */
 async function expectHeld(w: World, id: string, p: { entered: Promise<void>; release: () => void }) {
@@ -121,7 +122,7 @@ describe('docs syncs run with the agent held (HB-0230)', () => {
     const save = await w.f.inject({ method: 'PUT', url: `/v1/agents/${id}/files/AGENTS.md`, headers: as(), payload: { content: '# Playbook\nThe owner\'s edit.\n' } });
     expect(save.statusCode, save.body).toBe(200);
     release();
-    for (let i = 0; i < 200 && !text.includes('**4 GB**'); i++) await new Promise((r) => setTimeout(r, 5));
+    await until('the memory budget of 4 GB written into AGENTS.md', () => text.includes('**4 GB**'));
     expect(refused).toBe(1); // its first write: the file was no longer what it read
     expect(text.startsWith('# Playbook\nThe owner\'s edit.\n')).toBe(true);
     expect(text).toMatch(/## Memory budget[\s\S]*\*\*4 GB\*\*/);

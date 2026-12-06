@@ -2,6 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: loadBackupAge, loadFleetKeys, loadTailnet, renderSetup, setupDrawn, setupOpen, tailnet */
 
 // ---- setup: first-run subscription profile --------------------------------
 
@@ -229,18 +230,18 @@ function tailnetStepBody() {
  */
 async function turnOnServe(btn, moving = false) {
   // Moving it (HB-1239) puts nothing anywhere new: the same address, the same devices.
-  if (!moving && !confirm('Serve Hatchabot over HTTPS on your tailnet?\n\nEvery device signed into your tailnet will be able to reach it. Nothing is exposed to the public internet.')) return;
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = moving ? 'Moving…' : 'Turning on…';
+  if (!moving && !await askConfirm('Serve Hatchabot over HTTPS on your tailnet?\n\nEvery device signed into your tailnet will be able to reach it. Nothing is exposed to the public internet.')) return;
   $('tsServeErr').textContent = '';
   try {
-    const r = await api('/v1/tailscale/serve', { method: 'POST', body: {} });
-    // "Moved" only when it moved: an answer that still lands on the app's own port is a refusal.
-    if (moving && (r.oldPort === true || !r.moved?.length)) throw Object.assign(new Error(`Tailscale still sends your tailnet to port ${tailnet?.port ?? 8080}.`), { data: {} });
-    tailnet = { ...(tailnet ?? {}), oldPort: false, ...r };
-    toast(moving ? `Moved: your tailnet reaches Hatchabot on port ${tailnet.proxyPort ?? 8094} now.`
-      : r.url ? `On — open ${r.url.replace(/^https:\/\//, '')} on your phone.` : 'Turned on.', 9000);
-    setupRedraw();
+    await withBusy(btn, async () => {
+      const r = await api('/v1/tailscale/serve', { method: 'POST', body: {} });
+      // "Moved" only when it moved: an answer that still lands on the app's own port is a refusal.
+      if (moving && (r.oldPort === true || !r.moved?.length)) throw Object.assign(new Error(`Tailscale still sends your tailnet to port ${tailnet?.port ?? 8080}.`), { data: {} });
+      tailnet = { ...(tailnet ?? {}), oldPort: false, ...r };
+      toast(moving ? `Moved: your tailnet reaches Hatchabot on port ${tailnet.proxyPort ?? 8094} now.`
+        : r.url ? `On — open ${r.url.replace(/^https:\/\//, '')} on your phone.` : 'Turned on.', 9000);
+      setupRedraw();
+    }, { busy: moving ? 'Moving…' : 'Turning on…', on: 'failed' });
   } catch (e) {
     // The listener not open: no command would help, and the step says so once it is drawn again.
     const closed = e?.data?.noListener === true;
@@ -248,26 +249,23 @@ async function turnOnServe(btn, moving = false) {
     // The refusal's own command when it has one (each entry left, its path kept); none, no hint to run one.
     const cmd = typeof e?.data?.command === 'string' ? e.data.command : '';
     $('tsServeErr').innerHTML = html`<b style="color:var(--bad)">Hatchabot could not ${moving ? 'move it' : 'turn it on'}:</b> ${e.message}${cmd && !closed ? html`<br>Run this in a terminal instead: <code>${cmd}</code>` : ''}`;
-    btn.disabled = false; btn.textContent = label;
   }
 }
 
 /** Write the tailnet address into .env, so links keep working even when the
  *  probe that found it has not run. */
 async function rememberPublicUrl(btn) {
-  btn.disabled = true;
   const msg = $('tsRememberMsg');
   msg.textContent = '';
   try {
-    const r = await api('/v1/tailscale/use-for-links', { method: 'POST', body: {} });
-    msg.innerHTML = html`✓ written to <code>${r.written}</code>`;
-    appConfig = { ...(appConfig ?? {}), appUrl: r.url };
-    toast(`Links now use ${r.url.replace(/^https:\/\//, '')}.`, 8000);
-    setupRedraw();
-  } catch (e) {
-    msg.innerHTML = html`<b style="color:var(--bad)">${e.message}</b>`;
-    btn.disabled = false;
-  }
+    await withBusy(btn, async () => {
+      const r = await api('/v1/tailscale/use-for-links', { method: 'POST', body: {} });
+      msg.innerHTML = html`✓ written to <code>${r.written}</code>`;
+      appConfig = { ...(appConfig ?? {}), appUrl: r.url };
+      toast(`Links now use ${r.url.replace(/^https:\/\//, '')}.`, 8000);
+      setupRedraw();
+    }, { on: 'failed' });
+  } catch (e) { msg.innerHTML = html`<b style="color:var(--bad)">${e.message}</b>`; }
 }
 
 /** Open the guide deliberately — from the account menu, the header, or the
@@ -350,14 +348,16 @@ function renderSetup() {
 async function wizardAddBot() {
   const token = $('wizBotToken').value.trim();
   if (!token) { $('wizBotErr').textContent = 'Paste the token BotFather sent you.'; return; }
-  $('wizBotBtn').disabled = true; $('wizBotErr').textContent = '';
+  $('wizBotErr').textContent = '';
   try {
-    const r = await api('/v1/pool', { method: 'POST', body: { token, shared: false } });
-    poolAvail = r.availableBots;
-    toast(`@${r.username} is ready — it will be used by your first agent.`, 6000);
-    $('wizBotToken').value = ''; // parked: not a draft to carry
-    setupRedraw();
-  } catch (e) { $('wizBotErr').textContent = e.message; $('wizBotBtn').disabled = false; }
+    await withBusy($('wizBotBtn'), async () => {
+      const r = await api('/v1/pool', { method: 'POST', body: { token, shared: false } });
+      poolAvail = r.availableBots;
+      toast(`@${r.username} is ready — it will be used by your first agent.`, 6000);
+      $('wizBotToken').value = ''; // parked: not a draft to carry
+      setupRedraw();
+    }, { on: 'failed' });
+  } catch (e) { $('wizBotErr').textContent = e.message; }
 }
 
 async function createSubscriptionProfile() {

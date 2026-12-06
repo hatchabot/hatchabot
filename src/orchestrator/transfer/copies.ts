@@ -57,7 +57,7 @@ export interface Copies {
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
   importCopy(host: { id: string; ownerId: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
-  importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void }): Promise<{ agent: Agent; needs: unknown }>;
+  importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
    * Filled env-target setup fields become real agent env vars, and repo
    * fields their bindings, before the agent is set up. On a failure the fresh
@@ -268,6 +268,8 @@ export function createCopies(deps: CopiesDeps): Copies {
       );
       o.onRow?.();
       await materializeImportEffects(agent, envValues, dataSourceValues);
+      // Web-only, as create's telegram: false: no pool bot taken (HB-1621: the route's write).
+      if (o.webOnly) store.setAgentWebOnly(agent.id, true);
       return { agent, needs };
     },
 

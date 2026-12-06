@@ -15,15 +15,17 @@ import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { createCopies } from '../src/orchestrator/transfer/copies.js';
 import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
+import { until } from './helpers/until.js';
 
 /** When set, the gzip the export makes fails at its nth piece. */
-const failing = vi.hoisted(() => ({ atPiece: 0, error: undefined as Error | undefined }));
+const failing = vi.hoisted(() => ({ atPiece: 0, error: undefined as Error | undefined, made: [] as Transform[] }));
 vi.mock('node:zlib', async (load) => {
   const real = await load<typeof import('node:zlib')>();
   return {
     ...real,
     createGzip: (...args: Parameters<typeof real.createGzip>) => {
       const gz = real.createGzip(...args) as Transform;
+      failing.made.push(gz);
       if (!failing.atPiece) return gz;
       let n = 0;
       const transform = gz._transform.bind(gz);
@@ -37,7 +39,11 @@ const { exportAgent, packExport, TransferError } = await import('../src/orchestr
 type Manifest = Parameters<typeof packExport>[0];
 const meta = { format: 'hatchabot-export', version: 1, agent: { name: 'Kitchen' }, state: '' } as unknown as Manifest;
 
-/** What the process says while `fn` runs, and a moment after: its warnings and the rejections nothing handled. */
+/**
+ * What the process says while `fn` runs, and once every gzip it made has closed and the loop has turned:
+ * its warnings and the rejections nothing handled (a warning is emitted on the next tick, and a rejection
+ * found unhandled once the microtasks run out). Not a time after (HB-1631).
+ */
 async function watch(fn: () => Promise<unknown>) {
   const warnings: string[] = [];
   const unhandled: unknown[] = [];
@@ -46,8 +52,10 @@ async function watch(fn: () => Promise<unknown>) {
   process.on('warning', warned);
   process.on('unhandledRejection', rejected);
   try {
+    const made = failing.made.length;
     const outcome = await fn().then((v) => ({ ok: true as const, v }), (e: unknown) => ({ ok: false as const, e }));
-    await new Promise((r) => setTimeout(r, 50));
+    await until('every gzip the export made to close', () => failing.made.slice(made).every((gz) => gz.closed));
+    await new Promise((r) => setImmediate(r));
     return { outcome, warnings, unhandled };
   } finally {
     process.off('warning', warned);
@@ -56,7 +64,7 @@ async function watch(fn: () => Promise<unknown>) {
 }
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { failing.atPiece = 0; failing.error = undefined; for (const cleanup of cleanups.splice(0)) cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { failing.atPiece = 0; failing.error = undefined; failing.made.length = 0; for (const cleanup of cleanups.splice(0)) cleanup(); vi.restoreAllMocks(); });
 
 /** Real pack/Store/copies code, with every runtime and secret boundary fake. */
 async function exportWorld() {

@@ -210,7 +210,7 @@ export async function verifyAgentAccess(deps: VerifyDeps, agentId: string, runti
   if (why) return { status: 'not-checkable', reason: why };
   const runtimeRef = runtimeRefOverride ?? agent!.runtimeRef!;
   const began = { hostId: agent!.hostId, runtimeRef: agent!.runtimeRef, running: agent!.state === 'RUNNING' };
-  if ((await provider.reachable?.().catch(() => true)) === false) return { status: 'not-checkable', reason: 'its machine is asleep or offline' };
+  if ((await provider.runner?.reachable().catch(() => true)) === false) return { status: 'not-checkable', reason: 'its machine is asleep or offline' };
   return withConnectionLock(agentId, () => {
     // A rebuild keeps its runtime's name: one that begins from here on is
     // told by the count of changes that replace its files (operations.ts).

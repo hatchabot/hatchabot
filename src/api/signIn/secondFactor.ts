@@ -1,8 +1,10 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import { z } from 'zod';
-import type { Store, SecondFactorRow } from '../../store/store.js';
+import type { Store } from '../../store/store.js';
+import type { SecondFactors } from '../../orchestrator/accounts/secondFactors.js';
+import type { Security } from '../../orchestrator/accounts/security.js';
 import { internalPrincipal } from '../principal.js';
 import { isPublic, publicClientAddress } from '../trust.js';
 import { verifyPassword } from './accountsAuth.js';
@@ -31,6 +33,12 @@ import { b64u, clientDataChallenge, verifyAssertion, verifyRegistration, WebAuth
  * address: your current password (a local account). At the public address:
  * the second factor given in the last few minutes (the gate's step-up) when
  * you have one; your current password when you are adding your first.
+ *
+ * The routes ask who may, check the proof, the codes and the passkeys'
+ * signatures, and word the answer. Each change of a person's factors, and the
+ * passkey ceremonies under way, are the accounts service's
+ * (src/orchestrator/accounts/secondFactors.ts, HB-1621); what goes on the
+ * security record is its `security` part.
  */
 
 /**
@@ -42,9 +50,6 @@ import { b64u, clientDataChallenge, verifyAssertion, verifyRegistration, WebAuth
 const RemoveFactorBody = z.object({ current: z.unknown().optional() });
 
 const BACKUP_CODES = 10;
-const CHALLENGE_TTL_MS = 5 * 60_000;
-/** Passkey ceremonies one person may have pending of each kind (a tab each); the oldest makes way. */
-const PENDING_CEREMONIES = 5;
 
 export function seal(secret: Buffer, plain: Buffer): string {
   const key = createHmac('sha256', secret).update('second-factor-seal').digest();
@@ -65,55 +70,18 @@ export function unseal(secret: Buffer, sealed: string): Buffer | undefined {
   }
 }
 
-export interface SecondFactorDeps { store: Store; secret: Buffer; api: PublicAccessApi }
+/**
+ * `store` for what the routes read (an account, a passkey by its credential);
+ * `factors` and `security`, the accounts service's parts, for every change.
+ */
+export interface SecondFactorDeps { store: Store; secret: Buffer; api: PublicAccessApi; factors: SecondFactors; security: Pick<Security, 'record'> }
 
 export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFactorDeps): void {
-  const { store, secret, api } = deps;
-  /**
-   * Pending passkey ceremonies, per person and kind, keyed by the challenge
-   * itself: the browser's signed client data carries it back, so it names
-   * the ceremony an answer belongs to. One slot per person let a second tab
-   * overwrite the first tab's challenge (A083). Each remembers the person's
-   * factor generation when issued: a reset or a removed factor voids it, so
-   * an enrolment started before a reset cannot finish after it (C074).
-   */
-  const challenges = new Map<string, Map<string, { exp: number; gen: number }>>();
-  const issue = (kind: 'get' | 'create', ownerId: string): string => {
-    const challenge = randomBytes(32).toString('base64url');
-    const key = `${kind}:${ownerId}`;
-    const mine = challenges.get(key) ?? new Map<string, { exp: number; gen: number }>();
-    for (const [c, v] of mine) if (Date.now() > v.exp) mine.delete(c);
-    while (mine.size >= PENDING_CEREMONIES) mine.delete(mine.keys().next().value!);
-    mine.set(challenge, { exp: Date.now() + CHALLENGE_TTL_MS, gen: store.secondFactorGeneration(ownerId) });
-    challenges.set(key, mine);
-    if (challenges.size > 2000) {
-      for (const [k, m] of challenges) {
-        for (const [c, v] of m) if (Date.now() > v.exp) m.delete(c);
-        if (!m.size) challenges.delete(k);
-      }
-    }
-    return challenge;
-  };
-  /**
-   * Their factors were reset or one removed: nothing begun before goes on (the
-   * generation also says so). That includes an authenticator app shown but not
-   * yet confirmed: it was allowed on the proof given before the change (HB-0297).
-   */
-  const forgetCeremonies = (ownerId: string): void => {
-    challenges.delete(`get:${ownerId}`);
-    challenges.delete(`create:${ownerId}`);
-    store.deleteSecondFactors(ownerId, 'totp', { unconfirmedOnly: true });
-  };
-  /** One use: the ceremony the answer names is taken out whether or not what follows succeeds. */
-  const take = (kind: 'get' | 'create', ownerId: string, clientDataJSON: unknown): string | undefined => {
-    const sent = clientDataChallenge(clientDataJSON);
-    const key = `${kind}:${ownerId}`;
-    const mine = challenges.get(key);
-    const c = sent ? mine?.get(sent) : undefined;
-    if (sent) mine?.delete(sent);
-    if (mine && !mine.size) challenges.delete(key);
-    return c && Date.now() <= c.exp && c.gen === store.secondFactorGeneration(ownerId) ? sent : undefined;
-  };
+  const { store, secret, api, factors, security } = deps;
+  const { real, backupLeft, issue, forgetCeremonies } = factors;
+  /** One use: the ceremony the answer names (its signed client data carries the challenge) is taken out whether or not what follows succeeds. */
+  const take = (kind: 'get' | 'create', ownerId: string, clientDataJSON: unknown): string | undefined =>
+    factors.take(kind, ownerId, clientDataChallenge(clientDataJSON));
 
   /** The signed-in person, never the management agent's in-process reads. */
   const me = (req: FastifyRequest, reply: FastifyReply): string | undefined => {
@@ -124,7 +92,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
   };
   /** A factor added or removed goes on the security record, with where it was done: the owner can see a factor they did not add. */
   const recordChange = (req: FastifyRequest, kind: 'second_factor.added' | 'second_factor.removed', ownerId: string, what: string): void => {
-    try { store.recordSecurity(kind, ownerId, { method: what, ...(isPublic(req) ? { from: publicClientAddress(req), at: 'the public address' } : { at: 'the private address' }) }); } catch { /* the record must not break the change */ }
+    try { security.record(kind, ownerId, { method: what, ...(isPublic(req) ? { from: publicClientAddress(req), at: 'the public address' } : { at: 'the private address' }) }); } catch { /* the record must not break the change */ }
   };
   /**
    * A passkey of someone with owner rights must VERIFY its user (a PIN, a
@@ -134,8 +102,6 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
    */
   const uvFor = (ownerId: string): 'required' | 'preferred' => (api.hasOwnerRights(ownerId) ? 'required' : 'preferred');
   const nameOf = (ownerId: string): string => store.localAccount(ownerId)?.username ?? store.emailForOwner(ownerId) ?? 'you';
-  const real = (ownerId: string): SecondFactorRow[] => store.listSecondFactors(ownerId).filter((f) => f.kind !== 'backup');
-  const backupLeft = (ownerId: string): number => store.listSecondFactors(ownerId, { kind: 'backup' }).length;
 
   /** Proof beyond the session before factors change (see the header). Answers the refusal itself. */
   const proveManage = async (req: FastifyRequest, reply: FastifyReply, ownerId: string, current: unknown): Promise<boolean> => {
@@ -176,7 +142,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
    */
   const newBackupCodes = (ownerId: string): string[] => {
     const codes = Array.from({ length: BACKUP_CODES }, () => newBackupCode());
-    store.replaceBackupCodes(ownerId, codes.map((code) => backupCodeHash(secret, ownerId, code)));
+    factors.replaceBackupCodes(ownerId, codes.map((code) => backupCodeHash(secret, ownerId, code)));
     return codes;
   };
 
@@ -257,7 +223,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
             { publicKey: key, signCount: row.signCount },
             { challenge, origins: api.origins(), rpId, requireUserVerification: uvFor(ownerId) === 'required' },
           );
-          store.touchPasskey(row.id, r.signCount);
+          factors.passkeyUsed(row.id, r.signCount);
           method = 'passkey';
         } catch (err) {
           if (!(err instanceof WebAuthnError)) throw err;
@@ -271,10 +237,10 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
           const key = unseal(secret, row.data);
           const step = key ? totpVerify(key, typed, { lastStep: row.lastStep }) : undefined;
           // The step is claimed in the database: the same code cannot pass twice, even at once.
-          if (step !== undefined && store.advanceTotpStep(row.id, step)) { method = 'totp'; break; }
+          if (step !== undefined && factors.useAppStep(row.id, step)) { method = 'totp'; break; }
         }
       } else if (normalizeBackupCode(typed).length === 12 && real(ownerId).length > 0) {
-        if (store.spendBackupCode(ownerId, backupCodeHash(secret, ownerId, typed))) method = 'backup';
+        if (factors.spendBackupCode(ownerId, backupCodeHash(secret, ownerId, typed))) method = 'backup';
       }
     }
     if (!method) {
@@ -284,7 +250,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     }
     api.secondFactorPassed(req, reply);
     if (isPublic(req)) {
-      try { store.recordSecurity('public.second_factor', ownerId, { method, from: publicClientAddress(req) }); } catch { /* the record must not break sign-in */ }
+      try { security.record('public.second_factor', ownerId, { method, from: publicClientAddress(req) }); } catch { /* the record must not break sign-in */ }
     }
     if (method === 'backup') app.log.warn({ ownerId, left: backupLeft(ownerId) }, 'second_factor.backup_code_used');
     return { ok: true, method, backupCodes: backupLeft(ownerId) };
@@ -295,10 +261,8 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     const ownerId = me(req, reply);
     if (!ownerId) return reply;
     if (!(await proveManage(req, reply, ownerId, req.body?.current))) return reply;
-    store.deleteSecondFactors(ownerId, 'totp', { unconfirmedOnly: true });
     const key = newTotpSecret();
-    const id = `sf-${randomUUID()}`;
-    store.insertSecondFactor({ id, ownerId, kind: 'totp', label: 'Authenticator app', data: seal(secret, key), confirmed: false });
+    const id = factors.startApp(ownerId, seal(secret, key));
     const uri = otpauthUri(key, nameOf(ownerId));
     const qr = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
     return reply.header('cache-control', 'no-store').send({ id, secret: base32Encode(key), uri, qr });
@@ -323,17 +287,10 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
       return reply.code(401).send({ error: 'That code is not right. Check the app shows this Hatchabot, and try the next code.' });
     }
     const first = real(ownerId).length === 0;
-    // One authenticator app at a time: the new one replaces the old. In one
-    // transaction: a write that failed after the old app was deleted left
-    // the new one unconfirmed and the person with no app at all (HB-1089).
-    store.transact(() => {
-      let replaced = 0;
-      for (const old of real(ownerId).filter((f) => f.kind === 'totp')) if (store.deleteSecondFactor(ownerId, old.id)) replaced++;
-      // The old app is gone: what was proved with it elsewhere stops counting (this request's own pass is stamped anew below).
-      if (replaced) api.secondFactorsChanged(ownerId);
-      store.confirmSecondFactor(row.id);
-      store.advanceTotpStep(row.id, step);
-    });
+    // One authenticator app at a time: the new one replaces the old, in one
+    // transaction (HB-1089). The old app gone: what was proved with it
+    // elsewhere stops counting (this request's own pass is stamped anew below).
+    factors.confirmApp(ownerId, row.id, step, () => api.secondFactorsChanged(ownerId));
     app.log.warn({ ownerId }, 'second_factor.totp_added');
     recordChange(req, 'second_factor.added', ownerId, 'totp');
     api.secondFactorPassed(req, reply);
@@ -378,7 +335,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
       if (store.secondFactorByCredential(cred.credentialId)) return reply.code(409).send({ error: 'That passkey is already added.' });
       const first = real(ownerId).length === 0;
       const label = String(req.body?.label ?? '').trim().slice(0, 60) || 'Passkey';
-      store.insertSecondFactor({ id: `sf-${randomUUID()}`, ownerId, kind: 'passkey', label, credentialId: cred.credentialId, rpId, data: JSON.stringify(cred.publicKey), signCount: cred.signCount });
+      factors.addPasskey({ ownerId, label, credentialId: cred.credentialId, rpId, data: JSON.stringify(cred.publicKey), signCount: cred.signCount });
       app.log.warn({ ownerId, rpId, backedUp: cred.backedUp }, 'second_factor.passkey_added');
       recordChange(req, 'second_factor.added', ownerId, 'passkey');
       api.secondFactorPassed(req, reply);
@@ -419,8 +376,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     // access on with no second factor at all.
     if (!real(ownerId).some((f) => f.id === row.id)) return reply.code(404).send({ error: 'Not found' });
     if (lastOne()) return reply.code(409).send({ error: onlyFactor });
-    store.deleteSecondFactor(ownerId, row.id);
-    if (real(ownerId).length === 0) store.deleteSecondFactors(ownerId, 'backup');
+    factors.remove(ownerId, row.id);
     // What was proved with the old set of factors is void on every pass, not
     // only on the consoles open now; the person removing it keeps their own (#9).
     api.secondFactorsChanged(ownerId, { req, reply });
@@ -453,13 +409,13 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     // and with public access on only pause it). Your current password, as for
     // every other change of your factors.
     if (target === ownerId && !(await proveManage(req, reply, ownerId, req.body?.current))) return reply;
-    const removed = store.deleteSecondFactors(target);
+    const removed = factors.reset(target);
     // Every second factor that person gave at the public address stops
     // counting: closing their consoles was not enough, as the old cookies
     // were verified again the moment a new factor was added (#9).
     api.secondFactorsChanged(target);
     forgetCeremonies(target);
-    try { store.recordSecurity('second_factor.reset', target, { by: ownerId, removed }); } catch { /* best effort */ }
+    try { security.record('second_factor.reset', target, { by: ownerId, removed }); } catch { /* best effort */ }
     app.log.warn({ by: ownerId, target, removed }, 'second_factor.reset');
     // A reset is for a lost phone or a suspicion: either way, that person's open public consoles end now.
     app.consoleSockets?.closeFor(target, { publicOnly: true });

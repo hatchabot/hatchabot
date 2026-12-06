@@ -5,6 +5,7 @@ import type { Store } from '../../store/store.js';
 import {
   CONSOLE_USER_HEADER, OWNER_ROLE, NO_PROXY_YET, consoleIdentity, guestConsoleSessionKey, isConsoleIdentity,
 } from '../../openclaw/consoleIdentity.js';
+import { coalescer } from '../../util/queues.js';
 
 /**
  * The running side of the console with identities (openclaw/consoleIdentity.ts):
@@ -273,8 +274,8 @@ export class ConsoleAccess {
   readonly #deps: ConsoleAccessDeps;
   readonly #state = new Map<string, { key: string; provider: RuntimeProvider; at: number; state: ConsoleState | undefined }>();
   readonly #ready = new Map<string, { key: string; provider: RuntimeProvider; at: number }>();
-  /** One run per agent at a time, keyed by the list of people it was started for. */
-  readonly #inflight = new Map<string, { key: string; p: Promise<ConsoleReady> }>();
+  /** One run per agent at a time (a coalescer), about the list of people it was started for. */
+  readonly #inflight = coalescer<ConsoleReady, string>();
   readonly #named = new Map<string, number>();
   /** Open guest consoles, so a removal ends them at once. */
   readonly #sockets = new Map<string, Set<GuestConsole>>();
@@ -328,13 +329,11 @@ export class ConsoleAccess {
   async ensureReady(agent: Agent, why: ConsoleSyncReason = 'open'): Promise<ConsoleReady> {
     const key = this.#namesKey(agent);
     const running = this.#inflight.get(agent.id);
-    if (running && running.key === key) return running.p;
-    const before = running ? running.p.catch(() => undefined) : Promise.resolve(undefined);
-    const p: Promise<ConsoleReady> = before
-      .then(() => this.#ensure(agent, why))
-      .finally(() => { if (this.#inflight.get(agent.id)?.p === p) this.#inflight.delete(agent.id); });
-    this.#inflight.set(agent.id, { key, p });
-    return p;
+    if (running && this.#inflight.about(agent.id) === key) return running;
+    // For another list: after the one under way, and the agent's run from now.
+    const before = running ? running.catch(() => undefined) : Promise.resolve(undefined);
+    this.#inflight.forget(agent.id);
+    return this.#inflight.run(agent.id, () => before.then(() => this.#ensure(agent, why)), key);
   }
 
   /** What a run is for: the agent's container and the names its gateway must admit now. */

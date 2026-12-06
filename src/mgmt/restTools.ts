@@ -466,7 +466,8 @@ export const REST_TOOLS: RestTool[] = [
     name: 'check_known_problem', tier: 'read',
     description:
       'FIRST, for anything that is not working: the known problems (docs/troubleshooting.md, written for this release) this symptom most likely is, best first, '
-      + 'each in full — how to check it is that one, the cause, the fix, the release that fixed it (fixedInNewerRelease: the fix starts with upgrading) and the code. '
+      + 'each in full — how to check it is that one, the cause, the fix, the release that fixed it (fixedInNewerRelease: the fix starts with upgrading) and the code — '
+      + 'with `file`, the playbook file it is in (docs/troubleshooting/…), to send the person to. '
       + 'Give the symptom as the person or the log shows it, quoting the exact error text. Run each match\'s Check before you trust it. '
       + 'No match means it is not a known problem — then diagnose (get_diagnostics, search_source). A match you confirmed is the answer: never draft a report for it.',
     input_schema: obj({ symptom: { type: 'string', minLength: 8, maxLength: 4000, description: 'What is wrong, with the exact error message in quotes' } }, ['symptom']),
@@ -477,7 +478,8 @@ export const REST_TOOLS: RestTool[] = [
     description:
       'Search the Hatchabot source and docs INSTALLED on this machine (the exact release that runs here): src/, web/, scripts/, docs/, bin/, docker/, deploy/, test/, '
       + 'README.md, CHANGELOG.md, .env.example. Plain text, case-insensitive (regex: true for a regular expression, stopped after a few seconds); up to 40 matching lines with path:line. '
-      + 'The knowledge pack is searched first, with its own room: playbook lines (docs/troubleshooting.md) carry their entry\'s title in `entry`. '
+      + 'The knowledge pack is searched first, with its own room: playbook lines (docs/troubleshooting/, indexed by docs/troubleshooting.md) carry their entry\'s title in `entry`, '
+      + 'then the map of where each feature\'s code is (docs/architecture-map/, indexed by docs/architecture-map.md). '
       + 'Search the EXACT error text first; a broad term (a status code, a model id) matches a great deal of code. '
       + 'Use it to find the code behind an error message, and the docs behind a settings question (docs/ and README.md explain every setting).',
     input_schema: obj({

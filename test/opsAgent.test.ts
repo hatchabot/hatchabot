@@ -10,6 +10,8 @@ import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.j
 import { createOpsServer, getOpsHandlers, OpsAuthError } from '../src/ops/opsServer.js';
 import { OPS_TOOLS_DENY, buildConfigCommands } from '../src/openclaw/configWriter.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { routeWorld } from './helpers/unjailedRoutes.js';
+import { OPS_AGENT_SEARCHES } from '../src/orchestrator/settings/searchUsage.js';
 
 /** The management agent: a propose-only key, a jail, locked-down tools. */
 
@@ -36,6 +38,17 @@ async function world() {
   return { store, secrets, provider, f };
 }
 const rpc = (method: string, params?: unknown, id: number | undefined = 1) => ({ jsonrpc: '2.0', id, method, params });
+
+/**
+ * `p`, or a failure naming the step after `ms`: a step that never comes ends
+ * the test there, in time for its finally to put the proxy and the settings
+ * back before the next test (HB-1631).
+ */
+const within = <T>(ms: number, what: string, p: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: nothing in ${ms} ms`)), ms); });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+};
 
 describe('creating the management agent', () => {
   it('works on a non-Claude source, is web-only, one per account, with Hatchabot’s definition', async () => {
@@ -135,6 +148,18 @@ describe('its door: reads run, changes only become proposals', () => {
     const names = JSON.parse(out.result.content[0].text).map((x: any) => x.name);
     expect(names).toContain('Recipe Box');
     expect(names).not.toContain('Secret Agent');
+  });
+
+  // Its own web searches are counted as the Hatchabot agent's, by the provider that answered (HB-0532; HB-1619 pins the wiring before it moves).
+  it('its web search is counted as the Hatchabot agent\'s', async () => {
+    // Every fetch the door makes is answered here: DuckDuckGo's page with one result (no Brave key is set).
+    vi.stubGlobal('fetch', (async () => new Response('<a class="result__a" href="https://docs.example.com/a">A</a>', { status: 200 })) as unknown as typeof fetch);
+    try {
+      const { door, store } = await ready();
+      const out = (await door.mcp('key-123', rpc('tools/call', { name: 'web_search', arguments: { query: 'release notes' } }))) as any;
+      expect(out.result.isError).toBe(false);
+      expect(store.searchHours('0000', '9999').map(({ agentId, provider, n }) => ({ agentId, provider, n }))).toEqual([{ agentId: OPS_AGENT_SEARCHES, provider: 'duckduckgo', n: 1 }]);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('a change is filed for the owner and nothing happens until THEY confirm', async () => {
@@ -247,34 +272,61 @@ describe('the ops proxy is bounded', () => {
     const { createOpsServer } = await import('../src/ops/opsServer.js');
     const net = await import('node:net');
     process.env.HATCHABOT_OPS_MAX_TUNNELS = '2';
-    // The far side is a socket that never connects, so each tunnel holds its
-    // slot. Nothing leaves this machine.
+    // The far side is a socket that never connects by itself: the test says when it has (its `ready`), so each
+    // tunnel holds its slot. Nothing leaves this machine.
     const dialed: import('node:net').Socket[] = [];
+    let onDial = (_ready: () => void) => {};
     const server = createOpsServer({
       mcp: async () => undefined,
       allowedHosts: () => ['api.example.com'],
-      dial: () => { const s = new net.Socket(); dialed.push(s); return s; },
+      dial: (_host, _port, ready) => { const s = new net.Socket(); dialed.push(s); onDial(ready); return s; },
+    });
+    // What the proxy writes to each manager, on its own end of the connection, as it writes it (the newest's).
+    let told: string[] = [];
+    server.on('connection', (s: import('node:net').Socket) => {
+      const mine: string[] = [];
+      told = mine;
+      const write = s.write.bind(s) as (...a: unknown[]) => boolean;
+      s.write = ((...a: unknown[]) => { mine.push(String(a[0])); return write(...a); }) as typeof s.write;
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     const port = (server.address() as { port: number }).port;
     const open: import('node:net').Socket[] = [];
-    const connect = (): Promise<string> => new Promise((resolve, reject) => {
+    type Tunnel = { answer: string; told: string[]; ready?: () => void };
+    // The proxy's answer, or '' once it dials the far end for this CONNECT, with what it has told the manager so far
+    // and how to say the far end has connected. Was: no answer within 400 ms meant held, and a 429 later than that
+    // on a busy machine read as held (HB-1631).
+    const connect = (): Promise<Tunnel> => within(5_000, "the proxy's answer to a CONNECT", new Promise((resolve, reject) => {
+      onDial = (ready) => resolve({ answer: '', told, ready });
       const sock = net.connect(port, '127.0.0.1', () => {
         sock.write(`CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from('ops:k').toString('base64')}\r\n\r\n`);
       });
       open.push(sock);
-      sock.once('data', (b: Buffer) => resolve(b.toString()));
+      sock.once('data', (b: Buffer) => resolve({ answer: b.toString(), told }));
       sock.once('error', reject);
-      setTimeout(() => resolve(''), 400); // no answer = the tunnel is being held
-    });
+    }));
+    /**
+     * Dialled, and held: the proxy tells the manager nothing until the far end connects, and 200 then. A proxy that
+     * answered before it (or never) passed "dialled" as held (HB-1631 review). The proxy's own work at a CONNECT is
+     * done in one go, so all it writes before the far end connects is written by the time the test is told it dialled.
+     */
+    const held = (t: Tunnel) => {
+      expect(t.answer).toBe('');
+      expect(t.told, 'the proxy answered before the far end connected').toEqual([]);
+      t.ready!();
+      expect(t.told, 'the tunnel was not opened when the far end connected').toEqual(['HTTP/1.1 200 Connection Established\r\n\r\n']);
+    };
     try {
-      expect(await connect()).toBe('');            // slot 1: held
-      expect(await connect()).toBe('');            // slot 2: held
-      expect(await connect()).toMatch(/429/);      // over the cap
+      held(await connect());                       // slot 1: held
+      held(await connect());                       // slot 2: held
+      expect((await connect()).answer).toMatch(/429/); // over the cap
+      // The tunnels close: the proxy's close handler on each far end, which gives its slot back,
+      // was added before this test's, so it has run once the test sees them closed. Was: 400 ms.
+      const farEndsClosed = Promise.all(dialed.map((s) => new Promise((r) => s.once('close', r))));
       open.forEach((s) => s.destroy());
       dialed.forEach((s) => s.destroy());
-      await new Promise((r) => setTimeout(r, 400));
-      expect(await connect()).not.toMatch(/429/);  // a freed slot is reusable
+      await within(5_000, 'the far ends to close', farEndsClosed);
+      held(await connect());                       // a freed slot is used: the proxy dials for it, and opens it
     } finally {
       delete process.env.HATCHABOT_OPS_MAX_TUNNELS;
       open.forEach((s) => s.destroy());
@@ -330,5 +382,150 @@ describe("the management agent's own notes", () => {
     // remember what it could not do.
     expect(opsSection('## What you can do changes')).toMatch(/look at the tools you have RIGHT NOW/i);
     expect(opsSection('## Memory')).toMatch(/Never record what you cannot do/i);
+  });
+});
+
+describe('night review: route refusals', () => {
+  it('the manager cannot be set up on a local model (its network cannot reach one)', async () => {
+    const { store, f, as } = await routeWorld();
+    store.insertAIProfile({ id: 'loc', ownerId: 'o', name: 'Ollama', vendor: 'local', kind: 'api_key', model: 'qwen', createdAt: 'now' } as never);
+    const r = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: as(), payload: { aiProfileId: 'loc' } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/can't use a local model/);
+    const none = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: as(), payload: {} });
+    expect(none.statusCode).toBe(400);
+  });
+});
+
+/** Night review, 2026-09-27: the ops proxy's cap is per manager, and idle tunnels close. */
+describe('the ops proxy, shared by several managers', () => {
+  it("one manager holding its whole cap does not starve another's, and an idle tunnel gives its slot back", async () => {
+    process.env.HATCHABOT_OPS_MAX_TUNNELS = '2';
+    // Long enough that k's tunnels are still held at its third CONNECT however busy the machine; then waited out, not slept.
+    process.env.HATCHABOT_OPS_TUNNEL_IDLE_MS = '2000';
+    const dialed: net.Socket[] = [];
+    let onDial = () => {};
+    const server = createOpsServer({
+      mcp: async () => undefined,
+      allowedHosts: (t) => (t === 'k' || t === 'm' ? ['api.example.com'] : undefined),
+      dial: () => { const s = new net.Socket(); dialed.push(s); onDial(); return s; },
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const open: net.Socket[] = [];
+    // The proxy's answer, or '' once it dials the far end for this CONNECT: the tunnel is held then. Was: no answer
+    // within 250 ms meant held, and a 429 that came later on a busy machine read as held (HB-1160).
+    const connect = (key: string): Promise<string> => within(5_000, `the proxy's answer to ${key}'s CONNECT`, new Promise((resolve) => {
+      onDial = () => resolve('');
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(`CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from(`ops:${key}`).toString('base64')}\r\n\r\n`);
+      });
+      open.push(sock);
+      sock.once('data', (b: Buffer) => resolve(b.toString()));
+      sock.once('error', () => resolve('error'));
+    }));
+    const closed = (s: net.Socket) => new Promise<void>((r) => { if (s.destroyed) r(); else s.once('close', () => r()); });
+    try {
+      expect(await connect('k')).toBe('');
+      expect(await connect('k')).toBe('');
+      expect(await connect('k')).toMatch(/429/);   // k is at its cap
+      expect(await connect('m')).toBe('');         // m is not starved by k
+      // k's tunnels sat idle past the timeout: the proxy closed them.
+      await within(2_000 + 5_000, "the proxy to close k's idle tunnels", Promise.all(open.slice(0, 2).map(closed)));
+      expect(await connect('k')).not.toMatch(/429/);
+    } finally {
+      delete process.env.HATCHABOT_OPS_MAX_TUNNELS;
+      delete process.env.HATCHABOT_OPS_TUNNEL_IDLE_MS;
+      open.forEach((s) => s.destroy());
+      dialed.forEach((s) => s.destroy());
+      server.close();
+    }
+  }, 20_000);
+
+  it('a manager that leaves while its door is checked dials nothing and keeps no slot (HB-0941)', async () => {
+    process.env.HATCHABOT_OPS_MAX_TUNNELS = '1';
+    const dialed: net.Socket[] = [];
+    const checks: Array<(ok: boolean) => void> = [];
+    // The server's own CONNECT handler, with sockets that reach nothing: nothing leaves this machine.
+    const server = createOpsServer({
+      mcp: async () => undefined,
+      allowedHosts: () => ['api.example.com'],
+      peerOk: () => new Promise<boolean>((r) => { checks.push(r); }),
+      dial: () => { const s = new net.Socket(); dialed.push(s); return s; },
+    });
+    const req = { url: 'api.example.com:443', headers: { 'proxy-authorization': `Basic ${Buffer.from('ops:k').toString('base64')}` } };
+    const turn = () => new Promise((r) => setImmediate(r));
+    try {
+      const leaving = new net.Socket();
+      server.emit('connect', req, leaving, Buffer.alloc(0));
+      expect(checks).toHaveLength(1);
+      leaving.destroy();
+      await turn();
+      checks[0]!(true);
+      await turn();
+      expect(dialed).toEqual([]);
+      // The cap's one slot is the next manager's.
+      const next = new net.Socket();
+      const refused: string[] = [];
+      next.end = ((answer: string) => { refused.push(answer); return next; }) as never;
+      server.emit('connect', req, next, Buffer.alloc(0));
+      checks[1]!(true);
+      await turn();
+      expect(refused).toEqual([]);
+      expect(dialed).toHaveLength(1);
+      next.destroy();
+    } finally {
+      delete process.env.HATCHABOT_OPS_MAX_TUNNELS;
+      dialed.forEach((s) => s.destroy());
+      server.close();
+    }
+  });
+
+  it('a manager that hangs up its half while its door is checked dials nothing either (HB-0941 review)', async () => {
+    process.env.HATCHABOT_OPS_MAX_TUNNELS = '1';
+    const dialed: net.Socket[] = [];
+    const checks: Array<(ok: boolean) => void> = [];
+    const server = createOpsServer({
+      mcp: async () => undefined,
+      allowedHosts: () => ['api.example.com'],
+      peerOk: () => new Promise<boolean>((r) => { checks.push(r); }),
+      dial: () => { const s = new net.Socket(); dialed.push(s); return s; },
+    });
+    // The server's end of each connection, to know when the client's FIN has reached it.
+    const theirs: net.Socket[] = [];
+    server.on('connection', (s: net.Socket) => theirs.push(s));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const ask = `CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from('ops:k').toString('base64')}\r\n\r\n`;
+    const clients: net.Socket[] = [];
+    const client = () => new Promise<net.Socket>((resolve) => {
+      const c = net.connect(port, '127.0.0.1', () => { c.write(ask); resolve(c); });
+      c.on('error', () => {});
+      clients.push(c);
+    });
+    try {
+      const leaving = await client();
+      await vi.waitFor(() => expect(checks).toHaveLength(1));
+      // It sends its FIN and waits: an http socket is half-open, so no close comes, and it is not destroyed.
+      const fin = new Promise((r) => theirs[0]!.once('end', r));
+      leaving.end();
+      await fin;
+      checks[0]!(true);
+      await new Promise((r) => setImmediate(r));
+      expect(dialed).toEqual([]);
+      // Its slot is the next manager's.
+      const next = await client();
+      const answer = new Promise<string>((r) => next.once('data', (b: Buffer) => r(b.toString())));
+      await vi.waitFor(() => expect(checks).toHaveLength(2));
+      checks[1]!(true);
+      await vi.waitFor(() => expect(dialed).toHaveLength(1));
+      // Its far end never answers here: no 429, nothing written yet.
+      expect(await Promise.race([answer, new Promise((r) => setTimeout(() => r('none'), 100))])).toBe('none');
+    } finally {
+      delete process.env.HATCHABOT_OPS_MAX_TUNNELS;
+      clients.forEach((s) => s.destroy());
+      dialed.forEach((s) => s.destroy());
+      server.close();
+    }
   });
 });

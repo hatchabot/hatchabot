@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ProviderError } from '../src/providers/provider.js';
 import { as } from './support/world.js';
 import { DEFAULT, gate, OTHER, patchWorld, pick, runningAgent, stop, tick, type PatchWorld } from './support/patchWorld.js';
+import { until } from './helpers/until.js';
 
 /**
  * PATCH /v1/agents/:id, what a change does and in which order (HB-0825),
@@ -50,8 +51,8 @@ const addSource = (w: PatchWorld, id = 'p2') =>
 const zswap = (w: PatchWorld) => { w.provider.swapState = { kind: 'zswap', compressed: true, swapDevices: [] }; };
 /** A fresh log: what the test set up is not the route's. */
 const fresh = (w: PatchWorld) => { w.log.length = 0; };
-/** Wait until `done` or a second. */
-const settle = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await tick(10); };
+/** Until `done`, failing with its code if it never comes (test/helpers/until.ts). */
+const settle = (done: () => boolean) => until(String(done).replace(/\s+/g, ' '), done);
 
 describe('PATCH /v1/agents/:id: a rename', () => {
   it('stored, then OpenClaw\'s name, then the Telegram bot\'s (its token read), started before the answer; the bot\'s members told once it took', async () => {
@@ -235,6 +236,28 @@ describe('PATCH /v1/agents/:id: the source and the model', () => {
     await settle(() => w.store.getAgent(id)!.classId === undefined);
     expect(w.store.getAgent(id)!.classId).toBeUndefined();
     expect(w.store.agentHold(id, 'class-detach')).toBeUndefined();
+  });
+
+  it('two decisions waiting on one class edit keep its stored mark until the last of them is made (HB-1622 review)', async () => {
+    const w = await world();
+    const id = await runningAgent(w);
+    w.store.upsertAgentClass({ id: 'c1', ownerId: w.owner, name: 'Fast', model: DEFAULT, image: 'hatchabot-runtime:latest' });
+    w.store.setAgentClassIf(id, null, 'c1');
+    const g = gate();
+    const info = w.provider.info.bind(w.provider);
+    w.provider.info = async (ref: string) => { g.reach(); await g.held; return info(ref); };
+    const edit = Promise.resolve(w.f.inject({ method: 'PUT', url: '/v1/agent-classes/c1', headers: as(), payload: { name: 'Fast', model: DEFAULT, image: 'hatchabot-runtime:latest' } }));
+    await g.reached;
+    w.provider.info = info;
+    // Set twice while its class's edit is under way (two tabs): two decisions wait for it.
+    expect((await w.patch(id, { model: OTHER })).json()).toMatchObject({ classDetached: 'pending' });
+    expect((await w.patch(id, { model: OTHER })).json()).toMatchObject({ classDetached: 'pending' });
+    fresh(w);
+    g.open();
+    await edit;
+    await settle(() => w.store.getAgent(id)!.classId === undefined && w.store.agentHold(id, 'class-detach') === undefined);
+    // The first decision lets it go; the mark a restart would decide it by goes only with the second.
+    expect(pick(w.log, 'setAgentClassIf', 'unhold:class-detach')).toEqual(['setAgentClassIf', 'unhold:class-detach']);
   });
 });
 

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,6 +15,8 @@ import { resolvePendingValues, stashPendingSecrets } from '../src/orchestrator/a
 import {
   AppError, checkCodeSize, codeSizeBound, fieldsToAsk, gitOnHost, hostGit, installRelease, manifestAt, mergeConfig, mirrorDir, parseManifest, parseSource, releaseTar, removeTasks, repoFor, resolveRelease, staleFilledFields, switchTo, syncTasks, taskTransitionPending, type AgentFacts,
 } from '../src/orchestrator/apps/apps.js';
+import { until } from './helpers/until.js';
+import { turnWatch } from './helpers/lockTurns.js';
 
 /**
  * Apps in agents (docs/apps-in-agents.md): a repo with hatchabot.json installed
@@ -42,8 +44,12 @@ const FACTS: AgentFacts = { slug: 'demo-agent', name: 'Demo', timezone: 'America
 // operations. Give their integration groups room for a loaded CI runner.
 const INTEGRATION_TIMEOUT = 30_000;
 
+// Each test's folders go when it ends (after its own describe's afterEach has
+// closed its app). Kept to the file's end, they were every test's repositories
+// and agent volumes in one afterAll, past 10 and then 30 seconds at load 60 to
+// 90 (HB-0383, HB-1631); a test's own are a handful.
 const tmp: string[] = [];
-afterAll(() => { for (const d of tmp) rmSync(d, { recursive: true, force: true }); });
+afterEach(() => { for (const d of tmp.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 const gitIn = (dir: string, ...a: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', dir, ...a]);
 /** A work tree's git folder: what repoFor gives for it, and what the reads take. */
@@ -2116,10 +2122,6 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
       f.inject({ method: 'POST', url: `/v1/agents/a1/app${suffix}`, headers: hdr, payload: { ...(source ? { source } : {}), values: { mailbox: 'demo@example.org' } } });
     return { store, provider, f, routes, dir, post };
   }
-  const until = async (ok: () => boolean) => {
-    for (let n = 0; n < 300; n++) { if (ok()) return; await new Promise((r) => setTimeout(r, 10)); }
-    throw new Error('did not settle');
-  };
   const names = (p: FakeAgent) => p.jobs.map((j) => j.name).sort();
 
   it('a request to install saved while an earlier one runs goes in after it, and is not deleted by it (HB-0256)', async () => {
@@ -2138,7 +2140,7 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     await inTests;
     expect((await w.post('/pending', other)).statusCode).toBe(200);
     letGo();
-    await until(() => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
+    await until('otherapp installed, with no request left waiting', () => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
     expect(names(w.provider)).toEqual(['otherapp-tick']);
     expect(w.store.listOperations(['a1']).map((o) => o.status)).toEqual(['succeeded', 'succeeded']);
     await w.f.close();
@@ -2160,7 +2162,7 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     await inTests;
     expect((await w.post('/pending', other)).statusCode).toBe(200);
     letGo();
-    await until(() => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
+    await until('otherapp installed, with no request left waiting', () => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
     expect(names(w.provider)).toEqual(['otherapp-tick']);
     await w.f.close();
   });
@@ -2191,7 +2193,7 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     w.store.setAgentState('a1', 'RUNNING');
     g.letGo();
     expect((await req).statusCode).toBe(200);
-    await until(() => w.store.getAgentApp('a1')?.app === 'demoapp' && !w.store.getAppPending('a1'));
+    await until('demoapp installed, with no request left waiting', () => w.store.getAgentApp('a1')?.app === 'demoapp' && !w.store.getAppPending('a1'));
     expect(names(w.provider)).toEqual(['demoapp-tick']);
     await w.f.close();
   });
@@ -2576,7 +2578,8 @@ describe('apps: what the 2026-10-22 review found', { timeout: INTEGRATION_TIMEOU
     const a = repoFor(git, { kind: 'git', url: src }, cache);
     await held;
     const b = repoFor(git, { kind: 'git', url: src }, cache);
-    await new Promise((r) => setTimeout(r, 100));
+    // Not a sleep for the second to clone meanwhile (HB-1631: was 100 ms): if it
+    // did not wait for the first, it calls git, and `seen` has a second clone.
     expect(existsSync(mirror)).toBe(false);
     letGo();
     expect(await a).toBe(mirror);
@@ -2849,7 +2852,7 @@ describe('apps: what the 2026-10-29 audit found', () => {
     let n = 0;
     const provider = {
       execShell: async () => ({ code: 0, stdout: '', stderr: '' }),
-      writeToVolume: async () => ({ code: 0, stdout: '', stderr: '' }),
+      files: { writeToVolume: async () => ({ code: 0, stdout: '', stderr: '' }) },
       exec: async (_ref: string, argv: string[]): Promise<ExecResult> => {
         if (argv[1] === 'list') return { code: 0, stdout: JSON.stringify({ jobs }), stderr: '' };
         if (argv[1] === 'add') { const id = `app-${++n}`; jobs.push({ id, name: argv[argv.indexOf('--name') + 1], enabled: !argv.includes('--disabled'), payload: { kind: 'command' } }); return { code: 0, stdout: JSON.stringify({ id }), stderr: '' }; }
@@ -2870,10 +2873,6 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
   const OWNER = 'owner-1';
   const hdr = { 'x-hatchabot-owner': OWNER };
   afterEach(() => { setStepHookForTests(undefined); });
-  const until = async (ok: () => boolean) => {
-    for (let n = 0; n < 500; n++) { if (ok()) return; await new Promise((r) => setTimeout(r, 10)); }
-    throw new Error('did not settle');
-  };
   async function world(o: { secrets?: { put(r: string, v: string): Promise<void>; get(r: string): Promise<string>; delete(r: string): Promise<void> }; appGit?: typeof hostGit } = {}) {
     const store = new Store(new Database(':memory:'));
     const provider = new FakeAgent();
@@ -2928,12 +2927,14 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
     await inRead;
     // A replacement request is saved meanwhile, its secrets under the same refs.
-    const replaced = w.post('/pending', { source: other, values: { mailbox: 'demo@example.org', second: 'new second value', first: 'new first value' } });
+    const turns = turnWatch();
+    const replaced = Promise.resolve(w.post('/pending', { source: other, values: { mailbox: 'demo@example.org', second: 'new second value', first: 'new first value' } }));
     await readIt;
-    await new Promise((r) => setTimeout(r, 100));
+    // It waits for the row's turn (HB-1631: was 100 ms for it to get there).
+    await turns.waitsOrEnds("the replacement waiting for the row's turn", replaced);
     letGo();
     expect((await replaced).statusCode).toBe(200);
-    await until(() => !w.store.getAppPending('a1') && w.configsWritten().length === 2);
+    await until('both requests installed, their two configs written', () => !w.store.getAppPending('a1') && w.configsWritten().length === 2);
     const pairs = w.configsWritten().map((c) => [c.first, c.second]);
     // Each install had one request's values: the old, then the new.
     expect(pairs).toEqual([['old first value', 'old second value'], ['new first value', 'new second value']]);

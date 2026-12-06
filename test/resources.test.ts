@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { parseByteSize } from '../src/providers/provider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
+import { as, seedRunningAgent } from './support/world.js';
+import { worlds, world } from './helpers/trackedWorlds.js';
 
 /** Live CPU and memory per agent (docker stats), scoped like everything else. */
 
@@ -79,5 +81,88 @@ describe('GET /v1/resources', () => {
     // Not the caller's agent: refused. All of mine: counts them.
     expect((await f.inject({ method: 'POST', url: '/v1/agents/theirs/resources/clear', headers: me, payload: {} })).statusCode).toBe(404);
     expect((await f.inject({ method: 'POST', url: '/v1/resources/clear', headers: me, payload: {} })).json().cleared).toBeGreaterThanOrEqual(3); // the machine owner clears every agent
+  });
+});
+
+afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
+
+describe('cap hits after a clear count again once a new container starts (audit #054)', () => {
+  it('a counter below the cleared baseline is a new one: it counts whole, and keeps counting past the old total', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const name = 'hatchabot-fixture-a1';
+    w.store.setAgentRuntimeRef(id, `docker://${name}`);
+    const row = (hits: number) => [{ name, cpuPct: 1, memBytes: 100, memLimitBytes: 1000, pids: 1, memCapHits: hits, memPeakBytes: 100 }];
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const shown = async () => {
+      clock += 4000; // past the three-second stats cache
+      const res = await w.f.inject({ method: 'GET', url: '/v1/resources', headers: as() });
+      expect(res.statusCode).toBe(200);
+      return res.json().hosts[0].containers.find((c: { agentId?: string }) => c.agentId === id).memCapHits as number;
+    };
+    w.provider.statsRows = row(1200);
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/resources/clear`, headers: as(), payload: {} })).statusCode).toBe(200);
+    expect(w.store.getAgent(id)!.memoryCapBaseline).toBe(1200);
+    // The same container hits its cap again: counted from the clear.
+    w.provider.statsRows = row(1230);
+    expect(await shown()).toBe(30);
+    // Rebuilt: the new container's counter starts again from zero.
+    w.provider.statsRows = row(50);
+    expect(await shown()).toBe(50);
+    expect(w.store.getAgent(id)!.memoryCapBaseline).toBeUndefined();
+    w.provider.statsRows = row(1300);
+    expect(await shown()).toBe(1300);
+    // The agent list reads the same way.
+    w.provider.infoOverride.set(`docker://${name}`, { memCapHits: 1300 });
+    const list = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() });
+    expect(list.json().find((a: { id: string }) => a.id === id).memoryCapHits).toBe(1300);
+  });
+
+  it('a new container that passed the old total before it was read still counts whole (HB-0234)', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const name = 'hatchabot-fixture-a1';
+    const mockRef = w.store.getAgent(id)!.runtimeRef!;
+    w.store.setAgentRuntimeRef(id, `docker://${name}`);
+    const row = (hits: number, startedAt: string) => [{ name, cpuPct: 1, memBytes: 100, memLimitBytes: 1000, pids: 1, memCapHits: hits, memPeakBytes: 100, startedAt }];
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const shown = async () => {
+      clock += 4000; // past the three-second stats cache
+      const res = await w.f.inject({ method: 'GET', url: '/v1/resources', headers: as() });
+      return res.json().hosts[0].containers.find((c: { agentId?: string }) => c.agentId === id).memCapHits as number;
+    };
+    const first = '2026-10-24T08:00:00.000Z', second = '2026-10-25T08:00:00.000Z';
+    w.provider.statsRows = row(1200, first);
+    await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/resources/clear`, headers: as(), payload: {} });
+    expect(w.store.getAgent(id)).toMatchObject({ memoryCapBaseline: 1200, memoryCapBaselineStartedAt: first });
+    w.provider.statsRows = row(1230, first);
+    expect(await shown()).toBe(30);
+    // Rebuilt, and under pressure: 1500 hits before anyone looked. All of them are the new container's.
+    w.provider.statsRows = row(1500, second);
+    expect(await shown()).toBe(1500);
+    expect(w.store.getAgent(id)!.memoryCapBaseline).toBeUndefined();
+    // The agent list judges by the container's start too.
+    w.store.clearMemoryPeaks(id, 1500, second);
+    w.provider.infoOverride.set(`docker://${name}`, { memCapHits: 1600, startedAt: '2026-10-26T08:00:00.000Z' });
+    const list = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() });
+    expect(list.json().find((a: { id: string }) => a.id === id).memoryCapHits).toBe(1600);
+    // A cap set takes the start with its baseline.
+    w.store.setAgentRuntimeRef(id, mockRef);
+    w.provider.infoOverride.set(mockRef, { memCapHits: 1600, startedAt: '2026-10-26T08:00:00.000Z' });
+    const cap = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { memoryCap: '2g' } });
+    expect(cap.statusCode).toBe(200);
+    expect(w.store.getAgent(id)).toMatchObject({ memoryCapBaseline: 1600, memoryCapBaselineStartedAt: '2026-10-26T08:00:00.000Z' });
+  });
+
+  it('a new container that has not reached the baseline shows its own hits in the agent list too', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.clearMemoryPeaks(id, 900);
+    w.provider.infoOverride.set(ref, { memCapHits: 40 });
+    const list = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() });
+    expect(list.json().find((a: { id: string }) => a.id === id).memoryCapHits).toBe(40);
   });
 });

@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach } from 'vitest';
 import { isCatalogued, parseRuntimeModels, runtimeModels } from '../src/orchestrator/sources/runtimeModels.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { rmSync } from 'node:fs';
+import { ok, deferred, dirs, closers, world } from './helpers/agentRoutesWorld.js';
 
 /**
  * Verbatim shape from a live OpenClaw 2026.7.1 claude-cli runtime — the one
@@ -77,5 +79,37 @@ describe('runtimeModels', () => {
     expect(await runtimeModels(p, runtimeRef, 'anthropic')).toEqual([]);
     p.exec = (async () => { throw new Error('container gone'); }) as any;
     expect(await runtimeModels(p, runtimeRef, 'anthropic')).toEqual([]);
+  });
+});
+
+const OWNER = 'user-owner';
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+afterEach(async () => {
+  for (const c of closers.splice(0)) await c();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('live model changes apply in the order they were asked (HB-0323)', () => {
+  it('an older `models set` still running does not end with its model on the runtime', async () => {
+    const w = await world();
+    await w.agent('model');
+    const entered = deferred(), gate = deferred();
+    let running = 'anthropic/claude-sonnet-5';
+    w.provider.exec = async (_r, a) => {
+      if (a[0] === 'models' && a[1] === 'set') { if (a[2]!.includes('haiku')) { entered.resolve(); await gate.promise; } running = a[2]!; }
+      return ok();
+    };
+    const older = w.f.inject({ method: 'POST', url: '/v1/agents/model/model', headers: H, payload: { model: 'claude-haiku-4-5' } });
+    await entered.promise;
+    const newer = w.f.inject({ method: 'POST', url: '/v1/agents/model/model', headers: H, payload: { model: 'claude-sonnet-5' } });
+    await new Promise((r) => setTimeout(r, 20));
+    gate.resolve();
+    const [a, b] = await Promise.all([older, newer]);
+    expect(a.json().live).toBe(true);
+    expect(b.json().live).toBe(true);
+    expect(w.store.getAgent('model')?.model).toBe('claude-sonnet-5');
+    expect(running).toContain('sonnet');
   });
 });

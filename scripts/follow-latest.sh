@@ -165,7 +165,7 @@ disk_stop() {
 # last failure (T_DLAST), not the tag's last try (review of HB-0637).
 disk_waiting() { [ "$T_DISK" -gt 0 ] && ( T_COUNT="$T_DISK"; T_LAST="${T_DLAST:-$T_LAST}"; tries_waiting ); }
 # disk_words TEXT: the list said_kind reads, a copy of
-# scripts/upgrade-helpers.sh's (test/nightScripts.test.ts holds them equal):
+# scripts/upgrade-helpers.sh's (test/driftGuards.test.ts holds them equal):
 # this runs from a copy of itself, and reads nothing of the release's before
 # its deploy script.
 disk_words() {

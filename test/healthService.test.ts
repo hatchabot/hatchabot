@@ -41,12 +41,15 @@ function world(opts: { timers?: { bootMs: number; everyMs: number } } = {}): Wor
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   const w = { store, live: new Map(), updates: [], measured: [], traced: [], warned: [], inFlight: new Set() } as unknown as World;
   const provider = {
-    updateMemory: async (ref: string, memory: string, swap?: string) => {
-      w.updates.push(ref);
-      const want = wantedLimits({ memory, ...(swap ? { swap } : {}) }, false);
-      w.live.set(ref, { running: true, dockerMemory: want.memoryMax, dockerMemorySwap: want.memoryMax + want.swapMax, cgroup: { memoryMax: want.memoryMax, swapMax: want.swapMax } });
+    resources: {
+      updateMemory: async (ref: string, memory: string, swap?: string) => {
+        w.updates.push(ref);
+        const want = wantedLimits({ memory, ...(swap ? { swap } : {}) }, false);
+        w.live.set(ref, { running: true, dockerMemory: want.memoryMax, dockerMemorySwap: want.memoryMax + want.swapMax, cgroup: { memoryMax: want.memoryMax, swapMax: want.swapMax } });
+      },
+      memoryLimitsLive: async (refs: string[]) => new Map(refs.flatMap((r) => (w.live.has(r) ? [[r, w.live.get(r)!] as const] : []))),
+      compressedSwap: async () => undefined,
     },
-    memoryLimitsLive: async (refs: string[]) => new Map(refs.flatMap((r) => (w.live.has(r) ? [[r, w.live.get(r)!] as const] : []))),
     execShellOnVolume: async (ref: string) => { w.measured.push(ref); return { code: 0, stdout: '4096\n', stderr: '' }; },
   } as unknown as RuntimeProvider;
   w.svc = createHealthChecks({
@@ -177,8 +180,7 @@ describe('the limits check', () => {
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Agent a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', runtimeRef: 'rt-a1' } as never);
     const provider = {
-      updateMemory: async () => {},
-      memoryLimitsLive: async () => { throw new Error('cannot connect to the Docker daemon'); },
+      resources: { updateMemory: async () => {}, memoryLimitsLive: async () => { throw new Error('cannot connect to the Docker daemon'); }, compressedSwap: async () => undefined },
     } as unknown as RuntimeProvider;
     const svc = createHealthChecks({
       store, providerFor: () => provider, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {},
@@ -198,10 +200,13 @@ describe('the limits check', () => {
     add('pruned', 'box', 'STOPPED');
     let laptop = { reachable: async () => false, read: async (): Promise<Map<string, LiveMemoryLimits>> => new Map() };
     const prov = (hostId: string) => ({
-      updateMemory: async () => {},
-      reachable: hostId === 'laptop' ? () => laptop.reachable() : async () => true,
-      // This machine's docker says it has neither container.
-      memoryLimitsLive: hostId === 'laptop' ? () => laptop.read() : async (refs: string[], o?: { missing?: Set<string> }) => { for (const r of refs) o?.missing?.add(r); return new Map(); },
+      runner: { reachable: hostId === 'laptop' ? () => laptop.reachable() : async () => true, dispose: () => {}, pushEmbedKeys: async () => {} },
+      resources: {
+        updateMemory: async () => {},
+        // This machine's docker says it has neither container.
+        memoryLimitsLive: hostId === 'laptop' ? () => laptop.read() : async (refs: string[], o?: { missing?: Set<string> }) => { for (const r of refs) o?.missing?.add(r); return new Map(); },
+        compressedSwap: async () => undefined,
+      },
     }) as unknown as RuntimeProvider;
     const svc = createHealthChecks({ store, providerFor: prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
     let sum = await svc.limitsCheck();

@@ -3,6 +3,8 @@ import { MACHINE_OWNER_ONLY } from '../src/api/routeContext.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { AgentEditBody, createAgentEdits, type AgentEditsDeps, type EditCaller } from '../src/orchestrator/lifecycle/agentEdits.js';
 import { patchWorld, runningAgent, type PatchWorld } from './support/patchWorld.js';
+import { rmSync } from 'node:fs';
+import { ok, deferred, dirs, closers, world } from './helpers/agentRoutesWorld.js';
 
 /**
  * The agent edits service on its own (HB-0825): its refusals are values,
@@ -88,5 +90,108 @@ describe('the agent edits service', () => {
   it('its body: what PATCH /v1/agents/:id parses', () => {
     expect(AgentEditBody.safeParse({ name: '  Larder ', memoryCap: null }).data).toEqual({ name: 'Larder', memoryCap: null });
     expect(AgentEditBody.safeParse({ nonsense: 1 }).data).toEqual({});
+  });
+});
+
+const OWNER = 'user-owner';
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+afterEach(async () => {
+  for (const c of closers.splice(0)) await c();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('two renames to one name at once (HB-0305)', () => {
+  it('one wins and the other is refused', async () => {
+    const w = await world();
+    await w.agent('one'); await w.agent('two');
+    const gate = deferred();
+    let calls = 0;
+    w.provider.info = (async () => { calls++; await gate.promise; return {}; }) as never;
+    (w.provider as unknown as { updateMemory(): Promise<void> }).updateMemory = async () => {};
+    const first = w.f.inject({ method: 'PATCH', url: '/v1/agents/one', headers: H, payload: { name: 'Pantry', memoryCap: '2g' } });
+    while (calls < 1) await new Promise((r) => setImmediate(r));
+    const second = await w.f.inject({ method: 'PATCH', url: '/v1/agents/two', headers: H, payload: { name: 'pantry', memoryCap: '2g' } });
+    expect(second.statusCode).toBe(409);
+    gate.resolve();
+    expect((await first).statusCode).toBe(200);
+    expect(w.store.listAgents(OWNER).filter((a) => a.name.toLowerCase() === 'pantry').map((a) => a.id)).toEqual(['one']);
+    // Answered, the hold is gone: another name goes through.
+    expect((await w.f.inject({ method: 'PATCH', url: '/v1/agents/two', headers: H, payload: { name: 'Cellar' } })).statusCode).toBe(200);
+  });
+
+  it('a create with the name a rename is saving is refused until the rename answers', async () => {
+    const w = await world();
+    await w.agent('one');
+    const gate = deferred();
+    let calls = 0;
+    w.provider.info = (async () => { calls++; await gate.promise; return {}; }) as never;
+    (w.provider as unknown as { updateMemory(): Promise<void> }).updateMemory = async () => {};
+    const rename = w.f.inject({ method: 'PATCH', url: '/v1/agents/one', headers: H, payload: { name: 'Kitchen', memoryCap: '2g' } });
+    while (calls < 1) await new Promise((r) => setImmediate(r));
+    const created = await w.f.inject({ method: 'POST', url: '/v1/agents', headers: H, payload: { name: 'kitchen', hostId: 'h1', aiProfileId: 'p1', telegram: false } });
+    expect(created.statusCode).toBe(409);
+    expect(created.json().error).toMatch(/being renamed/);
+    gate.resolve();
+    expect((await rename).statusCode).toBe(200);
+    expect(w.store.listAgents(OWNER).filter((a) => a.name.toLowerCase() === 'kitchen').map((a) => a.id)).toEqual(['one']);
+  });
+});
+
+describe('context caps (HB-0312, HB-0318)', () => {
+  /** A config entry the cap code reads and writes, as openclaw.json holds it. */
+  const statefulConfig = (w: Awaited<ReturnType<typeof world>>, hold?: { entered: ReturnType<typeof deferred>; gate: ReturnType<typeof deferred> }) => {
+    const cfg: { entry?: unknown } = {};
+    let first = true;
+    w.provider.execShell = async () => {
+      if (hold && first) { first = false; hold.entered.resolve(); await hold.gate.promise; }
+      return ok(cfg.entry === undefined ? '' : JSON.stringify(cfg.entry));
+    };
+    w.provider.exec = async (_r, a) => {
+      if (a[0] === 'config' && a[1] === 'set') cfg.entry = JSON.parse(a[3]!);
+      if (a[0] === 'config' && a[1] === 'unset') cfg.entry = undefined;
+      return ok();
+    };
+    return cfg;
+  };
+
+  it('a cap removed during its first apply is not left in the config (HB-0312)', async () => {
+    const w = await world();
+    await w.agent('cap');
+    const hold = { entered: deferred(), gate: deferred() };
+    const cfg = statefulConfig(w, hold);
+    const apply = w.f.inject({ method: 'PUT', url: '/v1/agents/cap/context-cap', headers: H, payload: { tokens: 100000 } });
+    await hold.entered.promise;
+    const clear = w.f.inject({ method: 'PUT', url: '/v1/agents/cap/context-cap', headers: H, payload: { tokens: null } });
+    await new Promise((r) => setTimeout(r, 20));
+    hold.gate.resolve();
+    const [a, c] = await Promise.all([apply, clear]);
+    expect(a.statusCode).toBe(200);
+    expect(c.json().outcome).toBe('applied');
+    expect(JSON.stringify(cfg.entry ?? null)).not.toContain('contextTokens');
+    expect(w.store.getContextCap('cap')).toBeUndefined();
+  });
+
+  it('a cap changed while stopped is written by the steward once it runs, on the same model (HB-0318)', async () => {
+    const w = await world();
+    await w.agent('stopped');
+    const cfg = statefulConfig(w);
+    cfg.entry = { models: [{ id: 'claude-sonnet-5', name: 'Sonnet', contextTokens: 100000 }] };
+    await w.provider.stop('mock://stopped');
+    w.store.setAgentState('stopped', 'STOPPED');
+    w.store.setContextCap('stopped', 100000, '2026-10-01T00:00:00.000Z');
+    w.store.markContextCapApplied('stopped', 'anthropic/claude-sonnet-5', '2026-10-01T00:00:00.000Z');
+    expect((await w.f.inject({ method: 'PUT', url: '/v1/agents/stopped/context-cap', headers: H, payload: { tokens: 200000 } })).json().outcome).toBe('pending');
+    expect((await w.f.inject({ method: 'POST', url: '/v1/agents/stopped/start?wait=1', headers: H, payload: {} })).statusCode).toBe(200);
+    expect((await w.f.inject({ method: 'POST', url: '/v1/ai-profiles/usage/sample', headers: H, payload: {} })).statusCode).toBe(200);
+    expect(JSON.stringify(cfg.entry)).toContain('"contextTokens":200000');
+    const cap = w.store.getContextCap('stopped')!;
+    expect(cap.appliedAt! >= cap.setAt).toBe(true);
+    // Written once: the next pass has nothing to do.
+    const writes = () => w.provider.execLog.length;
+    const n = writes();
+    expect((await w.f.inject({ method: 'POST', url: '/v1/ai-profiles/usage/sample', headers: H, payload: {} })).statusCode).toBe(200);
+    expect(writes()).toBe(n);
   });
 });

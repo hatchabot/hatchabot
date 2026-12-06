@@ -54,7 +54,6 @@ function world(): World {
   w.ms = createMemorySearch({
     store, secrets: {} as never, providerFor: () => provider as never, trace: () => () => {},
     dataDir: dir, defaultBase: 'runtime:test',
-    switchPendingFor: (a) => (a.embedMode ?? 'baked') !== (a.appliedEmbedMode ?? 'baked'),
     isInFlight: (id) => w.inFlight.has(id),
     lastActiveFor: async (a) => w.last[a.id],
     kickRebuild: (id) => { w.kicked.push(id); return true; },
@@ -102,10 +101,24 @@ describe('the machines', () => {
 describe("the fleet's engine", () => {
   it('counts the local, live, non-manager agents, and the switches owed', () => {
     const w = world();
+    turnOn();
     w.agent('a1'); w.store.setAgentEmbedMode('a1', 'shared'); w.store.setAgentEmbedApplied('a1', 'shared');
     w.agent('a2'); w.store.setAgentEmbedMode('a2', 'shared');
     w.agent('a3', { state: 'ARCHIVED' } as Partial<Agent>);
     expect(w.ms.fleetView()).toEqual({ default: 'baked', total: 2, shared: 2, pending: 1 });
+  });
+
+  it('a switch is owed on this machine\'s agents only, never the manager\'s, and never one to the shared service while it is off (HB-1619: the rule was registerRoutes\')', () => {
+    const w = world();
+    const shared = w.agent('a1'); w.store.setAgentEmbedMode('a1', 'shared');
+    const back = w.agent('a2'); w.store.setAgentEmbedMode('a2', 'baked'); w.store.setAgentEmbedApplied('a2', 'shared');
+    const away = w.agent('a3', { hostId: 'r1' } as Partial<Agent>); w.store.setAgentEmbedMode('a3', 'shared');
+    const manager = w.agent('a4', { ops: true } as Partial<Agent>); w.store.setAgentEmbedMode('a4', 'shared');
+    const done = w.agent('a5'); w.store.setAgentEmbedMode('a5', 'shared'); w.store.setAgentEmbedApplied('a5', 'shared');
+    const pending = () => [shared, back, away, manager, done].map((a) => w.ms.switchPendingFor(w.store.getAgent(a.id)!));
+    expect(pending()).toEqual([false, true, false, false, false]);
+    turnOn();
+    expect(pending()).toEqual([true, true, false, false, false]);
   });
 
   it('refuses the shared default while the service is off, and writes it once on', async () => {

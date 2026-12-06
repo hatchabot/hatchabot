@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { until } from './helpers/until.js';
 
 /**
  * A volume import that times out (or whose client dies) is reported only once
@@ -141,13 +142,32 @@ describe('a download from a volume that stalls fails instead of hanging (#217)',
   };
 
   it('docker sends nothing and never exits: the download fails and its one-shot is removed', async () => {
-    const p = provider('exec sleep 10');
-    const t0 = Date.now();
-    const r = await drain(p.streamFromVolume(REF, ['cat', '/home/node/notes.md']));
-    expect(String(r.err)).toMatch(/stalled/);
-    expect(Date.now() - t0).toBeLessThan(3000);
-    for (let i = 0; i < 40 && !existsSync(join(dir, 'removed')); i++) await new Promise((res) => setTimeout(res, 50));
-    expect(readFileSync(join(dir, 'argv.log'), 'utf8')).toContain(`rm -f ${/--name (\S+)/.exec(readFileSync(join(dir, 'argv.log'), 'utf8'))![1]}`);
+    // Its docker hangs until the test lets it go (a minute at most, so none outlives a failed test), then
+    // leaves a mark: the download must fail on its own deadline while docker still hangs, whatever the
+    // machine's load (HB-1631), where a wall-clock budget of 3 s stood for "before docker ends".
+    // The deadline's look is an interval on a clock the test moves (setInterval and Date faked), from docker's
+    // start: nothing at 999 ms of the file's 1000, the stall at 1000. A wait on the wall clock alone also passed a
+    // deadline floored at 10 s (HB-1631 review).
+    const go = join(dir, 'go'), ended = join(dir, 'ended');
+    const p = provider(`i=0; while [ ! -e ${JSON.stringify(go)} ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; touch ${JSON.stringify(ended)}`);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    try {
+      let r: Awaited<ReturnType<typeof drain>> | undefined;
+      void drain(p.streamFromVolume(REF, ['cat', '/home/node/notes.md'])).then((x) => { r = x; });
+      // The stub notes each call as it starts; the deadline's look is set as the one-shot's docker is.
+      await until('docker to be asked to run the one-shot', () => existsSync(join(dir, 'argv.log')) && /^run /m.test(readFileSync(join(dir, 'argv.log'), 'utf8')));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(r, 'the download failed before its deadline').toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await until('the download to end while its docker still hangs', () => r);
+      expect(String(r!.err)).toMatch(/stalled/);
+      expect(existsSync(ended)).toBe(false);
+      await until('its one-shot to be removed', () => existsSync(join(dir, 'removed')));
+      expect(readFileSync(join(dir, 'argv.log'), 'utf8')).toContain(`rm -f ${/--name (\S+)/.exec(readFileSync(join(dir, 'argv.log'), 'utf8'))![1]}`);
+    } finally {
+      vi.useRealTimers();
+      writeFileSync(go, '');
+    }
   });
 
   it('a slow transfer that keeps moving is not cut off', async () => {

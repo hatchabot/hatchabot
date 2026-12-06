@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { Jar, publicApp, type PublicApp } from './helpers/publicApp.js';
+import { Jar, publicApp, type PublicApp, PUBLIC_HOST } from './helpers/publicApp.js';
 import { totp } from '../src/api/signIn/totp.js';
 import { PASS_COOKIE } from '../src/api/publicAccess.js';
+import { SESSION_COOKIE_NAME } from '../src/api/signIn/sessionCookie.js';
+import { parseFunnelStatus, targetsPort } from '../src/ops/tailnet.js';
+import { evaluateSafeguards, failingSafeguards } from '../src/api/safeguards.js';
+import { connect } from 'node:net';
+import { until } from './helpers/until.js';
 
 let h: PublicApp | undefined;
 afterEach(async () => { await h?.close(); h = undefined; });
@@ -244,5 +249,151 @@ describe('the public listener: the visitor\'s address (HB-0057)', () => {
     await h.pub('/', { headers: { 'x-forwarded-for': '' } });
     await h.pub('/', { headers: { 'x-forwarded-for': '' } });
     expect(warned.filter((m) => m === 'public.no_client_address')).toHaveLength(1);
+  });
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const raw = (port: number, text: string | Buffer, waitMs = 700): Promise<string> => new Promise((resolve) => {
+  const s = connect(port, '127.0.0.1', () => s.write(text));
+  let out = ''; s.on('data', (d) => { out += d.toString(); }); s.on('error', () => {});
+  s.on('close', () => resolve(out));
+  setTimeout(() => { s.destroy(); resolve(out); }, waitMs);
+});
+
+describe('before sign-in, the public address reads almost nothing', () => {
+  it('a large body is refused by its declared length, whatever its content type; a body with no length is refused', async () => {
+    h = await publicApp({ fullRoutes: true });
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const post = (headers: Record<string, string>, body: Buffer | string) => fetch(`http://127.0.0.1:${h!.port}/v1/login`, { method: 'POST', headers: { 'x-forwarded-for': '203.0.113.9', ...headers }, body });
+    // The app accepts hundreds of megabytes of application/octet-stream on any route (imports, uploads).
+    expect((await post({ 'content-type': 'application/octet-stream' }, Buffer.alloc(300 * 1024, 0x41))).status).toBe(413);
+    expect((await post({ 'content-type': 'application/json' }, JSON.stringify({ username: 'x', password: 'y'.repeat(300 * 1024) }))).status).toBe(413);
+    // Never read at all: the answer comes although the body is never sent.
+    const lied = await raw(h.port, `POST /v1/login HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\nContent-Type: application/octet-stream\r\nContent-Length: 250000000\r\n\r\n`);
+    expect(lied).toMatch(/^HTTP\/1\.1 413/);
+    const chunked = await raw(h.port, `POST /v1/login HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n`);
+    expect(chunked).toMatch(/^HTTP\/1\.1 411/);
+    // A normal sign-in is untouched, and the private address keeps its own limits.
+    expect((await h.pub('/v1/login', { body: { username: 'nobody', password: 'wrong' } })).status).toBe(401);
+    const priv = await h.app.inject({ method: 'POST', url: '/v1/login', headers: { 'content-type': 'application/octet-stream' }, payload: Buffer.alloc(300 * 1024, 0x41) });
+    expect(priv.statusCode).not.toBe(413);
+  }, 30_000);
+
+  it('an address the router cannot decode gets a bare 400 and never reaches the app', async () => {
+    h = await publicApp();
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const bad = await raw(h.port, `GET /%zz HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\n\r\n`);
+    expect(bad).toMatch(/^HTTP\/1\.1 400/);
+    expect(bad).not.toContain('FST_ERR');
+  });
+
+  it('/v1/config tells a stranger what the sign-in screen needs and no more', async () => {
+    h = await publicApp({ fullRoutes: true, env: { HATCHABOT_PUBLIC_URL: 'https://box.example.com', HATCHABOT_NOTICE: 'Maintenance on Sunday' } });
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const pub = (await h.pub('/v1/config')).json;
+    expect(pub).toMatchObject({ authMode: 'accounts', publicAddress: true, needsSetup: false });
+    for (const k of ['appUrl', 'notice', 'maxAgentsPerAccount', 'rebuildConcurrency', 'setupCodeRequired']) expect(pub, k).not.toHaveProperty(k);
+    const priv = (await h.app.inject({ url: '/v1/config' })).json();
+    expect(priv).toHaveProperty('rebuildConcurrency');
+    expect(priv.notice).toBe('Maintenance on Sunday');
+  });
+});
+
+describe('open sockets do not outlive public access', () => {
+  /** The app's end of each console socket the public listener handed on. */
+  let ends: import('node:net').Socket[] = [];
+  const echo = (app: import('fastify').FastifyInstance) => {
+    ends = [];
+    app.server.on('upgrade', (_req, socket: import('node:net').Socket) => {
+      ends.push(socket);
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+      socket.on('data', (d: Buffer) => socket.write(d)); socket.on('error', () => {});
+    });
+  };
+  const open = async (port: number) => {
+    const s = connect(port, '127.0.0.1');
+    const state = { got: '', closed: false };
+    s.on('data', (d) => { state.got += d.toString(); }); s.on('error', () => {}); s.on('close', () => { state.closed = true; });
+    await new Promise((r) => s.once('connect', r));
+    s.write('GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    // Each wait is for what it waits for, not a fixed time (HB-1631).
+    await until('the console socket to be answered, or closed', () => state.got.includes('\r\n\r\n') || state.closed);
+    return { s, state };
+  };
+
+  it('a console socket is dropped the moment a safeguard goes off', async () => {
+    h = await publicApp({ extra: echo });
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const { s, state } = await open(h.port);
+    expect(state.got).toContain('101');
+    s.write('ping');
+    await until('the console socket to echo ping', () => state.got.includes('ping'));
+    h.app.publicAccess!.setProbes({ autoUpgrade: async () => ({ ok: false, why: 'the timer was removed' }) });
+    await h.app.publicAccess!.evaluate();
+    // Dropped by the evaluation itself, not later: its end is destroyed when evaluate() answers.
+    expect(ends.map((e) => e.destroyed)).toEqual([true]);
+    await until('the browser to see the console socket close', () => state.closed);
+  });
+
+  it('turning public access off finishes at once with a socket open, and closes it', async () => {
+    h = await publicApp({ extra: echo });
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    const { state } = await open(h.port);
+    expect(state.got).toContain('101');
+    const done = await Promise.race([h.app.publicAccess!.stopListener().then(() => 'stopped'), sleep(3000).then(() => 'hung')]);
+    expect(done).toBe('stopped');
+    // Nothing answers on its port. Asked at once: the listener held the port until now, and once it is
+    // free another test file's app can choose it and answer there (HB-1495).
+    await expect(fetch(`http://127.0.0.1:${h.port}/healthz`)).rejects.toThrow();
+    expect(ends.map((e) => e.destroyed)).toEqual([true]);
+    await until('the browser to see the console socket close', () => state.closed);
+  });
+
+  it('a sign-in used only for a socket is recorded and announced like any other', async () => {
+    const sent: string[] = [];
+    h = await publicApp({ probes: { telegram: async (to) => { sent.push(to); return true; } }, extra: (app) => {
+      app.server.on('upgrade', (req, socket) => {
+        const p = app.principalFromCookieHeader!(req.headers.cookie, true);
+        if (!p || app.publicAccess!.refuseSession(req, p.ownerId)) { socket.destroy(); return; }
+        socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+      });
+    } });
+    const owner = await h.addAccount('owner', { owner: true });
+    const m = await h.addAccount('member');
+    await h.app.publicAccess!.evaluate();
+    // Who can use a sign-in for a socket and nothing else: a chat-only guest the owner lets in without a second factor.
+    process.env.HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR = '1';
+    h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'host-local', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    h.store.insertMembership({ id: 'm1', agentId: 'a1', userId: m.id, role: 'member', status: 'active', webChat: true } as never);
+    const jar = new Jar();
+    await h.pub('/v1/login', { body: { username: 'member', password: m.password }, jar });
+    const answer = await raw(h.port, `GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${jar.header()}\r\n\r\n`);
+    expect(answer).toContain('101');
+    expect(h.store.listSecurityLog().find((e) => e.kind === 'public.signin')).toMatchObject({ ownerId: m.id });
+    expect(sent.sort()).toEqual([m.id, owner.id].sort());
+  });
+});
+
+describe('smaller things', () => {
+  it('the public pass and the device cookie are among the cookies never forwarded to an agent\'s gateway', () => {
+    for (const name of ['__Host-hatchabot_session', 'hatchabot_session', '__Host-hatchabot_pub', '__Host-hatchabot_factor', '__Host-hatchabot_device']) expect(SESSION_COOKIE_NAME.test(name), name).toBe(true);
+    for (const name of ['openclaw_session', 'hatchabot_sessionx', 'theme']) expect(SESSION_COOKIE_NAME.test(name), name).toBe(false);
+  });
+
+  it('Funnel pointed at the private port is seen whatever name the target uses; unreadable fails while public access is on', () => {
+    const st = (proxy: string) => parseFunnelStatus(JSON.stringify({ AllowFunnel: { 'box.example.com:443': true }, Web: { 'box.example.com:443': { Handlers: { '/': { Proxy: proxy } } } } })).entries[0]!;
+    for (const target of ['http://127.0.0.1:8080', 'http://localhost:8080', 'http://192.168.1.20:8080', 'http://100.64.0.1:8080/', 'https+insecure://box:8080', 'http://[::1]:8080']) expect(targetsPort(st(target), 8080), target).toBe(true);
+    for (const target of ['http://127.0.0.1:18080', 'http://127.0.0.1:808', 'http://127.0.0.1:8092']) expect(targetsPort(st(target), 8080), target).toBe(false);
+    const facts = { authMode: 'accounts', managed: false, admins: [{ id: 'a', name: 'o', totp: 1, passkeyRpIds: [] }], invitedOnly: true, ownerHeader: false,
+      ports: { main: 8080, public: 8092, ops: 8091, embed: 8093 }, autoUpgrade: { ok: true }, loginFailLimit: 10 };
+    expect(failingSafeguards(evaluateSafeguards({ ...facts, funnelOnPrivatePort: undefined, publicOn: true })).map((c) => c.id)).toEqual(['separate-listener']);
+    expect(failingSafeguards(evaluateSafeguards({ ...facts, funnelOnPrivatePort: undefined, publicOn: false }))).toEqual([]); // before it is on, "not known" is not a refusal
+    expect(failingSafeguards(evaluateSafeguards({ ...facts, funnelOnPrivatePort: false, publicOn: true }))).toEqual([]);
   });
 });

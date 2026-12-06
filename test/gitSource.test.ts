@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { firstThen, heldPort, onFreePort, TAKEN } from './helpers/ports.js';
 import { buildGitRemovalScript, buildGitSyncScript, normalizeGitUrl, gitSyncReason, buildPublicGitSyncScript, isPublicGitUrl } from '../src/orchestrator/apps/gitSource.js';
+import { makeWorld, seedRunningAgent, as } from './support/world.js';
+import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
+import * as gitSource from '../src/orchestrator/apps/gitSource.js';
+import { exportTemplate, parseTemplate } from '../src/orchestrator/transfer/template.js';
 
 describe('runtime directories cannot become repo clones or removals (HB-0707)', () => {
   it('refuses reserved names at both clone script builders', () => {
@@ -390,5 +394,68 @@ describe('HB-0237: the sync scripts refuse a mount name with shell syntax', () =
     expect(() => buildGitSyncScript({ mountName: 'x$(id)', sshUrl: 'git@git.example.org:example-owner/x.git', host: 'git.example.org' }, 'QkFTRTY0', commit)).toThrow(/not allowed/);
     expect(() => buildPublicGitSyncScript({ mountName: '../x', httpsUrl: 'https://git.example.org/example-owner/x.git' }, commit)).toThrow(/not allowed/);
     expect(buildGitSyncScript({ mountName: 'defs.v2', sshUrl: 'git@git.example.org:example-owner/defs.v2.git', host: 'git.example.org' }, 'QkFTRTY0', commit)).toContain('defs.v2');
+  });
+});
+
+describe('git URLs (night review)', () => {
+  it('an ssh:// URL on another port than 22 is not accepted (it used to be cloned from 22)', async () => {
+    const { normalizeGitUrl } = await import('../src/orchestrator/apps/gitSource.js');
+    expect(normalizeGitUrl('ssh://git@gitea.example.com:2222/me/notes.git')).toBeNull();
+    expect(normalizeGitUrl('ssh://git@gitea.example.com:22/me/notes.git')?.sshUrl).toBe('git@gitea.example.com:me/notes.git');
+    expect(normalizeGitUrl('ssh://git@gitea.example.com/me/notes.git')?.repoName).toBe('notes');
+  });
+});
+
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+describe('data sources: the limit a copy can carry, and one name per agent (audit #070, #073)', () => {
+  const repo = (i: number) => ({ id: `ds-${i}`, agentId: 'a1', kind: 'git' as const, access: 'ro' as const, mountName: `notes-${i}`, repoUrl: `https://example.test/household/notes-${i}.git`, createdAt: 'now' });
+
+  it('a 33rd source is refused before anything is written, so the agent still exports and reads back', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    for (let i = 0; i < MAX_DATA_SOURCES; i++) w.store.insertDataSource(repo(i));
+    const keys = vi.spyOn(gitSource, 'generateDeployKey');
+    const secretsBefore = w.secrets.map.size;
+    const added = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/data-sources', headers: as(), payload: { kind: 'git', access: 'ro', repoUrl: 'https://example.test/household/recipes.git' } });
+    expect(added.statusCode).toBe(409);
+    expect(added.json().error).toMatch(/already has 32 data sources/);
+    expect(w.store.listDataSources('a1')).toHaveLength(MAX_DATA_SOURCES);
+    expect(keys).not.toHaveBeenCalled();
+    expect(w.secrets.map.size).toBe(secretsBefore);
+    const pub = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/data-sources', headers: as(), payload: { kind: 'git', access: 'ro', repoUrl: 'https://example.test/household/recipes.git', public: true } });
+    expect(pub.statusCode).toBe(409);
+    // What it has is still a template that reads back.
+    w.provider.execResponses.set('sh', { code: 0, stdout: 'Helps the household cook.', stderr: '' });
+    const exported = await exportTemplate({ store: w.store, provider: w.provider }, 'a1');
+    expect(parseTemplate(exported.data).dataNeeds).toHaveLength(MAX_DATA_SOURCES);
+  });
+
+  it('two adds of repos with one name at once: one is added, the other refused', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    w.store.setAgentState('a1', 'STOPPED');
+    vi.spyOn(gitSource, 'generateDeployKey').mockReturnValue({ privateKey: 'made-up private half', publicKey: 'made-up public half' });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let saving = 0;
+    const put = w.secrets.put.bind(w.secrets);
+    w.secrets.put = async (ref: string, v: string) => { if (ref.startsWith('data-source/')) { saving++; await gate; } return put(ref, v); };
+    const add = (owner: string) => w.f.inject({ method: 'POST', url: '/v1/agents/a1/data-sources', headers: as(), payload: { kind: 'git', access: 'rw', repoUrl: `https://example.test/${owner}/shared-notes.git` } });
+    try {
+      // The first is saving its deploy key when the second arrives.
+      const first = add('alder');
+      await vi.waitFor(() => expect(saving).toBe(1));
+      const second = await Promise.race([add('birch'), new Promise<'still saving'>((r) => setTimeout(() => r('still saving'), 1000))]);
+      expect(second === 'still saving' ? second : second.statusCode).toBe(409);
+      expect(saving).toBe(1);
+      release();
+      expect((await first).statusCode).toBe(200);
+    } finally { release(); }
+    expect(w.store.listDataSources('a1').map((d) => d.mountName)).toEqual(['shared-notes']);
+    // Once the first is in, the name stays taken; and a different name is still fine.
+    expect((await add('cedar')).statusCode).toBe(409);
+    const other = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/data-sources', headers: as(), payload: { kind: 'git', access: 'rw', repoUrl: 'https://example.test/alder/garden-log.git' } });
+    expect(other.statusCode).toBe(200);
   });
 });

@@ -11,6 +11,7 @@ import { registerRoutes } from '../src/api/routes.js';
 import { agentUsage } from '../src/orchestrator/usage/usage.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { fakeUsage } from './helpers/usageFake.js';
+import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 
 class MemSecrets implements SecretStore {
   map = new Map<string, string>();
@@ -388,5 +389,35 @@ describe('the reader script and the agent database (review, 2026-09-29)', () => 
     provider.usage.set('*', { code: 3, stdout: '', stderr: 'usage read failed for kitchen: database is locked' });
     await sampleAgentUsage({ store, providerFor: () => provider }, store.getAgent('a1')!);
     expect(store.latestTokenTotal('a1')).toBeUndefined();
+  });
+});
+
+const HOUR = 3_600_000, DAY = 86_400_000;
+
+const NOW = Date.parse('2026-10-20T12:00:00Z');
+
+describe('a partial transcript read is not a counter reading (usage #3)', () => {
+  it('rows the reader could not decode: the profile is kept, no token total is written', async () => {
+    const store = new Store(new Database(':memory:'));
+    const provider = new MockProvider();
+    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+    const { runtimeRef } = await provider.provision({ agentId: 'a', slug: 'a', workspace: { files: {}, configPatch: { agentId: 'a', authMode: 'api-key' } as never }, env: {} });
+    await provider.start(runtimeRef);
+    store.insertAgent({ id: 'a', ownerId: OWNER, name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const read = (input: number, bad: number) => ({ models: { 'claude-opus-4-8': { calls: 2, input, output: 10, cacheRead: 0, cacheWrite: 0, sessions: 1 } }, sessions: 1, first: NOW - HOUR, last: NOW, bad, window: { since: NOW - 30 * DAY, models: {} } });
+    const deps = { store, providerFor: () => provider };
+    provider.usage.set(runtimeRef, read(2_000_000, 0));
+    await sampleAgentUsage(deps, store.getAgent('a')!, NOW);
+    expect(store.latestTokenTotal('a')).toBe(2_000_010);
+    // A row that would not decode: the total read is smaller than the truth. Not stored.
+    provider.usage.set(runtimeRef, read(1_000_000, 1));
+    await sampleAgentUsage(deps, store.getAgent('a')!, NOW + 10 * 60_000);
+    expect(store.latestTokenTotal('a')).toBe(2_000_010);
+    expect(store.modelProfiles(['a']).get('a')).toBeTruthy();
+    // The next whole read counts only what is new.
+    provider.usage.set(runtimeRef, read(2_100_000, 0));
+    await sampleAgentUsage(deps, store.getAgent('a')!, NOW + 20 * 60_000);
+    expect(store.latestTokenTotal('a')).toBe(2_100_010);
   });
 });

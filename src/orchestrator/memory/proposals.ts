@@ -101,13 +101,14 @@ export function createProposals(deps: ProposalsDeps): Proposals {
     // A model turn: the provider's default exec timeout (60 s) killed any
     // distillation over a minute and called it "no usable distillation";
     // and held like a consult, so it does not interleave with one (audit, 2026-10-23).
-    if (!turns.take(child.id)) return refused(429, 'It is already answering something — try again when that finishes.');
+    const turn = turns.take(child.id);
+    if (!turn) return refused(429, 'It is already answering something — try again when that finishes.');
     let res;
     try {
       res = await providerFor(child.hostId).exec(child.runtimeRef!, [
         'agent', '--agent', child.slug, '-m', prompt,
       ], { timeoutMs: ASK_TIMEOUT_MS });
-    } finally { turns.release(child.id); }
+    } finally { turn(); }
     const text = (res.stdout || '').trim();
     if (res.code !== 0 || text.length < 40) {
       return refused(502, 'The agent produced no usable distillation — try again or give a topic.');

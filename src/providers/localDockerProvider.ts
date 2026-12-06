@@ -8,12 +8,22 @@ import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  AgentBrowsers,
+  AgentContainers,
+  ContainerResources,
+  EmbedderHost,
   ExecResult,
+  HostAddresses,
+  ImageBuilds,
   LiveMemoryLimits,
+  OneShots,
+  OpsJails,
+  RunnerMachine,
   RuntimeInfo,
   RuntimeProvider,
   RuntimeSpec,
   RuntimeStatus,
+  VolumeFiles,
 } from './provider.js';
 import { EmbedderUntouchedError, IMAGE_FACTS_FORMAT, type ImageFacts, type ImagesInUse, type ImageTagInfo, isDiskFull, parseImageFacts, OneShotNotGoneError, ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, parseByteSize, parseCgroupMemory, parseChannelsLabel, parseEmbedEngineLabel, parsePluginInstallLabel, parsePluginsLabel, runConfigId, type ContainerStats, type EmbedEngine } from './provider.js';
 import { CONTAINER_GEN } from '../domain/rebuildPolicy.js';
@@ -90,11 +100,12 @@ const NO_SUCH_NETWORK = /network \S+ not found|no such network|network not found
  * Shells out to the docker CLI rather than a client library: fewer deps, and
  * every operation here is coarse enough that process spawn cost is noise.
  */
-import { DEFAULT_PREFIX, dockerNames, LEGACY_PREFIXES } from './dockerNames.js';
+import { DEFAULT_PREFIX, dockerNames, LEGACY_PREFIXES } from '../domain/dockerNames.js';
 import { dockerConnArgs } from './runnerEndpoint.js';
 import { STATE_CACHE_EXCLUDES } from './volumeCopy.js';
 import { processAlive } from '../domain/processAlive.js';
 import { imageRepository } from '../domain/imageRepository.js';
+import { cachedReads, coalescer, underWay } from '../util/queues.js';
 export { DEFAULT_PREFIX, LEGACY_PREFIXES };
 /** Docker image reference: repo[:tag] — no leading dash, so it can't parse as a flag. */
 /** basename() for a model path — the container sees the file under /models. */
@@ -158,7 +169,7 @@ const NOT_WRITING = new Set(['created', 'exited', 'dead']);
  * only after its removal or a look at how it ended is done, and any give-up
  * is noted (HB-0509, fourth and fifth reviews).
  */
-const IN_FLIGHT = new Set<string>();
+const IN_FLIGHT = underWay();
 
 /**
  * The containers this process's model copies are reading from (copyFromImage,
@@ -166,7 +177,7 @@ const IN_FLIGHT = new Set<string>();
  * whole copy, and a runner's copy of the model over its link can take past
  * ONESHOT_STALE_MS: the sweep would take it from under the copy.
  */
-const COPYING = new Set<string>();
+const COPYING = underWay();
 
 /**
  * Each volume's lock in this process, by #volumeKey (HB-0509, sixth review).
@@ -215,6 +226,10 @@ export function inFlightCountForTests(): number {
 export function volumeEntriesForTests(volume?: string): number {
   const counts = (k: string) => volume === undefined || k.endsWith(`|${volume}`);
   return [GIVEN_UP, LOOKED, UNLISTED, VOLUME_LOCKS].reduce((n, m) => n + [...m.keys()].filter(counts).length, 0);
+}
+/** Tests: whether a restore or import has taken its place for this volume (by name) and waits there, not yet holding it. */
+export function restoreWaitsForTests(volume: string): boolean {
+  return [...VOLUME_LOCKS].some(([k, l]) => k.endsWith(`|${volume}`) && l.restores > 0 && !l.held);
 }
 /** Tests: forget what this process knows of every volume's writers, as a new process would. */
 export function resetVolumeWritersForTests(): void {
@@ -403,6 +418,19 @@ export class LocalDockerProvider implements RuntimeProvider {
     this.key = this.remote ? 'remote-docker' : 'local-docker';
   }
 
+  // Its capabilities (provider.ts, HB-1629): every one, its own methods; a
+  // runner's only when it drives another machine.
+  get files(): VolumeFiles { return this; }
+  get oneShots(): OneShots { return this; }
+  get opsJails(): OpsJails { return this; }
+  get hostAddresses(): HostAddresses { return this; }
+  get containers(): AgentContainers { return this; }
+  get images(): ImageBuilds { return this; }
+  get resources(): ContainerResources { return this; }
+  get embedding(): EmbedderHost { return this; }
+  get agentBrowsers(): AgentBrowsers { return this; }
+  get runner(): RunnerMachine | undefined { return this.remote ? this : undefined; }
+
   /** Full argv for a docker call: connection args first, then the command. */
   #argv(args: string[]): string[] {
     return [...this.#conn, ...args];
@@ -418,20 +446,17 @@ export class LocalDockerProvider implements RuntimeProvider {
    * One probe at a time; this machine is never probed.
    */
   #reach: { at: number; ok: boolean } | undefined;
-  #reachPending: Promise<boolean> | undefined;
+  /** The probe under way, which every ask meanwhile shares (key ''). */
+  readonly #reachPending = coalescer<boolean>();
   readonly #reachProbe: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
   readonly #target: { host: string; port: number } | undefined;
   async reachable(): Promise<boolean> {
     if (!this.#target) return true;
     const now = Date.now(), r = this.#reach;
     if (r && now - r.at < (r.ok ? REACH_OK_MS : REACH_DOWN_MS)) return r.ok;
-    if (!this.#reachPending) {
-      const t = this.#target;
-      this.#reachPending = this.#reachProbe(t.host, t.port, REACH_PROBE_MS).catch(() => false)
-        .then((ok) => { this.#reach = { at: Date.now(), ok }; return ok; })
-        .finally(() => { this.#reachPending = undefined; });
-    }
-    return this.#reachPending;
+    const t = this.#target;
+    return this.#reachPending.run('', () => this.#reachProbe(t.host, t.port, REACH_PROBE_MS).catch(() => false)
+      .then((ok) => { this.#reach = { at: Date.now(), ok }; return ok; }));
   }
   /** Known down right now (no probe): for the few calls that cannot wait on one. */
   #knownDown(): boolean {
@@ -514,9 +539,9 @@ export class LocalDockerProvider implements RuntimeProvider {
     return name.startsWith(`${this.prefix}-`) && READER_KINDS.has(name.slice(this.prefix.length + 1).split('-')[0] ?? '');
   }
 
-  /** A writer one-shot about to start, listed as this process's own (see IN_FLIGHT); the caller removes it. */
-  #track(name: string): void {
-    IN_FLIGHT.add(name);
+  /** A writer one-shot about to start, listed as this process's own (see IN_FLIGHT); the caller lets go of it with what this gives. */
+  #track(name: string): () => void {
+    return IN_FLIGHT.enter(name);
   }
 
   /**
@@ -530,7 +555,7 @@ export class LocalDockerProvider implements RuntimeProvider {
   async #runOneShot(args: (flags: string[]) => string[], o: { volume?: string; readOnly?: boolean; timeoutMs?: number } = {}): Promise<ExecResult> {
     const one = this.#oneShot(o.readOnly && o.volume ? 'ro' : 'vx');
     const writes = o.readOnly ? undefined : o.volume;
-    if (writes) this.#track(one.name);
+    const tracked = writes ? this.#track(one.name) : undefined;
     try {
       const res = await this.#docker(args(one.flags), o.timeoutMs);
       if (res.unreachable) return res;
@@ -543,7 +568,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       // without waiting (HB-1399).
       else if (cutOff(res)) void this.#reapOneShot(one.name);
       return res;
-    } finally { IN_FLIGHT.delete(one.name); }
+    } finally { tracked?.(); }
   }
 
   /**
@@ -976,8 +1001,8 @@ export class LocalDockerProvider implements RuntimeProvider {
       await this.#docker(['rm', '-f', container]);
       await create();
     }
-    this.#infoCache.delete(container);
-    this.#listing = undefined;
+    this.#infoCache.forget(container);
+    this.#listing.forget('');
 
     return { runtimeRef };
   }
@@ -1207,7 +1232,7 @@ export class LocalDockerProvider implements RuntimeProvider {
         throw new ProviderError(`docker start failed: ${res.stderr.slice(-2000)}`, 'The agent could not start. Try again?');
       }
       await this.#must(['start', container], 'The agent could not start. Try again?');
-    } finally { this.#infoCache.delete(container); this.#listing = undefined; }
+    } finally { this.#infoCache.forget(container); this.#listing.forget(''); }
   }
 
   /**
@@ -1229,7 +1254,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (on.code !== 0) return false;
     const held = on.stdout.trim().split(/\s+/).map((x) => x.split('=')).find(([k]) => k === name)?.[1];
     if (held === undefined || !(said.includes(`network ${name} `) || (held.length >= 12 && said.includes(held)))) return false;
-    const made = this.#networkReady || this.#networkRemake
+    const made = this.#networkReady || this.#networkRemake.has('')
       ? await this.#agentNetworkGone(said)
       : await this.#agentNetworkArgs().then((a) => a.length > 0, () => false);
     if (!made) return false;
@@ -1294,13 +1319,13 @@ export class LocalDockerProvider implements RuntimeProvider {
     // Its browser first, while the agent's network (where its port is) is still there.
     await this.#closeKeptBrowser(container);
     try { await this.#must(['stop', '-t', '10', container], 'The agent could not be stopped.'); }
-    finally { this.#infoCache.delete(container); this.#listing = undefined; }
+    finally { this.#infoCache.forget(container); this.#listing.forget(''); }
   }
 
   async destroy(runtimeRef: string, opts?: { purge?: boolean }): Promise<void> {
     const { container, volume } = this.#names(runtimeRef);
-    this.#infoCache.delete(container);
-    this.#listing = undefined;
+    this.#infoCache.forget(container);
+    this.#listing.forget('');
     // Its console's tunnel goes with it: the ssh held an authenticated
     // connection and a local port until the process ended (HB-1030).
     this.#closeTunnels((t) => t.container === container);
@@ -1615,24 +1640,15 @@ export class LocalDockerProvider implements RuntimeProvider {
    * this provider's own create, start, stop, update and destroy; the memory
    * readings beside it are read fresh each time.
    */
-  readonly #infoCache = new Map<string, { at: number; res: Promise<ExecResult> }>();
+  // Only an answer is kept (a cachedReads): a failure (gone, daemon away) is
+  // asked again next time. A thrown one (no docker binary) is the caller's
+  // to see, and the cache's own side of it is handled, or it would be an
+  // unhandled rejection that ends the process (HB-0278).
+  readonly #infoCache = cachedReads<ExecResult>({ keepMs: INFO_CACHE_MS, keep: (r) => r.code === 0 });
 
   async info(runtimeRef: string): Promise<RuntimeInfo> {
     const { container } = this.#names(runtimeRef);
-    const hit = this.#infoCache.get(container);
-    let pending = hit && Date.now() - hit.at < INFO_CACHE_MS ? hit.res : undefined;
-    if (!pending) {
-      pending = this.#inspectInfo(container);
-      const entry = { at: Date.now(), res: pending };
-      this.#infoCache.set(container, entry);
-      // Only an answer is kept: a failure (gone, daemon away) is asked again
-      // next time. A thrown one (no docker binary) is the caller's to see;
-      // this side chain only forgets it, or it would be an unhandled
-      // rejection that ends the process (HB-0278).
-      const forget = () => { if (this.#infoCache.get(container) === entry) this.#infoCache.delete(container); };
-      void pending.then((r) => { if (r.code !== 0) forget(); }, forget);
-    }
-    return this.#infoAnswer(await pending);
+    return this.#infoAnswer(await this.#infoCache.get(container, () => this.#inspectInfo(container)));
   }
 
   /**
@@ -1645,31 +1661,31 @@ export class LocalDockerProvider implements RuntimeProvider {
    * other, and a container it lacks is not running: an exited one is not
    * listed again on every ask.
    */
-  #listing: { at: number; res: Promise<ExecResult>; again: boolean } | undefined;
+  readonly #listing = cachedReads<{ res: ExecResult; again: boolean }>({ keepMs: INFO_CACHE_MS, keep: (l) => l.res.code === 0 });
 
-  #list(again = false): { entry: { at: number; res: Promise<ExecResult>; again: boolean }; fresh: boolean } {
-    const kept = this.#listing && Date.now() - this.#listing.at < INFO_CACHE_MS ? this.#listing : undefined;
-    if (kept) return { entry: kept, fresh: false };
-    const entry = { at: Date.now(), res: this.#docker(['ps', '--format', '{{.Names}}|{{ .Label "org.agentclaw.openclaw-version" }}']), again };
-    this.#listing = entry;
-    const forget = () => { if (this.#listing === entry) this.#listing = undefined; };
-    void entry.res.then((r) => { if (r.code !== 0) forget(); }, forget);
-    return { entry, fresh: true };
+  #list(again = false): { listing: Promise<{ res: ExecResult; again: boolean }>; fresh: boolean } {
+    let fresh = false;
+    const listing = this.#listing.get('', () => {
+      fresh = true;
+      return this.#docker(['ps', '--format', '{{.Names}}|{{ .Label "org.agentclaw.openclaw-version" }}']).then((res) => ({ res, again }));
+    });
+    return { listing, fresh };
   }
 
   async openclawVersions(runtimeRefs: string[]): Promise<Map<string, string>> {
     // Every running container's name, with its label ('' without one).
-    const read = async (entry: { res: Promise<ExecResult> }): Promise<Map<string, string>> => {
-      const res = await entry.res;
+    const read = async (listing: Promise<{ res: ExecResult; again: boolean }>): Promise<{ byName: Map<string, string>; again: boolean }> => {
+      const { res, again } = await listing;
       // Unanswered, not "no versions": the caller inspects each container instead.
       if (res.code !== 0) throw new ProviderError(`docker ps failed: ${res.stderr.trim().slice(0, 200)}`, "Couldn't list the machine's containers.");
-      return new Map(res.stdout.split('\n').map((l) => l.trim().split('|')).filter((p) => p[0]).map((p) => [p[0]!, p[1] ?? ''] as const));
+      return { again, byName: new Map(res.stdout.split('\n').map((l) => l.trim().split('|')).filter((p) => p[0]).map((p) => [p[0]!, p[1] ?? ''] as const)) };
     };
     const first = this.#list();
-    let byName = await read(first.entry);
-    if (!first.fresh && !first.entry.again && runtimeRefs.some((ref) => !byName.has(this.#names(ref).container))) {
-      if (this.#listing === first.entry) this.#listing = undefined;
-      byName = await read(this.#list(true).entry);
+    const kept = await read(first.listing);
+    let byName = kept.byName;
+    if (!first.fresh && !kept.again && runtimeRefs.some((ref) => !byName.has(this.#names(ref).container))) {
+      this.#listing.forget('', first.listing);
+      byName = (await read(this.#list(true).listing)).byName;
     }
     const out = new Map<string, string>();
     for (const ref of runtimeRefs) { const v = byName.get(this.#names(ref).container); if (v) out.set(ref, v); }
@@ -1993,7 +2009,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (!/^\d+(\.\d+)?[mg]$/.test(cap)) throw new ProviderError(`bad memory cap ${cap}`, 'That memory cap is not valid.');
     if (swap !== undefined && !/^\d+(\.\d+)?[mg]$/.test(swap)) throw new ProviderError(`bad swap allowance ${swap}`, 'That swap allowance is not valid.');
     const res = await this.#docker(['update', ...(await this.#memoryArgs(cap, swap)), container]);
-    this.#infoCache.delete(container);
+    this.#infoCache.forget(container);
     if (res.code !== 0) throw new ProviderError(`docker update failed: ${res.stderr.slice(-300)}`, "Couldn't change the container's memory cap.");
   }
 
@@ -2388,7 +2404,7 @@ export class LocalDockerProvider implements RuntimeProvider {
    * from just after its start until that is done.
    */
   #oneShotExit(child: ChildProcess, name: string, timeoutMs = IO_TIMEOUT_MS, volume?: string): Promise<OneShotEnd> {
-    if (volume) this.#track(name);
+    const tracked = volume ? this.#track(name) : undefined;
     return new Promise((resolve) => {
       let stderr = '';
       let over = false;
@@ -2405,7 +2421,7 @@ export class LocalDockerProvider implements RuntimeProvider {
           // Not seen removed or finished: it may write on, and the next write
           // looks for it. Every failure is settled, the timeout too.
           if (settled && !settled.notWriting) this.#gaveUpOn(volume);
-          IN_FLIGHT.delete(name);
+          tracked?.();
           resolve(settled ? { ...end, stderr, settled } : { ...end, stderr });
         };
         if (settle) void this.#settleOneShot(name).then(done);
@@ -2743,7 +2759,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     // 'created' container nothing could find, pinning an old runtime image
     // for good (HB-1027). The sweep takes it now, as it takes the others.
     const { name, flags } = this.#oneShot('cp');
-    COPYING.add(name);
+    const copied = COPYING.enter(name);
     try {
       const made = await this.#docker(['create', ...flags, image]);
       if (made.code !== 0) return false;
@@ -2753,7 +2769,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       } finally {
         await this.#docker(['rm', '-f', name]);
       }
-    } finally { COPYING.delete(name); }
+    } finally { copied(); }
   }
 
   // ---- an agent's own browser (src/orchestrator/console/browser.ts) ----------------
@@ -3376,7 +3392,7 @@ export class LocalDockerProvider implements RuntimeProvider {
 
   #networkReady = false;
   /** The agents network being made again, which every use that finds it gone meanwhile waits on (HB-1029). */
-  #networkRemake: Promise<boolean> | undefined;
+  readonly #networkRemake = coalescer<boolean>();
   /**
    * Whether a failure was the agents network missing, though this process
    * made it (HB-1029); if so it is made again here. Asked only after a use of
@@ -3388,12 +3404,11 @@ export class LocalDockerProvider implements RuntimeProvider {
   async #agentNetworkGone(err: unknown): Promise<boolean> {
     const said = typeof err === 'string' ? err : String((err as Error)?.message ?? err);
     if (!NO_SUCH_NETWORK.test(said)) return false;
-    if (this.#networkRemake) return this.#networkRemake;
+    const under = this.#networkRemake.get('');
+    if (under) return under;
     if (!this.#networkReady) return false;
     this.#networkReady = false;
-    const remake = this.#agentNetworkArgs().then((a) => a.length > 0);
-    this.#networkRemake = remake;
-    try { return await remake; } finally { if (this.#networkRemake === remake) this.#networkRemake = undefined; }
+    return this.#networkRemake.run('', () => this.#agentNetworkArgs().then((a) => a.length > 0));
   }
   /** `--network <name>`, creating the isolated agent network on first use. */
   async #agentNetworkArgs(): Promise<string[]> {
@@ -3477,8 +3492,8 @@ export class LocalDockerProvider implements RuntimeProvider {
     const oneShot = one?.name;
     const volume = one ? writes : undefined;
     return new Promise<ExecResult>((resolve, reject) => {
-      if (oneShot && volume) this.#track(oneShot);
-      const letGo = () => { if (oneShot) IN_FLIGHT.delete(oneShot); };
+      const tracked = oneShot && volume ? this.#track(oneShot) : undefined;
+      const letGo = () => { tracked?.(); };
       // A file sent as the input is closed however the call ends: a client
       // that exits before reading it all (a daemon or a disk that failed)
       // leaves a piped stream paused with its file still open, and failed

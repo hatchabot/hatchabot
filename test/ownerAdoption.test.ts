@@ -3,6 +3,9 @@ import Database from 'better-sqlite3';
 import { OWNER_COLUMNS, Store } from '../src/store/store.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
+import { LOCAL_OWNER } from '../src/api/principal.js';
+import { fresh } from './helpers/oneAgentStore.js';
+import { DISCORD_ID } from './support/fixtures.js';
 
 /**
  * The deep audit of v2.177.0 (2026-11-07): what the first account takes over
@@ -363,5 +366,38 @@ describe('gateway ports stay within 1–65535 (HB-0554)', () => {
     process.env.HATCHABOT_GATEWAY_PORT_BASE = '19100';
     expect(store.ensureGatewayAccess('port-two')).toEqual({ port: 19100, token: 'made-up-two' });
     expect(store.ensureGatewayAccess('port-one')).toEqual({ port: 65535, token: 'made-up-one' });
+  });
+});
+
+describe('owner adoption carries the newer owner-keyed tables (audit 2026-09-11)', () => {
+  it('moves agent_classes, operator_profile and posture_snapshots to the signed-in owner', () => {
+    const store = fresh();
+    store.upsertAgentClass({ id: 'c1', ownerId: LOCAL_OWNER, name: 'Heavy', model: 'm' });
+    store.setAgentClassIf('a1', store.getAgent('a1')?.classId ?? null, 'c1');
+    store.setOperatorProfile(LOCAL_OWNER, 'I am Chris');
+    store.upsertPostureSnapshot(LOCAL_OWNER, '2026-09-10', ['x']);
+    expect(store.adoptLocalOwnerData('user-real')).toBeGreaterThan(0);
+    expect(store.listAgentClasses('user-real').map((c) => c.name)).toEqual(['Heavy']);
+    expect(store.getOperatorProfile('user-real')).toBe('I am Chris'); // would otherwise reset every agent to "Not set"
+    expect(store.getOperatorProfile(LOCAL_OWNER)).toBe('');
+    expect(store.latestPostureSnapshotBefore('user-real', '2026-09-11')).toBeDefined();
+  });
+});
+
+describe('switching to family accounts keeps the owner\'s links (night review)', () => {
+  it('Slack/Discord identities, parked bots, pending cards and the Telegram link move to the new account', async () => {
+    const Database = (await import('better-sqlite3')).default;
+    const { Store } = await import('../src/store/store.js');
+    const store = new Store(new Database(':memory:'));
+    const db = (store as any).db;
+    db.prepare(`INSERT INTO member_identities (agent_id, user_id, kind, channel_user_id, bound_at) VALUES ('a1','dev-owner','discord','${DISCORD_ID}','now')`).run();
+    db.prepare(`INSERT INTO discord_bots (application_id, secret_ref, owner_id, added_at) VALUES ('app1','ref1','dev-owner','now')`).run();
+    db.prepare(`INSERT INTO mgmt_proposals (id, owner_id, record, status, created_at_ms, expires_at_ms) VALUES ('p1','dev-owner','{}','pending',1,2)`).run();
+    db.prepare(`INSERT INTO accounts (owner_id, email, last_seen, telegram_user_id) VALUES ('dev-owner', NULL, 'now', '555')`).run();
+    store.adoptLocalOwnerData('acct-new');
+    expect(db.prepare(`SELECT user_id FROM member_identities`).get().user_id).toBe('acct-new');
+    expect(db.prepare(`SELECT owner_id FROM discord_bots`).get().owner_id).toBe('acct-new');
+    expect(db.prepare(`SELECT owner_id FROM mgmt_proposals`).get().owner_id).toBe('acct-new');
+    expect(store.telegramBoundOutside('555', 'acct-new')).toBe(false);
   });
 });

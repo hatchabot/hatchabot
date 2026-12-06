@@ -14,7 +14,7 @@ import { parseEnv } from 'node:util';
 import { defaultBackupsDir, defaultDbPath } from '../../envCompat.js';
 import { fileURLToPath } from 'node:url';
 import { isDiskFull, OneShotNotGoneError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, type RuntimeProvider } from '../../providers/provider.js';
-import { DEFAULT_PREFIX, dockerNames } from '../../providers/dockerNames.js';
+import { DEFAULT_PREFIX, dockerNames } from '../../domain/dockerNames.js';
 import type { Store } from '../../store/store.js';
 import { moveCopyFolder } from '../../store/folderMark.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
@@ -1029,7 +1029,7 @@ async function confirmStopped(deps: RestoreDeps, agentId: string, runtimeRef: st
   if (opts.runtimeOnly) return undefined;
   // Nor anything else writing its volume: a copy a failed restore could not
   // remove, going on once a runner woke (HB-0385).
-  const busy = await deps.provider.stopVolumeWriters?.(runtimeRef).catch((err: unknown) => {
+  const busy = await deps.provider.oneShots?.stopVolumeWriters(runtimeRef).catch((err: unknown) => {
     rethrowIfCrash(err);
     return `they could not be listed (${short(err)})`;
   });

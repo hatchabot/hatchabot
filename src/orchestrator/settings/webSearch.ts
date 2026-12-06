@@ -19,6 +19,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { braveAdvice, DDG_TURNED_AWAY, duckDuckGoTurnedAway, type Probe, type SearchMode } from '../../domain/searchAdvice.js';
+import { coalescer, rounds } from '../../util/queues.js';
 
 export const WEB_SEARCH_PREF_OWNER = '__machine__';
 const BRAVE_URL = 'https://api.search.brave.com/res/v1/web/search?count=1&q=weather%20forecast';
@@ -231,9 +232,10 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
   const every = deps.checkEveryMs ?? DEFAULT_CHECK_MS;
   /** Agents known to be right for what is named in the entry. A stopped one leaves, so its next start is looked at. */
   const settled = new Set<string>();
-  let running: Promise<WebSearchState> | undefined;
-  let passing: Promise<void> | undefined;
-  let passAgain = false;
+  /** The check under way, which a check asked for meanwhile shares (key ''). */
+  const running = coalescer<WebSearchState>();
+  /** The pass over the agents under way, and one more round for what was asked meanwhile (key ''). */
+  const passing = rounds();
   let lastCheck = 0;
 
   const iso = (t: number) => new Date(t).toISOString();
@@ -295,13 +297,7 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
 
   /** One pass at a time; asked for during one, another follows it, so nothing it read is left standing. */
   function pass(): Promise<void> {
-    if (passing) { passAgain = true; return passing; }
-    passing = (async () => {
-      try {
-        do { passAgain = false; await goThroughAgents(); } while (passAgain);
-      } finally { passing = undefined; }
-    })();
-    return passing;
+    return passing.run('', () => goThroughAgents());
   }
 
   const moved = (s: WebSearchState, active: SearchProviderId, why: string): WebSearchState =>
@@ -372,21 +368,21 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
   }
 
   function check(): Promise<WebSearchState> {
-    running ??= runCheck().finally(() => { running = undefined; });
-    return running;
+    return running.run('', () => runCheck());
   }
   function recheck(): Promise<WebSearchState> {
-    return running ? running.catch(() => undefined).then(() => check()) : check();
+    const under = running.get('');
+    return under ? under.catch(() => undefined).then(() => check()) : check();
   }
 
   return {
     check,
     recheck,
     state: () => readWebSearch(deps.store),
-    moving: () => !!passing,
-    async idle() { while (passing) await passing.catch(() => {}); },
+    moving: () => passing.has(''),
+    async idle() { for (let under = passing.get(''); under; under = passing.get('')) await under.catch(() => {}); },
     nudge() {
-      if (running || now() - lastCheck < NUDGE_GAP_MS) return;
+      if (running.has('') || now() - lastCheck < NUDGE_GAP_MS) return;
       void check().catch((err) => log('search.check_failed', { error: String(err) }));
     },
     async tick() {

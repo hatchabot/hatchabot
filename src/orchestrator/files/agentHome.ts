@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import type { Agent } from '../../domain/types.js';
-import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
+import type { ExecResult, RuntimeProvider, VolumeFiles } from '../../providers/provider.js';
 import { VOLUME_GONE } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { duShell, listShell, parseListing, putArgv, statShell } from './agentFiles.js';
@@ -11,7 +11,7 @@ import { EDITABLE_FILES, type FileRefusal } from './coreFiles.js';
 import { TurnRefused, type CoreFileTurns } from './coreFileTurns.js';
 
 /** What a download streams from: the machine's stream of the agent's volume. */
-export type StreamFrom = NonNullable<RuntimeProvider['streamFromVolume']>;
+export type StreamFrom = VolumeFiles['streamFromVolume'];
 
 /**
  * The agent's files: browse, download and upload (HB-0808 step 13, part of
@@ -80,8 +80,9 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
 
   const readable: AgentHome['readable'] = async (agent, rel, kind) => {
     const provider = providerFor(agent.hostId);
-    const streamFrom = provider.streamFromVolume?.bind(provider);
-    if (!streamFrom) return refused(501, 'Downloads are not available from this machine.');
+    const files = provider.files;
+    if (!files) return refused(501, 'Downloads are not available from this machine.');
+    const streamFrom = files.streamFromVolume.bind(files);
     // Size first, so a runaway folder is refused before a byte streams.
     let st: ExecResult;
     try { st = await provider.execShellOnVolume(agent.runtimeRef!, kind === 'file' ? statShell(rel) : duShell(rel), { readOnly: true }); }
@@ -104,8 +105,8 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
         if (!fresh?.runtimeRef || fresh.state === 'DELETED') throw new TurnRefused(404, 'Not found');
         if (fresh.state === 'DELETING' || operationRefusal(store, fresh.id) || isArchiving(fresh.id)) throw new TurnRefused(409, 'Another change is under way — wait for it to finish.');
         if (fresh.hostId !== agent.hostId || fresh.runtimeRef !== agent.runtimeRef) throw new TurnRefused(409, 'The agent moved meanwhile; reload its files and try again.');
-        const provider = providerFor(fresh.hostId);
-        if (!provider.writeToVolume) throw new TurnRefused(501, 'Uploads are not available to this machine.');
+        const files = providerFor(fresh.hostId).files;
+        if (!files) throw new TurnRefused(501, 'Uploads are not available to this machine.');
         if (EDITABLE_FILES.has(name) && fresh.state === 'RUNNING') await autoSnapshot(snapshotDeps(fresh), fresh.id, 'pre-edit');
         // The text checks are for a core file's name only (they apply where it
         // lands in the workspace: putArgv), and the text one only within the
@@ -114,7 +115,7 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
         // be checked for nothing (HB-1125).
         const tooLarge = body.length > MAX_FILE_BYTES;
         const core = EDITABLE_FILES.has(name) ? { tooLarge, invalidText: !tooLarge && !isUtf8(body) } : undefined;
-        const result = await provider.writeToVolume(fresh.runtimeRef, putArgv(rel, name, opts.overwrite, fresh.slug, core), body);
+        const result = await files.writeToVolume(fresh.runtimeRef, putArgv(rel, name, opts.overwrite, fresh.slug, core), body);
         if (result.code === 0 && result.stdout.trim() === 'hatchabot:core' && store.getAgent(fresh.id)?.paramFiles && (name === 'SOUL.md' || name === 'AGENTS.md')) {
           store.setAgentParamFile(fresh.id, name === 'SOUL.md' ? 'soul' : 'agents', body.toString('utf8'));
         }

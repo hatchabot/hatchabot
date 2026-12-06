@@ -124,25 +124,35 @@ async function panelSignIn(agent, session) {
   const open = await session.api(`/v1/agents/${agent.id}/browser/panel`, { method: 'POST', body: { w: 1000, h: 700, url: `${DEMO}/login` } });
   const panel = open.json.panel;
   const stream = panel ? panelStream(agent, panel, session) : undefined;
-  const input = (ops) => session.api(`/v1/agents/${agent.id}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } });
+  const sent = [];
+  const input = async (ops) => { const r = await session.api(`/v1/agents/${agent.id}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } }); sent.push(r.status); return r; };
   const until = async (f, secs = 30) => { for (let i = 0; i < secs * 2; i++) { if (f()) return true; await sleep(500); } return false; };
   const loaded = stream ? await until(() => stream.seen.frames > 0 && stream.seen.urls.some((u) => u.endsWith('/login'))) : false;
   const click = async (sel) => {
     const p = await eyes(agent, 'the-internet', `(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
     return input([{ k: 'mouse', type: 'move', ...p }, { k: 'mouse', type: 'down', ...p }, { k: 'mouse', type: 'up', ...p }]);
   };
-  if (loaded) {
+  // The form itself, as a person waits to see it: a first frame and the address come before the
+  // page is built, and a click aimed at a field that is not there yet goes nowhere (HB-1692).
+  let form = false;
+  for (let i = 0; loaded && !form && i < 40; i++) {
+    form = (await eyes(agent, 'the-internet', 'document.readyState === "complete" && !!document.querySelector("#username") && !!document.querySelector("#password")')) === true;
+    if (!form) await sleep(500);
+  }
+  if (form) {
     await click('#username'); await input([{ k: 'text', text: 'tomsmith' }]);
     await click('#password'); await input([{ k: 'text', text: 'SuperSecretPassword!' }, { k: 'key', key: 'Enter' }]);
   }
-  const signedIn = loaded && await until(() => stream.seen.urls.at(-1)?.endsWith('/secure'));
+  const signedIn = form && await until(() => stream.seen.urls.at(-1)?.endsWith('/secure'));
   const says = signedIn ? String(await eyes(agent, 'the-internet', 'document.querySelector("#flash")?.innerText || ""')) : '';
+  // Not signed in: what was sent and what the page holds, so a lost click or text shows as one.
+  const why = signedIn ? '' : `form ${form}; inputs answered ${sent.join(',') || 'none'}; page ${JSON.stringify(await eyes(agent, 'the-internet', '({ flash: (document.querySelector("#flash")?.innerText || "").trim().slice(0, 60), name: document.querySelector("#username")?.value.length ?? -1, password: document.querySelector("#password")?.value.length ?? -1, focus: document.activeElement?.id || document.activeElement?.tagName })'))}`;
   const close = async () => {
     const r = panel ? await session.api(`/v1/agents/${agent.id}/browser/panel/${panel}`, { method: 'DELETE' }) : { status: 0 };
     if (stream) { await Promise.race([stream.done, sleep(10_000)]); stream.stop(); }
     return r;
   };
-  return { open, panel, stream, input, loaded, signedIn, says, close };
+  return { open, panel, stream, input, loaded, signedIn, says, why, close };
 }
 /** What the agent's own browser tool sees on the demo's members-only page, in a tab of its own. */
 async function agentSeesSecure(agent) {
@@ -152,7 +162,9 @@ async function agentSeesSecure(agent) {
     const opened = await inAgent(agent, ['openclaw', 'browser', 'open', `${DEMO}/secure`], 120_000);
     await sleep(3000);
     out = (await inAgent(agent, ['openclaw', 'browser', 'snapshot'], 120_000)).out;
-    if (!gatewayComingUp(opened.out) && !gatewayComingUp(out)) return out;
+    // An answer is one that shows the page, signed in or not: right after a start the tool has
+    // also answered with nothing at all, which read as "signed out" (v2.201.0's run, HB-1692).
+    if (!gatewayComingUp(opened.out) && !gatewayComingUp(out) && /Secure Area|You must login|Login Page/.test(out)) return out;
     await sleep(10_000);
   }
   return out;
@@ -283,7 +295,7 @@ async function main() {
     return [
       ['opened through the app as a signed-in owner', s.open.status === 201 && !!s.panel, JSON.stringify(s.open.json).slice(0, 200)],
       ['its stream shows the page: frames and the address', s.loaded, JSON.stringify(s.stream?.seen ?? {}).slice(0, 300)],
-      ['signed in with clicks, text and Enter alone', s.signedIn && /secure area/i.test(s.says), `${s.stream?.seen.urls.at(-1)} ${s.says}`.slice(0, 200)],
+      ['signed in with clicks, text and Enter alone', s.signedIn && /secure area/i.test(s.says), `${s.stream?.seen.urls.at(-1)} ${s.says} ${s.why}`.slice(0, 400)],
       ['an address that is not http(s) is refused', refused.status === 400, String(refused.status)],
       ['the agent\'s own browser tool then sees the members-only page', /Secure Area/.test(agentSees) && !/You must login/.test(agentSees), agentSees.slice(-300)],
       ['closed: its stream says so, and its tab is gone', closed.status === 204 && s.stream?.seen.closed.at(-1) === 'Closed.' && Number(after) <= Number(before) + 1, `closed ${JSON.stringify(s.stream?.seen.closed)}; page tabs ${before} → ${after} (the agent's own tab may stay)`],
@@ -324,7 +336,7 @@ async function main() {
     return [
       ['switched on through the app', on.status === 200 && on.json?.keepsLogins === true, JSON.stringify(on.json).slice(0, 200)],
       ['its browser runs on a kept profile of its own', up1 && kept1.length === 1, kept1.join(' ')],
-      ['signed in through the panel', s.signedIn],
+      ['signed in through the panel', s.signedIn, s.why ?? ''],
       ['stopped and started', st.code === 0 && go.code === 0, `${st.out} ${go.out}`.slice(-200)],
       ['after the restart the agent is still signed in', /Secure Area/.test(afterRestart) && !/You must login/.test(afterRestart), afterRestart.slice(-300)],
       ['the app says it keeps them, and lists the site', info.json?.keepsLogins === true && (info.json?.sites ?? []).some((x) => x.site === 'the-internet.herokuapp.com'), JSON.stringify(info.json).slice(0, 300)],

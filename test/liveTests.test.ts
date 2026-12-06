@@ -40,6 +40,44 @@ describe('the register', () => {
     for (const file of ['scripts/practice-check.ts', 'scripts/candidate-gate.sh', ...imports]) expect(covered(file), file).toBe(true);
   });
 
+  // HB-1630: no live test's area named the upgrade, its helpers, the deploy, the timers, the
+  // restart or the uninstall, so a change to them made nothing due though every user runs them.
+  it('every script the install or an upgrade runs is in some test\'s area, the upgrade\'s in the clean installs\'', () => {
+    // From the installer, the upgrade, the main machine's deploy and the timers that start
+    // them: every script under scripts/ named outside a comment, and what those name in turn.
+    // A name in a message counts too: more is held, never less.
+    const ROOTS = ['install.sh', 'scripts/upgrade.sh', 'scripts/deploy-release.sh', 'scripts/follow-channel.sh', 'scripts/follow-latest.sh'];
+    // Run, but by no live test, with why. Each must still be reached, so the list cannot rot.
+    const NOT_LIVE: Record<string, string> = {
+      'scripts/launchd-plist.sh': 'a Mac\'s launchd jobs, which setup-host.sh writes on a Mac only: an install on a Mac is checked by hand (docs/live-tests.md, "Not automated")',
+    };
+    const reached = new Set<string>();
+    const queue = [...ROOTS];
+    while (queue.length) {
+      const f = queue.shift()!;
+      if (reached.has(f)) continue;
+      reached.add(f);
+      const code = readFileSync(f, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/\s#\s.*$/, '')).join('\n');
+      for (const m of code.matchAll(/(?:^|[\s"'/(=])(?:scripts\/)?([a-z0-9][a-z0-9-]*\.(?:sh|mjs|cjs))\b/g)) {
+        if (existsSync(`scripts/${m[1]}`)) queue.push(`scripts/${m[1]}`);
+      }
+    }
+    const paths = tests.flatMap((t) => t.area.filter((a): a is string => typeof a === 'string'));
+    const covered = (file: string) => paths.some((a) => file === a || file.startsWith(a.replace(/\/?$/, '/')));
+    for (const f of reached) if (!NOT_LIVE[f]) expect(covered(f), `${f} is run by the install or an upgrade, and no live test's area names it (scripts/live.mjs)`).toBe(true);
+    for (const f of Object.keys(NOT_LIVE)) expect(reached.has(f), `${f} is in NOT_LIVE but nothing the install or an upgrade runs names it`).toBe(true);
+    // The ones the review named, in each clean install's own area: it runs `hbt upgrade`.
+    const clean = tests.filter((t) => t.name.startsWith('clean-install'));
+    expect(clean).toHaveLength(3);
+    for (const t of clean) {
+      for (const f of ['scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/deploy-release.sh', 'scripts/follow-channel.sh', 'scripts/follow-latest.sh', 'scripts/follow-tries.sh', 'scripts/uninstall.sh']) {
+        expect(t.area, `${t.name}: ${f}`).toContain(f);
+      }
+    }
+    // And the scripts the backups source are in the drill's.
+    for (const f of ['scripts/backup-owner.sh', 'scripts/service-env.sh']) expect(tests.find((t) => t.name === 'restore-drill')!.area).toContain(f);
+  });
+
   it('the record parses, and every test it names is in the register', () => {
     const runs = readRuns(readFileSync('docs/live-test-runs.md', 'utf8'));
     expect(runs.length).toBeGreaterThan(0);

@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { promisify } from 'node:util';
+import { imageIdNow, runThrowaway } from '../../providers/imageProbe.js';
 import { coalescer } from '../../util/queues.js';
-
-const execFileP = promisify(execFile);
 
 /**
  * What can the runtime image actually do? Probed from the image itself (a
@@ -67,8 +64,7 @@ export async function probeImageCapabilities(
 ): Promise<RuntimeCapabilities> {
   // The image id the tag names now: an inspect, far cheaper than the probe.
   // Unreadable, nothing is cached (and the probe says why it failed).
-  const id = await execFileP(opts.docker ?? 'docker', ['image', 'inspect', '--format', '{{.Id}}', image], { timeout: 15_000, killSignal: 'SIGKILL' })
-    .then((r) => r.stdout.trim(), () => '');
+  const id = await imageIdNow(opts.docker ?? 'docker', image);
   const key = /^sha256:[0-9a-f]{12,}$/.test(id) ? `${image}@${id}` : undefined;
   if (!key) return probe(image, opts);
   const hit = cache.get(key);
@@ -86,18 +82,9 @@ async function probe(image: string, opts: { docker?: string; timeoutMs?: number 
   // Named, so a probe that times out can be removed: killing the docker
   // client leaves the container running on the daemon, and `--rm` only acts
   // once it exits — a hung version command would never (review, 2026-10-22).
+  // Its docker calls are src/providers/imageProbe.ts's (HB-1629).
   const name = `hatchabot-caps-${randomBytes(6).toString('hex')}`;
-  let stdout: string;
-  try {
-    ({ stdout } = await execFileP(
-      opts.docker ?? 'docker',
-      ['run', '--rm', '--name', name, ...PROBE_SANDBOX, '--entrypoint', 'bash', image, '-c', script],
-      { timeout: opts.timeoutMs ?? 60_000, killSignal: 'SIGKILL' },
-    ));
-  } catch (err) {
-    await execFileP(opts.docker ?? 'docker', ['rm', '-f', name], { timeout: 15_000, killSignal: 'SIGKILL' }).catch(() => {});
-    throw err;
-  }
+  const stdout = await runThrowaway(opts.docker ?? 'docker', image, name, PROBE_SANDBOX, script, opts.timeoutMs ?? 60_000);
 
   const tools: Record<string, string> = {};
   const have = new Set<string>();

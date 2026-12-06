@@ -13,6 +13,7 @@ import { installErrorHandler } from './api/errorHandler.js';
 import Fastify, { type FastifyServerOptions } from 'fastify';
 import { Store } from './store/store.js';
 import { SchemaTooNewError } from './store/schemaVersion.js';
+import { SchemaCopyError } from './store/schemaCopy.js';
 import { holdInstanceLock, InstanceLockedError, InstanceLockUnwritableError } from './store/instanceLock.js';
 import { restampRollbackMark, takeRollbackMark, type RollbackTaken } from './store/rollbackMark.js';
 import { folderMarkPath, markFolder, sharedFolderFix, sharedFolderWords } from './store/folderMark.js';
@@ -25,7 +26,7 @@ import { TelegramPoolProvisioner } from './channels/telegramPool.js';
 import { TelegramManualProvisioner, verifyBotToken } from './channels/telegramManual.js';
 import { CompositeTelegramProvisioner } from './channels/composite.js';
 import { registerRoutes } from './api/routes.js';
-import { markInterruptedConfirms, type InterruptedConfirm } from './api/ops/mgmtChat.js';
+import { markInterruptedConfirms, type InterruptedConfirm } from './orchestrator/ops/mgmtCards.js';
 import { authIsEnabled, authModeFromEnv, bindHostFor, noSignInRefusal, registerAuth } from './api/signIn/auth.js';
 import { openProxyListener, proxyPort, serveOffAppPort, watchForwardedOnAppPort } from './api/proxyListener.js';
 import { listenerDownWords, repointServe, serveStatus, type ServeHandler } from './ops/tailnet.js';
@@ -81,14 +82,17 @@ for (const f of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
 // has already produced one worthless backup on this host.
 db.pragma('wal_autocheckpoint = 256');
 
-// A database a newer release changed in a way this one cannot work with: its
-// message alone, where the service log and restart.sh show it, not a stack
-// trace (HB-0813; docs/troubleshooting.md).
+// A database a newer release changed in a way this one cannot work with, or
+// one this release would change in a way the one before cannot read when no
+// copy of it could be saved first: its message alone, where the service log
+// and restart.sh show it, not a stack trace (HB-0813, HB-1634;
+// docs/troubleshooting.md). An upgrade's restart then fails its health check,
+// and the upgrade puts the release before back.
 const store = (() => {
   try {
     return new Store(db);
   } catch (err) {
-    if (!(err instanceof SchemaTooNewError)) throw err;
+    if (!(err instanceof SchemaTooNewError || err instanceof SchemaCopyError)) throw err;
     console.error(err.message);
     process.exit(1);
   }
@@ -253,7 +257,7 @@ const sweepOneShots = () => {
       if (p) all.add(p);
     }
     for (const p of all) {
-      void p.sweepOneShots?.({ created: true, notThisProcess: true })
+      void p.oneShots?.sweepOneShots({ created: true, notThisProcess: true })
         .then((n) => { if (n) app.log.warn({ provider: p.key, removed: n }, 'removed leftover volume one-shots'); })
         .catch((err) => app.log.error({ err: String(err) }, 'one-shot sweep failed'));
     }
@@ -449,7 +453,7 @@ postureDaily.unref();
   // Docker Desktop (its Linux edition too): containers reach this machine's
   // loopback through the VM, so loopback is not "this machine" either, and
   // the ops door's loopback allowance applies only here (opsServer.ts).
-  if (!process.env.HATCHABOT_DOCKER_DESKTOP && (await (localProvider as { desktop?: () => Promise<boolean> } | undefined)?.desktop?.().catch(() => false))) {
+  if (!process.env.HATCHABOT_DOCKER_DESKTOP && (await localProvider?.hostAddresses?.desktop().catch(() => false))) {
     process.env.HATCHABOT_DOCKER_DESKTOP = '1';
     app.log.info('docker desktop: loopback peers are not treated as local');
   }
@@ -520,7 +524,7 @@ if (store.listOpsAgents().length) {
   // The same candidates provisioning uses: the door must land on the address
   // Docker's host alias points at, or no doorman can reach it.
   const localProvider = providers.get('local-docker');
-  void ensureOpsServer([await localProvider?.hostGatewayAddress?.().catch(() => undefined)])
+  void ensureOpsServer([await localProvider?.hostAddresses?.hostGatewayAddress().catch(() => undefined)])
     .catch((err) => app.log.error({ err: String(err) }, 'ops server failed to start'));
 
   // A management agent asks Hatchabot for its tool list ONCE, when its gateway

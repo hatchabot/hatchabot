@@ -3,7 +3,7 @@ import type { AIProfile, Agent } from '../../domain/types.js';
 import { batchConfigCommands, hasModelPolicy, needsPortHeal, seedInvocation, switchableModelCommands, type ConfigCommand } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { keyedLock, semaphore } from '../../util/queues.js';
+import { coalescer, keyedLock, semaphore } from '../../util/queues.js';
 import { containerUp, type UpWait } from '../coordination/afterRestart.js';
 import { freedWithin, isBusy, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS } from '../coordination/busy.js';
 import { SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../../domain/modelOptions.js';
@@ -175,9 +175,10 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
   let stopped = false;
   /** Ends the waits for a busy agent at stop(). */
   const waits = new AbortController();
-  // A lock only: one background waiter per agent. The work it owes is always
-  // in model-apply, and a new process finds it there, not in this Map.
-  const modelWaits = new Map<string, { ask: ModelAsk; done: Promise<void> }>();
+  // A lock only: one background waiter per agent (a coalescer; `about` is
+  // the ask it serves, which a newer ask that joins it replaces). The work it
+  // owes is always in model-apply, and a new process finds it there.
+  const modelWaits = coalescer<void, { ask: ModelAsk }>();
   const slots = semaphore(6);
   const settledOrStopped = async (work: Promise<void>): Promise<void> => {
     if (stopped) return;
@@ -187,17 +188,17 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     finally { waits.signal.removeEventListener('abort', cancel); }
   };
   const waitForModel = (initial: ModelAsk): Promise<void> => {
-    const kept = modelWaits.get(initial.agentId);
+    const kept = modelWaits.about(initial.agentId);
     if (kept) {
       // Remember a new live attempt's generation now, before its busy wait:
       // choosing that same model again later must still take ownership away
       // from the original caller (notably an automatic budget switch).
       if (initial.value !== kept.ask.value && store.agentHold(initial.agentId, 'model-apply') === initial.value) kept.ask = initial;
-      return kept.done;
+      return modelWaits.get(initial.agentId)!;
     }
-    const waiting = { ask: initial, done: Promise.resolve() };
+    const waiting = { ask: initial };
     const bootAsk = owed.find((o) => o.agentId === initial.agentId);
-    waiting.done = Promise.resolve().then(async () => {
+    return modelWaits.run(initial.agentId, (current) => Promise.resolve().then(async () => {
       try {
         // A live request can arrive before the boot has resumed operations.
         // Joining its waiter must still honor that agent's boot readiness.
@@ -237,13 +238,11 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
         // the next start. Logging must not turn background recovery into a rejection.
         try { trace(initial.agentId)('model.after_restart', { how: 'cut off', why: String((err as Error)?.message ?? err).slice(0, 200) }); } catch { /* still asked */ }
       } finally {
-        // Remove synchronously as the worker ends. A trailing promise.finally
+        // Let go synchronously as the worker ends. A trailing promise.finally
         // left a window where a new request joined a waiter already returning.
-        modelWaits.delete(initial.agentId);
+        if (current()) modelWaits.forget(initial.agentId);
       }
-    });
-    modelWaits.set(initial.agentId, waiting);
-    return waiting.done;
+    }), waiting);
   };
   // Six at a time, each on its own: one that waits for its rebuild's turn holds up none of the others,
   // and one whose own operation is still being settled waits outside the six (HB-0839). One put off
@@ -279,7 +278,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       // On its runtime already (the restart came after the write, before the ask went).
       if (a.appliedProfileId === a.aiProfileId && a.appliedModel === model) return nothingToTell();
       // A machine that does not answer (a runner asleep): still asked, for the next start. Not said every start.
-      if (provider.reachable && !(await provider.reachable().catch(() => false))) return false;
+      if (provider.runner && !(await provider.runner.reachable().catch(() => false))) return false;
       // Nor a container the record says is running that is not up (the whole machine restarted,
       // and Docker has not started it again): waited for a little, then still asked (afterRestart.ts).
       if (a.state === 'RUNNING' && !(await containerUp(provider, a.runtimeRef!, deps.upWait))) return false;

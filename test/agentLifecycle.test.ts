@@ -11,6 +11,8 @@ import type { HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { createAgentLifecycle, type AgentLifecycle, type AgentLifecycleDeps } from '../src/orchestrator/lifecycle/agentLifecycle.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { semaphore } from '../src/util/queues.js';
+import { createDefaultAliases } from '../src/orchestrator/lifecycle/defaultAliases.js';
+import { until } from './helpers/until.js';
 
 /**
  * The agent lifecycle service (HB-0808 step 11): the setup and rebuild
@@ -141,7 +143,9 @@ describe('the rebuild queue', () => {
     const ids = ['a', 'b', 'c', 'd'].map((n) => w.agent(n).id);
     try {
       for (const id of ids) expect(w.life.queue.kickRebuild(id)).toBe(true);
-      await tick(100);
+      // Held where they got to: two at the provider, two waiting their turn. A
+      // gate of three never has both last ones waiting (HB-1631: was 100 ms of sleep).
+      await until('two builds at the provider and the last two waiting', () => held.running() === 2 && ids.slice(2).every((id) => w.life.queue.isQueued(id)));
       expect(held.peak()).toBe(2);
       expect(held.order).toEqual(ids.slice(0, 2));
       expect(ids.filter((id) => w.life.queue.isQueued(id))).toEqual(ids.slice(2));
@@ -149,8 +153,10 @@ describe('the rebuild queue', () => {
       expect(w.life.rebuilds.concurrencyView()).toMatchObject({ atOnce: 2, queued: 2, running: 4, max: 12 });
       // Raised while they wait: the next one goes in at once.
       w.life.queue.setAtOnce(3);
-      await tick(100);
+      // …and only it: the fourth still waits once the third is at the provider.
+      await until('the third build at the provider', () => held.running() >= 3);
       expect(held.order).toEqual(ids.slice(0, 3));
+      expect(w.life.queue.isQueued(ids[3]!)).toBe(true);
     } finally { held.releaseAll(); }
     // Each build let go as it begins: the last one gets its slot too.
     const letGo = setInterval(() => held.releaseAll(), 20);
@@ -173,6 +179,45 @@ describe('the rebuild queue', () => {
       beginOperation(w.store, 'move-host', held2.id, {});
       expect(w.life.queue.kickRebuild(held2.id)).toBe(false);
     } finally { held.releaseAll(); }
+  });
+
+  it('one setup or rebuild in flight per agent: held from the kick, shared with every waiter, let go as it ends (HB-1622)', async () => {
+    const w = world();
+    const held = holdBuilds(w.provider);
+    const a = w.agent('a');
+    expect(w.life.queue.kickRebuild(a.id)).toBe(true);
+    // Held from the kick, before the build has begun.
+    expect(w.life.queue.isInFlight(a.id)).toBe(true);
+    const running = w.life.queue.inFlight(a.id);
+    expect(w.life.queue.inFlight(a.id)).toBe(running);
+    // A setup is not started beside it, and a second rebuild is refused.
+    w.life.queue.kickProvision(a.id);
+    expect(w.life.queue.inFlight(a.id)).toBe(running);
+    expect(w.life.queue.kickRebuild(a.id)).toBe(false);
+    // After a handover, another follows the one in flight.
+    expect(w.life.queue.rebuildAfterHandover(a.id)).toBe(true);
+    await tick();
+    expect(held.order).toEqual([a.id]);
+    // Its build fails: those waiting on it are let in after it is let go.
+    let freeWhenWaitersWake: boolean | undefined;
+    const waiter = running!.then(() => { freeWhenWaitersWake = !w.life.queue.isInFlight(a.id) || w.life.queue.inFlight(a.id) !== running; });
+    held.releaseAll();
+    await waiter;
+    expect(freeWhenWaitersWake).toBe(true);
+    // The handover's rebuild followed it: a second rebuild of its own.
+    await tick();
+    expect(w.store.listOperations([a.id], 5).filter((o) => o.kind === 'rebuild')).toHaveLength(2);
+    held.releaseAll();
+    await w.life.queue.inFlight(a.id);
+    await tick();
+    expect(w.life.queue.isInFlight(a.id)).toBe(false);
+    expect(w.life.queue.counts()).toEqual({ queued: 0, running: 0 });
+    // Free again: the next kick is taken at once.
+    expect(w.life.queue.kickRebuild(a.id)).toBe(true);
+    held.releaseAll();
+    const last = w.life.queue.inFlight(a.id);
+    const letGo = setInterval(() => held.releaseAll(), 20);
+    try { await last; } finally { clearInterval(letGo); }
   });
 
   it('a rebuild called off while it waits skips itself at its turn', async () => {
@@ -231,16 +276,21 @@ describe('the rebuild queue', () => {
   it('a setup for an answered step waits while another holder has the agent, and stop() ends the wait', async () => {
     const w = world();
     const a = w.agent('p', { state: 'PROVISIONING', pendingAction: { kind: 'telegram_token', received: true } as never });
+    const provisions = vi.spyOn(w.provider, 'provision');
     markBusy(a.id);
     const spy = vi.spyOn(global, 'setTimeout');
     w.life.queue.provisionWhenFree(a.id);
-    expect(spy.mock.calls.some((c) => c[1] === 2_000)).toBe(true);
+    const wait = spy.mock.calls.findIndex((c) => c[1] === 2_000);
+    expect(wait).toBeGreaterThanOrEqual(0);
     const clear = vi.spyOn(global, 'clearTimeout');
     w.life.queue.stop();
-    expect(clear).toHaveBeenCalled();
+    // That wait's own timer, not just any (HB-1631: a 50 ms sleep after it checked nothing a 2 s timer could do).
+    expect(clear).toHaveBeenCalledWith(spy.mock.results[wait]!.value);
     clearBusy(a.id);
-    await tick(50);
+    // Whatever being let go sets off in this step has run.
+    await new Promise((r) => setImmediate(r));
     expect(w.life.queue.isInFlight(a.id)).toBe(false);
+    expect(provisions).not.toHaveBeenCalled();
   });
 
   it('semaphore: at most its limit at once, resizable', async () => {
@@ -290,6 +340,52 @@ describe('the machine\'s own rebuilds', () => {
     expect(timer).toBeTruthy();
     w.life.stop();
     expect(clear).toHaveBeenCalledWith(timer);
+  });
+});
+
+describe('the default image of a machine, read once for every agent on it (HB-1622)', () => {
+  it('one look per machine for ten seconds from its start, shared while it runs; a failed one is not kept', async () => {
+    const w = world();
+    const a = w.agent('a'), b = w.agent('b');
+    let now = 5_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const looks = vi.spyOn(w.provider, 'currentImageInfo');
+      await Promise.all([w.life.rebuilds.rebuildNeedOf(a), w.life.rebuilds.rebuildNeedOf(b)]);
+      expect(looks).toHaveBeenCalledTimes(1);
+      now += 9_999;
+      await w.life.rebuilds.rebuildNeedOf(a);
+      expect(looks).toHaveBeenCalledTimes(1);
+      now += 2;
+      looks.mockRejectedValueOnce(new Error('made-up registry trouble'));
+      await expect(w.life.rebuilds.rebuildNeedOf(a)).rejects.toThrow('made-up registry trouble');
+      expect(looks).toHaveBeenCalledTimes(2);
+      await w.life.rebuilds.rebuildNeedOf(b);
+      expect(looks).toHaveBeenCalledTimes(3);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("the fleet default's other tags: one look per machine for ten seconds, and a machine that cannot list its tags has none", async () => {
+    const provider = new MockProvider();
+    provider.tags = [{ tag: 'runtime:latest', imageId: 'sha256:one' }, { tag: 'runtime:2026.9', imageId: 'sha256:one' }, { tag: 'runtime:old', imageId: 'sha256:two' }] as never;
+    const lists = vi.spyOn(provider, 'listImageTags');
+    const aliases = createDefaultAliases({ providerFor: () => provider, defaultBase: 'runtime:latest' });
+    let now = 5_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const [one, two] = await Promise.all([aliases('h1'), aliases('h1')]);
+      expect([...one].sort()).toEqual(['runtime:2026.9', 'runtime:latest']);
+      expect(two).toBe(one);
+      expect(lists).toHaveBeenCalledTimes(1);
+      now += 10_001;
+      lists.mockRejectedValueOnce(new Error('made-up docker trouble'));
+      expect([...await aliases('h1')]).toEqual([]);
+      expect(lists).toHaveBeenCalledTimes(2);
+      // The empty answer is an answer: kept for its ten seconds like any other.
+      expect([...await aliases('h1')]).toEqual([]);
+      expect(lists).toHaveBeenCalledTimes(2);
+      expect(() => createDefaultAliases({ providerFor: () => { throw new Error('no such machine'); }, defaultBase: 'runtime:latest' })('gone')).toThrow('no such machine');
+    } finally { clock.mockRestore(); }
   });
 });
 
@@ -389,6 +485,22 @@ describe('a held operation', () => {
 });
 
 describe('an agent\'s record: create, archive, unarchive, delete', () => {
+  it('a delete is marked from its start to its end, failed or not, so a second is turned away meanwhile (HB-1622)', async () => {
+    const w = world();
+    const a = w.agent('d');
+    let open!: () => void;
+    const held = new Promise<void>((r) => { open = r; });
+    expect(w.life.records.isDeleting(a.id)).toBe(false);
+    const first = w.life.records.whileDeleting(a.id, async () => { await held; return 'gone'; });
+    expect(w.life.records.isDeleting(a.id)).toBe(true);
+    expect(w.life.records.isDeleting(w.agent('e').id)).toBe(false);
+    open();
+    expect(await first).toBe('gone');
+    expect(w.life.records.isDeleting(a.id)).toBe(false);
+    await expect(w.life.records.whileDeleting(a.id, async () => { throw new Error('made-up teardown failure'); })).rejects.toThrow('made-up teardown failure');
+    expect(w.life.records.isDeleting(a.id)).toBe(false);
+  });
+
   const newAgent = (o: Record<string, unknown> = {}) => ({ name: 'Helper', aiProfileId: 'p1', hostId: 'h1', ...o });
   const open = { capProblem: () => undefined, holdName: () => true };
 
@@ -498,7 +610,26 @@ describe('an agent\'s record: create, archive, unarchive, delete', () => {
 });
 
 describe('the agent caps', () => {
-  afterEach(() => { delete process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT; delete process.env.HATCHABOT_MAX_AGENTS_PER_MEMBER; });
+  afterEach(() => { delete process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT; delete process.env.HATCHABOT_MAX_AGENTS_PER_MEMBER; delete process.env.HATCHABOT_MAX_AGENTS_TOTAL; });
+
+  it("the machine's total counts every account's places; a place let go twice, or one never taken, frees nothing more (HB-1622)", () => {
+    process.env.HATCHABOT_MAX_AGENTS_TOTAL = '3';
+    const w = world();
+    w.agent('a');
+    const owner = () => true;
+    expect(w.life.capacity.claim('r1', OWNER, owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r2', 'other-owner', owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r3', 'third-owner', owner)).toBe('This server is at its capacity of 3 agents. Ask the host owner to free one up.');
+    w.life.capacity.release('r2');
+    w.life.capacity.release('r2');
+    w.life.capacity.release('never-claimed');
+    expect(w.life.capacity.claim('r3', 'third-owner', owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r4', 'other-owner', owner)).toBe('This server is at its capacity of 3 agents. Ask the host owner to free one up.');
+    w.life.capacity.release('r1'); w.life.capacity.release('r3');
+    expect(w.life.capacity.claim('r4', 'other-owner', owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r5', 'other-owner', owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r6', OWNER, owner)).toBe('This server is at its capacity of 3 agents. Ask the host owner to free one up.');
+  });
 
   it('holds a place per request until it is let go, and asks whether the caller owns the machine only for a member\'s ceiling', () => {
     process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '3';

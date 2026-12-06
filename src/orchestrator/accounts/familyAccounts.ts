@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { activeValues } from '../../config/envFile.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { Store } from '../../store/store.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * One shared password → an account per person, without a terminal (HB-0808
@@ -77,7 +78,8 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
     // What the switch below writes in its transaction, and no use since: not `hatchabot accounts create`, which has no password yet.
     return a && a.hostOwner && !a.disabled && a.pwHash !== '' && a.recoveryHash && !a.claimCode && store.localAccountNeverUsed(a.id) ? a.id : undefined;
   };
-  let familySwitchRunning = false;
+  /** The switch under way, one at a time (an `underWay` with one key). */
+  const familySwitchRunning = underWay();
   let restartTimer: NodeJS.Timeout | undefined;
 
   const switchOn = async (caller: { ownsMachine(): boolean }, credentials: () => FamilyCredentials): Promise<FamilySwitch> => {
@@ -87,19 +89,19 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
     if (!caller.ownsMachine()) return { ok: false, why: 'machine-owner' };
     const envPath = deps.envPath();
     // One at a time: to a second request, the first's account would look half made while its .env is being written.
-    if (familySwitchRunning) return refused(409, FAMILY_SWITCH_WAITING);
-    if (store.countLocalAccounts() > 0) {
-      let envSays: string | undefined;
-      try { envSays = activeValues(readFileSync(envPath, 'utf8')).get('HATCHABOT_AUTH'); } catch { /* unreadable: nothing here says the switch finished */ }
-      if (envSays === 'accounts') return refused(409, FAMILY_SWITCH_WAITING);
-      if (!halfMadeFamilyAccount()) return refused(409, FAMILY_ACCOUNT_EXISTS);
-    }
-    const given = credentials();
-    if ('problem' in given) return refused(400, given.problem);
-    const { username, password } = given;
-
-    familySwitchRunning = true;
+    const switching = familySwitchRunning.tryEnter();
+    if (!switching) return refused(409, FAMILY_SWITCH_WAITING);
     try {
+      if (store.countLocalAccounts() > 0) {
+        let envSays: string | undefined;
+        try { envSays = activeValues(readFileSync(envPath, 'utf8')).get('HATCHABOT_AUTH'); } catch { /* unreadable: nothing here says the switch finished */ }
+        if (envSays === 'accounts') return refused(409, FAMILY_SWITCH_WAITING);
+        if (!halfMadeFamilyAccount()) return refused(409, FAMILY_ACCOUNT_EXISTS);
+      }
+      const given = credentials();
+      if ('problem' in given) return refused(400, given.problem);
+      const { username, password } = given;
+
       const { hash, salt } = await hashPassword(password);
       // The host owner is the one person nobody can send a reset link to: a
       // recovery code, shown once, as the first-run bootstrap gives one.
@@ -147,7 +149,7 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
       if (supervised && deps.restartOn()) restartTimer = setTimeout(() => deps.exit(), 1200).unref();
       // ownerId: whose the code is, the new account's (HB-0500).
       return { ok: true, answer: { ok: true, username, adopted, restarting: supervised, recoveryCode, ownerId: id } };
-    } finally { familySwitchRunning = false; }
+    } finally { switching(); }
   };
 
   return { switchOn, stop: () => { if (restartTimer) clearTimeout(restartTimer); } };

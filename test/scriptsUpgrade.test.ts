@@ -4,6 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { hangingStep, scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -33,6 +34,7 @@ function world() {
   mkdirSync(join(src, 'scripts'));
   writeFileSync(join(src, 'scripts', 'upgrade.sh'), readFileSync('scripts/upgrade.sh'), { mode: 0o755 });
   writeFileSync(join(src, 'scripts', 'upgrade-helpers.sh'), readFileSync('scripts/upgrade-helpers.sh'), { mode: 0o644 });
+  writeFileSync(join(src, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(src, 'scripts', 'release-target.sh'), readFileSync('scripts/release-target.sh'), { mode: 0o755 });
   writeFileSync(join(src, '.gitignore'), 'node_modules/\nnode_modules.prev/\ndata/\n');
   writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
@@ -122,11 +124,6 @@ describe('scripts/upgrade.sh', () => {
 });
 
 describe('scripts/upgrade.sh moves node_modules only under the dependencies\' lock (HB-1212)', () => {
-  const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  async function until(what: () => boolean, ms = 30_000) {
-    const end = Date.now() + ms;
-    while (!what()) { if (Date.now() > end) throw new Error('timed out waiting'); await sleepMs(50); }
-  }
   const started = (cmd: string[], env: Record<string, string>) => {
     const p = spawn('bash', cmd, { env });
     let out = '';
@@ -155,20 +152,27 @@ echo done >> '${calls}'
 `, { mode: 0o755 });
     // The upgrade's own install step: writes down what it found moved aside.
     writeFileSync(join(w.bin, 'record-aside'), `#!/usr/bin/env bash\nls node_modules.prev > '${join(w.root, 'aside.log')}'\nmkdir -p node_modules\n`, { mode: 0o755 });
+    // Each one-second wait for the lock, written down: a look that found it held.
+    const looks = join(w.root, 'lock-looks');
+    writeFileSync(join(w.bin, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
+    const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const deps = started([join(w.install, 'scripts', 'ensure-deps.sh')], w.env);
     let up: ReturnType<typeof started> | undefined;
     let ended = false;
     let upDone: Promise<number | null> | undefined;
     try {
-      await until(() => existsSync(calls) && readFileSync(calls, 'utf8').includes('begun'));
+      await until("the restart's npm ci to begin", () => existsSync(calls) && readFileSync(calls, 'utf8').includes('begun'));
       up = started([join(w.install, 'scripts', 'upgrade.sh'), 'stable'], {
         ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: join(w.bin, 'record-aside'),
       });
       upDone = up.done.then((code) => { ended = true; return code; });
       // Waiting, or (as before the lock) moving the half-made tree and going on.
-      await until(() => up!.out().includes('Waiting for an install of the dependencies') || ended || existsSync(join(w.root, 'aside.log')));
-      await sleepMs(300);
+      await until('the upgrade to wait for the lock, end, or move the tree', () => up!.out().includes('Waiting for an install of the dependencies') || ended || existsSync(join(w.root, 'aside.log')));
+      // Not a moment's grace but two more looks: the lock still held each time, it waits on, and nothing is moved.
+      const before = lookedAt();
+      await until('the upgrade to look at the held lock twice more', () => lookedAt() >= before + 2 || ended || existsSync(join(w.root, 'aside.log')));
       expect(existsSync(join(w.root, 'aside.log')), up.out()).toBe(false); // nothing moved yet
+      expect(ended, up.out()).toBe(false);
     } finally {
       writeFileSync(release, ''); // let the shim go, however the test went
     }
@@ -530,14 +534,16 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     mkdirSync(dirname(fakeGit));
     writeFileSync(fakeGit, '#!/bin/sh\nsleep 30\n', { mode: 0o755 });
     const person = spawn(fakeGit, [], { cwd: w.install, stdio: 'ignore', env: w.env });
+    const gone = new Promise((r) => person.once('exit', r));
     try {
-      await new Promise((r) => setTimeout(r, 200));
+      // The upgrade finds a git by /proc/<pid>/comm and cwd (git_running_here).
+      await until('the other git to be running in the checkout', () => { try { return readFileSync(`/proc/${person.pid}/comm`, 'utf8').trim() === 'git'; } catch { return false; } });
       const held = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['v1.2.0']);
       expect(held.status, held.stdout + held.stderr).toBe(3);
       expect(held.stdout).toMatch(/index\.lock is held by a git running there \(pid \d+\)/);
       expect(existsSync(k.indexLock)).toBe(true);
     } finally { person.kill('SIGKILL'); }
-    await new Promise((r) => setTimeout(r, 100));
+    await gone;
     writeFileSync(join(w.install, 'package.json'), '{"name":"hand-patched"}\n');
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'false' }, ['v1.2.0']);
     expect(r.stdout, r.stdout + r.stderr).toMatch(/match neither v1\.0\.0 nor v1\.2\.0/);
@@ -593,8 +599,13 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
 });
 
 describe('the upgrade lock knows its holder (#226)', () => {
-  /** The holder line upgrade.sh writes: pid and its start time, as ps tells it. */
-  const holder = (pid: number) => `${pid} ${execFileSync('bash', ['-c', `LC_ALL=C ps -o lstart= -p ${pid} | tr -s ' ' | sed 's/^ //;s/ $//'`], { encoding: 'utf8' }).trim()}`;
+  /**
+   * The holder line upgrade.sh writes: pid and its start time, as ps tells it
+   * in the script's zone. Its environment (scriptEnv) sets no TZ, so neither
+   * does this: in the tests' own (vitest.config.ts) the line was one no run of
+   * the script here wrote (HB-1631).
+   */
+  const holder = (pid: number) => `${pid} ${execFileSync('bash', ['-c', `LC_ALL=C ps -o lstart= -p ${pid} | tr -s ' ' | sed 's/^ //;s/ $//'`], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).trim()}`;
   const hold = (lock: string, owner: string, age?: string) => {
     mkdirSync(lock, { recursive: true });
     writeFileSync(join(lock, 'owner'), `${owner}\n`);
@@ -1578,7 +1589,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     let out = '';
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
     const done = new Promise<{ status: number | null; out: string }>((res) => p.on('close', (status) => res({ status, out })));
-    const started = async () => { for (let i = 0; i < 200 && !existsSync(looking); i++) await new Promise((r) => setTimeout(r, 50)); return existsSync(looking); };
+    const started = () => until("the hand-run upgrade's release lookup (its git fetch) to begin", () => existsSync(looking));
     const release = () => writeFileSync(go, '');
     return { started, release, done };
   }
@@ -1587,7 +1598,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     const w = world();
     const hand = slowLookup(w, []);
     try {
-      expect(await hand.started()).toBe(true);
+      await hand.started();
       const tick = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_UPGRADE_BY_TIMER: '1', HATCHABOT_UPGRADE_TARGET: 'v1.1.0' }, ['stable']);
       expect(tick.status, tick.stdout + tick.stderr).toBe(0);
       expect(tick.stdout).not.toContain('Another upgrade');
@@ -1603,7 +1614,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     const w = world();
     const hand = slowLookup(w, []);
     try {
-      expect(await hand.started()).toBe(true);
+      await hand.started();
       mkdirSync(join(w.install, 'data'), { recursive: true });
       writeFileSync(join(w.install, 'data', 'channel'), 'v1.0.0\n'); // pinned where it is, by hand, meanwhile
     } finally { hand.release(); }

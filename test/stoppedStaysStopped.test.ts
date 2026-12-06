@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -6,6 +6,9 @@ import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { wakeAgent, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
+import { midMonthClock } from './helpers/clock.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
+import { until } from './helpers/until.js';
 
 /**
  * HB-0411, HB-0420, HB-0441. A rebuild ends RUNNING, so a change that rebuilds
@@ -37,7 +40,7 @@ async function makeWorld() {
     release: async () => {},
   };
   const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel } as never);
+  const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel } as never);
   const agent = async (name: string, state: 'RUNNING' | 'STOPPED', ownerId = OWNER) => {
     const id = `${name}-${tag}`;
     store.insertAgent({
@@ -50,19 +53,24 @@ async function makeWorld() {
     return id;
   };
   const settled = async (id: string) => {
-    await vi.waitFor(() => {
+    await until(`${id}'s rebuild to end`, () => {
       const op = store.listOperations([id], 1).find((o) => o.kind === 'rebuild');
-      expect(op && ['queued', 'running'].includes(op.status)).toBeFalsy();
-      expect(store.getAgent(id)!.state).not.toBe('REBUILDING');
-    }, { timeout: 4000, interval: 20 });
+      return !(op && ['queued', 'running'].includes(op.status)) && store.getAgent(id)!.state !== 'REBUILDING';
+    });
   };
-  return { store, secrets, provider, provision, f, agent, settled };
+  /** Nothing under way for it: not busy, no operation, no setup or rebuild in flight or waiting its turn. */
+  const quiet = (id: string) => !isBusy(id) && !store.activeOperationFor(id) && !routes.services.lifecycle.queue.isInFlight(id);
+  return { store, secrets, provider, provision, f, agent, settled, quiet };
 }
 type World = Awaited<ReturnType<typeof makeWorld>>;
 
-/** Nothing queued may bring it up later: long enough for a queued rebuild to take its turn. */
+/**
+ * Nothing queued may bring it up later: whatever the change set off has ended,
+ * a rebuild queued for it taken its turn (HB-1631: was 60 ms of sleep, which a
+ * loaded machine could pass with the rebuild still waiting).
+ */
 const stillDown = async (w: World, id: string) => {
-  await new Promise((r) => setTimeout(r, 60));
+  await until(`nothing under way for ${id}`, () => w.quiet(id));
   expect(w.store.getAgent(id)!.state).toBe('STOPPED');
   expect(w.provision).not.toHaveBeenCalled();
   expect((await w.provider.status(`mock://${id}`)).phase).toBe('stopped');
@@ -474,6 +482,7 @@ describe('a rebuild refused at render time (HB-0419)', () => {
 });
 
 describe('a budget pause lifted on an agent that owes a rebuild (HB-0419)', () => {
+  beforeEach(() => { midMonthClock(); });
   const month = () => monthKey(Date.now(), machineTz());
   const paused = (w: World, id: string) => {
     w.store.addBudgetPause(id, month(), id, new Date().toISOString());
@@ -538,6 +547,7 @@ describe('a budget pause lifted on an agent that owes a rebuild (HB-0419)', () =
 });
 
 describe('a Stop pressed with a budget pause still open wins (HB-0419)', () => {
+  beforeEach(() => { midMonthClock(); });
   const month = () => monthKey(Date.now(), machineTz());
   const passByBudgetChange = async (w: World, id: string) => {
     const r = await w.f.inject({ method: 'PUT', url: `/v1/agents/${id}/budget`, headers: H, payload: { usd: null } });

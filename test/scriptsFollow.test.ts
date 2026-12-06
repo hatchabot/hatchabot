@@ -4,6 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { hangingStep, scriptEnv } from './helpers/scriptEnv.js';
+import { bounded } from './helpers/scriptRun.js';
+import { until } from './helpers/until.js';
+import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -25,6 +28,8 @@ const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' })
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 const lines = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : []);
+/** A deploy's or a tick's bound (`bounded`): two minutes, where one takes a second or two with the machine idle. */
+const RUN_LIMIT_MS = 120_000;
 
 describe('scripts/follow-channel.sh', () => {
   /**
@@ -491,7 +496,7 @@ describe('scripts/follow-channel.sh with the real upgrade.sh (audit #042)', () =
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(app, 'scripts', 'restart.sh'), HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
-    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     // stable names v1.1.0 when asked first, and v1.2.0 from the next question on (promoted meanwhile).
     writeFileSync(join(app, 'scripts', 'release-target.sh'), `#!/usr/bin/env bash\necho "$1" >> ${JSON.stringify(asked)}\nif [ "$(wc -l < ${JSON.stringify(asked)})" -le 1 ]; then echo v1.1.0; else echo v1.2.0; fi\n`, { mode: 0o755 });
     // v1.2.0 does not come up; the others do.
@@ -528,7 +533,7 @@ describe('scripts/follow-channel.sh, a pinned upgrade killed part-way, with the 
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
-    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     writeFileSync(join(app, 'scripts', 'release-target.sh'), '#!/usr/bin/env bash\necho "asked, though pinned" >&2\nexit 9\n', { mode: 0o755 });
     writeFileSync(join(app, '.gitignore'), 'node_modules/\nnode_modules.prev/\ndata/\n');
     for (const v of ['1.0.0', '1.1.0']) { writeFileSync(join(app, 'package.json'), JSON.stringify({ version: v })); git('add', '-A'); git('commit', '-qm', `v${v}`); git('tag', `v${v}`); }
@@ -565,7 +570,7 @@ describe('scripts/follow-channel.sh, an upgrade killed part-way and no network, 
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(bin, 'restart'), HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
-    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     writeFileSync(join(app, 'scripts', 'release-target.sh'), '#!/usr/bin/env bash\necho "no network" >&2\nexit 9\n', { mode: 0o755 });
     writeFileSync(join(app, '.gitignore'), 'node_modules/\nnode_modules.prev/\ndata/\n');
     for (const v of ['1.0.0', '1.1.0']) { writeFileSync(join(app, 'package.json'), JSON.stringify({ version: v })); git('add', '-A'); git('commit', '-qm', `v${v}`); git('tag', `v${v}`); }
@@ -602,7 +607,7 @@ describe('scripts/follow-channel.sh, a pin left by a kill on a clone, with the r
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0', ...extra });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
-    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     writeFileSync(join(app, 'scripts', 'release-target.sh'), `#!/usr/bin/env bash\necho "$1" >> '${root}/asked.log'\necho v1.0.0\n`, { mode: 0o755 });
     writeFileSync(join(app, '.gitignore'), 'node_modules/\nnode_modules.prev/\ndata/\n');
     for (const v of ['1.0.0', '1.1.0']) { writeFileSync(join(app, 'package.json'), JSON.stringify({ version: v })); git('add', '-A'); git('commit', '-qm', `v${v}`); git('tag', `v${v}`); }
@@ -677,6 +682,7 @@ function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0
   writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
   writeFileSync(join(src, 'scripts', 'deploy-release.sh'), readFileSync('scripts/deploy-release.sh'), { mode: 0o755 });
   writeFileSync(join(src, 'scripts', 'upgrade-helpers.sh'), readFileSync('scripts/upgrade-helpers.sh'), { mode: 0o644 });
+  writeFileSync(join(src, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', oldTag);
   writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
   // The new release's ensure-deps: recorded, and it fails when FAKE_DEPS_RC says so.
@@ -690,9 +696,9 @@ function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0
   git(prod, 'checkout', '-q', oldTag);
   mkdirSync(join(prod, 'node_modules')); writeFileSync(join(prod, 'node_modules', 'marker'), 'deps');
   // As follow-latest.sh runs it: saying it knows 5 (an older timer does not; seventh review).
-  const deploy = (extra: Record<string, string> = {}) => spawnSync('bash', [join(prod, 'scripts', 'deploy-release.sh'), newTag], {
-    encoding: 'utf8', env: { ...env, HATCHABOT_PROD_DIR: prod, HATCHABOT_FOLLOW_KNOWS_5: '1', ...extra },
-  });
+  const deploy = (extra: Record<string, string> = {}) => bounded(`deploy-release.sh ${newTag}`, RUN_LIMIT_MS, spawnSync('bash', [join(prod, 'scripts', 'deploy-release.sh'), newTag], {
+    encoding: 'utf8', env: { ...env, HATCHABOT_PROD_DIR: prod, HATCHABOT_FOLLOW_KNOWS_5: '1', ...extra }, timeout: RUN_LIMIT_MS,
+  }));
   const at = () => git(prod, 'describe', '--tags', '--exact-match');
   return { root, home, bin, env, log, prod, deploy, at, git };
 }
@@ -839,12 +845,19 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
     expect(readFileSync(c.mark, 'utf8')).toBe(KEPT);
   });
 
-  describe('a restart back that does not come up keeps the record, and the next deploy restarts it again (HB-1456)', () => {
+  /**
+   * Each test here runs deploy-release.sh or follow-latest.sh up to four times in a row, each run starting from what
+   * the one before left, a few hundred processes a run (the probes of a service that does not answer, cut to three a
+   * wait by the clock in setUp). Five in one test took 15.6 s at load 40 and ran past thirty seconds at 100 to 130.
+   * That is the work, which load only stretches: five minutes for a test, so a loaded machine is no failure, and each
+   * run is bounded (two minutes, `bounded`), so one that hangs still fails, named (HB-1631).
+   */
+  describe('a restart back that does not come up keeps the record, and the next deploy restarts it again (HB-1456)', { timeout: 300_000 }, () => {
     const KEPT = '2026-11-01T10:00:00Z\n';
     /**
      * prod whose service serves the release checked out, unless `down` is
      * there: empty for every release, else the one version it names; no real
-     * waits between tries. `named(tag)` deploys a tag by hand, as follow-latest.sh runs it.
+     * waits between tries, and a wait's deadline passes at its third try. `named(tag)` deploys a tag by hand, as follow-latest.sh runs it.
      */
     const setUp = () => {
       const w = prodWorld();
@@ -853,10 +866,18 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
       const down = join(w.root, 'down');
       writeFileSync(join(w.bin, 'curl'), `#!/usr/bin/env bash\nv="$(sed -n 's/.*"version":"\\([^"]*\\)".*/\\1/p' package.json)"\nif [ -e ${JSON.stringify(down)} ]; then d="$(cat ${JSON.stringify(down)})"; [ -n "$d" ] && [ "$d" != "$v" ] || exit 7; fi\necho "<script>window.HATCHABOT_VERSION=\\"$v\\"</script>"\n`, { mode: 0o755 });
       writeFileSync(join(w.bin, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      // A wait for a service that does not answer ends at its deadline, a minute on by the script's own clock (SECONDS)
+      // at each of its sleeps: at its third probe, not its 45th run back to back, a few processes each (HB-1631).
+      w.env['BASH_FUNC_sleep%%'] = '() { SECONDS=$((SECONDS + 60)); }';
       const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.prod], { encoding: 'utf8' }).trim();
-      const named = (tag: string, extra: Record<string, string> = {}) => spawnSync('bash', [join(w.prod, 'scripts', 'deploy-release.sh'), tag], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_FOLLOW_KNOWS_5: '1', ...extra } });
+      const named = (tag: string, extra: Record<string, string> = {}) => bounded(`deploy-release.sh ${tag}`, RUN_LIMIT_MS, spawnSync('bash', [join(w.prod, 'scripts', 'deploy-release.sh'), tag], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_FOLLOW_KNOWS_5: '1', ...extra }, timeout: RUN_LIMIT_MS }));
       const restarts = () => lines(w.log).filter((l) => l.startsWith('systemctl')).length;
-      return { w, down, named, restarts, mark: join(w.prod, 'data', 'hatchabot.sqlite.rolled-back'), record: join(w.home, '.local', 'state', 'hatchabot', `upgrade-${sum}.from`) };
+      /** follow-latest.sh, installed beside prod as its timer runs it, and a tick of it. */
+      const following = () => {
+        for (const f of ['follow-latest.sh', 'follow-tries.sh']) writeFileSync(join(w.root, f), readFileSync(join('scripts', f)), { mode: 0o755 });
+        return () => bounded('follow-latest.sh', RUN_LIMIT_MS, spawnSync('bash', [join(w.root, 'follow-latest.sh')], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod }, timeout: RUN_LIMIT_MS }));
+      };
+      return { w, down, named, restarts, following, mark: join(w.prod, 'data', 'hatchabot.sqlite.rolled-back'), record: join(w.home, '.local', 'state', 'hatchabot', `upgrade-${sum}.from`) };
     };
 
     it('the rollback\'s: said, with the record\'s name, and exit 1; the next deploy asks first, leaves one serving since as it is, and writes no note again', () => {
@@ -945,11 +966,9 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
       expect(existsSync(record)).toBe(false);
     });
 
-    it('follow-latest.sh: past a release put back that does not serve, the newest tag is deployed, not counted as a try it never had; that release the newest, nothing is counted (review of HB-1456)', () => {
-      const { w, down, named, record } = setUp();
-      for (const f of ['follow-latest.sh', 'follow-tries.sh']) writeFileSync(join(w.root, f), readFileSync(join('scripts', f)), { mode: 0o755 });
-      const state = join(w.home, '.local', 'state', 'hatchabot');
-      const tick = () => spawnSync('bash', [join(w.root, 'follow-latest.sh')], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod } });
+    it('follow-latest.sh: past a release put back that does not serve, the newest tag is deployed, not counted as a try it never had (review of HB-1456)', () => {
+      const { w, down, following, record } = setUp();
+      const tick = following();
       writeFileSync(down, '');
       expect(w.deploy().status).toBe(1); // by hand: v1.0.0 put back, not serving
       writeFileSync(down, '1.0.0'); // v1.1.0 would serve
@@ -959,6 +978,14 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
       expect(on.stdout).not.toMatch(/of 8\)/);
       expect(w.at()).toBe('v1.1.0');
       expect(existsSync(record)).toBe(false);
+      expect(readdirSync(join(w.home, '.local', 'state', 'hatchabot')).filter((n) => n.startsWith('follow-latest-'))).toEqual([]);
+    });
+
+    it('follow-latest.sh: the release put back that does not serve the newest, it is repaired and nothing is counted against it (review of HB-1456)', () => {
+      const { w, down, named, following, record } = setUp();
+      const tick = following();
+      const state = join(w.home, '.local', 'state', 'hatchabot');
+      expect(w.deploy().status).toBe(0); // on v1.1.0, the newest, as the tick above leaves it
       // Now v1.1.0, the newest, is put back and not serving: repaired, and nothing counted against it.
       writeFileSync(down, '');
       expect(named('v1.0.0').status).toBe(1);
@@ -972,9 +999,8 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
     });
 
     it('follow-latest.sh: the newest tag set aside, with a release put back that does not serve: the tick says it sees to that one, not a deploy cut off, and never that it is tried again past the cap (review of HB-1456)', () => {
-      const { w, down, record } = setUp();
-      for (const f of ['follow-latest.sh', 'follow-tries.sh']) writeFileSync(join(w.root, f), readFileSync(join('scripts', f)), { mode: 0o755 });
-      const tick = () => spawnSync('bash', [join(w.root, 'follow-latest.sh')], { encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod } });
+      const { w, down, following, record } = setUp();
+      const tick = following();
       writeFileSync(down, '');
       expect(w.deploy().status).toBe(1); // v1.0.0 put back, not serving
       writeFileSync(join(w.home, '.local', 'state', 'hatchabot', 'follow-latest-failed'), 'v1.1.0\n');
@@ -991,30 +1017,28 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
       expect(existsSync(record)).toBe(true);
     });
 
-    it('the repair\'s: waited for, the record kept when it does not come up, a restart the service manager refused too; a deploy of that tag ends 6', () => {
-      for (const systemctlRc of ['0', '1']) {
-        const { w, down, named, mark, record } = setUp();
-        mkdirSync(dirname(record), { recursive: true });
-        w.git(w.prod, 'checkout', '-q', 'v1.1.0');
-        writeFileSync(record, 'from v1.0.0\nto v1.1.0\npins-recorded\nsays-started\nrestarted\nstarted\n'); // cut off once v1.1.0 was started
-        writeFileSync(down, '');
-        const r = named('v1.0.0', { FAKE_SYSTEMCTL_RC: systemctlRc, HATCHABOT_FOLLOW_KNOWS_6: '1' });
-        expect(r.status, r.stdout + r.stderr).toBe(6);
-        expect(w.at()).toBe('v1.0.0');
-        expect(r.stdout).toContain(systemctlRc === '0'
-          ? `v1.0.0 is back in ${w.prod}, but it is not serving 1.0.0 — check: journalctl --user -u hatchabot -n 50. ${record} stays: the next deploy restarts it again if it is still not serving (1 of 3).`
-          : `Could not restart hatchabot onto v1.0.0 (above), and it is not serving 1.0.0. ${record} stays: the next deploy restarts it again if it is still not serving (1 of 3).`);
-        expect(readFileSync(record, 'utf8'), systemctlRc).toMatch(systemctlRc === '0' ? /\nstarted\n(git .*\n)*back\ntries 1\n$/ : /\nstarted\n(git .*\n)*tries 1\n$/);
-        expect(existsSync(mark)).toBe(true);
-        writeFileSync(mark, KEPT); rmSync(down);
-        const next = w.deploy();
-        expect(next.status, next.stdout + next.stderr).toBe(0);
-        expect(w.at()).toBe('v1.1.0');
-        expect(existsSync(record)).toBe(false);
-        // Once the service manager restarted it back (`back`), no note again; with none it may not have, and the note is written again.
-        if (systemctlRc === '0') expect(readFileSync(mark, 'utf8')).toBe(KEPT);
-        else expect(readFileSync(mark, 'utf8')).not.toBe(KEPT);
-      }
+    it.each(['0', '1'])('the repair\'s: waited for, the record kept when it does not come up, a restart the service manager refused too (systemctl exit %s); a deploy of that tag ends 6', (systemctlRc) => {
+      const { w, down, named, mark, record } = setUp();
+      mkdirSync(dirname(record), { recursive: true });
+      w.git(w.prod, 'checkout', '-q', 'v1.1.0');
+      writeFileSync(record, 'from v1.0.0\nto v1.1.0\npins-recorded\nsays-started\nrestarted\nstarted\n'); // cut off once v1.1.0 was started
+      writeFileSync(down, '');
+      const r = named('v1.0.0', { FAKE_SYSTEMCTL_RC: systemctlRc, HATCHABOT_FOLLOW_KNOWS_6: '1' });
+      expect(r.status, r.stdout + r.stderr).toBe(6);
+      expect(w.at()).toBe('v1.0.0');
+      expect(r.stdout).toContain(systemctlRc === '0'
+        ? `v1.0.0 is back in ${w.prod}, but it is not serving 1.0.0 — check: journalctl --user -u hatchabot -n 50. ${record} stays: the next deploy restarts it again if it is still not serving (1 of 3).`
+        : `Could not restart hatchabot onto v1.0.0 (above), and it is not serving 1.0.0. ${record} stays: the next deploy restarts it again if it is still not serving (1 of 3).`);
+      expect(readFileSync(record, 'utf8'), systemctlRc).toMatch(systemctlRc === '0' ? /\nstarted\n(git .*\n)*back\ntries 1\n$/ : /\nstarted\n(git .*\n)*tries 1\n$/);
+      expect(existsSync(mark)).toBe(true);
+      writeFileSync(mark, KEPT); rmSync(down);
+      const next = w.deploy();
+      expect(next.status, next.stdout + next.stderr).toBe(0);
+      expect(w.at()).toBe('v1.1.0');
+      expect(existsSync(record)).toBe(false);
+      // Once the service manager restarted it back (`back`), no note again; with none it may not have, and the note is written again.
+      if (systemctlRc === '0') expect(readFileSync(mark, 'utf8')).toBe(KEPT);
+      else expect(readFileSync(mark, 'utf8')).not.toBe(KEPT);
     });
   });
 
@@ -1059,15 +1083,20 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
       const w = prodWorld();
       expect(start()).not.toBe('');
       const lock = take(w.home, w.prod);
+      // Each of the lock's one-second waits noted: two mean it has looked at the lock again after its first wait.
+      const slept = join(w.root, 'slept.log');
+      writeFileSync(join(w.bin, 'sleep'), `#!/bin/bash\necho "$*" >> ${JSON.stringify(slept)}\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
       const p = spawn('bash', [join(w.prod, 'scripts', 'deploy-release.sh'), 'v1.1.0'], { env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_FOLLOW_KNOWS_5: '1' } });
       let out = '', ended = false;
       p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
       const done = new Promise<number | null>((res) => p.on('close', (code) => { ended = true; res(code); }));
       try {
         // Waiting, or (as before the lock) deployed already.
-        for (const end = Date.now() + 30_000; !out.includes('Waiting for an install of the dependencies') && !ended && Date.now() < end;) await new Promise((res) => setTimeout(res, 50));
+        await until('the deploy to say it waits for the dependencies\' lock, or to end', () => out.includes('Waiting for an install of the dependencies') || ended, { ms: 30_000 });
         expect(out).toContain('Waiting for an install of the dependencies in');
-        await new Promise((res) => setTimeout(res, 300));
+        // Not a fixed while (it was 300 ms, inside the deploy's first one-second wait): until it has looked again
+        // and still waits, or has ended (HB-1631).
+        await until('the deploy to look at the lock a second time, or to end', () => (existsSync(slept) && lines(slept).filter((l) => l === '1').length >= 2) || ended, { ms: 30_000 });
         expect(w.at()).toBe('v1.0.0');
         expect(readdirSync(join(w.prod, 'node_modules'))).toEqual(['marker']);
         expect(lines(w.log)).toEqual([]); // no install, no restart yet
@@ -1466,7 +1495,8 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     it('a git the record names that is still running: its lock stays and nothing is touched', async () => {
       const w = prodWorld();
       const k = await killedInCheckout(w);
-      const holder = execFileSync('bash', ['-c', `LC_ALL=C ps -o lstart= -p ${process.pid} | tr -s ' ' | sed 's/^ //;s/ $//'`], { encoding: 'utf8' }).trim();
+      // As ps tells it in the script's zone: its environment (scriptEnv) sets no TZ, so neither does this (HB-1631).
+      const holder = execFileSync('bash', ['-c', `LC_ALL=C ps -o lstart= -p ${process.pid} | tr -s ' ' | sed 's/^ //;s/ $//'`], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).trim();
       writeFileSync(k.record, `from v1.0.0\nto v1.1.0\ngit ${process.pid} ${holder}\n`); k.age();
       const r = w.deploy();
       expect(r.status, r.stdout + r.stderr).toBe(3);
@@ -1552,6 +1582,133 @@ exec ${JSON.stringify(REAL_RM)} "$@"
     const r = w.deploy();
     expect(r.status, r.stdout + r.stderr).toBe(4);
   });
+});
+
+describe('scripts/deploy-release.sh while the new release\'s start is busy with its database (<database>.schema-work.<pid>, HB-1634)', () => {
+  const NEVER = 1_000_000_000;
+  // Each runs a deploy whose wait probes up to hundreds of times: slow on a busy machine.
+  const SLOW = 120_000;
+  /**
+   * prodWorld, deploying v1.1.0, whose start is busy with its database:
+   * markers beside it (`db`, as .env names it or the default) for `pids`
+   * from the start (`beforeBoot`: written before the machine started); the
+   * curl shim (busyCurl) makes the `changes` to them at their probes of
+   * v1.1.0, and serves v1.1.0 from `up` on. v1.0.0, put back, serves at
+   * once. `sleep` moves the script's own clock instead of waiting
+   * (clockedSleep).
+   */
+  function busyDeploy(o: { pids: number[]; beforeBoot?: boolean; changes?: MarkerChange[]; up?: number; env?: string; db?: string; files?: string[]; extra?: Record<string, string> }) {
+    const w = prodWorld();
+    writeFileSync(join(w.prod, '.git', 'info', 'exclude'), 'data/\n.env\n');
+    mkdirSync(join(w.prod, 'data'));
+    if (o.env) writeFileSync(join(w.prod, '.env'), o.env.replaceAll('<root>', w.root));
+    for (const f of o.files ?? []) writeFileSync(join(w.prod, f), 'made-up');
+    const named = (o.db ?? 'data/hatchabot.sqlite').replaceAll('<root>', w.root);
+    const db = named.startsWith('/') ? named : join(w.prod, named);
+    mkdirSync(dirname(db), { recursive: true });
+    for (const pid of o.pids) writeMarker(db, pid, o.beforeBoot);
+    const count = join(w.root, 'curl.count'), clock = join(w.root, 'clock.log');
+    writeFileSync(join(w.bin, 'curl'), `#!/usr/bin/env bash
+if grep -q '"version":"1.0.0"' package.json; then echo '<script>window.HATCHABOT_VERSION="1.0.0"</script>'; exit 0; fi
+${busyCurl({ count, db, changes: o.changes ?? [], up: o.up ?? NEVER, answer: `echo '<script>window.HATCHABOT_VERSION="1.1.0"</script>'` })}`, { mode: 0o755 });
+    const r = w.deploy({ ...clockedSleep(clock), ...(o.extra ?? {}) });
+    return { status: r.status, out: r.stdout + r.stderr, probes: Number(readFileSync(count, 'utf8')), clock: clockReached(clock), at: w.at() };
+  }
+  const WAITS = /Hatchabot's start is copying its database before a change to its form, or making that change \(.*\/prod\/data\/hatchabot\.sqlite\.schema-work\.\d+\): waiting for it, up to 30 minutes, then for the rest of the start\./;
+  const DONE = "Hatchabot's start is no longer busy with its database: waiting for the rest of the start.";
+  const RESTARTED = /Hatchabot's start restarted while changing its database \(a new start is at it: .*\.schema-work\.\d+\): not waiting longer for it\./g;
+  const gone = (at: number, pid = LIVE_PID): MarkerChange => ({ at, pid, gone: true });
+
+  it('a copy done before the usual 90 s: the rest of the start still has its 90 s from then (S1)', () => {
+    const r = busyDeploy({ pids: [LIVE_PID], changes: [gone(20)], up: 50 });
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toMatch(WAITS);
+    expect(r.out).toContain(DONE);
+    expect(r.out).toContain('Serving 1.1.0.');
+    expect(r.at).toBe('v1.1.0');
+    expect(r.probes).toBe(50);
+    // The same start with no marker: the usual 90 s (45 probes), then rolled back.
+    const none = busyDeploy({ pids: [], up: 50 });
+    expect(none.status, none.out).toBe(1);
+    expect(none.at).toBe('v1.0.0');
+    expect(none.out).not.toContain('schema-work');
+    expect(none.probes).toBeLessThanOrEqual(45);
+    expect(none.clock).toBeLessThanOrEqual(90);
+  }, SLOW);
+
+  it('a marker that does not change for minutes keeps the wait while its process lives (S2), and a slow step after the copy is waited for as the copy is (S3)', () => {
+    const quiet = busyDeploy({ pids: [LIVE_PID], changes: [gone(100)], up: 120 });
+    expect(quiet.status, quiet.out).toBe(0);
+    expect(quiet.probes).toBe(120);
+    expect(quiet.clock).toBeGreaterThanOrEqual(230);
+    const steps = busyDeploy({ pids: [LIVE_PID], changes: [{ at: 30, pid: LIVE_PID, doing: 'running the schema steps' }, gone(100)], up: 120 });
+    expect(steps.status, steps.out).toBe(0);
+    expect(steps.out.match(/waiting for it, up to 30 minutes/g)).toHaveLength(1);
+    expect(steps.out).toContain(DONE);
+    expect(steps.out).toContain('Serving 1.1.0.');
+  }, SLOW);
+
+  it('a marker whose process is gone, or one written before the machine started, is passed over: the usual 90 s, then rolled back', () => {
+    for (const w of [{ pids: [gonePid()] }, { pids: [LIVE_PID], beforeBoot: true }]) {
+      const r = busyDeploy(w);
+      expect(r.status, r.out).toBe(1);
+      expect(r.at).toBe('v1.0.0');
+      expect(r.out).not.toContain('schema-work');
+      expect(r.probes).toBeLessThanOrEqual(45);
+      expect(r.clock).toBeLessThanOrEqual(90);
+    }
+  }, SLOW);
+
+  it('a start that fails as it changes the database and is restarted (a crash loop) is not waited for: rolled back after the usual 90 s from the last it was busy', () => {
+    const r = busyDeploy({ pids: [LIVE_PID], changes: [gone(3), { at: 4, pid: OTHER_LIVE_PID }, gone(8, OTHER_LIVE_PID), { at: 9, pid: 1 }] });
+    expect(r.status, r.out).toBe(1);
+    expect(r.at).toBe('v1.0.0');
+    expect(r.out.match(RESTARTED)).toHaveLength(1);
+    expect(r.clock).toBeLessThanOrEqual(96);   // its last busy probe (about 4 s in), and the 90 s from then
+    expect(r.probes).toBeLessThanOrEqual(48);
+  }, SLOW);
+
+  it('a CLI command busy beside the service that ends first is no restart', () => {
+    const r = busyDeploy({ pids: [LIVE_PID, OTHER_LIVE_PID], changes: [gone(5, OTHER_LIVE_PID), gone(60)], up: 80 });
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).not.toMatch(RESTARTED);
+    expect(r.probes).toBe(80);
+  }, SLOW);
+
+  it('bounded by HATCHABOT_RESTART_COPY_WAIT_SECS from the start of the wait, never past it, and never less than the usual 90 s', () => {
+    const at = (secs: string) => busyDeploy({ pids: [LIVE_PID], extra: { HATCHABOT_RESTART_COPY_WAIT_SECS: secs } });
+    const four = at('240');
+    expect(four.status, four.out).toBe(1);
+    expect(four.at).toBe('v1.0.0');
+    expect(four.out).toMatch(/Hatchabot's start is still busy with its database after 4 minutes \(.*\.schema-work\.\d+\): not waiting longer for it\./);
+    // The last wait on was chosen before the bound (a real second may tick between that and the sleep); none after it.
+    expect(four.clock).toBeLessThanOrEqual(240);
+    expect(four.clock).toBeGreaterThanOrEqual(234);
+    const odd = at('0150');   // base 10, not octal
+    expect(odd.out).toContain('up to 150 seconds, then for the rest of the start.');
+    expect(odd.clock).toBeLessThanOrEqual(150);
+    expect(odd.clock).toBeGreaterThanOrEqual(144);
+    const zero = at('0');
+    expect(zero.status).toBe(1);
+    expect(zero.out).not.toContain('waiting for it, up to');
+    expect(zero.out).toMatch(/still busy with its database after 0 minutes/);
+    expect(zero.clock).toBeLessThanOrEqual(90);
+    expect(zero.clock).toBeGreaterThanOrEqual(84);
+  }, SLOW);
+
+  it('the marker is beside the database the service opens: HATCHABOT_DB, AGENTCLAW_DB, or the database from before the rename (R6)', () => {
+    const worlds = [
+      { env: 'HATCHABOT_DB=<root>/elsewhere/house.sqlite\n', db: '<root>/elsewhere/house.sqlite' },
+      { env: 'AGENTCLAW_DB=data/older.sqlite\n', db: 'data/older.sqlite' },
+      { db: 'data/agentclaw.sqlite', files: ['data/agentclaw.sqlite'] },
+    ];
+    for (const w of worlds) {
+      const r = busyDeploy({ pids: [LIVE_PID], changes: [gone(50)], up: 65, ...w });
+      expect(r.status, `${JSON.stringify(w)}\n${r.out}`).toBe(0);
+      expect(r.out).toContain(`${w.db.replace('<root>/', '')}.schema-work.${LIVE_PID}`);
+      expect(r.probes).toBe(65);
+    }
+  }, SLOW);
 });
 
 describe('scripts/deploy-release.sh on a full disk: exit 5, the machine\'s, never the tag\'s (third review of HB-0470)', () => {

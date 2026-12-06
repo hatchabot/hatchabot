@@ -916,7 +916,7 @@ async function settleImage(
   // name outside it was never found here, and pinning it would leave the
   // fleet (HB-1183 review). A default pinned by digest is its repository too,
   // as this machine's image list reads it (review of HB-1182).
-  const repo = imageRepository(provider.image ?? 'hatchabot-runtime:latest');
+  const repo = imageRepository(provider.image);
   const listed = await provider.listImageTags().catch(() => undefined);
   const named = namedHere(filed.tag, filed.recipe?.base, repo);
   const image: typeof filed = { ...filed, tag: named.tag, ...(filed.recipe ? { recipe: { ...filed.recipe, base: named.base! } } : {}) };
@@ -1428,7 +1428,7 @@ async function importAgentInner(
     } catch (err) {
       // provision() makes the volume before it can fail in the seed: rollback
       // needs its name, or the volume stays as an orphan (audit, 2026-10-23).
-      runtimeRef = provider.runtimeRefFor?.({ agentId: agent.id, slug: agent.slug });
+      runtimeRef = provider.runtimeRefFor({ agentId: agent.id, slug: agent.slug });
       throw err;
     }
     store.setAgentRuntimeRef(agent.id, runtimeRef);
@@ -1602,7 +1602,7 @@ export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<v
   // the volume may already exist: the ref provision() would answer names it,
   // as the import's own failure path does (audit #003). Destroying one that
   // was never made is a no-op.
-  const runtimeRef = agent.runtimeRef ?? deps.provider.runtimeRefFor?.({ agentId: agent.id, slug: agent.slug });
+  const runtimeRef = agent.runtimeRef ?? deps.provider.runtimeRefFor({ agentId: agent.id, slug: agent.slug });
   const ok = await rollbackImport(deps, agent.id, runtimeRef, secretRefs);
   if (!ok) {
     op.hold(

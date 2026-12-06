@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { claudePlanAllowed, CLAUDE_PLAN_HOSTED } from '../../config/claudePlan.js';
-import { snapshotModels } from '../../orchestrator/usage/modelLedger.js';
 import { claudeAuthDir } from '../../orchestrator/provisioning/runtimeSpec.js';
 import { checkLocalServer, CURATED_ANTHROPIC_MODELS, isPrivateModelUrl, limitsSaid, SOURCE_MODELS_MAX, usesSource, type KeptLine } from '../../orchestrator/sources/aiSources.js';
 import { usableForMgmt } from '../ops/mgmtLlm.js';
@@ -70,7 +68,9 @@ const MigrateAgents = z.object({
  *
  * Each route reads its request and words the answer. The rules a bulk switch,
  * a default model's apply and a source's model list follow are the AI
- * sources service's (`ctx.sources`, src/orchestrator/sources/aiSources.ts);
+ * sources service's (`ctx.sources`, src/orchestrator/sources/aiSources.ts),
+ * and a source's own changes (added with its key, edited, moved, deleted)
+ * its `changes` (src/orchestrator/sources/sourceChanges.ts, HB-1621);
  * the holds on a source a switch goes to are the agent settings service's
  * (`ctx.settings.sourceHolds`), which a class change takes too.
  *
@@ -79,9 +79,8 @@ const MigrateAgents = z.object({
  */
 export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { store, secrets, trace, ownsLocalHost, holdOnce, recordLedger, ledgered } = ctx;
-  const { pushModelList } = ctx.settings.models;
   const { sourceHeld } = ctx.settings.sourceHolds;
-  const { switchAgentToSource, applyDefaultModel, availableModels } = ctx.sources;
+  const { switchAgentToSource, applyDefaultModel, availableModels, changes } = ctx.sources;
 
   app.get('/v1/ai-profiles', async (req) => {
     // `mine` tells the app which rows the caller may edit/share/delete —
@@ -133,8 +132,8 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       return reply.code(400).send({ error: CLAUDE_PLAN_HOSTED });
     }
 
-    const id = randomUUID();
-    let secretRef: string | undefined;
+    // The key to store with it (an API key, a setup token), when it has one.
+    let key: string | undefined;
 
     if (body.kind === 'local') {
       // Only the machine owner: checking the address fetches it from this
@@ -163,8 +162,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
             'its setup-token field. (An API key looks like sk-ant-api…)',
         });
       }
-      secretRef = `ai-profile/${id}`;
-      await secrets.put(secretRef, body.apiKey);
+      key = body.apiKey;
     } else if (body.oauthToken && !/^sk-ant-oat/i.test(body.oauthToken.trim())) {
       return reply.code(400).send({
         error: /^sk-ant-api/i.test(body.oauthToken.trim())
@@ -174,8 +172,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
     } else if (body.oauthToken) {
       // Subscription via a `claude setup-token` token — for hosts (macOS)
       // where the login lives in the Keychain and can't be file-mounted.
-      secretRef = `ai-profile/${id}`;
-      await secrets.put(secretRef, body.oauthToken);
+      key = body.oauthToken;
     } else {
       // Subscription via the on-disk login: nothing to store — the OAuth
       // credential stays on the host machine and is mounted at boot. That
@@ -230,21 +227,17 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
         : anthropic
           ? [body.model, ...CURATED_ANTHROPIC_MODELS].filter((m, i, a) => m && a.indexOf(m) === i)
           : body.models;
-    const profile = {
-      id,
-      ownerId: ownerIdOf(req),
+    // Its key stored under its own name (`ai-profile/<id>`), then its row.
+    const profile = await changes.add(ownerIdOf(req), {
       name: body.name,
       // A local profile is its own vendor, and always api_key-shaped as far
       // as the rest of the system is concerned (no OAuth, no mount).
-      vendor: (isLocal ? 'local' : body.vendor) as 'anthropic' | 'google' | 'openai' | 'local',
-      kind: (isLocal ? 'api_key' : body.kind) as 'api_key' | 'subscription',
+      vendor: isLocal ? 'local' : body.vendor,
+      kind: isLocal ? 'api_key' : body.kind,
       model: body.model,
       models: seededModels,
       baseUrl: isLocal ? body.baseUrl : undefined,
-      secretRef,
-      createdAt: new Date().toISOString(),
-    };
-    store.insertAIProfile(profile);
+    }, key);
     // Never echo the key back.
     const { secretRef: _omit, ...safe } = profile;
     return reply.code(201).send(safe);
@@ -306,41 +299,12 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       if (parsed.data.defaultSource !== undefined && !ownsLocalHost(req)) {
         return reply.code(403).send({ error: 'Only the server owner sets the default AI source.' });
       }
-      // `models` sent (an empty list included) replaces the list. The body
-      // is an object once parsed, and JSON has no undefined, so sent is
-      // defined (HB-0814: this read `'models' in` the body, cast).
-      const modelsSent = parsed.data.models !== undefined;
-      // A new default (or a menu that drops a pin) moves every agent that
-      // follows it, any account's: each such change goes in the ledger.
-      const followers = (parsed.data.model !== undefined || modelsSent)
-        ? snapshotModels(store, store.listAllActiveAgents().filter((a) => a.aiProfileId === profile.id).map((a) => a.id)) : undefined;
-      if (parsed.data.model !== undefined) store.setAIProfileModel(profile.id, parsed.data.model);
-      if (modelsSent) {
-        store.setAIProfileModels(profile.id, parsed.data.models);
-      }
-      if (followers) recordLedger(req, 'source-default', followers);
-      if (parsed.data.shared !== undefined) store.setAIProfileShared(profile.id, parsed.data.shared);
-      if (parsed.data.mgmtLlm !== undefined) {
-        if (parsed.data.mgmtLlm) store.setAIProfileMgmtLlm(ownerIdOf(req), profile.id);
-        else if (profile.mgmtLlm) store.setAIProfileMgmtLlm(ownerIdOf(req), null);
-      }
-      if (parsed.data.defaultSource !== undefined) {
-        if (parsed.data.defaultSource) store.setAIProfileDefault(profile.id);
-        else if (profile.defaultSource) store.setAIProfileDefault(null);
-      }
-      // Editing the model or its switchable list can orphan a per-agent pin.
-      // effectiveModel already refuses to run a stale pin; also clear it from
-      // stored state so the app doesn't misreport what an agent runs.
-      if (parsed.data.model !== undefined || modelsSent) {
-        const fresh = store.getAIProfile(profile.id)!;
-        // Owner-scoped: on a SHARED profile another account's pin may be
-        // perfectly valid for them, and clearing it silently moved their agent
-        // onto our new default at its next rebuild.
-        store.clearStaleAgentModels(fresh.id, [fresh.model, ...(fresh.models ?? [])], ownerIdOf(req));
-      }
-      // Off the request: one config write per agent, one agent at a time.
-      if (modelsSent) void pushModelList(profile.id).catch(() => undefined);
-      const updated = store.getAIProfile(profile.id)!;
+      // Each part given, in the service's order: the model and the menu (the
+      // agents that follow it in the ledger, stale pins of yours dropped, the
+      // menu pushed off the request), shared, the management assistant's
+      // source, the household default. `models` sent (an empty list
+      // included) replaces the list (HB-0814).
+      const updated = changes.edit(profile, parsed.data, ownerIdOf(req), (source, before) => recordLedger(req, source, before));
       const { secretRef: _s, ...safe } = updated;
       return safe;
     },
@@ -485,8 +449,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
     if (!profile || profile.ownerId !== ownerId) return reply.code(404).send({ error: 'Not found' });
     const parsed = z.object({ dir: z.enum(['up', 'down']) }).safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-    const moved = store.moveAIProfile(ownerId, req.params.id, parsed.data.dir);
-    return { moved, profiles: store.listAIProfiles(ownerId).map((p) => p.id) };
+    return changes.move(ownerId, req.params.id, parsed.data.dir);
   });
 
   // What models this profile could switch between, for the app's pick-list
@@ -565,8 +528,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
     // Gone in the same tick as the in-use check and the holds, then its key:
     // an agent switched to it while the key was being deleted kept a source
     // that no longer existed (HB-0570). A switch from now on finds no such source.
-    store.deleteAIProfile(profile.id);
-    if (profile.secretRef) await secrets.delete(profile.secretRef).catch(() => {});
+    await changes.remove(profile);
     return { deleted: true };
   });
 }

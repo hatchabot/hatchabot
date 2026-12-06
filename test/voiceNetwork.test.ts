@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { registerMgmtChat } from '../src/api/ops/mgmtChat.js';
+import { createMgmtCards } from '../src/orchestrator/ops/mgmtCards.js';
 import { getOpsHandlers, setOpsHandlers } from '../src/ops/opsServer.js';
 import { grantVoiceNetwork, voiceNetworkHosts, voiceNetworkReady } from '../src/orchestrator/voice/voiceNetwork.js';
 
@@ -177,7 +178,7 @@ describe('explicit manager voice network access', () => {
     const { db, store, agent } = world();
     const app = Fastify();
     try {
-      registerMgmtChat(app, { store, secrets: { get: async () => { throw new Error('unused'); }, put: async () => {}, delete: async () => {} } });
+      registerMgmtChat(app, { store, cards: createMgmtCards({ store }), secrets: { get: async () => { throw new Error('unused'); }, put: async () => {}, delete: async () => {} } });
       store.setOpsToken('a1', 'owner-a', 'fixture-door');
       for (const kind of ['telegram', 'discord'] as const) store.insertChannel({ id: kind, agentId: 'a1', kind, accountId: 'fixture', secretRef: `fixture/${kind}`, deepLink: '', createdAt: 'now' });
       const door = getOpsHandlers()!, existing = ['api.anthropic.com', 'api.telegram.org', 'discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'media.discordapp.net'];

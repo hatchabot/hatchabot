@@ -4,6 +4,8 @@ dist/
 *.log
 
 # Local state — never commit
+# What each `npm test` run wrote (vitest.config.ts): its JUnit report.
+/test-results/
 .env
 /data/
 *.sqlite

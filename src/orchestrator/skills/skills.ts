@@ -9,6 +9,7 @@ import { mutateSkillFile, readSkillFile, SkillFileError, type SkillFileView } fr
 import { readSkillsStatus, type SkillsStatus } from './skillsStatus.js';
 import { describeSkillTrial, runSkillTrial, type SkillTrialResult } from './skillTrials.js';
 import { practicePausedLine, recordPracticeUsage } from '../usage/practiceUsage.js';
+import { coalescer } from '../../util/queues.js';
 
 /** Why not, with the status the route answers and its words (and a 429's `retry-after`). */
 export type SkillRefusal = { ok: false; status: number; error: string; retryAfter?: string };
@@ -234,8 +235,9 @@ export function createSkills(deps: SkillsDeps): Skills {
   };
 
   // Explicit, read-only inspection; ordinary library reads never start a
-  // gateway process. Coalesce concurrent clicks only for the same context.
-  const skillStatusReads = new Map<string, { context: string; provider: RuntimeProvider; result: Promise<SkillsStatus> }>();
+  // gateway process. Coalesce concurrent clicks only for the same context
+  // (a coalescer about the context and machine each read is for).
+  const skillStatusReads = coalescer<SkillsStatus, { context: string; provider: RuntimeProvider }>();
   const status: Skills['status'] = async (agent, caller) => {
     const unknown = (status: 'busy' | 'not_running' | 'unavailable') => ({ ok: true as const, body: { status, skills: [] as [] } });
     const waiting = (a: Agent) => isBusy(a.id) || isArchiving(a.id) || operationRefusal(store, a.id) ||
@@ -254,14 +256,11 @@ export function createSkills(deps: SkillsDeps): Skills {
     let provider: RuntimeProvider;
     try { provider = providerFor(agent.hostId); }
     catch { return unknown('unavailable'); }
-    let pending = skillStatusReads.get(agent.id);
-    if (!pending || pending.context !== before || pending.provider !== provider) {
-      pending = { context: before, provider, result: readSkillsStatus(provider, agent.runtimeRef, agent.slug) };
-      skillStatusReads.set(agent.id, pending);
-    }
-    let result: SkillsStatus;
-    try { result = await pending.result; }
-    finally { if (skillStatusReads.get(agent.id) === pending) skillStatusReads.delete(agent.id); }
+    const under = skillStatusReads.about(agent.id);
+    // Another context's read under way goes on for its callers; this one is a read of its own.
+    if (under && (under.context !== before || under.provider !== provider)) skillStatusReads.forget(agent.id);
+    const runtimeRef = agent.runtimeRef;
+    const result = await skillStatusReads.run(agent.id, () => readSkillsStatus(provider, runtimeRef, agent.slug), { context: before, provider });
     const current = caller.owned(agent.id);
     if (!session.valid() || !current || agentGone(agent.id)) return refused(404, 'Not found');
     if (current.ops) return unknown('unavailable');

@@ -53,23 +53,25 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     $, console, Intl, Date, Math, JSON, String, Number, Promise, Set, Map, encodeURIComponent, setTimeout: () => 0, clearTimeout() {},
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction,
     api: async (url: string, init: { method?: string; body?: unknown } = {}) => { calls.push({ url, ...init }); return {}; },
-    toast: (m: string) => toasts.push(m), confirm: () => true, refresh: async () => {},
+    toast: (m: string) => toasts.push(m), confirm: () => true, prompt: () => '', refresh: async () => {},
+    // The page's own dialog (askConfirm, askText: HB-1626), answered as the browser's box was, by this page's confirm and prompt.
+    askConfirm: async (text: string) => c.confirm(text), askText: async (text: string, o?: { value?: string }) => c.prompt(text, o?.value ?? ''),
     hosts: [{ id: 'h1', kind: 'local' }], profiles: [{ id: 'p1', name: 'Household plan' }],
     agents: [{ id: 'a1', name: 'Homework Helper' }, { id: 'a2', name: 'Soccer Schedule' }],
     document: { querySelectorAll: () => [] },
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
-  for (const n of names) vm.runInContext(source(n), c);
+  for (const n of ['withBusy', ...names]) vm.runInContext(source(n), c); // a button kept busy as the page keeps it (HB-1626)
   return { c, $, calls, toasts };
 }
 
 describe('an agent left DELETING (HB-0265)', () => {
   it('still has Delete at the foot of its Overview, and says it finishes the delete', () => {
-    const fn = source('v2Pane');
+    const fn = source('renderV2Pane');
     const ctx = { ...markup, jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false,
       profiles: [], hosts: [], agents: [], agentNotices: () => '', v2OpGoing: () => false, v2ChannelKinds: () => [], V2_NEW_GROUP: 'new', v2Sort: { key: 'manual' } };
-    // Its markup as text: v2Pane draws with html`…`, a String object (web/app/core.js).
+    // Its markup as text: renderV2Pane draws with html`…`, a String object (web/app/core.js).
     const drawn = vm.runInNewContext('(' + fn + ')', ctx);
     const pane = (...args: unknown[]) => String(drawn(...args));
     const deleting = pane({ id: 'a1', name: 'Homework Helper', state: 'DELETING' }, 'overview');
@@ -180,6 +182,8 @@ describe('the app dialog: Install (HB-0283)', () => {
     let fail!: (e: Error) => void;
     c.api = () => new Promise((_, rej) => { fail = rej; });
     const going = c.appGo();
+    // The install is sent once the press's question is answered (none here: the page's own dialog, HB-1626).
+    for (let i = 0; i < 20 && !fail; i++) await Promise.resolve();
     c.appDlg.close();
     c.openAppDlg('install', 'a2');
     fail(Object.assign(new Error('Its tests failed.'), { data: { test: { output: 'made-up test output' } } }));
@@ -205,6 +209,30 @@ describe('the app dialog: Install (HB-0283)', () => {
     attach.open({ attached: false, error: 'denied' });
     await going;
     expect(toasts.at(-1)).toBe('Demo App was not installed: first@example.org was not attached (denied), so nothing was installed. Try again.');
+  });
+
+  it("an account another agent runs the app on is asked about first: No sends nothing and gives Install back; Yes installs with the press's account (HB-1626)", async () => {
+    const { c, $, calls } = appPage();
+    c.openAppDlg('install', 'a1');
+    c.appInspected = { source: '~/demoapp', manifest: MAN('Demo App'), ask: [], connections: [] };
+    c.appConns = [{ id: 'c1', kind: 'google', email: 'helper@example.org', attachedTo: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING', app: 'demoapp' }] }];
+    $('appConn').value = 'c1';
+    c.api = async (url: string, init: { method?: string; body?: unknown } = {}) => { calls.push({ url, ...init }); return url.endsWith('/attach') ? { attached: true, live: true } : {}; };
+    const asked: string[] = [];
+    let answer!: (yes: boolean) => void;
+    c.askConfirm = (q: string) => { asked.push(q); return new Promise<boolean>((res) => { answer = res; }); };
+    const no = c.appGo();
+    expect($('appGoBtn').disabled).toBe(true); // held from the press, while it asks
+    answer(false); await no;
+    expect(asked).toEqual(['Soccer Schedule already runs Demo App on helper@example.org. Both would answer every email. Install it here anyway?']);
+    expect([calls, $('appGoBtn').disabled]).toEqual([[], false]);
+    const yes = c.appGo();
+    $('appConn').value = 'c9'; // changed while it asked: the press's account is the one attached
+    answer(true); await yes;
+    expect(calls.map((x) => [x.url, x.body])).toEqual([
+      ['/v1/agents/a1/connections/attach', { connectionId: 'c1' }],
+      ['/v1/agents/a1/app', { source: '~/demoapp', values: {}, allowShared: true }],
+    ]);
   });
 
   it('a new agent from a repo takes the name, source and Telegram choice as they were when Create was pressed', async () => {
@@ -249,7 +277,7 @@ describe('the icon dialog (HB-0367)', () => {
   it("a save that ends after the dialog was opened on another agent leaves that opening alone", async () => {
     const dlg = element();
     const { c, $, calls } = page(['openV2Icon', 'v2IconSave'], {
-      v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
+      v2IconFor: null, v2IconColor: null, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
       v2Find: (id: string) => ({ id, name: id === 'a1' ? 'Homework Helper' : 'Soccer Schedule' }), v2ColorFor: () => '#5a7fd6',
       v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
@@ -271,7 +299,7 @@ describe('the icon dialog (HB-0367)', () => {
   it("a save that ends after the dialog was opened again leaves that opening's Save button as it is", async () => {
     const dlg = element();
     const { c, $, calls } = page(['openV2Icon', 'v2IconSave'], {
-      v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
+      v2IconFor: null, v2IconColor: null, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
       v2Find: (id: string) => ({ id, name: id === 'a1' ? 'Homework Helper' : 'Soccer Schedule' }), v2ColorFor: () => '#5a7fd6',
       v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
@@ -297,7 +325,7 @@ describe('the icon dialog (HB-0367)', () => {
   it('still closes its own opening when the save ends', async () => {
     const dlg = element();
     const { c, $ } = page(['openV2Icon', 'v2IconSave'], {
-      v2IconFor: null, v2IconColor: null, v2IconGen: 0, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
+      v2IconFor: null, v2IconColor: null, v2IconIdeasShown: [], v2IconDlg: dlg, V2_EMOJI: [],
       v2Find: (id: string) => ({ id, name: 'Homework Helper' }), v2ColorFor: () => '#5a7fd6', v2RenderSwatches() {}, v2IconDrawPreview() {},
     });
     c.openV2Icon('a1');

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
+import { consultLimitsFromEnv, createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
+import { askTimeoutFromEnv } from '../src/orchestrator/memory/agentMemory.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
@@ -186,7 +187,7 @@ describe('a consult', () => {
     expect(await ab).toMatchObject({ ok: true });
     expect(w.c.turns.inFlight('b')).toBe(true);
     expect(await w.c.consult(w.tokenOf('c'), 'b', 'back')).toMatchObject({ status: 429 }); // C→B→C
-    expect(w.c.turns.take('b')).toBe(false); // nor an ask in B
+    expect(w.c.turns.take('b')).toBeUndefined(); // nor an ask in B
     inner.release();
     expect(await bc).toMatchObject({ ok: true });
     expect(w.c.turns.inFlight('b')).toBe(false);
@@ -197,17 +198,18 @@ describe('a consult', () => {
     const w = world();
     w.agent('b'); w.agent('c');
     w.store.setAgentPeers('b', ['c']);
-    expect(w.c.turns.take('b')).toBe(true); // an owner's ask in B
+    const ask = w.c.turns.take('b'); // an owner's ask in B
+    expect(ask).toBeTypeOf('function');
     const turn = held();
     w.answer = () => turn.promise;
     const bc = w.c.consult(w.tokenOf('b'), 'c', 'during the ask');
     await new Promise((r) => setImmediate(r));
-    w.c.turns.release('b'); // the ask ends first
+    ask!(); // the ask ends first
     expect(w.c.turns.inFlight('b')).toBe(true);
-    expect(w.c.turns.take('b')).toBe(false);
+    expect(w.c.turns.take('b')).toBeUndefined();
     turn.release(); await bc;
     expect(w.c.turns.inFlight('b')).toBe(false);
-    expect(w.c.turns.take('b')).toBe(true);
+    expect(w.c.turns.take('b')).toBeTypeOf('function');
   });
 
   it('holds two consults sent at once to the owner\'s count, and gives the place back however one ends (HB-0885)', async () => {
@@ -230,6 +232,24 @@ describe('a consult', () => {
     w.wake = (x) => x;
     w.answer = async () => ({ code: 0, stdout: 'ok', stderr: '' });
     expect(await w.c.consult(w.tokenOf('a'), 'b', 'five')).toMatchObject({ ok: true });
+  });
+
+  it('counts each consult an owner has in flight, up to a limit above one, and lets the next in as one ends (HB-1622 review)', async () => {
+    const w = world({ maxConcurrent: 2 });
+    w.agent('a'); w.agent('b'); w.agent('c'); w.agent('d'); w.agent('e'); w.agent('f');
+    w.store.setAgentPeers('a', ['b']); w.store.setAgentPeers('c', ['d']); w.store.setAgentPeers('e', ['f']);
+    const toB = held(), toD = held();
+    w.answer = (slug) => (slug === 'b' ? toB.promise : slug === 'd' ? toD.promise : Promise.resolve({ code: 0, stdout: 'ok', stderr: '' }));
+    const one = w.c.consult(w.tokenOf('a'), 'b', 'one');
+    const two = w.c.consult(w.tokenOf('c'), 'd', 'two');
+    // Two in flight, the account's limit: a third waits for one of them.
+    expect(await w.c.consult(w.tokenOf('e'), 'f', 'three')).toEqual({ ok: false, status: 429, error: 'Too many consults in flight for this account — try again shortly.' });
+    toB.release();
+    expect(await one).toMatchObject({ ok: true });
+    // One place given back, one still taken: the next is let in.
+    expect(await w.c.consult(w.tokenOf('e'), 'f', 'four')).toMatchObject({ ok: true });
+    toD.release();
+    expect(await two).toMatchObject({ ok: true });
   });
 
   it('wakes a sleeping peer, and checks the grant, the token and the target again after the wake', async () => {
@@ -402,15 +422,38 @@ describe('a consult', () => {
   });
 });
 
+describe('the limits the environment sets (HB-1619: read by registerRoutes before)', () => {
+  it('the guards: their defaults, a value set, and their floors; empty or not a number is the default', () => {
+    expect(consultLimitsFromEnv({})).toEqual({ maxConcurrent: 8, perHour: 60, timeoutMs: 120_000 });
+    expect(consultLimitsFromEnv({ HATCHABOT_A2A_MAX_CONCURRENT: '3', HATCHABOT_A2A_PER_HOUR: '12', HATCHABOT_A2A_TIMEOUT_MS: '45000' })).toEqual({ maxConcurrent: 3, perHour: 12, timeoutMs: 45_000 });
+    expect(consultLimitsFromEnv({ HATCHABOT_A2A_MAX_CONCURRENT: '0', HATCHABOT_A2A_PER_HOUR: '-5', HATCHABOT_A2A_TIMEOUT_MS: '500' })).toEqual({ maxConcurrent: 1, perHour: 1, timeoutMs: 10_000 });
+    expect(consultLimitsFromEnv({ HATCHABOT_A2A_MAX_CONCURRENT: '', HATCHABOT_A2A_PER_HOUR: 'lots', HATCHABOT_A2A_TIMEOUT_MS: ' ' })).toEqual({ maxConcurrent: 8, perHour: 60, timeoutMs: 10_000 });
+  });
+
+  it('an owner\'s ask: 280 s unless set, never under ten seconds', () => {
+    expect(askTimeoutFromEnv({})).toBe(280_000);
+    expect(askTimeoutFromEnv({ HATCHABOT_ASK_TIMEOUT_MS: '60000' })).toBe(60_000);
+    expect(askTimeoutFromEnv({ HATCHABOT_ASK_TIMEOUT_MS: '9' })).toBe(10_000);
+    expect(askTimeoutFromEnv({ HATCHABOT_ASK_TIMEOUT_MS: '' })).toBe(280_000);
+  });
+});
+
 describe('the one turn per agent', () => {
   it('is taken once, refused while it is held, and let go', () => {
     const w = world();
-    expect(w.c.turns.take('a')).toBe(true);
-    expect(w.c.turns.take('a')).toBe(false);
+    const turn = w.c.turns.take('a');
+    expect(turn).toBeTypeOf('function');
+    expect(w.c.turns.take('a')).toBeUndefined();
     expect(w.c.turns.inFlight('a')).toBe(true);
-    w.c.turns.release('a');
+    turn!();
     expect(w.c.turns.inFlight('a')).toBe(false);
-    expect(w.c.turns.take('a')).toBe(true);
+    const again = w.c.turns.take('a');
+    expect(again).toBeTypeOf('function');
+    // Let go twice, the first turn's release lets go of nothing newer.
+    turn!();
+    expect(w.c.turns.inFlight('a')).toBe(true);
+    again!();
+    expect(w.c.turns.inFlight('a')).toBe(false);
   });
 });
 

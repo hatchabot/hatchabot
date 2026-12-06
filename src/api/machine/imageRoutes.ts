@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { derivedNameProblem } from '../../domain/derivedImageName.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import type { Agent } from '../../domain/types.js';
-import { baseProblem, buildLogPath, checkTag, deriveTag, derivedBuildProblem, dockerfileProblem, readLogTail, removeBuildLogs, removeDerivedImage } from '../../orchestrator/machines/derivedImage.js';
+import { baseProblem, buildLogPath, checkTag, deriveTag, derivedBuildProblem, dockerfileProblem, readLogTail, removeDerivedImage } from '../../orchestrator/machines/derivedImage.js';
 import { needsSharedEmbedder } from '../../orchestrator/machines/buildFailure.js';
 import { baseBuildEnv, baseBuildTag, blockedMessage, cleanPackages, movesFleetDefault, promoteRefusal, someNames, strandedFollowers, type MakeDefault } from '../../orchestrator/machines/runtimeImages.js';
 import { probeImageCapabilities } from '../../orchestrator/machines/runtimeCaps.js';
@@ -44,7 +44,7 @@ const RebuildImage = z.object({ base: z.string().optional(), withoutBasePackages
 export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, store, trace, providerFor, ownsLocalHost, memorySearch } = ctx;
   const { defaultBase: DEFAULT_BASE, runtimeRepo: RUNTIME_REPO, dataDir: buildDataDir } = ctx.machines.images;
-  const { isBuilding, kickImageBuild, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
+  const { isBuilding, buildDerived, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
 
   /** Fleet runtime images: every tag on the local daemon, who is pinned where, what :latest points at. */
   app.get('/v1/runtime/images', async (req, reply) => {
@@ -385,8 +385,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (buildErr) return reply.code(400).send({ error: buildErr });
       // A replaced image keeps the tag its agents pin; a new one is named in the fleet's repository.
       const tag = store.getDerivedImage(name)?.tag ?? deriveTag(name, RUNTIME_REPO);
-      store.upsertDerivedImage({ name, tag, base, dockerfile, createdBy: ownerIdOf(req) });
-      kickImageBuild(name);
+      buildDerived({ name, tag, base, dockerfile, createdBy: ownerIdOf(req) });
       return reply.code(202).send({ building: true, tag, base, ...(fallback && 'said' in fallback && fallback.said ? { said: fallback.said } : {}) });
     },
   );
@@ -419,12 +418,12 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const drop = body.data.withoutBasePackages === true && had.length > 0;
       const buildErr = derivedBuildProblem(rec.dockerfile, drop ? [] : rec.basePackages);
       if (buildErr) return reply.code(400).send({ error: buildErr });
-      store.upsertDerivedImage({
+      buildDerived({
         name: rec.name, tag: rec.tag, base, dockerfile: rec.dockerfile, createdBy: rec.createdBy,
         ...(drop ? { basePackages: [] } : {}),
       });
+      // Once the record is written, as before (its build starts with no line of its own on the timeline).
       if (drop) trace()('derived.base_packages_dropped', { name: rec.name, packages: had.length });
-      kickImageBuild(rec.name);
       return reply.code(202).send({ building: true, ...(drop ? { droppedBasePackages: had } : {}) });
     },
   );
@@ -455,9 +454,8 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
         error: `Docker would not remove ${rec.tag}: ${String(removed.error ?? 'no reason given').slice(0, 300)}`,
       });
     }
-    store.deleteDerivedImage(rec.name);
     // Its build logs go with it: they were kept for ever (HB-1190).
-    await removeBuildLogs(rec.name, buildDataDir).catch(() => {});
+    await forgetDerived(rec.name);
     return { deleted: true };
   });
 

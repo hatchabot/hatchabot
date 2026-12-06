@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
+import { reconcileAgents, startReconcileLoop } from '../src/orchestrator/lifecycle/reconcile.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { AgentState } from '../src/domain/types.js';
@@ -328,5 +328,48 @@ describe('a status from the host an agent left is not judged (#13)', () => {
     expect(after.hostId).toBe('h2');
     expect(events).not.toContain('reconcile.runtime_missing');
     expect((await target.status(after.runtimeRef!)).phase).toBe('running');
+  });
+});
+
+describe('the loop (HB-1622)', () => {
+  it('sweeps none while the boot sweep runs, then one at a time: a tick while a sweep waits does nothing', async () => {
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    let hold: Promise<void> | undefined;
+    class Slow extends MockProvider {
+      override async status(ref: string) { if (hold) await hold; return super.status(ref); }
+    }
+    const provider = new Slow();
+    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
+    await provider.start(runtimeRef);
+    store.insertAgent({ id: 'a1', ownerId: 'o', name: 'A', slug: 'a1', state: 'PROVISIONING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    store.setAgentRuntimeRef('a1', runtimeRef);
+    store.setAgentState('a1', 'RUNNING');
+    const listed = vi.spyOn(store, 'listAllActiveAgents');
+    let bootDone!: () => void;
+    const boot = new Promise<void>((r) => { bootDone = r; });
+    // Only the loop's interval is the test's to move on.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const timer = startReconcileLoop(store, new Map<string, RuntimeProvider>([['mock', provider]]), () => {}, 20, boot);
+    const ticks = async (n: number, until: () => boolean = () => false) => {
+      for (let i = 0; i < n && !until(); i++) { await vi.advanceTimersByTimeAsync(20); await new Promise((r) => setImmediate(r)); }
+    };
+    try {
+      await ticks(5);
+      expect(listed).not.toHaveBeenCalled();
+      let open!: () => void;
+      hold = new Promise<void>((r) => { open = r; });
+      bootDone();
+      await ticks(50, () => listed.mock.calls.length > 0);
+      await ticks(5);
+      expect(listed).toHaveBeenCalledTimes(1);
+      hold = undefined;
+      open();
+      await ticks(50, () => listed.mock.calls.length > 1);
+      expect(listed).toHaveBeenCalledTimes(2);
+    } finally {
+      clearInterval(timer);
+      vi.useRealTimers();
+    }
   });
 });

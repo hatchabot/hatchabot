@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { createHash, randomBytes } from 'node:crypto';
@@ -12,6 +12,7 @@ import { consoleIdentity, guestConsoleSessionKey, OWNER_ROLE } from '../src/open
 import { ConsoleAccess, consoleAllowUsers, consoleSyncBatch, parseConsoleState } from '../src/orchestrator/console/consoleAccess.js';
 import { TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH } from '../src/api/console/controlUiRebase.js';
 import { CONTROL_UI_MATH_PREFIX, CONTROL_UI_MATH_SCRIPT_PATH, CONTROL_UI_MATH_SOURCE_PATH, KATEX_SCRIPT_PATH, KATEX_STYLES_PATH } from '../src/api/console/controlUiMath.js';
+import { until } from './helpers/until.js';
 
 /**
  * The console with identities, end to end through the real routes: who may
@@ -46,7 +47,7 @@ interface FakeGateway {
   /** Answer every upgrade held and still open. */
   letIn: () => void;
   /** Each connection it accepted, by name, with a way to send it a message. */
-  conns: Array<{ identity?: string; send: (o: unknown) => void; write: (b: Buffer) => void; end: () => void }>;
+  conns: Array<{ identity?: string; send: (o: unknown) => void; write: (b: Buffer) => void; end: () => void; closed: () => boolean; unsent: () => number }>;
   /** The payload of its answer to a request, when not the echo. */
   answer?: (method: string, params: any) => unknown;
   received: Array<{ identity?: string; method: string; params: any }>;
@@ -120,7 +121,7 @@ async function fakeGateway(): Promise<FakeGateway> {
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const send = (o: unknown) => socket.write(encodeFrame(0x1, Buffer.from(JSON.stringify(o)), false));
-    g.conns.push({ identity, send, write: (b) => socket.write(b), end: () => socket.end() });
+    g.conns.push({ identity, send, write: (b) => socket.write(b), end: () => socket.end(), closed: () => socket.destroyed, unsent: () => socket.writableLength });
     send({ type: 'event', event: 'connect.challenge', payload: { nonce: 'n' } });
     const reader = new FrameReader(1 << 20);
     socket.on('data', (d: Buffer) => {
@@ -233,27 +234,61 @@ function openConsole(port: number, user: string, extraHeaders: Record<string, st
   const ws = new WS(`ws://127.0.0.1:${port}${path}`, { headers: { cookie: `hbu=${user}`, ...extraHeaders } });
   const got: any[] = [];
   let closed = false;
-  const waiters: Array<() => void> = [];
-  ws.onmessage = (ev: { data: unknown }) => { got.push(JSON.parse(String(ev.data))); for (const w of waiters.splice(0)) w(); };
-  ws.onclose = () => { closed = true; for (const w of waiters.splice(0)) w(); };
+  ws.onmessage = (ev: { data: unknown }) => { got.push(JSON.parse(String(ev.data))); };
+  ws.onclose = () => { closed = true; };
   // Node's WebSocket reports a refused handshake as an error, with no close event.
-  ws.onerror = () => { closed = true; for (const w of waiters.splice(0)) w(); };
-  const until = async (pred: () => boolean, ms = 3000) => {
-    const end = Date.now() + ms;
-    while (!pred() && Date.now() < end) await new Promise<void>((r) => { waiters.push(r); setTimeout(r, 50); });
-    return pred();
-  };
+  ws.onerror = () => { closed = true; };
+  /** Its answer; undefined when the console closed without one. */
   const call = async (id: string, method: string, params: unknown = {}) => {
     ws.send(JSON.stringify({ type: 'req', id, method, params }));
-    await until(() => got.some((m) => m.id === id));
+    await until(`the answer to ${method} (${id}), or the console closed`, () => got.some((m) => m.id === id) || closed);
     return got.find((m) => m.id === id);
   };
-  const ready = until(() => got.some((m) => m.event === 'connect.challenge') || closed).then(async () => {
+  const ready = until('the console to be challenged, or closed', () => got.some((m) => m.event === 'connect.challenge') || closed).then(async () => {
     if (closed) return undefined;
     return call('c', 'connect', { role: 'operator', client: { id: 'openclaw-control-ui', mode: 'webchat' } });
   });
   toClose.push({ close: () => { try { ws.close(); } catch { /* */ } } });
-  return { ws, got, call, until, ready, isClosed: () => closed };
+  return { ws, got, call, ready, isClosed: () => closed };
+}
+
+let nudges = 0;
+/**
+ * Which of `consoles` are closed, proven rather than waited for (HB-1631): the
+ * agent sends a message down each open connection of `identity`, and each
+ * console either gets it or is closed. A console the proxy closed before then
+ * never gets it, so what closed one at the moment the test looks back on (a
+ * door, a connect) is seen, however slow the machine.
+ */
+async function whichClosed(gw: FakeGateway, identity: string, consoles: Array<ReturnType<typeof openConsole>>) {
+  const nudge = ++nudges;
+  for (const c of gw.conns) if (c.identity === identity && !c.closed()) c.send({ type: 'event', event: 'tick', payload: { nudge } });
+  await until('each console to get the nudge, or be closed', () => consoles.every((c) => c.isClosed() || c.got.some((m) => m.event === 'tick' && m.payload?.nudge === nudge)));
+  return consoles.filter((c) => c.isClosed());
+}
+
+/**
+ * The time limits to connect (setTimeout with GUEST_CONNECT_TIMEOUT_MS) started
+ * from now on, held by the test: none runs on a clock; timeUp() runs each one
+ * not cleared yet, as its time coming up would (HB-1631).
+ */
+function connectLimits() {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const limits: Array<{ handle: unknown; run: () => void; cleared: boolean }> = [];
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== GUEST_CONNECT_TIMEOUT_MS) return (realSet as unknown as (...a: unknown[]) => NodeJS.Timeout)(fn, ms, ...rest);
+    const handle = realSet(() => {}, ms);
+    limits.push({ handle, run: () => fn(...rest), cleared: false });
+    return handle;
+  }) as never);
+  vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((handle?: unknown) => {
+    for (const l of limits) if (l.handle === handle) l.cleared = true;
+    return realClear(handle as NodeJS.Timeout);
+  }) as never);
+  return {
+    started: () => limits.length,
+    timeUp: () => { for (const l of limits) if (!l.cleared) { l.cleared = true; realClear(l.handle as NodeJS.Timeout); l.run(); } },
+  };
 }
 
 describe('who may open the console, and what it is', () => {
@@ -391,10 +426,10 @@ describe('console access after asynchronous waits', () => {
     await w.access.ensureReady(w.store.getAgent('a1')!);
     w.gw.holdFor = user === GUEST ? w.guestId : w.ownerId;
     const c = openConsole(w.port, user);
-    expect(await c.until(() => w.gw.held.length > 0)).toBe(true);
+    await until("the agent to hold the console's upgrade", () => w.gw.held.length > 0);
     change(w, kind); w.gw.letIn();
     expect(await c.ready).toBeUndefined();
-    expect(await c.until(() => c.isClosed())).toBe(true);
+    await until('the console to be closed', () => c.isClosed());
   });
 
   it('discards an HTTP response when its stateless browser session signs out', async () => {
@@ -415,7 +450,7 @@ describe('console access after asynchronous waits', () => {
     w.gw.holdFor = w.ownerId;
     const cookie = `hbu=${OWNER}; hatchabot_session=synthetic-session`;
     const c = openConsole(w.port, OWNER, { cookie });
-    expect(await c.until(() => w.gw.held.length > 0)).toBe(true);
+    await until("the agent to hold the console's upgrade", () => w.gw.held.length > 0);
     await w.app.inject({ method: 'POST', url: '/v1/logout', headers: { cookie, 'x-hatchabot-owner': OWNER } });
     w.gw.letIn();
     expect(await c.ready).toBeUndefined();
@@ -429,14 +464,17 @@ describe('console access after asynchronous waits', () => {
     expect((await a.ready)?.ok).toBe(true);
     expect((await b.ready)?.ok).toBe(true);
     await w.app.inject({ method: 'POST', url: '/v1/logout', headers: { cookie, 'x-hatchabot-owner': OWNER } });
-    expect(await a.until(() => a.isClosed())).toBe(true);
+    await until("the signed-out browser's console to be closed", () => a.isClosed());
     expect(b.isClosed()).toBe(false);
     w.store.setAgentRuntimeRef('a1', 'mock://replacement');
     w.app.consoleSockets!.revalidate();
-    expect(await b.until(() => b.isClosed())).toBe(true);
+    await until('the other console to be closed on the runtime change', () => b.isClosed());
   });
 
   it('closes the console of a browser that signed out and hung up before the answer, at once (HB-1405)', async () => {
+    // The gate's 30-second sweep never runs here: what closes the console is the sign-out, not the sweep (HB-1631).
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const g = gate();
     let serverSaw!: Promise<void>;
     const w = await world({ logoutWaits: async (req) => {
@@ -458,7 +496,7 @@ describe('console access after asynchronous waits', () => {
     await serverSaw;
     g.release();
     // Its answer goes to nobody, but the sign-out happened: its console ends now, not at the 30-second sweep.
-    expect(await a.until(() => a.isClosed(), 2000)).toBe(true);
+    await until("the signed-out browser's console to be closed", () => a.isClosed());
     expect(b.isClosed()).toBe(false);
   });
 
@@ -520,7 +558,7 @@ describe("a guest's socket", () => {
     expect(access.openGuests('a1')).toBe(1);
     const off = await app.inject({ method: 'PUT', url: `/v1/agents/a1/members/${GUEST}/web-chat`, headers: { 'x-hatchabot-owner': OWNER }, payload: { on: false } });
     expect(off.statusCode).toBe(200);
-    expect(await c.until(() => c.isClosed())).toBe(true);
+    await until('the console to be closed when web chat is turned off', () => c.isClosed());
     expect(access.openGuests('a1')).toBe(0);
     // And it cannot come back.
     const again = openConsole(port, GUEST);
@@ -534,7 +572,7 @@ describe("a guest's socket", () => {
     expect((await c.ready)?.ok).toBe(true);
     store.revokeMembership('a1', GUEST);
     expect(access.sweepNow()).toBe(1);
-    expect(await c.until(() => c.isClosed())).toBe(true);
+    await until('the console to be closed by the sweep', () => c.isClosed());
   });
 
   it('is refused on a token gateway, for a stranger, and anywhere but the app root', async () => {
@@ -569,8 +607,7 @@ describe("a guest's socket", () => {
       const at = got.indexOf('\r\n\r\n');
       return at < 0 ? [] : new FrameReader(1 << 20).push(got.subarray(at + 4)).filter((f) => f.opcode === 0x1).map((f) => JSON.parse(f.payload.toString()));
     };
-    const end = Date.now() + 3000;
-    while (Date.now() < end && !(replies().some((m) => m.id === 'early-1') && replies().some((m) => m.id === 'early-2'))) await new Promise((r) => setTimeout(r, 20));
+    await until('the answers to both early requests', () => replies().some((m) => m.id === 'early-1') && replies().some((m) => m.id === 'early-2'));
     expect(got.subarray(0, 12).toString()).toBe('HTTP/1.1 101');
     expect(gw.received.filter((r) => r.identity === guestId).map((r) => r.method)).toEqual(['connect']);
     expect(replies().find((m) => m.id === 'early-1')?.ok).toBe(true);
@@ -607,7 +644,7 @@ describe("a guest's socket", () => {
     open[1]!.ws.addEventListener('close', (ev: { code: number; reason: string }) => codes.push({ code: ev.code, reason: ev.reason }));
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[1]!.until(() => open[1]!.isClosed())).toBe(true);
+    await until('the least recently active chat to be closed', () => open[1]!.isClosed());
     expect(codes).toEqual([{ code: 1001, reason: 'opened in another tab' }]);
     expect(open.filter((c) => c.isClosed())).toEqual([open[1]]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
@@ -628,8 +665,7 @@ describe("a guest's socket", () => {
       'GET /v1/agents/a1/ui HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Upgrade: websocket', 'Connection: Upgrade',
       `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13', `Cookie: hbu=${GUEST}`, '', '',
     ].join('\r\n'));
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => setTimeout(r, 20)); return pred(); };
-    expect(await until(() => access.openGuests('a1', GUEST) === 1)).toBe(true);
+    await until("the silent browser's console to be counted", () => access.openGuests('a1', GUEST) === 1);
     await new Promise((r) => setTimeout(r, 5));
     const rest: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 1; i < MAX_GUEST_CONSOLES; i++) { const c = openConsole(port, GUEST); expect((await c.ready)?.ok).toBe(true); rest.push(c); }
@@ -637,7 +673,7 @@ describe("a guest's socket", () => {
     let gone = false;
     silent.on('close', () => { gone = true; });
     expect((await openConsole(port, GUEST).ready)?.ok).toBe(true);
-    expect(await until(() => gone)).toBe(true);
+    await until("the silent browser's console to be closed", () => gone);
     expect(rest.some((c) => c.isClosed())).toBe(false);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
   });
@@ -656,15 +692,14 @@ describe("a guest's socket", () => {
     const codes: Array<{ code: number; reason: string }> = [];
     open[0]!.ws.addEventListener('close', (ev: { code: number; reason: string }) => codes.push({ code: ev.code, reason: ev.reason }));
     const ninth = openConsole(port, GUEST);
-    expect(await ninth.until(() => gw.held.length === 1)).toBe(true);
-    await new Promise((r) => setTimeout(r, 100));
+    await until("the agent to hold the new chat's upgrade", () => gw.held.length === 1);
     // Promised, counted as gone, but open while the new one connects.
-    expect(open.filter((c) => c.isClosed())).toEqual([]);
+    expect(await whichClosed(gw, guestId, open)).toEqual([]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
     expect(access.openGuests('a1', GUEST, 'connecting')).toBe(1);
     gw.letIn();
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[0]!.until(() => open[0]!.isClosed())).toBe(true);
+    await until('the chat promised as room to be closed once the new one connects', () => open[0]!.isClosed());
     expect(codes).toEqual([{ code: 1001, reason: 'opened in another tab' }]);
     expect(open.filter((c) => c.isClosed())).toEqual([open[0]]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
@@ -681,10 +716,8 @@ describe("a guest's socket", () => {
     }
     laterOn();
     gw.holdFor = guestId;
-    // The 30 s connect limit is made short here; nothing else waits that long.
-    const realSetTimeout = globalThis.setTimeout;
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) =>
-      (realSetTimeout as unknown as (...a: unknown[]) => NodeJS.Timeout)(fn, ms === GUEST_CONNECT_TIMEOUT_MS ? 300 : ms, ...rest)) as never);
+    // The 30 s connect limit is up when the test says.
+    const limits = connectLimits();
     const { connect } = await import('node:net');
     const knock = async () => {
       const sock = connect(port, '127.0.0.1');
@@ -699,28 +732,28 @@ describe("a guest's socket", () => {
       ].join('\r\n'));
       return state;
     };
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => realSetTimeout(r, 20)); return pred(); };
     // The agent fails it.
     const failed = await knock();
-    expect(await until(() => gw.held.length === 1)).toBe(true);
+    await until('the agent to hold the first upgrade', () => gw.held.length === 1);
     gw.held[0]!.destroy();
-    expect(await until(() => failed.gone)).toBe(true);
-    expect(await until(() => access.openGuests('a1', GUEST, 'connecting') === 0)).toBe(true);
+    await until('the chat the agent failed to be closed', () => failed.gone);
+    await until('the failed chat to stop counting as connecting', () => access.openGuests('a1', GUEST, 'connecting') === 0);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES); // the one promised counts again
     // The agent does not answer in time.
     const slow = await knock();
-    expect(await until(() => gw.held.length === 2)).toBe(true);
-    expect(await until(() => slow.gone)).toBe(true);
-    expect(await until(() => access.openGuests('a1', GUEST, 'connecting') === 0)).toBe(true);
+    await until('the agent to hold the second upgrade', () => gw.held.length === 2);
+    limits.timeUp();
+    await until('the chat to be closed when its time to connect is up', () => slow.gone);
+    await until('the late chat to stop counting as connecting', () => access.openGuests('a1', GUEST, 'connecting') === 0);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
-    gw.letIn(); // too late: nothing is spliced
-    await new Promise((r) => realSetTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual([]);
+    gw.letIn(); // too late: nothing is spliced, as the request it answers is gone
+    await until('the late answer to find no request from the proxy', () => gw.held[1]!.destroyed);
+    expect(await whichClosed(gw, guestId, open)).toEqual([]);
     // The promise went back, and with it the window: the next open closes the idle one as it would have.
     gw.holdFor = undefined;
     const next = openConsole(port, GUEST);
     expect((await next.ready)?.ok).toBe(true);
-    expect(await open[0]!.until(() => open[0]!.isClosed())).toBe(true);
+    await until('the idle chat to be closed for the next one', () => open[0]!.isClosed());
     expect(open.filter((c) => c.isClosed())).toEqual([open[0]]);
   });
 
@@ -738,14 +771,13 @@ describe("a guest's socket", () => {
     const ninth = openConsole(port, GUEST);
     const codes: Array<{ code: number; reason: string }> = [];
     ninth.ws.addEventListener('close', (ev: { code: number; reason: string }) => codes.push({ code: ev.code, reason: ev.reason }));
-    expect(await ninth.until(() => gw.held.length === 1)).toBe(true);
+    await until("the agent to hold the new chat's upgrade", () => gw.held.length === 1);
     expect((await open[0]!.call('back', 'chat.history'))?.ok).toBe(true); // the one promised, used again
     const warn = vi.spyOn(app.log, 'warn');
     gw.letIn();
-    expect(await ninth.until(() => ninth.isClosed())).toBe(true);
+    await until('the new chat to be closed', () => ninth.isClosed());
     expect(codes).toEqual([{ code: 1008, reason: `refused: you have ${MAX_GUEST_CONSOLES} chats open; close one` }]);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual([]);
+    expect(await whichClosed(gw, guestId, open)).toEqual([]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
     expect(warn.mock.calls.filter((c) => c.includes('console.guest_too_many' as never))).toHaveLength(1);
     expect(warn.mock.calls.some((c) => c.includes('console.guest_oldest_closed' as never))).toBe(false);
@@ -769,12 +801,11 @@ describe("a guest's socket", () => {
       ].join('\r\n'));
       return state;
     };
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => setTimeout(r, 20)); return pred(); };
     const waiting = [];
     for (let i = 0; i < MAX_GUEST_CONSOLES; i++) waiting.push(await knock());
-    expect(await until(() => gw.held.length === MAX_GUEST_CONSOLES)).toBe(true);
+    await until(`the agent to hold ${MAX_GUEST_CONSOLES} upgrades`, () => gw.held.length === MAX_GUEST_CONSOLES);
     const extra = await knock();
-    expect(await until(() => extra.gone)).toBe(true);
+    await until('the one more to be closed at the door', () => extra.gone);
     expect(extra.got.length).toBe(0);
     expect(gw.held).toHaveLength(MAX_GUEST_CONSOLES);
     expect(access.openGuests('a1', GUEST, 'connecting')).toBe(MAX_GUEST_CONSOLES);
@@ -782,7 +813,7 @@ describe("a guest's socket", () => {
   });
 
   it(`tabs in use do not close each other: with all ${MAX_GUEST_CONSOLES} used within GUEST_IDLE_TO_CLOSE_MS, one more is refused, and the tab closed for room, reconnecting, closes nothing`, async () => {
-    const { port, access } = await world();
+    const { port, access, gw, guestId } = await world();
     const open: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 0; i < MAX_GUEST_CONSOLES; i++) {
       const c = openConsole(port, GUEST);
@@ -795,15 +826,14 @@ describe("a guest's socket", () => {
     // A ninth tab: the first, unused, is closed to make room.
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[0]!.until(() => open[0]!.isClosed())).toBe(true);
+    await until('the unused chat to be closed for room', () => open[0]!.isClosed());
     // The closed tab reconnects, again and again: the eight open are all in use, so it is refused each time.
     for (let attempt = 0; attempt < 3; attempt++) {
       const again = openConsole(port, GUEST);
       expect(await again.ready).toBeUndefined();
       expect(again.isClosed()).toBe(true);
     }
-    await new Promise((r) => setTimeout(r, 200));
-    expect([...open.slice(1), ninth].filter((c) => c.isClosed())).toEqual([]);
+    expect(await whichClosed(gw, guestId, [...open.slice(1), ninth])).toEqual([]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
     expect((await ninth.call('still', 'chat.history'))?.ok).toBe(true);
   });
@@ -827,16 +857,15 @@ describe("a guest's socket", () => {
     expect(ready.filter((r) => r?.ok)).toHaveLength(1);
     expect(ready.filter((r) => r === undefined)).toHaveLength(1);
     expect(guestUpgrades()).toBe(MAX_GUEST_CONSOLES + 1); // the one refused never reached the agent
-    expect(await open[0]!.until(() => open[0]!.isClosed())).toBe(true);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual([open[0]]);
+    await until('the idle chat to be closed for room', () => open[0]!.isClosed());
+    expect(await whichClosed(gw, guestId, open)).toEqual([open[0]]);
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
     expect(info.mock.calls.filter((c) => c.includes('console.guest_opened' as never))).toHaveLength(1);
     expect(names).toHaveBeenCalledTimes(1);
   });
 
   it(`chats unused for GUEST_ROOM_EVERY_MS or more (a phone that slept) may always be closed for room: three opens within a minute each close one`, async () => {
-    const { port, access } = await world();
+    const { port, access, gw, guestId } = await world();
     const open: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 0; i < MAX_GUEST_CONSOLES; i++) {
       const c = openConsole(port, GUEST);
@@ -848,11 +877,10 @@ describe("a guest's socket", () => {
     for (let k = 0; k < 3; k++) {
       const c = openConsole(port, GUEST);
       expect((await c.ready)?.ok).toBe(true);
-      expect(await open[k]!.until(() => open[k]!.isClosed())).toBe(true);
+      await until(`chat ${k} to be closed for room`, () => open[k]!.isClosed());
       laterOn(20_000);
     }
-    await new Promise((r) => setTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual(open.slice(0, 3));
+    expect(await whichClosed(gw, guestId, open)).toEqual(open.slice(0, 3));
     expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
   });
 
@@ -877,12 +905,12 @@ describe("a guest's socket", () => {
     const stream = async (seq: number) => {
       laterOn(30_000);
       toA({ type: 'event', event: 'chat', payload: { sessionKey, state: 'delta', seq } });
-      expect(await a.until(() => a.got.some((m) => m.event === 'chat' && m.payload?.seq === seq))).toBe(true);
+      await until(`piece ${seq} of the answer to reach the tab`, () => a.got.some((m) => m.event === 'chat' && m.payload?.seq === seq));
     };
     for (let seq = 0; seq < 5; seq++) await stream(seq);
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[1]!.until(() => open[1]!.isClosed())).toBe(true);
+    await until('the least recently active tab not being answered to be closed', () => open[1]!.isClosed());
     for (let seq = 5; seq < 9; seq++) await stream(seq);
     expect(a.isClosed()).toBe(false);
     expect(open.filter((c) => c.isClosed())).toEqual([open[1]]);
@@ -909,11 +937,11 @@ describe("a guest's socket", () => {
     for (let seq = 0; seq < 6; seq++) {
       laterOn(30_000);
       toA({ type: 'event', event: 'agent', payload: { runId: 'run-a', sessionKey, seq, stream: 'tool', data: {} } });
-      expect(await a.until(() => a.got.some((m) => m.event === 'agent' && m.payload?.seq === seq))).toBe(true);
+      await until(`agent event ${seq} to reach the tab`, () => a.got.some((m) => m.event === 'agent' && m.payload?.seq === seq));
     }
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[1]!.until(() => open[1]!.isClosed())).toBe(true);
+    await until('the least recently active tab not being answered to be closed', () => open[1]!.isClosed());
     expect(a.isClosed()).toBe(false);
     expect(open.filter((c) => c.isClosed())).toEqual([open[1]]);
   });
@@ -934,24 +962,23 @@ describe("a guest's socket", () => {
       'GET /v1/agents/a1/ui HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Upgrade: websocket', 'Connection: Upgrade',
       `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13', `Cookie: hbu=${GUEST}`, '', '',
     ].join('\r\n'));
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 150 && !pred(); i++) await new Promise((r) => setTimeout(r, 20)); return pred(); };
-    expect(await until(() => head.includes('connect.challenge'))).toBe(true);
+    await until('the chat to be challenged', () => head.includes('connect.challenge'));
     const conn = gw.conns.find((c) => c.identity === guestId)!;
     // The browser stops reading; the agent sends 24 MB and closes, its close read with the end of it.
     sock.pause();
     const size = 24 * 1024 * 1024;
     const frame = encodeFrame(0x1, Buffer.from(JSON.stringify({ type: 'event', event: 'chat', payload: { text: 'x'.repeat(size) } })), false);
     conn.write(frame.subarray(0, frame.length - 100));
-    await new Promise((r) => setTimeout(r, 300));
+    await until('the proxy to take what the agent sent so far', () => conn.unsent() === 0);
     conn.write(Buffer.concat([frame.subarray(frame.length - 100), encodeFrame(0x8, Buffer.from([0x03, 0xe8]), false)]));
     conn.end();
-    await new Promise((r) => setTimeout(r, 300));
+    await until('the proxy to close its side to the agent', () => conn.closed());
     expect(access.openGuests('a1', GUEST)).toBe(1); // still counted while it drains
     const off = await app.inject({ method: 'PUT', url: `/v1/agents/a1/members/${GUEST}/web-chat`, headers: { 'x-hatchabot-owner': OWNER }, payload: { on: false } });
     expect(off.statusCode).toBe(200);
-    expect(await until(() => access.openGuests('a1', GUEST) === 0)).toBe(true);
+    await until('the draining chat to stop counting once web chat is off', () => access.openGuests('a1', GUEST) === 0);
     sock.resume();
-    expect(await until(() => gone)).toBe(true);
+    await until('the draining chat to be closed', () => gone);
     expect(got).toBeLessThan(size); // closed: the rest never came
   });
 
@@ -971,8 +998,7 @@ describe("a guest's socket", () => {
       'GET /v1/agents/a1/ui HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Upgrade: websocket', 'Connection: Upgrade',
       `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13', `Cookie: hbu=${GUEST}`, '', '',
     ].join('\r\n'));
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((res) => setTimeout(res, 20)); return pred(); };
-    expect(await until(() => rGot.includes('connect.challenge'))).toBe(true);
+    await until("R's chat to be challenged", () => rGot.includes('connect.challenge'));
     await new Promise((res) => setTimeout(res, 5));
     const open: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 1; i < MAX_GUEST_CONSOLES; i++) {
@@ -988,16 +1014,16 @@ describe("a guest's socket", () => {
       r.write(upload.subarray(at, at + 5000));
       await new Promise((res) => setTimeout(res, 30));
     }
-    expect(await until(() => rGot.includes('FORBIDDEN'))).toBe(true);
+    await until("R's upload to be refused once whole", () => rGot.includes('FORBIDDEN'));
     // R is the least recently used again: a ninth closes it.
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await until(() => rGone)).toBe(true);
+    await until('R to be closed for the ninth', () => rGone);
     expect(open.filter((c) => c.isClosed())).toEqual([]);
   });
 
   it(`idle tabs reconnecting do not close each other in turn: one is closed for room at most once in GUEST_ROOM_EVERY_MS (${GUEST_ROOM_EVERY_MS / 60_000} min); within it, one more is refused`, async () => {
-    const { port, access } = await world();
+    const { port, access, gw, guestId } = await world();
     const open: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 0; i < MAX_GUEST_CONSOLES; i++) {
       const c = openConsole(port, GUEST);
@@ -1009,7 +1035,7 @@ describe("a guest's socket", () => {
     // A ninth: the first, idle, is closed for it.
     const ninth = openConsole(port, GUEST);
     expect((await ninth.ready)?.ok).toBe(true);
-    expect(await open[0]!.until(() => open[0]!.isClosed())).toBe(true);
+    await until('the idle chat to be closed for the ninth', () => open[0]!.isClosed());
     // The closed tab reconnects every minute, the others idle (under GUEST_ROOM_EVERY_MS): within the window it is refused each time.
     for (let attempt = 0; attempt < 3; attempt++) {
       laterOn(60_000);
@@ -1017,20 +1043,18 @@ describe("a guest's socket", () => {
       expect(await again.ready).toBeUndefined();
       expect(again.isClosed()).toBe(true);
     }
-    await new Promise((r) => setTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual([open[0]]);
-    expect(ninth.isClosed()).toBe(false);
+    expect(await whichClosed(gw, guestId, [...open, ninth])).toEqual([open[0]]);
     // Used again, then idle once more (under GUEST_ROOM_EVERY_MS) past the window: one more may close the least recently used.
     for (const [i, c] of [...open.slice(1), ninth].entries()) expect((await c.call(`again-${i}`, 'chat.history'))?.ok).toBe(true);
     laterOn(GUEST_ROOM_EVERY_MS - 3 * 60_000 + 1000);
     const later = openConsole(port, GUEST);
     expect((await later.ready)?.ok).toBe(true);
-    expect(await open[1]!.until(() => open[1]!.isClosed())).toBe(true);
+    await until('the least recently used to be closed past the window', () => open[1]!.isClosed());
     expect(open.filter((c) => c.isClosed())).toEqual([open[0], open[1]]);
   });
 
   it('a wall clock set forward makes no chat idle: past the limit, one more is refused and none is closed', async () => {
-    const { port, access } = await world();
+    const { port, gw, guestId } = await world();
     const open: Array<ReturnType<typeof openConsole>> = [];
     for (let i = 0; i < MAX_GUEST_CONSOLES; i++) {
       const c = openConsole(port, GUEST);
@@ -1042,20 +1066,14 @@ describe("a guest's socket", () => {
     const ninth = openConsole(port, GUEST);
     expect(await ninth.ready).toBeUndefined();
     expect(ninth.isClosed()).toBe(true);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(open.filter((c) => c.isClosed())).toEqual([]);
+    expect(await whichClosed(gw, guestId, open)).toEqual([]);
   });
 
   it(`a chat the agent never answers gives up its place after GUEST_CONNECT_TIMEOUT_MS: both sides are closed, and console.guest_connect_timeout is logged`, async () => {
     const { port, gw, guestId, access, app } = await world();
     gw.holdFor = guestId;
-    // The 30 s are made short here; nothing else waits that long.
-    const realSetTimeout = globalThis.setTimeout;
-    const waited: number[] = [];
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) => {
-      if (ms === GUEST_CONNECT_TIMEOUT_MS) waited.push(ms);
-      return (realSetTimeout as unknown as (...a: unknown[]) => NodeJS.Timeout)(fn, ms === GUEST_CONNECT_TIMEOUT_MS ? 200 : ms, ...rest);
-    }) as never);
+    // The 30 s are up when the test says.
+    const limits = connectLimits();
     const warn = vi.spyOn(app.log, 'warn');
     const { connect } = await import('node:net');
     const sock = connect(port, '127.0.0.1');
@@ -1068,15 +1086,15 @@ describe("a guest's socket", () => {
       'GET /v1/agents/a1/ui HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Upgrade: websocket', 'Connection: Upgrade',
       `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13', `Cookie: hbu=${GUEST}`, '', '',
     ].join('\r\n'));
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => realSetTimeout(r, 20)); return pred(); };
-    expect(await until(() => gw.held.length === 1)).toBe(true);
+    await until("the agent to hold the chat's upgrade", () => gw.held.length === 1);
     expect(access.openGuests('a1', GUEST, 'connecting')).toBe(1);
     expect(warn.mock.calls.some((c) => c.includes('console.guest_connect_timeout' as never))).toBe(false);
-    expect(await until(() => gone)).toBe(true);
-    expect(waited).toEqual([GUEST_CONNECT_TIMEOUT_MS]);
+    expect(limits.started()).toBe(1);
+    limits.timeUp();
+    await until('the chat to be closed when its time to connect is up', () => gone);
     expect(access.openGuests('a1', GUEST)).toBe(0);
     expect(warn.mock.calls.filter((c) => c.includes('console.guest_connect_timeout' as never))).toHaveLength(1);
-    expect(await until(() => gw.held[0]!.destroyed)).toBe(true); // the request to the gateway is given up
+    await until('the proxy to give up its request to the agent', () => gw.held[0]!.destroyed);
   });
 
   it('room promised is their least recently active connected console, counted as gone at once and closed only when kept; released, nothing is; used again or gone meanwhile, nothing is', async () => {
@@ -1150,14 +1168,13 @@ describe("a guest's socket", () => {
       'GET /v1/agents/a1/ui HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Upgrade: websocket', 'Connection: Upgrade',
       `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`, 'Sec-WebSocket-Version: 13', `Cookie: hbu=${GUEST}`, '', '',
     ].join('\r\n'));
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => setTimeout(r, 20)); return pred(); };
-    expect(await until(() => gw.held.length === 1)).toBe(true);
+    await until("the agent to hold the chat's upgrade", () => gw.held.length === 1);
     expect(access.openGuests('a1', GUEST)).toBe(1); // counted while it connects
     let closed = false;
     sock.on('close', () => { closed = true; });
     expect(access.dropGuests('a1', GUEST)).toBe(1);
-    expect(await until(() => gw.held[0]!.destroyed)).toBe(true); // the request to the gateway is given up
-    expect(await until(() => closed)).toBe(true);
+    await until('the proxy to give up its request to the agent', () => gw.held[0]!.destroyed);
+    await until('the chat to be closed', () => closed);
     expect(access.openGuests('a1', GUEST)).toBe(0);
   });
 
@@ -1208,16 +1225,6 @@ describe("a guest's socket", () => {
       return state;
     };
     const realSetTimeout = globalThis.setTimeout;
-    const until = async (pred: () => boolean) => { for (let i = 0; i < 150 && !pred(); i++) await new Promise((r) => realSetTimeout(r, 20)); return pred(); };
-    /** The connect time limits started from now on (setTimeout with GUEST_CONNECT_TIMEOUT_MS); `shortTo` makes each that long instead. */
-    const connectLimits = (shortTo?: number) => {
-      let n = 0;
-      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) => {
-        if (ms === GUEST_CONNECT_TIMEOUT_MS) n++;
-        return (realSetTimeout as unknown as (...a: unknown[]) => NodeJS.Timeout)(fn, ms === GUEST_CONNECT_TIMEOUT_MS && shortTo !== undefined ? shortTo : ms, ...rest);
-      }) as never);
-      return () => n;
-    };
     /** What the door logged: its refusals, and the chats it closed for room. */
     const doorLog = (warn: { mock: { calls: unknown[][] } }) => warn.mock.calls.filter(([, msg]) => typeof msg === 'string' && /^console\.guest_(too_many|oldest_closed|connect_timeout)/.test(msg));
     const openAll = async (port: number, n = MAX_GUEST_CONSOLES) => {
@@ -1242,24 +1249,24 @@ describe("a guest's socket", () => {
       const knocks = [];
       for (let i = 0; i < MAX_GUEST_CONSOLES; i++) {
         knocks.push(await knock(port));
-        expect(await until(() => gw.held.length === i + 1)).toBe(true);
+        await until(`the agent to hold upgrade ${i + 1}`, () => gw.held.length === i + 1);
       }
       // Each was promised one of the eight as its room: those count as gone, the ones connecting in their place.
       expect(access.openGuests('a1', GUEST, 'connecting')).toBe(MAX_GUEST_CONSOLES);
       expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
-      expect(limits()).toBe(MAX_GUEST_CONSOLES);
+      expect(limits.started()).toBe(MAX_GUEST_CONSOLES);
       expect(doorLog(warn)).toEqual([]);
       const extra = await knock(port);
-      expect(await until(() => extra.gone)).toBe(true);
+      await until('the one more to be closed at the door', () => extra.gone);
       expect(extra.got.length).toBe(0);
       expect(gw.held).toHaveLength(MAX_GUEST_CONSOLES); // it never reached the agent
-      expect(limits()).toBe(MAX_GUEST_CONSOLES); // nor started a time limit
+      expect(limits.started()).toBe(MAX_GUEST_CONSOLES); // nor started a time limit
       // Refused for the ones connecting, not for want of room (there is none left to promise, which would say "too many").
       expect(doorLog(warn)).toEqual([[{ agent: 'a1', userId: GUEST }, 'console.guest_too_many_connecting']]);
       // It promised nothing: as the eight connect, each closes the one promised to it, and no more is closed.
       gw.letIn();
-      expect(await until(() => open.every((c) => c.isClosed()))).toBe(true);
-      expect(await until(() => access.openGuests('a1', GUEST, 'connecting') === 0)).toBe(true);
+      await until('each chat promised as room to be closed as its new one connects', () => open.every((c) => c.isClosed()));
+      await until('none to be connecting', () => access.openGuests('a1', GUEST, 'connecting') === 0);
       expect(knocks.filter((k) => k.gone)).toEqual([]);
       expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
       expect(doorLog(warn).slice(1)).toEqual(Array(MAX_GUEST_CONSOLES).fill([{ agent: 'a1', userId: GUEST }, 'console.guest_oldest_closed']));
@@ -1273,36 +1280,37 @@ describe("a guest's socket", () => {
       const limits = connectLimits();
       const warn = vi.spyOn(app.log, 'warn');
       const extra = await knock(port);
-      expect(await until(() => extra.gone)).toBe(true);
+      await until('the one more to be closed at the door', () => extra.gone);
       expect(extra.got.length).toBe(0);
       expect(guestUpgrades()).toBe(before);
-      expect(limits()).toBe(0);
+      expect(limits.started()).toBe(0);
       expect(doorLog(warn)).toEqual([[{ agent: 'a1', userId: GUEST, why: `you have ${MAX_GUEST_CONSOLES} chats open; close one` }, 'console.guest_too_many']]);
-      await new Promise((r) => realSetTimeout(r, 100));
-      expect(open.filter((c) => c.isClosed())).toEqual([]);
+      expect(await whichClosed(gw, guestId, open)).toEqual([]);
       expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
       expect(access.openGuests('a1', GUEST, 'connecting')).toBe(0);
     });
 
     it('the time to connect runs from the door until the agent answers: one that connects in time is not closed by it; one that does not is closed at it, logged, and stops counting', async () => {
       const { port, gw, guestId, access, app } = await world();
-      const limits = connectLimits(300);
+      const limits = connectLimits();
       const warn = vi.spyOn(app.log, 'warn');
       const quick = openConsole(port, GUEST);
       expect((await quick.ready)?.ok).toBe(true);
-      expect(limits()).toBe(1);
-      await new Promise((r) => realSetTimeout(r, 700));
-      expect(quick.isClosed()).toBe(false);
+      expect(limits.started()).toBe(1);
+      // Its time is up: it connected in time, so nothing comes of it.
+      limits.timeUp();
+      expect((await quick.call('in-time', 'chat.history'))?.ok).toBe(true);
       expect(doorLog(warn)).toEqual([]);
       gw.holdFor = guestId;
       const slow = await knock(port);
-      expect(await until(() => gw.held.length === 1)).toBe(true);
-      expect(limits()).toBe(2);
+      await until("the agent to hold the slow chat's upgrade", () => gw.held.length === 1);
+      expect(limits.started()).toBe(2);
       expect(access.openGuests('a1', GUEST, 'connecting')).toBe(1);
-      expect(await until(() => slow.gone)).toBe(true);
+      limits.timeUp();
+      await until('the slow chat to be closed when its time to connect is up', () => slow.gone);
       expect(slow.got.length).toBe(0);
       expect(doorLog(warn)).toEqual([[{ agent: 'a1', userId: GUEST }, 'console.guest_connect_timeout']]);
-      expect(await until(() => access.openGuests('a1', GUEST) === 1)).toBe(true);
+      await until('the slow chat to stop counting', () => access.openGuests('a1', GUEST) === 1);
       expect(access.openGuests('a1', GUEST, 'connecting')).toBe(0);
       expect(quick.isClosed()).toBe(false);
       expect((await quick.call('still', 'chat.history'))?.ok).toBe(true);
@@ -1313,19 +1321,19 @@ describe("a guest's socket", () => {
       const open = await openAll(port, MAX_GUEST_CONSOLES - 1);
       gw.holdFor = guestId;
       const silent = await knock(port);
-      expect(await until(() => gw.held.length === 1)).toBe(true);
+      await until("the agent to hold the silent chat's upgrade", () => gw.held.length === 1);
       // It takes GUEST_IDLE_TO_CLOSE_MS and more to connect; meanwhile the others are used.
       laterOn();
       for (const [i, c] of open.entries()) expect((await c.call(`use-${i}`, 'chat.history'))?.ok).toBe(true);
       gw.holdFor = undefined;
       gw.letIn();
-      expect(await until(() => silent.got.toString('latin1').includes('connect.challenge'))).toBe(true);
+      await until('the silent chat to be challenged', () => silent.got.toString('latin1').includes('connect.challenge'));
       expect(access.openGuests('a1', GUEST, 'connecting')).toBe(0);
       expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
       // Unused since the door, so the least recently active: one more closes it, not one in use.
       const ninth = openConsole(port, GUEST);
       expect((await ninth.ready)?.ok).toBe(true);
-      expect(await until(() => silent.gone)).toBe(true);
+      await until('the silent chat to be closed for the ninth', () => silent.gone);
       expect(open.filter((c) => c.isClosed())).toEqual([]);
       expect(access.openGuests('a1', GUEST)).toBe(MAX_GUEST_CONSOLES);
     });
@@ -1444,8 +1452,16 @@ describe('keeping the gateway in step', () => {
 
 describe('the list of names changes when access changes, not at a first open (2026-09-30)', () => {
   const NEW = 'user-new-guest';
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const until = async (pred: () => boolean, ms = 5000) => { const end = Date.now() + ms; while (!pred() && Date.now() < end) await sleep(20); return pred(); };
+  /**
+   * Every console sync started from now on (ensureReady), to be waited for:
+   * once they are done, all they would write is written (HB-1631).
+   */
+  const syncsStarted = (access: ConsoleAccess) => {
+    const runs: Array<Promise<unknown>> = [];
+    const run = access.ensureReady.bind(access);
+    vi.spyOn(access, 'ensureReady').mockImplementation((...a) => { const p = run(...a); runs.push(p); return p; });
+    return () => Promise.allSettled(runs);
+  };
   const owner = { 'x-hatchabot-owner': OWNER };
 
   it("a web chat invite lists the guest when they join; their first open is let in at once and drops nobody's console", async () => {
@@ -1458,7 +1474,7 @@ describe('the list of names changes when access changes, not at a first open (20
     expect(join.statusCode).toBe(201);
     const newId = consoleIdentity(w.token, 'guest', NEW);
     // Written at the join, before anyone asked for the console…
-    expect(await until(() => w.writes.length === 1)).toBe(true);
+    await until('the join to write the list', () => w.writes.length === 1);
     expect(w.writes[0]!.names).toContain(newId);
     // …and the console/access their page asks first waits until the gateway took it.
     const acc = await w.app.inject({ method: 'GET', url: '/v1/agents/a1/console/access', headers: { 'x-hatchabot-owner': NEW } });
@@ -1470,10 +1486,11 @@ describe('the list of names changes when access changes, not at a first open (20
     expect((await o2.ready)?.ok).toBe(true);
     const dropped = w.gw.dropped.length;
     // Their first open: in on the first try, nothing written, nobody dropped.
+    const syncs = syncsStarted(w.access);
     const g = openConsole(w.port, NEW);
     const hello = await g.ready;
     expect(hello?.ok).toBe(true);
-    await sleep(400);
+    await syncs(); // a gateway drops its consoles only at the reload after a write: none written, none dropped
     expect(w.writes).toHaveLength(1);
     expect(w.gw.dropped.length).toBe(dropped);
     expect(o2.isClosed()).toBe(false);
@@ -1499,21 +1516,21 @@ describe('the list of names changes when access changes, not at a first open (20
     expect(on.statusCode).toBe(200);
     expect((await first).mode).toBe('identity');
     const otherId = consoleIdentity(w.token, 'guest', OTHER);
-    expect(await until(() => w.writes.some((x) => x.names.includes(otherId) && x.effective !== undefined))).toBe(true);
+    await until('a list naming them to take effect', () => w.writes.some((x) => x.names.includes(otherId) && x.effective !== undefined));
   });
 
   it('a removal takes the name off at once (the switch, and removing them)', async () => {
     const w = await world({ liveList: { reloadMs: 50 } });
     const off = await w.app.inject({ method: 'PUT', url: `/v1/agents/a1/members/${GUEST}/web-chat`, headers: owner, payload: { on: false } });
     expect(off.statusCode).toBe(200);
-    expect(await until(() => w.writes.length === 1)).toBe(true);
+    await until('the switch off to write the list', () => w.writes.length === 1);
     expect(w.writes[0]!.names).toEqual([w.ownerId]);
     const on = await w.app.inject({ method: 'PUT', url: `/v1/agents/a1/members/${GUEST}/web-chat`, headers: owner, payload: { on: true } });
     expect(on.statusCode).toBe(200);
-    expect(await until(() => w.writes.length === 2)).toBe(true);
+    await until('the switch on to write the list', () => w.writes.length === 2);
     const del = await w.app.inject({ method: 'DELETE', url: `/v1/agents/a1/members/${GUEST}`, headers: owner });
     expect(del.statusCode).toBe(200);
-    expect(await until(() => w.writes.length === 3)).toBe(true);
+    await until('the removal to write the list', () => w.writes.length === 3);
     expect(w.writes[2]!.names).toEqual([w.ownerId]);
   });
 
@@ -1522,14 +1539,15 @@ describe('the list of names changes when access changes, not at a first open (20
     const agent = w.store.getAgent('a1')!;
     await w.provider.stop(agent.runtimeRef!);
     w.store.setAgentState('a1', 'STOPPED');
+    const syncs = syncsStarted(w.access);
     const on = await w.app.inject({ method: 'PUT', url: `/v1/agents/a1/members/${OTHER}/web-chat`, headers: owner, payload: { on: true } });
     expect(on.statusCode).toBe(200);
-    await sleep(100);
+    await syncs();
     expect(w.writes).toHaveLength(0); // nothing to reach while it is down
     const start = await w.app.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: owner });
     expect(start.statusCode).toBe(200);
     const otherId = consoleIdentity(w.token, 'guest', OTHER);
-    expect(await until(() => w.writes.some((x) => x.names.includes(otherId)))).toBe(true);
+    await until('the start to write a list naming them', () => w.writes.some((x) => x.names.includes(otherId)));
     // In step already: a start reads the state and does nothing more.
     const writes = w.writes.length;
     expect(await w.access.syncWhenUp('a1', { sleep: async () => {} })).toBeUndefined();
@@ -1759,7 +1777,9 @@ describe('gatewayCallAs when the gateway cannot be reached', () => {
     try {
       await expect(gatewayCallAs({ host: '127.0.0.1', port } as any, 'test-guest', [], 2000)).rejects.toThrow(/could not reach|closed the connection/);
       await expect(gatewayCallAs({ host: '127.0.0.1', port: 1 } as any, 'test-guest', [], 2000)).rejects.toThrow(/could not reach|closed the connection/);
-      await new Promise((r) => setTimeout(r, 100));
+      // Nothing more comes of a socket closed before it opened (no close event, ever): what a
+      // listener threw is reported on the next tick, so it has been by the next turn of the loop.
+      await new Promise((r) => setImmediate(r));
       expect(uncaught).toEqual([]);
       // Two calls, settled once each; Node's own WebSocket may close once more inside (seen on GitHub's runner, 2026-10-07). The loop was 1,248.
       expect(closes).toBeLessThanOrEqual(6);

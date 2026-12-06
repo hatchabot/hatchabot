@@ -1,7 +1,11 @@
-// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of agents, sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, and a question with several answers (askChoice).
+// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of agents, sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, a question with several answers (askChoice), the page's own confirm() and prompt() (askConfirm, askText), and a button kept busy (withBusy).
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: $, agents, agentsLoaded, ago, api, archivedAgents, askChoice, askConfirm, askText, availableModels,
+   availableSource, CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, editData, fmtBytes, hosts, html, imageTagOf, isPhone,
+   latest, liveAgents, members, pairings, poll, poolAvail, profiles, raw, serverAheadMs, setTextAsParsed, sleep,
+   staleModels, toast, untrustedTexts, withBusy */
 
 // The running version, which the server writes into the page as a meta tag
 // (versionMarkup in src/api/machine/pageRoutes.ts; an inline script until HB-0812).
@@ -254,7 +258,7 @@ const api = async (path, opts = {}) => {
 
 let toastTimer;
 function toast(msg, ms, cls) {
-  const t = $('toast');
+  const t = $('toastBox');
   t.textContent = msg;
   t.className = 'toast show' + (cls ? ` ${cls}` : '');
   clearTimeout(toastTimer);
@@ -273,17 +277,37 @@ function toast(msg, ms, cls) {
  *   if (!t.ok()) return;          // or t.draw(() => …): runs only while it is
  *
  * A later latest(key) of the same key makes every earlier turn of it not ok, so a bare `latest(key);`
- * ends the turns out where nothing new is asked (a dialog closed or opened again). The agent sheet's
- * forms have their own, which knows whose they are too (sheetRead, forAgent: web/app/connections.js).
- * scripts/check-web.mjs counts the stale-answer counters written by hand (++…Gen, ++…Seq, `x = ++n`).
+ * ends the turns out where nothing new is asked (a dialog closed or opened again, a sign-out).
+ * latest.now(key) is the turn under way, taken by no one new: for a step of what is shown now (a press
+ * in a dialog an opening drew, a read under the session it began in), the same turn each time until the
+ * next latest(key). With `owner` (an element, an opening's own object), the turns are that owner's, and
+ * go with it. t.answered(): whether no later turn of the key has been answered before this one, the
+ * first time it is asked, which marks it answered: for answers that each draw while none newer has
+ * (a check every few seconds, a list saved twice), not only the newest asked.
+ * The agent sheet's forms have their own, which knows whose they are too (sheetRead, forAgent:
+ * web/app/sheetstate.js). scripts/check-web.mjs counts the stale-answer counters written by hand.
  */
-const latestTurns = new Map();
-function latest(key) {
-  const turn = (latestTurns.get(key) ?? 0) + 1;
-  latestTurns.set(key, turn);
-  const ok = () => latestTurns.get(key) === turn;
-  return { ok, draw: (fn) => (ok() ? fn() : undefined) };
+const latestTurns = new Map(), latestOwned = new WeakMap();
+function latest(key, owner) {
+  let keys = latestTurns;
+  if (owner !== undefined) { keys = latestOwned.get(owner); if (!keys) latestOwned.set(owner, keys = new Map()); }
+  const of = keys.get(key) ?? { taken: 0, answered: 0, now: null };
+  keys.set(key, of);
+  const n = of.taken + 1;
+  of.taken = n;
+  let newest;
+  const turn = {
+    ok: () => of.now === turn,
+    draw: (fn) => (of.now === turn ? fn() : undefined),
+    answered: () => {
+      if (newest === undefined) { newest = n > of.answered; of.answered = Math.max(of.answered, n); }
+      return newest;
+    },
+  };
+  of.now = turn;
+  return turn;
 }
+latest.now = (key, owner) => (owner === undefined ? latestTurns : latestOwned.get(owner))?.get(key)?.now ?? latest(key, owner);
 /** A wait of `ms`, to await. */
 function sleep(ms) {
   return new Promise((res) => setTimeout(res, ms));
@@ -294,24 +318,31 @@ function sleep(ms) {
  * (a run under way finishes, and no other follows). A run that throws ends it too. What it returns
  * is that stop function, and `.ended` on it: a promise of the end, which gives what the last run
  * returned, or rejects with what it threw.
+ * `every` may be a function, asked for each wait as it starts (a wait that grows after a failure).
+ * `now: false`: the first run comes after a wait too, and `until()` is asked before it.
+ * Each run is given `stopped()`: true once the poll is stopped or has ended, for a run to ask after
+ * its awaits before it draws (a run under way when it was stopped finishes, and draws nothing).
  */
-function poll(fn, { every, until = () => false, max = Infinity }) {
+function poll(fn, { every, until = () => false, max = Infinity, now = true }) {
   let timer = null, runs = 0, over = false, done, fail;
   const ended = new Promise((res, rej) => { done = res; fail = rej; });
   ended.catch(() => {}); // a rejection no caller awaits is not left unhandled
   const end = (value) => { over = true; clearTimeout(timer); done(value); };
+  const stopped = () => over;
+  const wait = () => (typeof every === 'function' ? every() : every);
   const run = async () => {
     try {
       if (over) return;
-      if (runs > 0 && until()) return end(undefined);
+      if ((runs > 0 || !now) && until()) return end(undefined);
       runs++;
-      const value = await fn();
+      const value = await fn(stopped);
       if (over) return;
       if (value === true || runs >= max) return end(value);
-      timer = setTimeout(run, every);
+      timer = setTimeout(run, wait());
     } catch (e) { over = true; fail(e); }
   };
-  void run();
+  if (now) void run();
+  else timer = setTimeout(run, wait());
   return Object.assign(() => end(undefined), { ended });
 }
 
@@ -411,18 +442,35 @@ $('choiceDlg').addEventListener('close', () => { if (!$('choiceDlg').open) choic
  */
 let confirmTurn = Promise.resolve(), confirmAnswer = null;
 function askConfirm(text, { yes = 'OK', no = 'Cancel' } = {}) {
+  return askInConfirmDlg(text, yes, no, null);
+}
+/**
+ * The page's own prompt() (HB-1626): `text` asked in the same dialog as askConfirm, with a field under it holding
+ * `value` (selected, as a browser's is) and `placeholder`. Resolves what is typed in it on Yes, '' when nothing
+ * is; null on No, Esc, or the dialog closed any other way. The field has the focus, and Enter in it says yes. It
+ * waits its turn with askConfirm's questions, and gives the focus back the same way.
+ */
+function askText(text, { value = '', placeholder = '', yes = 'OK', no = 'Cancel' } = {}) {
+  return askInConfirmDlg(text, yes, no, { value: String(value ?? ''), placeholder: String(placeholder ?? '') });
+}
+/** One question in #confirmDlg once the one before is answered: a yes or no, or with `field`, a text (askConfirm, askText). */
+function askInConfirmDlg(text, yes, no, field) {
   const asked = confirmTurn.then(() => new Promise((resolve) => {
-    const dlg = $('confirmDlg'), back = document.activeElement;
+    const dlg = $('confirmDlg'), input = $('confirmField'), back = document.activeElement;
     $('confirmText').textContent = text;
     $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
+    input.hidden = !field;
+    input.value = field?.value ?? ''; input.placeholder = field?.placeholder ?? '';
     confirmAnswer = (said) => {
       confirmAnswer = null;
+      const typed = input.value;
       if (dlg.open) dlg.close();
+      input.hidden = true; input.value = '';
       if (back?.isConnected && back !== document.body) back.focus();
-      resolve(said);
+      resolve(!field ? said : said ? typed : null);
     };
     dlg.showModal();
-    $('confirmYes').focus();
+    if (field) { input.focus(); input.select(); } else $('confirmYes').focus();
   }));
   confirmTurn = asked.catch(() => {}); // a question that could not be shown leaves the next one its turn
   return asked;
@@ -430,12 +478,33 @@ function askConfirm(text, { yes = 'OK', no = 'Cancel' } = {}) {
 /** The open question answered: true for Yes, false for No. */
 function confirmPick(yes) { confirmAnswer?.(yes === true); }
 // Esc says no, and so does a close any other way; a late close event of an earlier question, with the next one open, says nothing.
-$('confirmDlg').addEventListener('cancel', () => confirmPick(false));
+// An Esc is answered here and the browser told not to close the dialog itself: a question asked right after the No is
+// already in it, and the browser's own close would say no to that one too (HB-1626).
+$('confirmDlg').addEventListener('cancel', (e) => { if (confirmAnswer) { e.preventDefault(); confirmPick(false); } });
 $('confirmDlg').addEventListener('close', () => { if (!$('confirmDlg').open) confirmPick(false); });
+// Enter in a text question's field says yes, as in a browser's prompt(); not while a word is being composed (an IME).
+$('confirmField').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); confirmPick(true); } });
 
-/** `fn` run with `button` disabled, and the button enabled again however it ends (HB-1626): what fn returns, or its throw. */
-async function withBusy(button, fn) {
-  if (button) button.disabled = true;
+/**
+ * `fn` run with `button` disabled (a button, a list of them, or none), and the button enabled again however it ends
+ * (HB-1626): what fn returns, or its throw. For a press that changes what is shown, its options:
+ *   busy: the button's words while fn runs; done: its words once it is on again (a string, or a function asked then),
+ *     by default those it had at the press;
+ *   on: 'failed': on again only when fn threw (it is thrown on): a success moves on (a dialog closed, its next step
+ *     drawn, the button gone with it);
+ *   current: on again (and its words back) only while current() is true: the view still the one it was pressed in,
+ *     whose own press it is otherwise.
+ */
+async function withBusy(button, fn, { busy, done, on, current } = {}) {
+  const buttons = (Array.isArray(button) ? button : [button]).filter(Boolean), words = buttons.map((b) => b.textContent);
+  for (const b of buttons) { b.disabled = true; if (busy !== undefined) b.textContent = busy; }
+  let failed = false;
   try { return await fn(); }
-  finally { if (button) button.disabled = false; }
+  catch (e) { failed = true; throw e; }
+  finally {
+    if ((on !== 'failed' || failed) && (!current || current())) {
+      const after = typeof done === 'function' ? done() : done;
+      buttons.forEach((b, i) => { b.disabled = false; if (busy !== undefined || done !== undefined) b.textContent = after ?? words[i]; });
+    }
+  }
 }

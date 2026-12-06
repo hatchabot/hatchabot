@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { importsTook } from '../src/providers/mockProvider.js';
@@ -36,6 +36,8 @@ interface World {
   calls: Call[];
   traced: Array<{ event: string; detail: Record<string, unknown> }>;
   docsSynced: string[];
+  /** Called as an agent's AGENTS.md is synced, after it is recorded: it may hold the sync, or fail it. */
+  onDocsSync?: (agentId: string) => Promise<void>;
   warned: string[];
   /** What the owner was told on their chat app, and whether a chat app takes it. */
   told: Array<{ ownerId: string; text: string }>;
@@ -63,14 +65,14 @@ function world(opts: { sweepEveryMs?: number; oauthFetch?: typeof fetch } = {}):
       w.calls.push({ ref, script, secret: !!o?.secret });
       return w.answer(script);
     },
-    reachable: async () => true,
+    runner: { reachable: async () => true, dispose: () => {}, pushEmbedKeys: async () => {} },
   } as unknown as RuntimeProvider;
   const service = (on: Store) => createConnectionsAndAccess({
     store: on, secrets,
     providerFor: () => provider,
     trace: (agentId) => (event, detail) => { w.traced.push({ event, detail: { ...(agentId ? { agentId } : {}), ...detail } }); },
     oauthFetch: opts.oauthFetch ?? (async () => { throw new Error('Google was asked'); }) as unknown as typeof fetch,
-    syncDocsHeld: async (agent) => { w.docsSynced.push(agent.id); },
+    syncDocsHeld: async (agent) => { w.docsSynced.push(agent.id); await w.onDocsSync?.(agent.id); },
     warn: (_detail, msg) => { w.warned.push(msg); },
     sweepEveryMs: opts.sweepEveryMs ?? 0,
     tellOwner: async (ownerId, text) => { w.told.push({ ownerId, text }); return w.chatTakes; },
@@ -153,6 +155,35 @@ describe('attach and detach', () => {
     expect(await deleting).toEqual({ removed: true, pendingOn: 0, stillEnding: true });
     expect(await attaching).toBeNull();
     expect(w.store.listAgentConnections('a1')).toEqual([]);
+    expect(w.store.getConnection('c1')).toBeUndefined();
+  });
+
+  it('a delete that fails while another of the same connection is under way leaves the other\'s hold: an attach is still refused (HB-1622 review)', async () => {
+    const w = world();
+    w.agent('a1', { state: 'RUNNING' });
+    w.agent('a2', { state: 'RUNNING' });
+    const a3 = w.agent('a3');
+    w.connection('c1');
+    w.store.attachConnection('a1', 'c1', false);
+    w.store.attachConnection('a2', 'c1', false);
+    // The first delete fails in a1's AGENTS.md sync; the second is held taking the account off a2.
+    const firstFails = gate();
+    w.onDocsSync = async (id) => { if (id === 'a1') { await firstFails.held; throw new Error('the AGENTS.md write failed'); } };
+    const offA2 = gate();
+    // Let go however this ends: a2's connection turn is the module's, and the tests after this one use it.
+    onTestFinished(() => { firstFails.open(); offA2.open(); });
+    w.answer = async (script) => { if (script.includes('gog auth remove') && w.calls.at(-1)?.ref === 'rt-a2') await offA2.held; return defaultAnswer(script); };
+    const first = w.google.vault.remove('c1', OWNER).catch((e: Error) => e.message);
+    await vi.waitFor(() => expect(w.docsSynced).toEqual(['a1']));
+    const second = w.google.vault.remove('c1', OWNER);
+    await vi.waitFor(() => expect(w.calls.some((c) => c.ref === 'rt-a2' && c.script.includes('gog auth remove'))).toBe(true));
+    firstFails.open();
+    expect(await first).toBe('the AGENTS.md write failed');
+    // The second is still taking it off its agents: no attach puts it back meanwhile.
+    expect(await w.google.vault.attach(a3, OWNER, 'c1', false)).toBeNull();
+    expect(w.store.listAgentConnections('a3')).toEqual([]);
+    offA2.open();
+    expect(await second).toMatchObject({ removed: true });
     expect(w.store.getConnection('c1')).toBeUndefined();
   });
 
@@ -307,6 +338,24 @@ describe('a connection deleted, revoked at Google unless another account shares 
     expect(now).toMatchObject({ email: SAM });
     expect(now!.id).not.toBe('c1');
     expect(await w.secrets.get(`connection/${now!.id}`)).toBe(fresh);
+  });
+
+  it('one cleanup pass at a time: a pass while one revokes ends nothing and asks Google nothing; the next one after it runs (HB-1622)', async () => {
+    const revoking = gate();
+    const g = google(made('fixture', 'refresh', 'unused'), revoking.held);
+    const w = world({ oauthFetch: g.oauthFetch });
+    w.connection('c1');
+    w.store.retireConnection('c1');
+    const pass = w.google.vault.retryCleanups();
+    await vi.waitFor(() => expect(g.asked).toEqual(['/revoke']));
+    expect(await w.google.vault.retryCleanups()).toBe(0);
+    expect(g.asked).toEqual(['/revoke']);
+    revoking.open();
+    expect(await pass).toBe(1);
+    w.connection('c2');
+    w.store.retireConnection('c2');
+    expect(await w.google.vault.retryCleanups()).toBe(1);
+    expect(g.asked).toEqual(['/revoke', '/revoke']);
   });
 
   it("another account connecting the same address while the pass revokes it: its consent is exchanged after the revoke, and keeps its token (HB-0903)", async () => {

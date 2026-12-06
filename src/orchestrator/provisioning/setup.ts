@@ -297,7 +297,7 @@ async function runProvisionStepsInner(
       // fail: with no ref, nothing purged it and Delete, finding none, left it
       // behind (audit #101). Its name is known; one that cannot be removed now
       // is kept on the agent, so Delete finishes the job.
-      const made = createdStorage ? provider.runtimeRefFor?.({ agentId, slug: agent.slug }) : undefined;
+      const made = createdStorage ? provider.runtimeRefFor({ agentId, slug: agent.slug }) : undefined;
       if (made) {
         rollback.push(Object.assign(async () => {
           try { await provider.destroy(made, { purge: true }); }

@@ -27,7 +27,8 @@ describe('app script policy on the main listener (HB-1585)', () => {
       const csp = String(response.headers['content-security-policy']);
       expect(csp).toContain("script-src 'self'");
       expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
-      expect(csp.includes('https://accounts.google.com')).toBe(mode === 'identity');
+      // Google's origin as a source of its own, not as a piece of some other address (CodeQL js/incomplete-url-substring-sanitization).
+      expect(new Set(csp.split(/[\s;]+/)).has('https://accounts.google.com')).toBe(mode === 'identity');
       for (const header of ['strict-transport-security', 'cross-origin-opener-policy', 'x-frame-options', 'x-robots-tag']) {
         expect(response.headers[header], header).toBeUndefined();
       }

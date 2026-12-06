@@ -830,3 +830,30 @@ describe('the claim link lookup (HB-0054)', () => {
     expect((await signIn(f, 'harbor', 'correct-horse')).statusCode).toBe(200);
   });
 });
+
+describe('GET /v1/accounts', () => {
+  it('lists everyone to the machine owner, and only related accounts to a member', async () => {
+    const { registerRoutes } = await import('../src/api/routes.js');
+    const { MockProvider } = await import('../src/providers/mockProvider.js');
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.recordAccount('user-owner', 'owner@example.com');
+    store.recordAccount('user-member', 'member@example.com');
+    store.recordAccount('user-friend', 'friend@example.com');
+    store.recordAccount('user-stranger', 'stranger@example.com');
+    store.insertShare({ id: 's1', fromOwner: 'user-friend', fromEmail: 'friend@example.com', toEmail: 'member@example.com', toOwner: 'user-member', agentName: 'Cook', blob: Buffer.from('{}'), createdAt: 'now' });
+    const f = Fastify();
+    await registerRoutes(f, {
+      store,
+      secrets: { async put() {}, async get() { return ''; }, async delete() {} } as never,
+      providers: new Map([['mock', new MockProvider()]]),
+      channel: { pool: { availableCount: () => 0 } } as never,
+    } as never);
+    const list = async (owner: string) =>
+      ((await f.inject({ method: 'GET', url: '/v1/accounts', headers: { 'x-hatchabot-owner': owner } })).json().accounts as Array<{ email: string }>)
+        .map((a) => a.email).sort();
+    expect(await list('user-owner')).toEqual(['friend@example.com', 'member@example.com', 'stranger@example.com']);
+    expect(await list('user-member')).toEqual(['friend@example.com', 'owner@example.com']);
+    expect(await list('user-stranger')).toEqual(['owner@example.com']);
+  });
+});

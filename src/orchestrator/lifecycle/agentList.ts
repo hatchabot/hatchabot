@@ -89,7 +89,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     // agents' lookups are skipped for a minute and their tiles say so at once,
     // rather than each lookup finding out by timing out (2026-10-05).
     await Promise.all([...new Set(agents.filter((a) => a.state === 'RUNNING' || a.state === 'STOPPED').map((a) => a.hostId))].map(async (hostId) => {
-      const up = await (async () => (await providerFor(hostId).reachable?.()) ?? true)().catch(() => true);
+      const up = await (async () => (await providerFor(hostId).runner?.reachable()) ?? true)().catch(() => true);
       if (!up) slowHostUntil.set(hostId, Date.now() + 60_000);
     }));
     // Fleet-wide lookups once per request (publicAgent's per-agent versions are

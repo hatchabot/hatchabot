@@ -8,6 +8,12 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
+import { seedRunningAgent, as } from './support/world.js';
+import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
+import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
+import { dirs, worlds, world } from './helpers/trackedWorlds.js';
+import { until } from './helpers/until.js';
 
 /**
  * Releases can now say "every agent needs a rebuild", and the machine acts on
@@ -149,7 +155,15 @@ describe('over the API', () => {
       id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra,
     } as never);
-    return { store, provider, provision, f, agent, routes };
+    /**
+     * Until each agent the sweep kicked has had its rebuild end, and no rebuild of these
+     * agents is queued or running: one kicked that it did not say would be at the provider by then.
+     */
+    const rebuildsEnded = (kicked: string[], ids: string[]) => until(`the rebuilds of ${kicked.join(', ')} to end`, () => {
+      const ops = store.listOperations(ids).filter((o) => o.kind === 'rebuild');
+      return kicked.every((id) => ops.some((o) => o.agentId === id)) && ops.every((o) => o.status !== 'queued' && o.status !== 'running');
+    });
+    return { store, provider, provision, f, agent, routes, rebuildsEnded };
   }
 
   it('the list says which agents need a rebuild, and why', async () => {
@@ -174,7 +188,7 @@ describe('over the API', () => {
     expect(await sweep()).toEqual([]);
     process.env.HATCHABOT_REBUILD_POLICY = 'required-only';
     expect(await sweep()).toEqual(['old']);
-    await new Promise((r) => setTimeout(r, 50));
+    await b.rebuildsEnded(['old'], ['old', 'fine', 'parked', 'hatchabot']);
     expect(b.provision.mock.calls.map((c) => c[0].agentId)).toEqual(['old']);
   });
 
@@ -202,7 +216,7 @@ describe('over the API', () => {
       delete process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS;
       // The default policy and limit, at night: the aged one alone, never the stopped one.
       expect(await sweep(night)).toEqual(['aged']);
-      await new Promise((r) => setTimeout(r, 50));
+      await b.rebuildsEnded(['aged'], ['aged', 'recent', 'unknown', 'parked']);
       expect(b.provision.mock.calls.map((c) => c[0].agentId)).toEqual(['aged']);
       const said = b.store.listEvents(['aged']).find((e) => e.event === 'rebuild.auto');
       expect(said?.detail).toMatchObject({ level: 'age', reasons: ['its container is 31 days old, and this machine rebuilds each agent every 30 days'] });
@@ -354,5 +368,74 @@ describe('over the API', () => {
     expect(ok.json()).toEqual({ policy: 'auto', maxAgeDays: 30 });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE, 'utf8')).toMatch(/^HATCHABOT_REBUILD_POLICY=auto$/m);
     expect((await b.f.inject({ method: 'GET', url: '/v1/rebuild-policy', headers: H })).json().policy).toBe('auto');
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('rebuilds (audit #092, #094, #095)', () => {
+  it('a rebuild refused at render time keeps the agent running and its operation failed, not "Rebuilt"', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.insertAIProfile({ id: 'p2', ownerId: w.owner, name: 'No key yet', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-4-6', secretRef: 'ai/not-stored', createdAt: 'now' });
+    w.store.setAgentAIProfile(id, 'p2');
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as() });
+    expect(res.statusCode).toBe(202);
+    await vi.waitFor(() => expect(['failed', 'succeeded']).toContain(w.store.listOperations([id])[0]?.status));
+    expect(w.store.listOperations([id])[0]).toMatchObject({ kind: 'rebuild', status: 'failed', outcome: expect.stringMatching(/^Not rebuilt: .*It keeps running as it was\.$/) });
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+  });
+
+  it('a source edited during a slow build: the model the container was seeded with is recorded, and the edit stays pending', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    const deps = { store: w.store, secrets: w.secrets, channel: w.channel, provider: w.provider, sleep: async () => {} };
+    await w.provider.provision(await buildRuntimeSpec(deps, id));
+    recordApplied(w.store, id);
+    const provision = w.provider.provision.bind(w.provider);
+    let entered!: () => void, go!: () => void;
+    const inProvision = new Promise<void>((r) => { entered = r; });
+    const gate = new Promise<void>((r) => { go = r; });
+    w.provider.provision = async (spec) => { entered(); await gate; return provision(spec); };
+    const rebuilding = rebuildAgent(deps, id);
+    await inProvision;
+    const edit = await w.f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as(), payload: { model: 'claude-sonnet-4-6' } });
+    expect(edit.statusCode).toBe(200);
+    go();
+    await rebuilding;
+    expect(w.provider.runtimes.get(ref)!.spec.workspace.configPatch.model).toBe('claude-opus-4-8');
+    expect(w.store.getAgent(id)?.appliedModel).toBe('claude-opus-4-8');
+    expect(w.store.getAIProfile('p1')?.model).toBe('claude-sonnet-4-6'); // wanted, not yet applied
+  });
+
+  it('the automatic sweep leaves an agent its owner stopped while it read the activity', async () => {
+    vi.stubEnv('HATCHABOT_REBUILD_POLICY', 'required-only');
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    w.provider.infoOverride.set(ref, { onAgentNetwork: false }); // a required rebuild is due
+    let entered!: () => void, go!: () => void, first = true;
+    const reading = new Promise<void>((r) => { entered = r; });
+    const gate = new Promise<void>((r) => { go = r; });
+    const shell = w.provider.execShell.bind(w.provider);
+    w.provider.execShell = async (r, script, opts) => {
+      if (first) { first = false; entered(); await gate; return { code: 0, stdout: '{}', stderr: '' }; }
+      return shell(r, script, opts);
+    };
+    const sweeping = w.routes!.services.lifecycle.rebuilds.rebuildSweep();
+    await reading;
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/stop`, headers: as() })).statusCode).toBe(200);
+    go();
+    expect(await sweeping).toEqual([]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(w.store.listOperations([id]).filter((o) => o.kind === 'rebuild')).toEqual([]);
+    expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+    expect((await w.provider.status(ref)).phase).toBe('stopped');
   });
 });

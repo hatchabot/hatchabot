@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: bp, bpClose, bpOpen, chanAllowKnocks, chanRichMessages, skillsOpening, v2LoadBrowser, v2LoadChans,
+   v2LoadSkills, v2LoadVoice, v2SetBrowser, v2SetKeepLogins, v2SkillsClose, v2SkillsForget, v2SkillsOwner,
+   v2SkillsSyncAvailability, v2VoiceForget */
 
 // ---- Slack and Discord (docs/channels-slack-discord-design.md) ------------------------
 let chanFor = null, chanKind = null, chanWatch = null, chanFields = null;
@@ -143,7 +146,7 @@ async function v2LoadChans(id) {
 /** Move an agent onto a spare bot of the same app, telling everyone on the old one first. */
 async function chanSwap(id, kind) {
   const a = v2Find(id); const label = V2_CHAN_LABEL[kind];
-  if (!confirm(`Move "${a?.name ?? 'this agent'}" to a different ${label} bot?\n\n`
+  if (!await askConfirm(`Move "${a?.name ?? 'this agent'}" to a different ${label} bot?\n\n`
     + `• It keeps its memory, files, settings and members — nobody has to pair again.\n`
     + `• Everyone must open the NEW bot and say hi; ${label} will not move the old chat.\n`
     + `• The old ${kind === 'slack' ? 'app' : 'bot'} ${kind === 'telegram' ? 'goes back to the pool' : 'is parked under Settings → Messaging'}, and its chat stops answering.\n\n`
@@ -154,7 +157,7 @@ async function chanSwap(id, kind) {
       : await api(`/v1/agents/${id}/channels/${kind}/swap`, { method: 'POST', body: {} });
     toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…'}`, 10000);
     await refresh(true);
-    v2LoadChans(id);
+    void v2LoadChans(id);
   } catch (e) { toast(e.message, 9000); }
 }
 /** A save that failed: the select goes back to what the server last said, so it never shows a door shut that is open (HB-0450). Works with the network down, when a reload would not. */
@@ -167,7 +170,7 @@ async function chanAllowKnocks(id, on, select) {
     await api(`/v1/agents/${id}/allow-knocks`, { method: 'POST', body: { on } });
     const a = agents.find(x => x.id === id); if (a) a.allowKnocks = on;
     toast(on ? 'Anyone can knock — you approve each one.' : 'Invite only — strangers are turned away.');
-    v2LoadChans(id);
+    void v2LoadChans(id);
   } catch (e) { chanSelectBack(select); toast(e.message); }
 }
 async function chanRichMessages(id, off, select) {
@@ -176,7 +179,7 @@ async function chanRichMessages(id, off, select) {
     await api(`/v1/agents/${id}`, { method: 'PATCH', body: { richMessages: off ? false : null } });
     toast(off ? 'Plain text — applies on the next Rebuild.' : 'Rich messages on (default) — applies on the next Rebuild.');
     await refresh(false);
-    v2LoadChans(id); // drawn afresh: what is saved now is what a later failure goes back to
+    void v2LoadChans(id); // drawn afresh: what is saved now is what a later failure goes back to
   } catch (e) { chanSelectBack(select); toast(e.message, 10000); }
 }
 /** Telegram: the group chats the gateway has seen, as the room picker. */
@@ -186,28 +189,31 @@ async function chanFindRooms(id, btn) {
   // in the next agent's form, its Save gave that agent this one's room (HB-0990).
   const pick = $('chanRoomPick-telegram'), room = $('chanRoom-telegram');
   const mine = () => !!pick?.isConnected && !!room?.isConnected && $('v2Chans')?.dataset.agent === id;
-  btn.disabled = true;
-  try {
-    const { rooms } = await api(`/v1/agents/${id}/group-chats`);
-    if (!mine()) return;
-    if (!rooms.length) { toast('No group chats seen yet — add the bot to the group (privacy OFF at BotFather), say anything in it, then try again.', 9000); return; }
-    const cur = room.value;
-    pick.innerHTML = html`${rooms.map(r => html`<option value="${r.id}"${r.id === cur ? ' selected' : ''}>room ${r.id}</option>`)}`;
-    room.value = pick.value;
-  } catch (e) { if (mine()) toast(e.message); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const { rooms } = await api(`/v1/agents/${id}/group-chats`);
+      if (!mine()) return;
+      if (!rooms.length) { toast('No group chats seen yet — add the bot to the group (privacy OFF at BotFather), say anything in it, then try again.', 9000); return; }
+      const cur = room.value;
+      pick.innerHTML = html`${rooms.map(r => html`<option value="${r.id}"${r.id === cur ? ' selected' : ''}>room ${r.id}</option>`)}`;
+      room.value = pick.value;
+    } catch (e) { if (mine()) toast(e.message); }
+  });
 }
 
-/** Each open of the channel dialog: an older open still fetching is dropped, not painted. */
-let chanOpenGen = 0, chanShownGen = 0;
+/**
+ * Each open of the channel dialog is a turn of latest('chanOpen'): an older open still fetching is dropped, not painted.
+ * The open the dialog shows: its close ends that turn, so a Connect or Slack link still under way for it lands nowhere.
+ */
+let chanShown = null;
 async function openChanSetup(id, kind) {
   const a = v2Find(id); if (!a) return;
   // Opening for one agent, then another before the first's fetches came back,
   // painted the first agent's form while Connect sent the tokens to the
   // second (B055). Only the newest open paints, and the dialog's target is
   // set together with what it shows, just before it opens.
-  const gen = ++chanOpenGen, person = pagePerson;
-  const current = () => gen === chanOpenGen && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const gen = latest('chanOpen'), person = pagePerson;
+  const current = () => gen.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
   clearInterval(chanWatch); chanWatch = null;
   // Kept only once it came back: a failed fetch kept [] for good, so "try
   // again" could never work until the page was reloaded (#144).
@@ -262,14 +268,14 @@ async function openChanSetup(id, kind) {
   $('chanGo').hidden = false; $('chanGo').disabled = false; $('chanGo').textContent = 'Connect';
   $('chanClose').textContent = 'Cancel';
   chanFor = id; chanKind = kind;
-  chanShownGen = gen;
+  chanShown = gen;
   if (!$('chanDlg').open) $('chanDlg').showModal();
   $('chanDlg').querySelector('input')?.focus();
   if (kind === 'slack') void chanPrefillSlackLink(a.name, gen);
 }
 /** Its own browser (docs/browser.md): switching rebuilds it. */
 async function v2SetBrowser(id, on, el) {
-  if (!confirmRebuild(id, on ? 'Giving it a browser' : 'Taking its browser away')) { if (el) el.value = on ? 'off' : 'on'; return; }
+  if (!await confirmRebuild(id, on ? 'Giving it a browser' : 'Taking its browser away')) { if (el) el.value = on ? 'off' : 'on'; return; }
   try {
     const r = await api(`/v1/agents/${id}`, { method: 'PATCH', body: { browser: on } });
     // Busy (a rebuild already under way): saved, but not applied — say so.
@@ -280,7 +286,10 @@ async function v2SetBrowser(id, on, el) {
 }
 // Curated choices are saved separately from the selection recorded at the last
 // build. Neither is a claim that a tool, credential or edited skill file works.
-let skillsEpoch = 0, skillsOpening = null;
+// The skills a person sees are a turn of latest('skills'), ended when they are put away (v2SkillsForget); each read of
+// the card's selection is a turn of its element's (latest('skillsRead', el)), each of an opening's a turn of the
+// opening's (latest('read', ctx) and latest('check', ctx), its availability check).
+let skillsOpening = null;
 const skillsWrites = new Map();
 const skillsWriteVersions = new Map();
 function v2SkillsOwner(id) {
@@ -299,11 +308,10 @@ function v2SkillsSummary(r) {
 async function v2LoadSkills(id) {
   const el = $('v2Skills');
   if (!el || el.dataset.agent !== id || !v2SkillsOwner(id)) return;
-  const epoch = skillsEpoch, person = pagePerson, read = String(Number(el.dataset.read || 0) + 1);
+  const epoch = latest.now('skills'), person = pagePerson, read = latest('skillsRead', el);
   const version = skillsWriteVersions.get(id) || 0;
-  el.dataset.read = read;
-  const current = () => epoch === skillsEpoch && person === pagePerson && v2SkillsOwner(id)
-    && $('v2AgentDlg').open && v2AgentId === id && $('v2Skills') === el && el.dataset.read === read;
+  const current = () => epoch.ok() && person === pagePerson && v2SkillsOwner(id)
+    && $('v2AgentDlg').open && v2AgentId === id && $('v2Skills') === el && read.ok();
   try {
     const r = v2SkillsResult(await api(`/v1/agents/${id}/skills`));
     if (!current()) return;
@@ -314,7 +322,7 @@ async function v2LoadSkills(id) {
   }
 }
 function v2SkillsCurrent(ctx = skillsOpening) {
-  return !!ctx && ctx === skillsOpening && ctx.epoch === skillsEpoch && ctx.person === pagePerson
+  return !!ctx && ctx === skillsOpening && ctx.epoch.ok() && ctx.person === pagePerson
     && $('skillsDlg').open && $('v2AgentDlg').open && v2AgentId === ctx.id && v2SkillsOwner(ctx.id);
 }
 function v2SkillsClose() {
@@ -326,14 +334,14 @@ function v2SkillsClose() {
   $('skillDetail').textContent = ''; $('skillDetail').hidden = true;
 }
 function v2SkillsForget() {
-  skillsEpoch++; v2SkillsClose();
+  latest('skills'); v2SkillsClose();
   const el = $('v2Skills'); if (el) el.textContent = 'Sign in again to read this agent’s skill selection.';
 }
 $('skillsDlg').addEventListener('close', () => { if (!$('skillsDlg').open) v2SkillsClose(); });
 $('v2AgentDlg').addEventListener('close', () => { if (!$('v2AgentDlg').open) v2SkillsClose(); });
 async function v2SkillsOpen(id) {
   if (!v2SkillsOwner(id) || !$('v2AgentDlg').open || v2AgentId !== id) return;
-  const ctx = skillsOpening = { id, epoch: skillsEpoch, person: pagePerson, read: 0, data: null, choices: new Set(), dirty: false, saving: false, loading: false, readFailed: false, availability: null, availabilityRead: 0, availabilityRuntime: null, checking: false };
+  const ctx = skillsOpening = { id, epoch: latest.now('skills'), person: pagePerson, data: null, choices: new Set(), dirty: false, saving: false, loading: false, readFailed: false, availability: null, availabilityRuntime: null, checking: false };
   $('skillsAgent').textContent = v2Find(id).name;
   $('skillsChoices').textContent = ''; $('skillsChoices').hidden = true; $('skillsErr').textContent = '';
   if (!$('skillsDlg').open) $('skillsDlg').showModal();
@@ -344,7 +352,7 @@ function v2SkillsRuntime(id) {
   return a ? JSON.stringify([a.hostId, a.runtimeRef, a.state, a.appliedProfileAt, a.image, a.rebuildOnStart, a.updatedAt, !!a.busy, a.browser]) : '';
 }
 function v2SkillsClearAvailability(ctx) {
-  ctx.availabilityRead++; ctx.availability = null; ctx.availabilityRuntime = null; ctx.checking = false;
+  latest('check', ctx); ctx.availability = null; ctx.availabilityRuntime = null; ctx.checking = false;
   if (v2SkillsCurrent(ctx)) v2SkillsPaintAvailability(ctx);
 }
 function v2SkillRuntime(id, identityOnly = false) {
@@ -423,7 +431,7 @@ async function v2SkillAction(action) {
   if (!trial && !({ update: detail.data.canUpdate, replace: detail.data.canReplace, rollback: detail.data.canRollback })[action]) return;
   const prompt = action === 'replace' ? 'Replace your installed instructions with the catalog version? Your current file will be saved for rollback.'
     : action === 'rollback' ? 'Restore the previous instructions? Your current file will be saved for rollback.' : null;
-  if (prompt && !confirm(prompt)) return;
+  if (prompt && !await askConfirm(prompt)) return;
   skillsWrites.set(ctx.id, token); skillsWriteVersions.set(ctx.id, (skillsWriteVersions.get(ctx.id) || 0) + 1);
   detail.working = action; detail.error = ''; detail.trial = null; v2SkillsClearAvailability(ctx); v2SkillPaint(ctx, detail); v2SkillsPaint(ctx);
   try {
@@ -506,9 +514,9 @@ function v2SkillsPaintAvailability(ctx) {
 async function v2SkillsCheck() {
   const ctx = skillsOpening;
   if (!v2SkillsCurrent(ctx) || !ctx.data || ctx.loading || ctx.saving || ctx.readFailed || ctx.checking || skillsWrites.has(ctx.id)) return;
-  const read = ++ctx.availabilityRead, version = skillsWriteVersions.get(ctx.id) || 0, runtime = v2SkillsRuntime(ctx.id);
+  const read = latest('check', ctx), version = skillsWriteVersions.get(ctx.id) || 0, runtime = v2SkillsRuntime(ctx.id);
   ctx.availability = null; ctx.availabilityRuntime = runtime; ctx.checking = true; v2SkillsPaintAvailability(ctx);
-  const current = () => v2SkillsCurrent(ctx) && ctx.availabilityRead === read && runtime === v2SkillsRuntime(ctx.id)
+  const current = () => v2SkillsCurrent(ctx) && read.ok() && runtime === v2SkillsRuntime(ctx.id)
     && version === (skillsWriteVersions.get(ctx.id) || 0);
   try {
     const r = await api(`/v1/agents/${ctx.id}/skills/status`);
@@ -518,20 +526,20 @@ async function v2SkillsCheck() {
   } catch {
     if (current()) ctx.availability = { status: 'unavailable', skills: [] };
   } finally {
-    if (v2SkillsCurrent(ctx) && ctx.availabilityRead === read) {
+    if (v2SkillsCurrent(ctx) && read.ok()) {
       ctx.checking = false;
       if (!current()) v2SkillsClearAvailability(ctx);
       else v2SkillsPaintAvailability(ctx);
     }
   }
 }
-function v2SkillsSetup(kind) {
+async function v2SkillsSetup(kind) {
   const ctx = skillsOpening;
   if (!v2SkillsCurrent(ctx) || !['google_accounts', 'browser'].includes(kind)) return;
   v2SkillsSyncAvailability(ctx);
   if (ctx.availability?.status !== 'checked' || !ctx.availability.skills.some(s => Array.isArray(s?.dependencies) && s.dependencies.some(d => d?.kind === kind))) return;
   const changed = ctx.choices.size !== ctx.data.selected.length || ctx.data.selected.some(id => !ctx.choices.has(id));
-  if (changed && !confirm('Leave without saving these skill choices?')) return;
+  if (changed && !await askConfirm('Leave without saving these skill choices?')) return;
   const id = ctx.id;
   v2SkillsClose(); openV2Agent(id, kind === 'google_accounts' ? 'knowledge' : 'advanced');
   const target = $(kind === 'google_accounts' ? 'paneEditConn' : 'v2Browser');
@@ -573,13 +581,13 @@ function v2SkillsChanged() {
 }
 async function v2SkillsRead(ctx = skillsOpening) {
   if (!v2SkillsCurrent(ctx) || ctx.saving) return;
-  const read = ++ctx.read;
+  const read = latest('read', ctx);
   const version = skillsWriteVersions.get(ctx.id) || 0;
   v2SkillsClearAvailability(ctx);
   ctx.loading = true; $('skillsErr').textContent = ''; v2SkillsPaint(ctx);
   try {
     const r = v2SkillsResult(await api(`/v1/agents/${ctx.id}/skills`));
-    if (!v2SkillsCurrent(ctx) || ctx.read !== read) return;
+    if (!v2SkillsCurrent(ctx) || !read.ok()) return;
     if ((skillsWriteVersions.get(ctx.id) || 0) !== version) throw new Error('The selection changed while reading. Recheck before saving.');
     ctx.data = r; ctx.readFailed = false;
     if (!ctx.dirty) ctx.choices = new Set(r.selected);
@@ -589,10 +597,10 @@ async function v2SkillsRead(ctx = skillsOpening) {
     }
     ctx.dirty = r.managed === false || ctx.choices.size !== r.selected.length || r.selected.some(id => !ctx.choices.has(id));
   } catch (e) {
-    if (!v2SkillsCurrent(ctx) || ctx.read !== read) return;
+    if (!v2SkillsCurrent(ctx) || !read.ok()) return;
     ctx.readFailed = true; $('skillsErr').textContent = e.message;
   } finally {
-    if (v2SkillsCurrent(ctx) && ctx.read === read) { ctx.loading = false; v2SkillsPaint(ctx); }
+    if (v2SkillsCurrent(ctx) && read.ok()) { ctx.loading = false; v2SkillsPaint(ctx); }
   }
 }
 async function v2SkillsSave() {
@@ -621,11 +629,12 @@ async function v2SkillsSave() {
   }
 }
 
-// A voice check belongs to its card and signed-in person; it never requests microphone access.
-let voiceEpoch = 0;
+// A voice check belongs to its card and signed-in person; it never requests microphone access. What a person sees of
+// voice is a turn of latest('voice'), ended when it is put away (v2VoiceForget); each check or setup of the card is a
+// turn of its element's (latest('voiceRead', el)).
 const voiceWrites = new Set();
 function v2VoiceForget() {
-  voiceEpoch++;
+  latest('voice');
   const el = $('v2Voice');
   if (el) { el.dataset.status = 'unavailable'; el.textContent = 'Sign in again to check browser Talk.'; }
 }
@@ -637,12 +646,12 @@ function voiceBrowserNote() {
 async function v2LoadVoice(id) {
   const el = $('v2Voice'), a = v2Find(id);
   if (!el || el.dataset.agent !== id || !a || !v2Mine(a) || pagePersonAway || pageSignedOut) return;
-  const epoch = voiceEpoch, person = pagePerson, read = String(Number(el.dataset.read || 0) + 1);
+  const epoch = latest.now('voice'), person = pagePerson, read = latest('voiceRead', el);
   const setupHint = html`<p class="sub">Set up Talk links voice to <code>${a.slug}</code> and uses voice credentials already available to this agent. Your provider, model and voice choices are kept.</p>`;
-  el.dataset.read = read; el.dataset.status = 'checking';
+  el.dataset.status = 'checking';
   el.innerHTML = html`<b>Browser Talk</b><p class="sub" role="status">Checking voice configuration…</p>${setupHint}<button disabled>Recheck</button>`;
-  const current = () => epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut
-    && $('v2AgentDlg').open && v2AgentId === id && $('v2Voice') === el && el.dataset.read === read && !!v2Find(id) && v2Mine(v2Find(id));
+  const current = () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut
+    && $('v2AgentDlg').open && v2AgentId === id && $('v2Voice') === el && read.ok() && !!v2Find(id) && v2Mine(v2Find(id));
   let r;
   try { r = await api(`/v1/agents/${id}/voice`); }
   catch { r = { status: 'unavailable' }; }
@@ -699,15 +708,15 @@ async function v2SetupVoice(id) {
   if (!a || !v2Mine(a) || a.state !== 'RUNNING' || !window.isSecureContext || !$('v2AgentDlg').open || v2AgentId !== id
     || el?.dataset.agent !== id || !['unconfigured', 'unavailable'].includes(el.dataset.status)
     || voiceWrites.has(id) || pagePersonAway || pageSignedOut) return;
-  const epoch = voiceEpoch, person = pagePerson;
-  const read = String(Number(el.dataset.read || 0) + 1);
-  el.dataset.read = read; el.dataset.status = 'saving';
+  const epoch = latest.now('voice'), person = pagePerson;
+  const read = latest('voiceRead', el);
+  el.dataset.status = 'saving';
   voiceWrites.add(id);
   for (const btn of el.querySelectorAll('button')) btn.disabled = true;
   el.querySelector('[role="status"]').textContent = 'Setting up Talk for this agent…';
-  const here = () => epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut
+  const here = () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut
     && $('v2AgentDlg').open && v2AgentId === id && !!v2Find(id) && v2Mine(v2Find(id));
-  const current = () => here() && $('v2Voice') === el && el.dataset.read === read;
+  const current = () => here() && $('v2Voice') === el && read.ok();
   try {
     const r = await api(`/v1/agents/${id}/voice`, { method: 'POST', body: {} });
     if (!current()) return;
@@ -733,10 +742,10 @@ async function v2VoiceOpen(id, view) {
     ? el.dataset.status === 'configured' && !voiceBrowserNote()
     : ['configured', 'unconfigured', 'unavailable'].includes(el.dataset.status));
   if (!allowed) return;
-  const epoch = voiceEpoch;
+  const epoch = latest.now('voice');
   v2Close();
   await openGateway(a.id, a.slug, view);
-  if (view === 'chat' && epoch === voiceEpoch && $('consoleDlg').open && consoleAgentId === id) toast('Press the microphone in this conversation, then make a short call to check hearing and playback.', 12000);
+  if (view === 'chat' && epoch.ok() && $('consoleDlg').open && consoleAgentId === id) toast('Press the microphone in this conversation, then make a short call to check hearing and playback.', 12000);
 }
 async function v2LoadBrowser(id) {
   const el = $('v2BrowserState');
@@ -766,24 +775,24 @@ async function v2SetKeepLogins(id, on, el) {
   if (!current()) return;
   const a = v2Find(id), name = a?.name ?? 'this agent';
   const undo = () => { if (current()) el.value = on ? 'off' : 'on'; };
-  el.disabled = true;
-  try {
-    if (on) {
-      const who = (await api(`/v1/agents/${id}/browser`)).steeredBy || [];
+  await withBusy(el, async () => {
+    try {
+      if (on) {
+        const who = (await api(`/v1/agents/${id}/browser`)).steeredBy || [];
+        if (!current()) return;
+        const list = who.length ? who.map((w) => `  • ${w}`).join('\n') : '  • nobody else: only you message it';
+        if (!await askConfirm(`Keep ${name}'s logins?\n\nSites you sign in to in its browser stay signed in until you forget them. While they are, the agent can act as you there, and so can a web page that tricks it, or anyone who can message it:\n${list}\n\nIt can also copy a sign-in out of its browser. Sign it in only where you would let it act for you: never your email, bank or password manager. Logins are not in backups or downloads.\n\nIts browser starts again, empty: sign it in after.`)) { undo(); return; }
+      } else if (!await askConfirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`)) { undo(); return; }
+      const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'PUT', body: { keep: on } });
       if (!current()) return;
-      const list = who.length ? who.map((w) => `  • ${w}`).join('\n') : '  • nobody else: only you message it';
-      if (!confirm(`Keep ${name}'s logins?\n\nSites you sign in to in its browser stay signed in until you forget them. While they are, the agent can act as you there, and so can a web page that tricks it, or anyone who can message it:\n${list}\n\nIt can also copy a sign-in out of its browser. Sign it in only where you would let it act for you: never your email, bank or password manager. Logins are not in backups or downloads.\n\nIts browser starts again, empty: sign it in after.`)) { undo(); return; }
-    } else if (!confirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`)) { undo(); return; }
-    const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'PUT', body: { keep: on } });
-    if (!current()) return;
-    toast(r?.message || (on ? 'It keeps its logins now.' : 'It keeps no logins now.'), 9000);
-    await refresh(false);
-  } catch (e) { if (current()) { toast(e.message, 8000); undo(); } }
-  finally { if (current()) el.disabled = false; }
+      toast(r?.message || (on ? 'It keeps its logins now.' : 'It keeps no logins now.'), 9000);
+      await refresh(false);
+    } catch (e) { if (current()) { toast(e.message, 8000); undo(); } }
+  }, { current });
 }
 async function v2ForgetLogins(id) {
   const name = v2Find(id)?.name ?? 'this agent';
-  if (!confirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`)) return;
+  if (!await askConfirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`)) return;
   try {
     const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'DELETE' });
     toast(r?.message || 'Forgotten.', 9000);
@@ -795,10 +804,11 @@ async function v2ForgetLogins(id) {
  * browser, live. The server streams the page as pictures (server-sent events,
  * read with fetch) and takes a few kinds of input back (clicks, scrolls, text,
  * a short list of keys, an address); it turns them into the browser's
- * commands from a fixed list, so this page never sends one itself. bp.gen
- * counts openings: what a closed one still says is ignored.
+ * commands from a fixed list, so this page never sends one itself. Each
+ * opening is a turn of latest('browserPanel'), bp.turn: what a closed one
+ * still says is ignored.
  */
-let bp = { gen: 0, q: [] };
+let bp = { turn: null, q: [] };
 const BP_KEYS = new Set(['Enter', 'Backspace', 'Tab', 'Delete', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
 function bpSay(text, warn = false) { const el = $('bpState'); el.textContent = text || ''; el.classList.toggle('warn', !!warn); }
 function bpClearView() {
@@ -817,9 +827,9 @@ function bpWrapSize() {
 }
 async function bpOpen(id) {
   const a = v2Find(id);
-  const gen = ++bp.gen;
+  const gen = latest('browserPanel');
   bp.abort?.abort();
-  bp = { gen, q: [], agent: id, panel: null, ended: false, fw: 0, fh: 0, urlTyped: false };
+  bp = { turn: gen, q: [], agent: id, panel: null, ended: false, fw: 0, fh: 0, urlTyped: false };
   $('bpTitle').textContent = `Sign in to a site: ${a?.name ?? 'its browser'}`;
   // How long a sign-in lasts: until a restart, or until forgotten when it keeps its logins.
   $('bpNote').textContent = `Click a box in the page and type. What you type goes to that page only; Hatchabot keeps none of it. The agent stays signed in ${a?.keepsLogins ? 'until you forget its logins (it keeps them)' : 'until it restarts'} and can act as you there: sign it in only where you would let it act for you.`;
@@ -830,13 +840,13 @@ async function bpOpen(id) {
   bpSay('Opening its browser…');
   try {
     const r = await api(`/v1/agents/${id}/browser/panel`, { method: 'POST', body: bpWrapSize() });
-    if (gen !== bp.gen) { bpRelease(id, r.panel); return; }
+    if (!gen.ok()) { bpRelease(id, r.panel); return; }
     bp.panel = r.panel;
     bpSay('Connecting…');
     void bpStream(gen);
     // With a mouse, straight to the address; on a phone no keyboard springs up over the page.
     if (!matchMedia('(pointer: coarse)').matches) $('bpUrl').focus();
-  } catch (e) { if (gen === bp.gen) bpEnded(e.message); }
+  } catch (e) { if (gen.ok()) bpEnded(e.message); }
 }
 function bpEnded(why) {
   if (bp.ended) return;
@@ -849,7 +859,7 @@ function bpEnded(why) {
 function bpClose() {
   const { agent, panel, ended } = bp;
   if (agent && panel && !ended) bpRelease(agent, panel);
-  bp.gen++; bp.abort?.abort(); bp.panel = null; bp.ended = true; bp.q = [];
+  latest('browserPanel'); bp.abort?.abort(); bp.panel = null; bp.ended = true; bp.q = [];
   bpClearView();
   if ($('bpDlg').open) $('bpDlg').close();
 }
@@ -858,14 +868,14 @@ async function bpStream(gen) {
   bp.abort = ctl;
   let res;
   try { res = await fetch(`/v1/agents/${bp.agent}/browser/panel/${bp.panel}/stream`, { signal: ctl.signal, headers: { accept: 'text/event-stream' } }); }
-  catch { if (gen === bp.gen) bpEnded('The connection to Hatchabot dropped. Open it again to carry on.'); return; }
-  if (!res.ok || !res.body) { const d = await res.json().catch(() => ({})); if (gen === bp.gen) bpEnded(d.error || 'Its browser could not be shown.'); return; }
+  catch { if (gen.ok()) bpEnded('The connection to Hatchabot dropped. Open it again to carry on.'); return; }
+  if (!res.ok || !res.body) { const d = await res.json().catch(() => ({})); if (gen.ok()) bpEnded(d.error || 'Its browser could not be shown.'); return; }
   const reader = res.body.getReader(), dec = new TextDecoder();
   let buf = '';
   for (;;) {
     let r;
     try { r = await reader.read(); } catch { break; }
-    if (r.done || gen !== bp.gen) break;
+    if (r.done || !gen.ok()) break;
     buf += dec.decode(r.value, { stream: true });
     let i;
     while ((i = buf.indexOf('\n\n')) >= 0) {
@@ -873,10 +883,10 @@ async function bpStream(gen) {
       for (const line of chunk.split('\n')) if (line.startsWith('data: ')) { try { bpEvent(JSON.parse(line.slice(6)), gen); } catch { /* not one of ours */ } }
     }
   }
-  if (gen === bp.gen) bpEnded('The connection to Hatchabot dropped. Open it again to carry on.');
+  if (gen.ok()) bpEnded('The connection to Hatchabot dropped. Open it again to carry on.');
 }
 function bpEvent(ev, gen) {
-  if (gen !== bp.gen || bp.ended) return;
+  if (!gen.ok() || bp.ended) return;
   if (ev.t === 'frame') {
     if (!bp.fw) bpSay('');
     bp.fw = ev.w; bp.fh = ev.h;
@@ -901,7 +911,7 @@ function bpSend(...ops) {
 }
 async function bpFlush() {
   if (bp.busy || !bp.q.length || !bp.panel) return;
-  const { gen, agent, panel } = bp;
+  const { turn: gen, agent, panel } = bp;
   bp.busy = true;
   // The API caps JSON by bytes as well as operations. Unicode and escaped
   // text can exceed that cap even when every individual input is valid.
@@ -913,8 +923,8 @@ async function bpFlush() {
     bytes += next; ops.push(bp.q.shift());
   }
   try { await api(`/v1/agents/${agent}/browser/panel/${panel}/input`, { method: 'POST', body: { ops } }); }
-  catch (e) { if (gen === bp.gen && !bp.ended) (/has closed/.test(e.message) ? bpEnded(e.message) : bpSay(e.message, true)); }
-  finally { if (gen === bp.gen) { bp.busy = false; void bpFlush(); } }
+  catch (e) { if (gen.ok() && !bp.ended) (/has closed/.test(e.message) ? bpEnded(e.message) : bpSay(e.message, true)); }
+  finally { if (gen.ok()) { bp.busy = false; void bpFlush(); } }
 }
 function bpGo() {
   const url = $('bpUrl').value.trim();
@@ -1039,7 +1049,7 @@ async function chanPrefillSlackLink(name, gen) {
   try {
     const m = await api(`/v1/channels/slack/manifest?name=${encodeURIComponent(name)}`);
     const link = $('chanSlackNew');
-    if (link && gen === chanOpenGen) link.href = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(m))}`;
+    if (link && gen.ok()) link.href = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(m))}`;
   } catch { /* the plain link and Copy app manifest still work */ }
 }
 /** Both Slack tokens from one paste: whichever the person copied, in any order. */
@@ -1072,8 +1082,8 @@ async function chanCopyManifest(btn, fallbackName) {
   } catch (e) { toast(e.message); }
 }
 async function chanConnect(btn) {
-  const id = chanFor, kind = chanKind, gen = chanOpenGen, person = pagePerson;
-  const current = () => gen === chanOpenGen && $('chanDlg').open && chanFor === id && chanKind === kind && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const id = chanFor, kind = chanKind, gen = latest.now('chanOpen'), person = pagePerson;
+  const current = () => gen.ok() && $('chanDlg').open && chanFor === id && chanKind === kind && person === pagePerson && !pagePersonAway && !pageSignedOut;
   const body = {};
   const pooled = $('chanPooled')?.value;
   if (pooled) body.pooled = pooled;
@@ -1081,17 +1091,15 @@ async function chanConnect(btn) {
     for (const el of $('chanDlg').querySelectorAll('input[data-key]')) body[el.dataset.key] = el.value.trim();
     if (Object.values(body).some(v => !v)) { $('chanErr').textContent = 'Fill in every box first, or pick a parked bot.'; return; }
   }
-  if (!confirmRebuild(id, `Connecting ${V2_CHAN_LABEL[kind] ?? kind}`)) return;
-  btn.disabled = true; btn.textContent = 'Checking…'; $('chanErr').textContent = '';
+  if (!await confirmRebuild(id, `Connecting ${V2_CHAN_LABEL[kind] ?? kind}`)) return;
+  $('chanErr').textContent = '';
   try {
-    const c = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'POST', body });
-    if (current()) chanShowConnected(c);
-    await refresh(false);
-  } catch (e) {
-    if (!current()) return;
-    $('chanErr').textContent = e.message;
-    btn.disabled = false; btn.textContent = 'Connect';
-  }
+    await withBusy(btn, async () => {
+      const c = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'POST', body });
+      if (current()) chanShowConnected(c);
+      await refresh(false);
+    }, { busy: 'Checking…', done: 'Connect', on: 'failed', current });
+  } catch (e) { if (current()) $('chanErr').textContent = e.message; }
 }
 function chanShowConnected(c) {
   const label = V2_CHAN_LABEL[chanKind];
@@ -1109,19 +1117,18 @@ function chanShowConnected(c) {
   clearInterval(chanWatch);
   const id = chanFor, kind = chanKind;
   let linkShown = false;
-  // A check can take longer than the 4 s between them: only the newest answer so far counts (review of HB-0411).
-  let asked = 0, answered = 0;
+  // A check can take longer than the 4 s between them: only the newest answer so far counts (review of HB-0411), each
+  // check a turn of latest('chanWatch') (answered()).
   const watch = chanWatch = setInterval(async () => {
     if (!$('chanDlg').open) return clearInterval(watch);
-    const turn = ++asked;
+    const turn = latest('chanWatch');
     try {
       const r = await api(`/v1/agents/${id}/channels`);
       // Linked is about the person; answering is about the agent, read now. It may be
       // stopped until someone starts it, rebuilding, or still RUNNING with its rebuild
       // queued (an operation). "Now" only once it is up.
       const a = await api(`/v1/agents/${id}`).catch(() => null);
-      if (chanWatch !== watch || !$('chanDlg').open || turn < answered) return;
-      answered = turn;
+      if (chanWatch !== watch || !$('chanDlg').open || !turn.answered()) return;
       const up = a?.state === 'RUNNING' && !a.rebuildOnStart && !a.operation;
       if (Array.isArray(r?.channels) && r.channels.find(x => x.kind === kind)?.youAreLinked) {
         if (up) clearInterval(watch);
@@ -1137,47 +1144,48 @@ function chanShowConnected(c) {
 $('chanDlg').addEventListener('close', () => {
   if ($('chanDlg').open) return; // a late close event belongs to the previous opening
   clearInterval(chanWatch); chanWatch = null;
-  if (chanShownGen === chanOpenGen) chanOpenGen++;
+  if (chanShown?.ok()) latest('chanOpen');
   $('chanDlg').querySelectorAll('input, textarea').forEach(i => { i.value = ''; });
 });
 
 async function chanRecheck(id, kind, btn) {
-  btn.disabled = true; const was = btn.textContent; btn.textContent = 'Checking…';
   try {
-    const c = await api(`/v1/agents/${id}/channels/${kind}/recheck`, { method: 'POST', body: {} });
-    if (c.placesChanged && confirmRebuild(id, `Answering in its new ${kind === 'slack' ? 'channels' : 'servers'}`)) {
-      await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.')).catch(e => toast(e.message, 8000));
-    }
-    toast(c.warnings?.length ? `${V2_CHAN_LABEL[kind]}: ${c.warnings.length} thing${c.warnings.length === 1 ? '' : 's'} still to fix.` : `${V2_CHAN_LABEL[kind]}: all good.`);
-    if ($('v2Chans')) void v2LoadChans(id);
-  } catch (e) { toast(e.message, 8000); btn.disabled = false; btn.textContent = was; }
+    await withBusy(btn, async () => {
+      const c = await api(`/v1/agents/${id}/channels/${kind}/recheck`, { method: 'POST', body: {} });
+      if (c.placesChanged && await confirmRebuild(id, `Answering in its new ${kind === 'slack' ? 'channels' : 'servers'}`)) {
+        await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.')).catch(e => toast(e.message, 8000));
+      }
+      toast(c.warnings?.length ? `${V2_CHAN_LABEL[kind]}: ${c.warnings.length} thing${c.warnings.length === 1 ? '' : 's'} still to fix.` : `${V2_CHAN_LABEL[kind]}: all good.`);
+      if ($('v2Chans')) void v2LoadChans(id);
+    }, { busy: 'Checking…', on: 'failed' });
+  } catch (e) { toast(e.message, 8000); }
 }
 async function chanSaveRooms(id, kind, btn) {
   const mode = $(`chanRoomMode-${kind}`).value;
   const roomId = $(`chanRoom-${kind}`).value.trim();
   if (mode === 'room' && !roomId) { toast(kind === 'telegram' ? 'Pick the room first (Find rooms).' : 'Give the room ID first.'); return; }
-  btn.disabled = true;
-  try {
-    if (kind === 'telegram') {
-      await api(`/v1/agents/${id}`, { method: 'PATCH', body: { groupAccess: { mode, ...(mode === 'room' ? { roomId } : {}) } } });
-      toast('Saved — applies on the next Rebuild.', 6000);
-    } else {
-      if (!confirmRebuild(id, 'Changing its group chats')) { btn.disabled = false; return; }
-      const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'PATCH', body: { rooms: mode === 'room' ? { mode, roomId } : { mode } } });
-      toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: this applies when it next starts.' : mode === 'room' ? `Saved. It restarts to join that ${kind === 'slack' ? 'channel' : 'server'}.` : mode === 'members' ? `Saved: every ${kind === 'slack' ? 'channel' : 'server'} it is in, for people you admitted. It restarts to apply this.` : 'Saved: direct messages only. It restarts to apply this.', 6000);
-    }
-    await refresh(false);
-    v2LoadChans(id);
-  } catch (e) { toast(e.message, 8000); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      if (kind === 'telegram') {
+        await api(`/v1/agents/${id}`, { method: 'PATCH', body: { groupAccess: { mode, ...(mode === 'room' ? { roomId } : {}) } } });
+        toast('Saved — applies on the next Rebuild.', 6000);
+      } else {
+        if (!await confirmRebuild(id, 'Changing its group chats')) return; // withBusy gives the button back
+        const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'PATCH', body: { rooms: mode === 'room' ? { mode, roomId } : { mode } } });
+        toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: this applies when it next starts.' : mode === 'room' ? `Saved. It restarts to join that ${kind === 'slack' ? 'channel' : 'server'}.` : mode === 'members' ? `Saved: every ${kind === 'slack' ? 'channel' : 'server'} it is in, for people you admitted. It restarts to apply this.` : 'Saved: direct messages only. It restarts to apply this.', 6000);
+      }
+      await refresh(false);
+      void v2LoadChans(id);
+    } catch (e) { toast(e.message, 8000); }
+  });
 }
 async function chanRemove(id, kind) {
   // (Discord: the bot is parked under Settings → Messaging, name and servers kept.)
   const a = v2Find(id); const label = V2_CHAN_LABEL[kind];
   if (kind === 'telegram') return v2RemoveTelegram(id, a?.name || '', a?.botUsername || '');
   if (kind !== 'slack'
-    ? !confirm(`Detach Discord from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on Discord and get a goodbye message. The bot is parked under Settings → Messaging, with its name and servers, ready for another agent. ${chanApplyNote(id)}`)
-    : !confirm(`Detach ${label} from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on ${label} and get a goodbye message. The app is parked under Settings → Messaging, with its workspace and channels, ready for another agent. ${chanApplyNote(id)}`)) return;
+    ? !await askConfirm(`Detach Discord from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on Discord and get a goodbye message. The bot is parked under Settings → Messaging, with its name and servers, ready for another agent. ${chanApplyNote(id)}`)
+    : !await askConfirm(`Detach ${label} from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on ${label} and get a goodbye message. The app is parked under Settings → Messaging, with its workspace and channels, ready for another agent. ${chanApplyNote(id)}`)) return;
   try {
     const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'DELETE' });
     toast((r.parked ? `${label} detached — ${kind === 'slack' ? 'the app' : 'the bot'} is parked for another agent.` : `${label} detached.`) + (r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);
@@ -1195,6 +1203,6 @@ async function syncBotName(id, name, kind = 'telegram') {
       toast(`${label} won't accept another rename for this bot until ${when} — it's queued and will apply then.`);
     } else toast(`${label} refused the rename: ${r.error || 'unknown reason'}`, 9000);
     await refresh(false);
-    if (kind !== 'telegram') v2LoadChans(id);
+    if (kind !== 'telegram') void v2LoadChans(id);
   } catch (e) { toast(e.message); }
 }

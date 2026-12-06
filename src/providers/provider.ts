@@ -257,10 +257,17 @@ export interface ImagesInUse {
   tags: { tag: string; imageId: string }[];
 }
 
+/**
+ * What a runtime provider does. The members are what every provider does
+ * (MockProvider too); what only some can do is a named capability below,
+ * which a provider has whole or not at all (HB-1629): a caller asks once
+ * (`provider.images`) and uses its methods, never probing each one. A
+ * caller keeps its own words for a capability that is missing.
+ */
 export interface RuntimeProvider {
   readonly key: string;
   /** The default image (`<repository>:<tag>`); its repository is this fleet's, the one its runtime images are named in. */
-  readonly image?: string;
+  readonly image: string;
 
   /**
    * Create the runtime and its persistent volume, seed the workspace, and
@@ -271,7 +278,7 @@ export interface RuntimeProvider {
 
   /** The ref provision() would answer for this agent, before it has run: so a
    *  provision that failed after making the volume can still be torn down. */
-  runtimeRefFor?(spec: { agentId: string; slug: string }): string;
+  runtimeRefFor(spec: { agentId: string; slug: string }): string;
 
   start(runtimeRef: string): Promise<void>;
   stop(runtimeRef: string): Promise<void>;
@@ -311,25 +318,6 @@ export interface RuntimeProvider {
    */
   execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string }): Promise<ExecResult>;
 
-  /**
-   * Stream a command's stdout from a read-only one-shot on the agent's
-   * VOLUME (a file's bytes, a folder as tar) — for downloads of any size
-   * without buffering. Optional: a provider without it cannot serve files.
-   * A volume that is gone fails the stream (VolumeGoneError), never made.
-   */
-  streamFromVolume?(runtimeRef: string, argv: string[]): import('node:stream').Readable;
-  /** The write-side twin: a one-shot on the VOLUME (writable) fed `input` on stdin — an upload. */
-  writeToVolume?(runtimeRef: string, argv: string[], input: Buffer): Promise<ExecResult>;
-  /** Remove volume one-shots left behind: finished (exited or dead) but not
-   *  removed, and with `created` (the default, for boot) those that never
-   *  started. A running one is never removed, whichever process made it.
-   *  With `notThisProcess` (at boot and every 10 minutes) each goes only
-   *  5 minutes (ONESHOT_STALE_MS) after it finished, or, never run, after it
-   *  was made, whichever process made it: the maker may still be reading
-   *  what it left. A running nightly backup's are its own. Returns how
-   *  many. Optional. */
-  sweepOneShots?(opts?: { created?: boolean; notThisProcess?: boolean; orThrow?: boolean }): Promise<number>;
-
   /** What this runtime is actually running (image identity, OpenClaw version). */
   info(runtimeRef: string): Promise<RuntimeInfo>;
   /**
@@ -337,9 +325,9 @@ export interface RuntimeProvider {
    * org.agentclaw.openclaw-version label), from one listing of the
    * machine's running containers instead of an inspect each. One it does
    * not see is left out. A listing that failed rejects, so the caller asks
-   * info() instead. Optional: without it, info() each.
+   * info() instead.
    */
-  openclawVersions?(runtimeRefs: string[]): Promise<Map<string, string>>;
+  openclawVersions(runtimeRefs: string[]): Promise<Map<string, string>>;
 
   /**
    * What a runtime provisioned right now would run. Comparing this against
@@ -351,95 +339,6 @@ export interface RuntimeProvider {
 
   /** Every tag of the runtime image repo on this daemon (candidates, versions, derived). Throws when Docker cannot be asked: none read is not none there (HB-0973). */
   listImageTags(): Promise<ImageTagInfo[]>;
-
-  /** The isolated network's gateway address on this host (created on first
-   *  use). Absent on providers without the concept (mock). */
-  /**
-   * Put a management agent's jail in place and return how it is reached
-   * (src/ops/doorman.ts). One jailed network per management agent, with a
-   * doorman container as its only neighbour: that works the same on Linux and
-   * on Docker Desktop, where the host cannot listen on a Docker address.
-   */
-  ensureOpsJail?(opts: {
-    agentId: string;
-    /** The agent's slug (and ref, once it has one): the doorman forwards the console to it. */
-    slug: string;
-    runtimeRef?: string;
-    /** The port Hatchabot's door listens on (reached at Docker's host alias). */
-    opsPort: number;
-    /** Host port the console is published on (the agent's usual gateway port). */
-    consolePort: number; embedPort?: number;
-    /** What the doorman says first on every connection to the door (opsServer.ts): minted per build, kept in the store. */
-    doormanKey?: string;
-  }): Promise<{ network: string; doorHost: string; doorPort: number }>;
-  /** Take a management agent's jail down: the doorman and the network. */
-  removeOpsJail?(agentId: string): Promise<void>;
-  /** The addresses this agent's doorman holds — the only peers the door may
-   *  accept. Empty when there is no doorman (or it is not running). */
-  doormanAddresses?(agentId: string): Promise<string[]>;
-  /** The address a container reaches this machine on, if the host can bind it
-   *  (Linux: the docker bridge's gateway; Docker Desktop: nothing bindable). */
-  hostGatewayAddress?(): Promise<string | undefined>;
-  /** Docker Desktop (macOS, Windows): no bridge address can be bound on that machine, so a door binds loopback. */
-  desktop?(): Promise<boolean>;
-  /** The address a container uses to reach services on this machine's
-   *  loopback — the bridge gateway, or under rootless Docker the slirp4netns
-   *  host address. Undefined when there is none (Docker Desktop). */
-  hostAddressForAgents?(): Promise<string | undefined>;
-  /** A running container's address on its network, for host→container calls
-   *  where no port is published (isolated runtimes). */
-  containerIp?(runtimeRef: string): Promise<string | undefined>;
-  /** The address an agent's gateway sees this machine's connections come from (its network's gateway). */
-  agentProxySource?(): Promise<string | undefined>;
-  /**
-   * Where THIS machine can reach a port an agent published on its host's
-   * loopback. Local: that port. A runner over SSH: a tunnel to it, which is
-   * the agent's (`runtimeRef`): it ends when that runtime is destroyed.
-   * Undefined when there is no way through (a tcp:// runner).
-   */
-  gatewayEndpoint?(port: number, runtimeRef?: string): Promise<{ host: string; port: number } | undefined>;
-  /** Its host is removed: let go of what it holds for the process (a runner's console tunnels). */
-  dispose?(): void;
-  /**
-   * Make sure a plain base runtime image (`<repo>:<openclaw version>`) is on
-   * this host's daemon, pulling the published multi-arch one if it is not.
-   * True when it is there afterwards.
-   */
-  ensureBaseImage?(tag: string): Promise<boolean>;
-  /** Copy one file out of an image (docker create + cp). False when the image or path is missing. */
-  copyFromImage?(image: string, srcPath: string, destPath: string): Promise<boolean>;
-  /** The machine's embedding service (src/embedder): bring both containers up, idempotently. */
-  ensureEmbedder?(spec: import('../embedder/embedder.js').EmbedderSpec): Promise<import('../embedder/embedder.js').EmbedderStatus>;
-  embedderStatus?(): Promise<import('../embedder/embedder.js').EmbedderStatus>;
-  stopEmbedder?(): Promise<void>;
-  /** The service gone for good, with its volumes and network (a runner being removed from this Hatchabot). */
-  removeEmbedder?(): Promise<void>;
-  /** The container a runtime ref names on this provider (a legacy ref's is not its bare fragment). */
-  containerName?(runtimeRef: string): string;
-  /** An agent's own browser (src/orchestrator/console/browser.ts): start it, or keep the one sharing the agent's current network. */
-  ensureBrowser?(spec: import('./browserContainer.js').BrowserSpec): Promise<'running' | 'started'>;
-  /** Remove it; one that keeps logins is closed first, so it writes its profile. */
-  stopBrowser?(agentContainer: string): Promise<void>;
-  /** `logins`: the kept profile it runs on, if any. */
-  listBrowsers?(): Promise<Array<{ name: string; agentContainer: string; running: boolean; logins?: string }>>;
-  /** This install's kept browser profiles (Keep its logins), from their labels. */
-  listBrowserLogins?(): Promise<Array<{ name: string; agentContainer: string; agentId?: string; logins?: string }>>;
-  /** Remove one; false when Docker refuses (a browser still holds it) or it is not one. */
-  removeBrowserLogins?(volume: string): Promise<boolean>;
-  /** How big an agent's running browser's profile is, in bytes. */
-  browserProfileBytes?(agentContainer: string): Promise<number | undefined>;
-  /** The Chromium an agent's running browser is ("154.0.8037.92"), or undefined when it cannot be asked. */
-  browserVersion?(agentContainer: string): Promise<string | undefined>;
-  /** "Sign in to a site" (src/orchestrator/console/browserPanel.ts): a relay in the agent's container, on a tab of its own in its browser. */
-  openBrowserPanel?(agentContainer: string): import('./browserPanelRelay.js').BrowserPanelChannel;
-  /** A runner's copy of the memory search key files, after they changed here (no-op on this machine). */
-  pushEmbedKeys?(files: import('../embedder/embedder.js').EmbedKeyFiles): Promise<void>;
-  /** The engine container's live memory and CPU (from `docker stats`), for the health loop's memory guard. */
-  embedderStats?(): Promise<ContainerStats | undefined>;
-  /** Build `tag` from a Dockerfile on THIS host's daemon (a runner's, over its connection). */
-  buildImage?(tag: string, dockerfile: string, labels: Record<string, string>): Promise<{ ok: boolean; error?: string }>;
-  /** What an image runs as and its layers, by any name (a build's check, HB-1032). Throws when Docker cannot say. */
-  inspectImage?(ref: string): Promise<ImageFacts>;
 
   /** Point `to` at the image `from` names (e.g. promote a candidate to :latest). */
   tagImage(from: string, to: string): Promise<void>;
@@ -468,36 +367,6 @@ export interface RuntimeProvider {
 
   /** Recent runtime output for the observability card. */
   logs(runtimeRef: string, lines: number): Promise<string>;
-  /** Live CPU and memory of every Hatchabot container on this daemon (docker stats). */
-  stats?(): Promise<ContainerStats[]>;
-  /**
-   * For a provider that drives another machine: whether it answers a quick
-   * connect now (cached for a few seconds). Undefined = always reachable
-   * (this machine). Calls to a machine that does not answer fail at once.
-   */
-  reachable?(): Promise<boolean>;
-  /**
-   * Change a container's memory cap and swap allowance in place — running or
-   * stopped, no restart (docker update). `swap` is the allowance on top of the
-   * cap (undefined = none); like provision(), it is given only where the host
-   * compresses swap. Always pass both: a call without the allowance takes it away.
-   */
-  updateMemory?(runtimeRef: string, cap: string, swap: string | undefined): Promise<void>;
-  /**
-   * What each container's limits really are now: docker's record AND the
-   * cgroup's own memory.max / memory.swap.max (running containers). They can
-   * disagree: with docker's systemd cgroup driver a zero swap limit is not in
-   * systemd's record of the scope, so any `systemctl daemon-reload` puts
-   * memory.swap.max back to "max" while docker still says no swap (Spark,
-   * 2026-10-02). Keyed by runtimeRef; a container that is not there is absent.
-   * With `missing`, the refs whose container docker said is not there are
-   * added to it, and a read that failed as a whole (docker not answering, the
-   * time limit) throws instead of coming back empty: absent and not missing
-   * means not read (HB-1106).
-   */
-  memoryLimitsLive?(runtimeRefs: string[], opts?: { missing?: Set<string> }): Promise<Map<string, LiveMemoryLimits>>;
-  /** Whether this provider's host compresses swap (zswap or zram), read through the host's own probe; cached briefly. */
-  compressedSwap?(opts?: { fresh?: boolean }): Promise<import('../domain/swap.js').CompressedSwap>;
 
   /** Only the model-call lines ("[model-fetch] response …") logged since `sinceIso`, each prefixed with its timestamp,
    *  plus the loop lines token health counts (tokenHealth.ts LOOP_LINE: retried channel messages, failed compactions). */
@@ -536,27 +405,219 @@ export interface RuntimeProvider {
   importStateFromFile(runtimeRef: string, file: string, opts?: { ownCopy?: boolean }): Promise<void>;
 
   /**
-   * Stop whatever of this install's may still be writing the runtime's volume
-   * besides the runtime itself: a copy into it that a failed restore could not
-   * remove (HB-0385). Undefined once nothing is; otherwise why not, naming it.
-   * Asked before a restore copies or replaces the volume. Optional: a provider
-   * with no such one-shots has nothing to stop.
-   */
-  stopVolumeWriters?(runtimeRef: string): Promise<string | undefined>;
-
-  /**
-   * Forget what this process keeps about the writers of the runtime's volume,
-   * for an agent archived (destroy with purge forgets its own). It only ever
-   * saves a look: forgotten, the next write there looks once. Optional.
-   */
-  forgetVolumeWriters?(runtimeRef: string): void;
-
-  /**
    * Restore a tarball into ONE agent's workspace directory, leaving the rest
    * of the runtime's state alone. Used to adopt an existing OpenClaw agent's
    * files (SOUL/MEMORY/AGENTS and everything else it has accumulated).
    */
   importWorkspace(runtimeRef: string, slug: string, data: Buffer): Promise<void>;
+
+  /** Files on an agent's volume streamed out and in: downloads, uploads and large writes. */
+  readonly files?: VolumeFiles;
+  /** The one-shot containers this install starts on volumes: swept when left behind, stopped before a restore. */
+  readonly oneShots?: OneShots;
+  /** A management agent's jail: its network and doorman (src/ops/doorman.ts). */
+  readonly opsJails?: OpsJails;
+  /** Where this machine is, as its containers see it: the addresses its services bind and agents reach. */
+  readonly hostAddresses?: HostAddresses;
+  /** How an agent's container is named and reached from this process. */
+  readonly containers?: AgentContainers;
+  /** Images made on this machine's daemon: a base pulled, a recipe built, an image looked at or a file copied out. */
+  readonly images?: ImageBuilds;
+  /** Containers' CPU and memory measured, and their memory limits changed in place. */
+  readonly resources?: ContainerResources;
+  /** The machine's embedding service (src/embedder). */
+  readonly embedding?: EmbedderHost;
+  /** Each agent's own browser (src/orchestrator/console/browser.ts) and its kept logins. */
+  readonly agentBrowsers?: AgentBrowsers;
+  /** A provider that drives another machine (a runner): whether it answers, and what it holds for this process. Absent: this machine, always reachable. */
+  readonly runner?: RunnerMachine;
+}
+
+/** RuntimeProvider['files']: files on an agent's volume, as streams. A provider without it cannot serve files. */
+export interface VolumeFiles {
+  /**
+   * Stream a command's stdout from a read-only one-shot on the agent's
+   * VOLUME (a file's bytes, a folder as tar) — for downloads of any size
+   * without buffering. A volume that is gone fails the stream
+   * (VolumeGoneError), never made.
+   */
+  streamFromVolume(runtimeRef: string, argv: string[]): import('node:stream').Readable;
+  /** The write-side twin: a one-shot on the VOLUME (writable) fed `input` on stdin — an upload. */
+  writeToVolume(runtimeRef: string, argv: string[], input: Buffer): Promise<ExecResult>;
+}
+
+/** RuntimeProvider['oneShots']: the one-shot containers this install starts on agents' volumes. */
+export interface OneShots {
+  /** Remove volume one-shots left behind: finished (exited or dead) but not
+   *  removed, and with `created` (the default, for boot) those that never
+   *  started. A running one is never removed, whichever process made it.
+   *  With `notThisProcess` (at boot and every 10 minutes) each goes only
+   *  5 minutes (ONESHOT_STALE_MS) after it finished, or, never run, after it
+   *  was made, whichever process made it: the maker may still be reading
+   *  what it left. A running nightly backup's are its own. Returns how
+   *  many. */
+  sweepOneShots(opts?: { created?: boolean; notThisProcess?: boolean; orThrow?: boolean }): Promise<number>;
+  /**
+   * Stop whatever of this install's may still be writing the runtime's volume
+   * besides the runtime itself: a copy into it that a failed restore could not
+   * remove (HB-0385). Undefined once nothing is; otherwise why not, naming it.
+   * Asked before a restore copies or replaces the volume. A provider without
+   * one-shots has nothing to stop.
+   */
+  stopVolumeWriters(runtimeRef: string): Promise<string | undefined>;
+  /**
+   * Forget what this process keeps about the writers of the runtime's volume,
+   * for an agent archived (destroy with purge forgets its own). It only ever
+   * saves a look: forgotten, the next write there looks once.
+   */
+  forgetVolumeWriters(runtimeRef: string): void;
+}
+
+/** RuntimeProvider['opsJails']: management agents' jails. */
+export interface OpsJails {
+  /**
+   * Put a management agent's jail in place and return how it is reached
+   * (src/ops/doorman.ts). One jailed network per management agent, with a
+   * doorman container as its only neighbour: that works the same on Linux and
+   * on Docker Desktop, where the host cannot listen on a Docker address.
+   */
+  ensureOpsJail(opts: {
+    agentId: string;
+    /** The agent's slug (and ref, once it has one): the doorman forwards the console to it. */
+    slug: string;
+    runtimeRef?: string;
+    /** The port Hatchabot's door listens on (reached at Docker's host alias). */
+    opsPort: number;
+    /** Host port the console is published on (the agent's usual gateway port). */
+    consolePort: number; embedPort?: number;
+    /** What the doorman says first on every connection to the door (opsServer.ts): minted per build, kept in the store. */
+    doormanKey?: string;
+  }): Promise<{ network: string; doorHost: string; doorPort: number }>;
+  /** Take a management agent's jail down: the doorman and the network. */
+  removeOpsJail(agentId: string): Promise<void>;
+  /** The addresses this agent's doorman holds — the only peers the door may
+   *  accept. Empty when there is no doorman (or it is not running). */
+  doormanAddresses(agentId: string): Promise<string[]>;
+}
+
+/** RuntimeProvider['hostAddresses']: this machine's addresses as its containers see them. */
+export interface HostAddresses {
+  /** The address a container reaches this machine on, if the host can bind it
+   *  (Linux: the docker bridge's gateway; Docker Desktop: nothing bindable). */
+  hostGatewayAddress(): Promise<string | undefined>;
+  /** Docker Desktop (macOS, Windows): no bridge address can be bound on that machine, so a door binds loopback. */
+  desktop(): Promise<boolean>;
+  /** The address a container uses to reach services on this machine's
+   *  loopback — the bridge gateway, or under rootless Docker the slirp4netns
+   *  host address. Undefined when there is none (Docker Desktop). */
+  hostAddressForAgents(): Promise<string | undefined>;
+  /** The address an agent's gateway sees this machine's connections come from (its network's gateway). */
+  agentProxySource(): Promise<string | undefined>;
+}
+
+/** RuntimeProvider['containers']: an agent's container, by name and address. */
+export interface AgentContainers {
+  /** The container a runtime ref names on this provider (a legacy ref's is not its bare fragment). */
+  containerName(runtimeRef: string): string;
+  /** A running container's address on its network, for host→container calls
+   *  where no port is published (isolated runtimes). */
+  containerIp(runtimeRef: string): Promise<string | undefined>;
+  /**
+   * Where THIS machine can reach a port an agent published on its host's
+   * loopback. Local: that port. A runner over SSH: a tunnel to it, which is
+   * the agent's (`runtimeRef`): it ends when that runtime is destroyed.
+   * Undefined when there is no way through (a tcp:// runner).
+   */
+  gatewayEndpoint(port: number, runtimeRef?: string): Promise<{ host: string; port: number } | undefined>;
+}
+
+/** RuntimeProvider['images']: images made and read on this machine's daemon (a runner's, over its connection). */
+export interface ImageBuilds {
+  /**
+   * Make sure a plain base runtime image (`<repo>:<openclaw version>`) is on
+   * this host's daemon, pulling the published multi-arch one if it is not.
+   * True when it is there afterwards.
+   */
+  ensureBaseImage(tag: string): Promise<boolean>;
+  /** Build `tag` from a Dockerfile on THIS host's daemon (a runner's, over its connection). */
+  buildImage(tag: string, dockerfile: string, labels: Record<string, string>): Promise<{ ok: boolean; error?: string }>;
+  /** What an image runs as and its layers, by any name (a build's check, HB-1032). Throws when Docker cannot say. */
+  inspectImage(ref: string): Promise<ImageFacts>;
+  /** Copy one file out of an image (docker create + cp). False when the image or path is missing. */
+  copyFromImage(image: string, srcPath: string, destPath: string): Promise<boolean>;
+}
+
+/** RuntimeProvider['resources']: containers' CPU and memory, measured and limited. */
+export interface ContainerResources {
+  /** Live CPU and memory of every Hatchabot container on this daemon (docker stats). */
+  stats(): Promise<ContainerStats[]>;
+  /**
+   * Change a container's memory cap and swap allowance in place — running or
+   * stopped, no restart (docker update). `swap` is the allowance on top of the
+   * cap (undefined = none); like provision(), it is given only where the host
+   * compresses swap. Always pass both: a call without the allowance takes it away.
+   */
+  updateMemory(runtimeRef: string, cap: string, swap: string | undefined): Promise<void>;
+  /**
+   * What each container's limits really are now: docker's record AND the
+   * cgroup's own memory.max / memory.swap.max (running containers). They can
+   * disagree: with docker's systemd cgroup driver a zero swap limit is not in
+   * systemd's record of the scope, so any `systemctl daemon-reload` puts
+   * memory.swap.max back to "max" while docker still says no swap (Spark,
+   * 2026-10-02). Keyed by runtimeRef; a container that is not there is absent.
+   * With `missing`, the refs whose container docker said is not there are
+   * added to it, and a read that failed as a whole (docker not answering, the
+   * time limit) throws instead of coming back empty: absent and not missing
+   * means not read (HB-1106).
+   */
+  memoryLimitsLive(runtimeRefs: string[], opts?: { missing?: Set<string> }): Promise<Map<string, LiveMemoryLimits>>;
+  /** Whether this provider's host compresses swap (zswap or zram), read through the host's own probe; cached briefly. */
+  compressedSwap(opts?: { fresh?: boolean }): Promise<import('../domain/swap.js').CompressedSwap>;
+}
+
+/** RuntimeProvider['embedding']: the machine's embedding service (src/embedder). */
+export interface EmbedderHost {
+  /** Bring both containers up, idempotently. */
+  ensureEmbedder(spec: import('../embedder/embedder.js').EmbedderSpec): Promise<import('../embedder/embedder.js').EmbedderStatus>;
+  embedderStatus(): Promise<import('../embedder/embedder.js').EmbedderStatus>;
+  stopEmbedder(): Promise<void>;
+  /** The service gone for good, with its volumes and network (a runner being removed from this Hatchabot). */
+  removeEmbedder(): Promise<void>;
+  /** The engine container's live memory and CPU (from `docker stats`), for the health loop's memory guard. */
+  embedderStats(): Promise<ContainerStats | undefined>;
+}
+
+/** RuntimeProvider['agentBrowsers']: each agent's own browser. */
+export interface AgentBrowsers {
+  /** An agent's own browser (src/orchestrator/console/browser.ts): start it, or keep the one sharing the agent's current network. */
+  ensureBrowser(spec: import('./browserContainer.js').BrowserSpec): Promise<'running' | 'started'>;
+  /** Remove it; one that keeps logins is closed first, so it writes its profile. */
+  stopBrowser(agentContainer: string): Promise<void>;
+  /** `logins`: the kept profile it runs on, if any. */
+  listBrowsers(): Promise<Array<{ name: string; agentContainer: string; running: boolean; logins?: string }>>;
+  /** This install's kept browser profiles (Keep its logins), from their labels. */
+  listBrowserLogins(): Promise<Array<{ name: string; agentContainer: string; agentId?: string; logins?: string }>>;
+  /** Remove one; false when Docker refuses (a browser still holds it) or it is not one. */
+  removeBrowserLogins(volume: string): Promise<boolean>;
+  /** How big an agent's running browser's profile is, in bytes. */
+  browserProfileBytes(agentContainer: string): Promise<number | undefined>;
+  /** The Chromium an agent's running browser is ("154.0.8037.92"), or undefined when it cannot be asked. */
+  browserVersion(agentContainer: string): Promise<string | undefined>;
+  /** "Sign in to a site" (src/orchestrator/console/browserPanel.ts): a relay in the agent's container, on a tab of its own in its browser. */
+  openBrowserPanel(agentContainer: string): import('./browserPanelRelay.js').BrowserPanelChannel;
+}
+
+/** RuntimeProvider['runner']: a provider that drives another machine. */
+export interface RunnerMachine {
+  /**
+   * Whether it answers a quick connect now (cached for a few seconds). Calls
+   * to a machine that does not answer fail at once.
+   */
+  reachable(): Promise<boolean>;
+  /** Its host is removed: let go of what it holds for the process (its console tunnels). */
+  dispose(): void;
+  /** Its copy of the memory search key files, after they changed here. */
+  pushEmbedKeys(files: import('../embedder/embedder.js').EmbedKeyFiles): Promise<void>;
 }
 
 export interface LiveMemoryLimits {

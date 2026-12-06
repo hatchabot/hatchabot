@@ -1,4 +1,5 @@
 import type { SessionEntry } from './unread.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * "Recent": each agent's last word, for the home screen — who spoke last and
@@ -477,7 +478,8 @@ export function asRecentRecord(v: unknown): RecentRecord | undefined {
  * wakes or execs into an agent that is asleep or stopped.
  */
 export class RecentTracker {
-  readonly #inFlight = new Set<string>();
+  /** The reads under way, by agent: a note meanwhile reads nothing. */
+  readonly #inFlight = underWay();
   constructor(private readonly deps: {
     get: (agentId: string) => unknown;
     set: (agentId: string, record: RecentRecord) => void;
@@ -515,7 +517,7 @@ export class RecentTracker {
       if (!prev || at > prev.lastActiveAt || gone) this.deps.set(agent.id, mergeRecent(prev, s, {}, [], now));
       return;
     }
-    this.#inFlight.add(agent.id);
+    const reading = this.#inFlight.enter(agent.id);
     try {
       const res = await this.deps.exec(agent.id, recentReadShell(agent.slug, keys));
       // No answer from the script (node missing, a crash): nothing is marked read, the next poll tries again.
@@ -526,7 +528,7 @@ export class RecentTracker {
     } catch {
       /* a container hiccup: the next poll tries again */
     } finally {
-      this.#inFlight.delete(agent.id);
+      reading();
     }
   }
 }

@@ -567,7 +567,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       }
       if (body.hostId && hostBeingRemoved(body.hostId)) return reply.code(409).send({ error: HOST_GOING });
       // Claimed before the first await; a second Accept finds it taken.
-      if (!store.setShareStatus(req.params.id, 'accepted', me.ownerId)) {
+      if (!inbox.claim(req.params.id, me.ownerId)) {
         return reply.code(409).send({ error: 'That share was already accepted or dismissed.' });
       }
       try {
@@ -586,7 +586,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     const me = principalOf(req);
     const share = store.getShareFor(req.params.id, me.ownerId, me.email);
     if (!share) return reply.code(404).send({ error: 'Not found' });
-    store.setShareStatus(req.params.id, 'dismissed', me.ownerId);
+    inbox.dismiss(req.params.id, me.ownerId);
     return { dismissed: true };
   });
 
@@ -719,9 +719,8 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         // bot, importer as sole owner); anything else is a full copy (a Download)
         // that restores the SAME agent, carrying its bot token and members.
         if (await copies.isTemplate(body)) {
-          const { agent, needs } = await copies.importTemplateFile(host, body, { ownerId, aiProfileId: req.query.aiProfileId, name: req.query.name, values, onRow: () => capRowMade(req) });
           // ?telegram=0: web-only, as create's telegram: false — no pool bot taken.
-          if (req.query.telegram === '0') store.setAgentWebOnly(agent.id, true);
+          const { agent, needs } = await copies.importTemplateFile(host, body, { ownerId, aiProfileId: req.query.aiProfileId, name: req.query.name, values, onRow: () => capRowMade(req), webOnly: req.query.telegram === '0' });
           // Fresh agent → its own bot from the pool; none free → web-only, told in Alerts.
           kickProvision(agent.id, { webOnlyIfNoBot: true });
           return reply.code(201).send({ ...publicAgent(agent), kind: 'template', needs });

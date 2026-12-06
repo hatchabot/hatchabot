@@ -44,7 +44,7 @@ export function registerMachineRoutes(app: FastifyInstance, ctx: RouteContext): 
     const dockerHost = typeof host.settings?.dockerHost === 'string' ? host.settings.dockerHost : '';
     // Compressed swap on that host (swap.ts), read through its own daemon.
     const swapOf = async () => {
-      const sw = await (async () => providerFor(host.id).compressedSwap?.({ fresh: true }))().catch(() => undefined);
+      const sw = await (async () => providerFor(host.id).resources?.compressedSwap({ fresh: true }))().catch(() => undefined);
       return sw ? { swap: { kind: sw.kind, compressed: sw.compressed, summary: sw.compressed ? describeCompressedSwap(sw) : sw.why } } : {};
     };
     if (!dockerHost) return { reachable: true, serverVersion: 'local', ...(await swapOf()) }; // the local daemon

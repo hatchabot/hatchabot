@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { until } from './helpers/until.js';
 
 // These run upgrade.sh several times a test: 1-3 s alone, past vitest's 5 s
 // when the self-hosted runner shares the machine (PR #76, 2026-11-05).
@@ -31,7 +32,7 @@ function bundleTree(root: string, tag: string, restartRc = 0, docs = false, rest
   mkdirSync(join(dir, 'node_modules'), { recursive: true });
   symlinkSync(process.execPath, join(dir, '.node', 'bin', 'node'));
   symlinkSync(driver, join(dir, 'node_modules', 'better-sqlite3'));
-  for (const s of ['upgrade.sh', 'upgrade-helpers.sh', 'follow-channel.sh', 'follow-tries.sh', 'release-target.sh', 'release-manifest.sh']) writeFileSync(join(dir, 'scripts', s), readFileSync(join('scripts', s)), { mode: 0o755 });
+  for (const s of ['upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh', 'follow-channel.sh', 'follow-tries.sh', 'release-target.sh', 'release-manifest.sh']) writeFileSync(join(dir, 'scripts', s), readFileSync(join('scripts', s)), { mode: 0o755 });
   writeFileSync(join(dir, 'scripts', 'restart.sh'), restart ?? `#!/usr/bin/env bash\nexit ${restartRc}\n`, { mode: 0o755 });
   writeFileSync(join(dir, 'VERSION'), tag);
   writeFileSync(join(dir, 'BUNDLE.json'), JSON.stringify({ version: tag.slice(1), tag, platform: 'linux-arm64' }) + '\n');
@@ -73,6 +74,12 @@ function world() {
   writeFileSync(join(install, 'data', 'hatchabot.sqlite'), 'not really a database');
   return { root, home, base, install };
 }
+/**
+ * The time a test that runs upgrade.sh `runs` times is given: 12 s a run. One
+ * takes 0.6 to 1.4 s here alone, and at load 60 to 90 a test of five ran past
+ * Vitest's 30 s (HB-1631): it is the script's work, not a wait.
+ */
+const upgradesAllowance = (runs: number) => Math.max(30_000, runs * 12_000);
 function upgrade(w: ReturnType<typeof world>, arg: string, shims = '', extra: Record<string, string> = {}) {
   return spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), arg], {
     encoding: 'utf8', timeout: 60_000,
@@ -221,7 +228,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     expect(existsSync(sw)).toBe(false);
     expect(old.calls()).toEqual(['back=1', 'probe', 'back=1']);
     expect(read(join(w.home, '.config', 'hatchabot', 'channel')).trim()).toBe('v2.0.2');
-  });
+  }, upgradesAllowance(4));
 
   it.skipIf(!existsSync('/dev/full'))('a run going on from a kept .swapping whose first record the full disk stops: the kept record is never cut short, 5, and it stays for the next run (HB-1468)', () => {
     const w = world();
@@ -370,16 +377,24 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     const sum = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
     const lock = join(w.home, '.local', 'state', 'hatchabot', `deps-${sum}.lock.d`);
     mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, 'owner'), `${process.pid} ${start}\n`);
+    // Each one-second wait for the lock, written down: a look that found it held.
+    const shims = join(w.root, 'looks-bin'), looks = join(w.root, 'lock-looks');
+    mkdirSync(shims);
+    writeFileSync(join(shims, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
+    const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
-      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${shims}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
     let out = '', ended = false;
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
     const done = new Promise<number | null>((res) => p.on('close', (code) => { ended = true; res(code); }));
     try {
-      for (const end = Date.now() + 30_000; !out.includes('Waiting for an install of the dependencies') && !ended && Date.now() < end;) await new Promise((res) => setTimeout(res, 50));
+      await until('the swap to wait for the lock, or end', () => out.includes('Waiting for an install of the dependencies') || ended, { ms: 30_000 });
       expect(out).toContain('Waiting for an install of the dependencies in');
-      await new Promise((res) => setTimeout(res, 300));
+      // Not a moment's grace but two more looks: the lock still held each time, it waits on with nothing changed.
+      const before = lookedAt();
+      await until('the swap to look at the held lock twice more', () => lookedAt() >= before + 2 || ended);
+      expect(ended, out).toBe(false);
       expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');
       expect(existsSync(join(w.install, '.prev-release'))).toBe(false);
       expect(existsSync(join(w.install, '.swapping'))).toBe(false);
@@ -884,7 +899,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     expect(read(join(w.install, '.env'))).toBe('HATCHABOT_SECRET_KEY=made-up\n');
     expect(read(join(w.install, 'data', 'hatchabot.sqlite'))).toBe('not really a database');
     expect(existsSync(join(w.install, '.swapping'))).toBe(false);
-  });
+  }, upgradesAllowance(4));
 
   /** A shim mv that kills the upgrade when it moves `from` (before the move, or after it). */
   const cutAt = (w: ReturnType<typeof world>, from: string, when: 'before' | 'after') => {
@@ -1101,7 +1116,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const fine = upgrade(w, 'v2.0.1');
     expect(fine.status, fine.stdout + fine.stderr).toBe(0);
     expect(read(join(w.install, 'VERSION'))).toBe('v2.0.1');
-  });
+  }, upgradesAllowance(5));
 
   it('a held copy its rm could not remove takes nothing inside itself: no scripts/scripts/ (review of HB-0487)', () => {
     const w = world();

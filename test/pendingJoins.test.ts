@@ -53,10 +53,17 @@ interface Life { store: Store; members: MembersAndInvites; told: string[]; detai
 
 afterEach(() => { vi.useRealTimers(); });
 
-/** Lets the watch run until `cond` holds (each look is a few promise turns). */
+/**
+ * Lets the watch run until `cond` holds (each look is a few promise turns), and fails naming `cond` after
+ * `rounds` turns of the event loop: a count, not a time, as the watch's clock is the faked one its sleeps
+ * move, so a loaded machine takes longer over each turn but needs no more of them (HB-1631).
+ */
 async function settle(cond: () => boolean, rounds = 5000): Promise<void> {
-  for (let i = 0; i < rounds && !cond(); i++) await new Promise((r) => setImmediate(r));
-  expect(cond()).toBe(true);
+  for (let i = 0; i < rounds; i++) {
+    if (cond()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  if (!cond()) throw new Error(`the watch never came to ${String(cond).replace(/\s+/g, ' ')} in ${rounds} turns`);
 }
 
 /** One machine: its database and its containers, and the Hatchabot processes that run on it in turn. */
@@ -212,8 +219,9 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     const next = m.boot();
     next.members.invites.resumePendingJoins();
     await settle(() => next.store.agentHold('a1', 'pending-joins') === undefined, 200_000);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(30 * MIN);
-    expect(Date.now() - t0).toBeLessThan(30 * MIN + 10_000); // was: an hour from the join
+    // On the faked clock (machine()), which only the watch's sleeps move: when the window ended, not how long the test took.
+    expect(Date.now()).toBeGreaterThanOrEqual(t0 + 30 * MIN);
+    expect(Date.now()).toBeLessThan(t0 + 30 * MIN + 10_000); // was: an hour from the join
     expect(next.told).toEqual([NEVER_MESSAGED]);
     expect(next.store.pairingWindows('a1', new Date(0))).toEqual([]);
     expect(next.store.getMembership('a1', member.userId)?.channelUserId).toBeUndefined();
@@ -224,8 +232,8 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     const next = m.boot();
     next.members.invites.resumePendingJoins();
     await settle(() => next.store.agentHold('a1', 'pending-joins') === undefined, 200_000);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(30 * MIN);
-    expect(Date.now() - t0).toBeLessThan(30 * MIN + 10_000);
+    expect(Date.now()).toBeGreaterThanOrEqual(t0 + 30 * MIN);  // the faked clock, as above
+    expect(Date.now()).toBeLessThan(t0 + 30 * MIN + 10_000);
     expect(next.told).toEqual([NEVER_MESSAGED]);
     expect(next.store.getMembership('a1', member.userId)?.channelUserId).toBeUndefined();
   });
@@ -244,8 +252,8 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     const next = m.boot();
     next.members.invites.resumePendingJoins();
     await settle(() => next.store.agentHold('a1', 'pending-joins') === undefined, 200_000);
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30 * MIN);
-    expect(Date.now() - startedAt).toBeLessThan(31 * MIN);
+    expect(Date.now()).toBeGreaterThanOrEqual(startedAt + 30 * MIN);  // the faked clock, which the watch's sleeps move
+    expect(Date.now()).toBeLessThan(startedAt + 31 * MIN);
     expect(next.told).toEqual([NEVER_MESSAGED]);
   });
 
@@ -354,8 +362,8 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     const next = m.boot({ onWait: (store) => { if (!startedAt && Date.now() >= t0 + 130 * MIN) { m.start(store, ref); startedAt = Date.now(); } } });
     next.members.invites.resumePendingJoins();
     await settle(() => next.store.agentHold('a1', 'pending-joins') === undefined, 400_000);
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30 * MIN);
-    expect(Date.now() - startedAt).toBeLessThan(31 * MIN);
+    expect(Date.now()).toBeGreaterThanOrEqual(startedAt + 30 * MIN);  // the faked clock, which the watch's sleeps move
+    expect(Date.now()).toBeLessThan(startedAt + 31 * MIN);
     expect(next.told).toEqual([NEVER_MESSAGED]);
   });
 

@@ -12,6 +12,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { fstatSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import { underWay } from '../util/queues.js';
 
 export interface Endpoint { address: string; port: number }
 export interface TcpEntry { local: Endpoint; remote: Endpoint; state: number; uid: number; inode: number }
@@ -205,11 +206,11 @@ export const LOOKUPS_WAITING_MAX = 256;
  * keep-alive connections, decided already, never wait behind it.
  */
 export function capLookups(lookup: PeerUserLookup, max: number = LOOKUPS_WAITING_MAX): PeerUserLookup {
-  let waiting = 0;
+  const waiting = underWay();
   return async (peer, listener, inode) => {
-    if (waiting >= max) return undefined;
-    waiting++;
-    try { return await lookup(peer, listener, inode); } finally { waiting--; }
+    if (waiting.total >= max) return undefined;
+    const hold = waiting.enter();
+    try { return await lookup(peer, listener, inode); } finally { hold(); }
   };
 }
 

@@ -37,6 +37,8 @@ export interface MemorySearch {
   forProvision: NonNullable<ProvisionDeps['embedder']>;
   /** The fleet's counts: what new agents get, how many use the service, and how many switches are owed. */
   fleetView(): FleetView;
+  /** The owner switched this machine's agent's memory search engine and the rebuild is still owed (the auto-rebuild sweep's). */
+  switchPendingFor(a: Agent): boolean;
   /** What new agents get (HATCHABOT_EMBED_DEFAULT, written to .env). */
   setDefault(mode: 'shared' | 'baked'): Promise<EmbedAnswer<FleetView>>;
   /** Every agent of this machine marked for an engine; `now` rebuilds the idle running ones at once. */
@@ -66,8 +68,6 @@ export interface MemorySearchDeps {
   dataDir: string;
   /** The runtime image when HATCHABOT_IMAGE is not set. */
   defaultBase: string;
-  /** The owner switched its memory search engine and the rebuild is still owed. */
-  switchPendingFor: (a: Agent) => boolean;
   /** Is a provision or rebuild of this agent in the queue? */
   isInFlight: (agentId: string) => boolean;
   /** When the agent last spoke (its sessions). */
@@ -79,7 +79,7 @@ export interface MemorySearchDeps {
 }
 
 export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
-  const { store, secrets, providerFor, trace, switchPendingFor, isInFlight, lastActiveFor, kickRebuild } = deps;
+  const { store, secrets, providerFor, trace, isInFlight, lastActiveFor, kickRebuild } = deps;
   const buildDataDir = deps.dataDir, DEFAULT_BASE = deps.defaultBase;
   const localProvider = (): RuntimeProvider => {
     const id = store.localHostId();
@@ -95,10 +95,21 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
     doorScript: embedDoorScript(),
     // Where agents reach this machine: the docker bridge's gateway on Linux;
     // Docker Desktop has no such address to bind, so loopback (agents use host.docker.internal).
-    doorBind: async () => (await localProvider().hostGatewayAddress?.()) ?? '127.0.0.1',
+    doorBind: async () => (await localProvider().hostAddresses?.hostGatewayAddress()) ?? '127.0.0.1',
     localHostId: () => store.localHostId(),
     log: (e, d) => trace()(e, d),
   });
+  /**
+   * The owner switched its memory search engine and the rebuild is still
+   * owed: this machine's agents, not the manager (registerRoutes held this
+   * rule until HB-1619).
+   */
+  const switchPendingFor = (a: Agent): boolean =>
+    a.hostId === store.localHostId() && !a.ops && (a.embedMode ?? 'baked') !== (a.appliedEmbedMode ?? 'baked')
+    // Wanting the shared service while it is off: a rebuild falls back to the
+    // agent's own engine again, so it is never "done" — the quiet-hours sweep
+    // rebuilt such an agent every five minutes (night review, 2026-09-28).
+    && !((a.embedMode ?? 'baked') === 'shared' && !embedder.enabled && !embedder.external);
   /**
    * Each runner runs its own memory search service (2.147): its agents call
    * it on their own machine, so a laptop away from home keeps its memory
@@ -121,8 +132,8 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
         // Docker Desktop (a Mac) cannot bind its bridge: loopback, which its
         // containers reach as host.docker.internal. Linux: the runner's bridge gateway.
         doorBind: async () => {
-          const p = providerFor(hostId);
-          return (await p.desktop?.().catch(() => false)) ? '127.0.0.1' : ((await p.hostGatewayAddress?.()) ?? '127.0.0.1');
+          const addresses = providerFor(hostId).hostAddresses;
+          return (await addresses?.desktop().catch(() => false)) ? '127.0.0.1' : ((await addresses?.hostGatewayAddress()) ?? '127.0.0.1');
         },
         log: (e, d) => trace()(e, { ...d, host: hostId }),
       });
@@ -229,6 +240,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
     forget: (hostId) => { runnerEmbedders.delete(hostId); },
     forProvision: embedderForProvision,
     fleetView: embedFleetView,
+    switchPendingFor,
 
     async setDefault(mode) {
       if (sharedOff(mode)) {
@@ -291,7 +303,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
     },
 
     async guestHost() {
-      return (await localProvider().hostAddressForAgents?.().catch(() => undefined)) ?? '127.0.0.1';
+      return (await localProvider().hostAddresses?.hostAddressForAgents().catch(() => undefined)) ?? '127.0.0.1';
     },
 
     startTimers() {

@@ -1,5 +1,8 @@
+import type { CapOutcome } from '../../domain/capOutcome.js';
+import type { Agent } from '../../domain/types.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { backfillModelLedger, evaluateModelChanges, rightSizeSavings, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ModelFigures } from './modelLedger.js';
+import { backfillModelLedger, evaluateModelChanges, recordChanges, rightSizeSavings, snapshotModels, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ChangeMeta, type ModelFigures } from './modelLedger.js';
 import { modelOptionsFor } from '../../domain/modelOptions.js';
 
 /** A line to the server's log: its detail, then its words. */
@@ -13,7 +16,9 @@ type LogLine = (detail: object, msg: string) => void;
  * saved this month. Both from what Hatchabot holds: no container is asked
  * anything and no sleeping agent is woken. And the ledger's start-up: seeded
  * once from the cards confirmed before it existed, old changes forgotten.
- * No state and no timer of its own.
+ * And what a change writes in it: each agent whose model moved, with who
+ * made the change and how (`recordSince`, `ledgered`; the routes say who,
+ * src/api/usage/requestLedger.ts). No state and no timer of its own.
  */
 export interface ModelChanges {
   /** The models the owner's sources offer. */
@@ -22,16 +27,31 @@ export interface ModelChanges {
   changes(ownerId: string, limit: number, agentRef: string | undefined): { changes: unknown[]; tokenActions: unknown[]; savings: ReturnType<typeof rightSizeSavings>; notes: string[] };
   /** The ledger at start-up (registerRoutes, once). Never throws. */
   atStart(): void;
+  /**
+   * Record each agent whose model moved since `before` (snapshotModels), as
+   * `meta` says who made it and how (read only then), each said on its
+   * timeline; a context cap follows the model, written for the new one at
+   * once on a running agent. Never fails the change it follows.
+   */
+  recordSince(before: Map<string, string | undefined>, meta: () => ChangeMeta): void;
+  /** Snapshot these agents' models, run the change, and record each agent whose model moved. */
+  ledgered<T>(agentIds: Iterable<string>, change: () => T | Promise<T>, meta: () => ChangeMeta): Promise<T>;
 }
 
 export interface ModelChangesDeps {
   store: Store;
   /** The server's log. */
   log: { info: LogLine; warn: LogLine };
+  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
+  providerFor: (hostId: string) => RuntimeProvider;
+  /** A line to the log AND to the agent's timeline. */
+  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+  /** The context cap written for the agent's model now (memory/compaction.ts, handed in: the memory folder imports this one). */
+  syncContextCap: (deps: { store: Store; provider: RuntimeProvider; log?(e: string, d: Record<string, unknown>): void }, agent: Agent, runtimeRef: string) => Promise<CapOutcome>;
 }
 
 export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
-  const { store, log } = deps;
+  const { store, log, providerFor, trace, syncContextCap } = deps;
   const options: ModelChanges['options'] = (ownerId) => modelOptionsFor(store.listAIProfiles(ownerId));
 
   /**
@@ -85,5 +105,22 @@ export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
     } catch (err) { log.warn({ err: String(err) }, 'model.ledger_backfill_failed'); }
   };
 
-  return { options, changes, atStart };
+  const recordSince: ModelChanges['recordSince'] = (before, meta) => {
+    try {
+      for (const row of recordChanges(store, before, meta())) {
+        trace(row.agentId)('model.changed', { from: row.from ?? null, to: row.to, by: row.by, via: row.via, source: row.source });
+        // A context cap follows the model: written for the new one at once on a running agent.
+        const a = store.getContextCap(row.agentId) ? store.getAgent(row.agentId) : undefined;
+        if (a?.state === 'RUNNING' && a.runtimeRef) void syncContextCap({ store, provider: providerFor(a.hostId), log: (e, d) => trace(a.id)(e, d) }, a, a.runtimeRef).catch(() => undefined);
+      }
+    } catch (err) { log.warn({ err: String(err) }, 'model.ledger_failed'); }
+  };
+  const ledgered: ModelChanges['ledgered'] = async (agentIds, change, meta) => {
+    const before = snapshotModels(store, agentIds);
+    const out = await change();
+    recordSince(before, meta);
+    return out;
+  };
+
+  return { options, changes, atStart, recordSince, ledgered };
 }

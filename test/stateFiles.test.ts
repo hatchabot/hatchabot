@@ -696,7 +696,7 @@ describe('a restore keeps its safety copy on disk', () => {
     });
     const local = new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
-    Object.assign(provider, { stopVolumeWriters: (r: string) => local.stopVolumeWriters(r) });
+    Object.assign(provider, { oneShots: { sweepOneShots: async () => 0, stopVolumeWriters: (r: string) => local.stopVolumeWriters(r), forgetVolumeWriters: () => {} } });
     let opId = '';
     const err = await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-12').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);

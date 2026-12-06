@@ -43,13 +43,14 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     const before = context(agent);
     const p = agent.runtimeRef ? providerFor(agent.hostId) : undefined;
     const c = containerOf(agent.runtimeRef, p);
-    const b = p && c ? (await p.listBrowsers?.().catch(() => []))?.find((x) => x.agentContainer === c) : undefined;
+    const browsers = p?.agentBrowsers;
+    const b = browsers && c ? (await browsers.listBrowsers().catch(() => [])).find((x) => x.agentContainer === c) : undefined;
     // Which Chromium it is, and the day the image's was last refreshed (HB-0677).
-    const chromium = b?.running && c ? await p?.browserVersion?.(c).catch(() => undefined) : undefined;
+    const chromium = b?.running && c ? await browsers?.browserVersion(c).catch(() => undefined) : undefined;
     const refreshed = browserRefreshDate();
     // Keep its logins (HB-0680): whether it does, the sites its panel opened,
     // how big the profile is, and who besides the owner can steer it (the dialog names them).
-    const kept = agent.browserLogins && b?.running && b.logins === agent.browserLogins && c ? await p?.browserProfileBytes?.(c).catch(() => undefined) : undefined;
+    const kept = agent.browserLogins && b?.running && b.logins === agent.browserLogins && c ? await browsers?.browserProfileBytes(c).catch(() => undefined) : undefined;
     const fresh = ownedAgent(req, agent.id);
     if (!fresh || agentGone(agent.id)) return reply.code(404).send({ error: 'Not found' });
     if (context(fresh) !== before) return reply.code(409).send({ error: 'Its browser changed while it was checked. Check again.' });
@@ -115,10 +116,11 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     if (typed !== undefined && typed !== '' && !url) return reply.code(400).send({ error: 'That is not a web address (http or https) the panel can open.' });
     const p = providerFor(agent.hostId);
     const c = containerOf(agent.runtimeRef, p);
-    if (!p.openBrowserPanel || !c) return reply.code(409).send({ error: 'This machine cannot show an agent\'s browser.' });
+    const browsers = p.agentBrowsers;
+    if (!browsers || !c) return reply.code(409).send({ error: 'This machine cannot show an agent\'s browser.' });
     const pending = pendingPanelOpen(readSessionCookie(access.cookie, access.https)?.value);
     try {
-      const b = (await p.listBrowsers?.().catch(() => []))?.find((x) => x.agentContainer === c);
+      const b = (await browsers.listBrowsers().catch(() => [])).find((x) => x.agentContainer === c);
       // Listing a runner can take time. Ownership, the session and the exact
       // browser must still be the ones checked before that wait. Private
       // logout also cancels this request even though its cookie is stateless.
@@ -127,7 +129,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
       if (pending.revoked() || !panelSessionValid(access, agent.ownerId)) return reply.code(401).send({ error: PANEL_SESSION });
       if (!panelAccessValid({ id: '', agent, ...access })) return reply.code(409).send({ error: 'Its browser changed while the panel was opening. Open it again.' });
       if (!b?.running) return reply.code(409).send({ error: 'Its browser is not running yet: it starts within a minute of the agent. Try again shortly.' });
-      const id = panels.open(agent.id, agent.ownerId, p.openBrowserPanel(c), size, url);
+      const id = panels.open(agent.id, agent.ownerId, browsers.openBrowserPanel(c), size, url);
       rememberPanel(agent.id, { id, agent, ...access });
       return reply.code(201).send({ panel: id, idleMinutes: PANEL_IDLE_MS / 60_000 });
     } finally { pending.done(); }
@@ -202,8 +204,8 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     const oldVol = was && c ? browserLoginsVolume(c, was) : undefined;
     const swept = await Promise.race([browsersNow(agent.id), new Promise<undefined>((r) => setTimeout(() => r(undefined), 20_000).unref())]);
     // Still there, or not known to be gone: a machine that does not answer lists nothing.
-    const answers = p.reachable ? await p.reachable().catch(() => false) : true;
-    const listed = answers ? await p.listBrowserLogins?.().catch(() => undefined) : undefined;
+    const answers = p.runner ? await p.runner.reachable().catch(() => false) : true;
+    const listed = answers ? await p.agentBrowsers?.listBrowserLogins().catch(() => undefined) : undefined;
     const left = !!oldVol && !(swept?.removed ?? []).includes(oldVol) && (!listed || listed.some((v) => v.name === oldVol));
     const now = store.getAgent(agent.id) ?? agent;
     const running = now.state === 'RUNNING';

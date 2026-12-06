@@ -10,7 +10,9 @@ import { usableFor } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { backupFacts, doctorReport, type DoctorFacts } from '../src/doctor.js';
 import { FILES_REPLACED_BY } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { heldStep, loopTurns } from './helpers/heldStep.js';
 import { pinDay, systemPathWithout } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 
 // Most of this file runs real scripts in a sandbox (shell, git, SQLite,
 // archives): on a busy CI runner process startup alone can pass the five-second
@@ -133,7 +135,7 @@ function scriptWorld(volumes: string[], agentRefs: string[], day?: string) {
   const root = tmp('hb-bkscript-');
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
-  for (const f of ['backup-volumes.sh', 'backup-owner.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['backup-volumes.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=not-a-real-key\n');
   const db = new Database(join(repo, 'data', 'hatchabot.sqlite'));
   db.exec(`CREATE TABLE agents (id TEXT, state TEXT, runtime_ref TEXT)`);
@@ -1078,7 +1080,7 @@ describe('scripts/restore-drill.sh picks a set worth drilling (2026-10-09)', () 
   function drill(base: string, args: string[] = []) {
     const root = tmp('hb-drill-');
     mkdirSync(join(root, 'install', 'scripts'), { recursive: true });
-    for (const f of ['restore-drill.sh', 'backup-owner.sh']) writeFileSync(join(root, 'install', 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    for (const f of ['restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(root, 'install', 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin', 'docker'), '#!/bin/sh\necho "docker must not run here" >&2; exit 99\n', { mode: 0o755 });
     return spawnSync('bash', [join(root, 'install', 'scripts', 'restore-drill.sh'), ...args], {
@@ -1161,61 +1163,81 @@ describe('"Back up now" has a time limit, and what it started stops with it (HB-
     const pids = join(dir, 'pids');
     // Like the real script: a TERM trap, a step that never ends, and an EXIT
     // trap that makes a docker call of its own (reap_oneshot) after the TERM.
-    const script = join(dir, 'backup.sh');
-    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 30 & echo $! >> "${pids}"; wait $!' EXIT\necho "  ✓ made-up volume one"\nsleep 30\n`, { mode: 0o700 });
+    // Each "never" is 60 s, past the test's own 40. The time limit's timers are
+    // faked: its TERM is sent once the run is in its step, and its KILL once
+    // the trap's call has begun, in that order however slow the machine; the
+    // run was settled by the KILL, as nothing else ends it (HB-1631).
+    const script = join(dir, 'backup.sh'), began = join(dir, 'began');
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 60 & echo $! >> "${pids}"; wait $!' EXIT\necho "  ✓ made-up volume one"\n: > "${began}"\nsleep 60\n`, { mode: 0o700 });
     const saved = process.env.HATCHABOT_BACKUP_SCRIPT;
     process.env.HATCHABOT_BACKUP_SCRIPT = script;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       let done: { status: string; summary?: string } | undefined;
-      const t0 = Date.now();
-      expect(startBackup(t0, (st) => { done = st; }, { killAfterMs: 300, graceMs: 500 }).status).toBe('running');
-      await vi.waitFor(() => expect(done).toBeTruthy(), { timeout: 10_000, interval: 50 });
-      expect(Date.now() - t0).toBeLessThan(8_000);
+      expect(startBackup(Date.now(), (st) => { done = st; }, { killAfterMs: 300, graceMs: 500 }).status).toBe('running');
+      await until('the run to reach its step that never ends', () => existsSync(began));
+      await loopTurns(); // for the app to read the line the run wrote before it
+      await vi.advanceTimersByTimeAsync(300); // the time limit: the TERM
+      await until("the trap's own docker call to begin", () => existsSync(pids));
+      expect(done).toBeUndefined(); // the trap's call holds it
+      await vi.advanceTimersByTimeAsync(500); // the KILL
       expect(done).toMatchObject({ status: 'error', summary: expect.stringMatching(/made-up volume one[\s\S]*took longer than its time limit and was stopped: Docker may not be answering/) });
       expect(backupRunState().status).toBe('error');
       const left = readFileSync(pids, 'utf8').trim().split('\n').map(Number);
-      await vi.waitFor(() => expect(left.every(gone)).toBe(true), { timeout: 5_000, interval: 50 });
-    } finally { if (saved !== undefined) process.env.HATCHABOT_BACKUP_SCRIPT = saved; else delete process.env.HATCHABOT_BACKUP_SCRIPT; }
-  }, 20_000);
+      await until("the trap's stuck call to be killed", () => left.every(gone));
+    } finally {
+      vi.useRealTimers();
+      if (saved !== undefined) process.env.HATCHABOT_BACKUP_SCRIPT = saved; else delete process.env.HATCHABOT_BACKUP_SCRIPT;
+    }
+  }, 40_000);
 
   const realTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' }).stdout.trim();
   it.skipIf(!realTimeout)('a step that outlives the time limit (GNU timeout leaves the group) never settles the next run: each run ends once, as itself', async () => {
     const { startBackup, backupRunState } = await import('../src/orchestrator/backups/backupFiles.js');
     const dir = tmp('hb-bk-late-');
     // Run one: a step under a plain `timeout`, which makes its own process group,
-    // so the time limit's TERM and KILL never reach it and it holds the output open.
+    // so the time limit's TERM and KILL never reach it and it holds the output open
+    // until the test lets it go. Run two holds until it is let go too.
+    const step = heldStep(dir, realTimeout), goTwo = join(dir, 'two-go');
     const one = join(dir, 'one.sh');
-    writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\necho "run one"\n"${realTimeout}" 2 sleep 2\n`, { mode: 0o700 });
+    writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\necho "run one"\n${step.line}\n`, { mode: 0o700 });
     const two = join(dir, 'two.sh');
-    writeFileSync(two, '#!/bin/bash\nsleep 3\necho "run two done"\n', { mode: 0o700 });
+    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e "${goTwo}" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "run two done"\n`, { mode: 0o700 });
     const saved = process.env.HATCHABOT_BACKUP_SCRIPT;
     try {
       const first: Array<{ status: string }> = [], second: Array<{ status: string; summary?: string }> = [];
       process.env.HATCHABOT_BACKUP_SCRIPT = one;
-      startBackup(Date.now(), (st) => { first.push(st); }, { killAfterMs: 100, graceMs: 200 });
-      await vi.waitFor(() => expect(first).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      // Its time limit's timers faked, so its TERM and KILL come once the step has begun.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        startBackup(Date.now(), (st) => { first.push(st); }, { killAfterMs: 100, graceMs: 200 });
+        await step.begun();
+        await vi.advanceTimersByTimeAsync(300); // the TERM, then the KILL: run one is settled
+      } finally { vi.useRealTimers(); }
+      expect(first).toHaveLength(1);
       expect(first[0]).toMatchObject({ status: 'error' });
       process.env.HATCHABOT_BACKUP_SCRIPT = two;
       expect(startBackup(Date.now(), (st) => { second.push(st); }).status).toBe('running');
-      // Run one's step ends at two seconds, its output with it: run two is still running.
-      await new Promise((r) => setTimeout(r, 2_300));
+      // Run one's step ends, its output with it, and the app reads that end: run two is still running.
+      step.release();
+      await step.ended();
+      await loopTurns();
       expect(backupRunState().status).toBe('running');
       expect(second).toEqual([]);
-      await vi.waitFor(() => expect(second).toHaveLength(1), { timeout: 5_000, interval: 20 });
+      writeFileSync(goTwo, '');
+      await until('run two to end', () => second.length === 1);
       expect(second[0]).toMatchObject({ status: 'ok', summary: 'run two done' });
       expect(backupRunState()).toMatchObject({ status: 'ok', summary: 'run two done' });
       expect(first).toHaveLength(1);
     } finally { if (saved !== undefined) process.env.HATCHABOT_BACKUP_SCRIPT = saved; else delete process.env.HATCHABOT_BACKUP_SCRIPT; }
-  }, 20_000);
+  }, 30_000);
 
   it.skipIf(!realTimeout)('stopped at its time limit in an archive under the real timeout: the TERM reaches the docker client, and the trap writes the record, removes its one-shot and frees the lock', async () => {
     const { scriptDeadline } = await import('../src/orchestrator/backups/backupFiles.js');
     const w = scriptWorld(['hatchabot-kitchen-1-vol'], ['docker://hatchabot-kitchen-1']);
     writeFileSync(join(w.root, 'hold'), ''); // the archive's docker run never answers
     const c = w.spawnRun();
-    const t0 = Date.now();
-    while (!/^run /m.test(w.localLog()) && Date.now() - t0 < 20_000) await new Promise((r) => setTimeout(r, 20));
-    expect(w.localLog()).toMatch(/^run /m);
+    await until("the archive's docker run to begin", () => /^run /m.test(w.localLog()));
     // The app's time limit, now: the TERM to the run's group, its KILL long after.
     let stopped = false;
     const closed = new Promise<number | null>((r) => c.on('close', (code) => r(code)));
@@ -1238,10 +1260,10 @@ o=(); while :; do case "$1" in --foreground) o+=(--foreground); shift ;; -k) o+=
 shift
 exec "${realTimeout}" "\${o[@]}" 1 "$@"
 `, { mode: 0o755 });
-    writeFileSync(join(w.root, 'hold'), ''); // the archive's docker run never answers (its shim waits up to a minute)
-    const t0 = Date.now();
+    // The archive's docker run never answers (its shim waits a minute at least, past the test's 30 s): a run
+    // that ends at all had it cut off, and each call's limit is read from what timeout was asked (HB-1631).
+    writeFileSync(join(w.root, 'hold'), '');
     const r = w.run();
-    expect(Date.now() - t0).toBeLessThan(25_000);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stderr).toMatch(/hatchabot-kitchen-1-vol: archiving it was still going at this run's six-hour limit — stopped/);
     expect(w.record()).toMatchObject({ state: 'incomplete', failedVolumes: ['hatchabot-kitchen-1-vol'] });
@@ -1267,10 +1289,10 @@ shift
 exec "${realTimeout}" "\${o[@]}" 1 "$@"
 `, { mode: 0o755 });
     symlinkSync(process.execPath, join(w.bin, 'node'));
-    writeFileSync(join(w.root, 'hold'), ''); // the archive's docker run never answers (its shim waits up to a minute)
-    const t0 = Date.now();
+    // The archive's docker run never answers (its shim waits a minute at least, past the test's 30 s): a run
+    // that ends at all had it cut off, and each call's limit is read from what gtimeout was asked (HB-1631).
+    writeFileSync(join(w.root, 'hold'), '');
     const r = w.run({ PATH: `${w.bin}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}` });
-    expect(Date.now() - t0).toBeLessThan(25_000);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stderr).toMatch(/hatchabot-kitchen-1-vol: archiving it was still going at this run's six-hour limit — stopped/);
     expect(w.record()).toMatchObject({ state: 'incomplete', failedVolumes: ['hatchabot-kitchen-1-vol'] });

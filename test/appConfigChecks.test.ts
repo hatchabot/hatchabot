@@ -170,6 +170,26 @@ describe('two copies of one app on one account (HB-0261)', () => {
     } finally { await w.f.close(); w.db.close(); }
   });
 
+  it("an update's check reads the other copy's config once, for the file it had and the one it writes (HB-1622)", async () => {
+    const w = await world();
+    w.agent('a2', 'Demo Two');
+    w.store.insertConnection({ id: 'c2', ownerId: OWNER, kind: 'google', email: 'other@example.org', services: ['gmail'], secretRef: 's/c2' });
+    w.store.attachConnection('a1', 'c2', false); w.store.attachConnection('a2', 'c2', false);
+    const dir = repo();
+    try {
+      expect((await w.install('a1', dir, { mailbox: 'other@example.org' })).statusCode).toBe(200);
+      const both = await w.f.inject({ method: 'POST', url: '/v1/agents/a2/app', headers: as, payload: { source: dir, values: { mailbox: 'other@example.org' }, allowShared: true } });
+      expect(both.statusCode, both.body).toBe(200);
+      const reads: string[] = [];
+      const execShell = w.provider.execShell.bind(w.provider);
+      w.provider.execShell = async (ref, script) => { if (ref === 'mock://a1') reads.push(script); return execShell(ref, script); };
+      // Its clash was accepted with its file: the update keeps it, and reads Demo's file once for both sides of the check.
+      const r = await w.f.inject({ method: 'POST', url: '/v1/agents/a2/app/update', headers: as, payload: { values: { mailbox: 'other@example.org' }, allowShared: false } });
+      expect(r.statusCode, r.body).toBe(200);
+      expect(reads.filter((s) => s.includes('config.json'))).toHaveLength(1);
+    } finally { await w.f.close(); w.db.close(); }
+  });
+
   it("the account the other copy is configured with is refused; one whose config cannot be read still counts", async () => {
     const w = await world();
     w.agent('a2', 'Demo Two');

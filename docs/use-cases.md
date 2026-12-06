@@ -37,7 +37,7 @@ regression or the candidate gate); **manual** = only a person has exercised it;
 | B9 | Break-glass reset on the machine | C | auto (accountsCreateCli.test.ts, usersRoster.test.ts) |
 | B10 | Remove an account | U | auto |
 | B11 | Link or unlink my Telegram / Discord identity | U A | auto (members, channelRoutes) |
-| B12 | CLI tokens: mint, list, revoke, `login` | U C A | auto (accountsCreateCli.test.ts, audit2026-09-23.test.ts) |
+| B12 | CLI tokens: mint, list, revoke, `login` | U C A | auto (accountsCreateCli.test.ts, cliTokens.test.ts) |
 | B13 | Operator profile ("about you"), apply to all | U A | auto (operatorProfile.test.ts) |
 | B14 | Sign out | U | auto |
 
@@ -112,7 +112,7 @@ regression or the candidate gate); **manual** = only a person has exercised it;
 | F14 | Discord/Slack group chats | U A | auto (configWriter) |
 | F15 | Invite link (48 h, named handle, app choice) | U C A M | auto (invite.test.ts, roles.test.ts) |
 | F16 | Share link / QR | U A | auto (routeGaps2.test.ts, appQr.test.ts) |
-| F17 | Answer a knock (Let them in / That's me / Not now) | U C A M | auto (members, pairingStore2026_9) |
+| F17 | Answer a knock (Let them in / That's me / Not now) | U C A M | auto (members, pairingStore) |
 | F18 | Let them in again | U | auto (inviteOnlyDoor.test.ts) |
 | F19 | Add a known person | U A | auto (inviteOnlyDoor) |
 | F20 | List / remove members | U C A M | auto |

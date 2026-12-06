@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -186,6 +186,27 @@ describe('the apps', () => {
     expect(w.store.getAppPending('a1')).toMatchObject({ values: { mailbox: 'second@example.org' }, error: expect.stringMatching(/not a git repository/) });
   });
 
+  it('asked again while a waiting install runs, with nothing new saved: the one that failed is not run again until it is asked for (HB-1622 review)', async () => {
+    const w = world();
+    agent(w, 'a1');
+    w.store.setAppPending('a1', { source: w.repo, ref: 'HEAD', values: { mailbox: 'first@example.org' } });
+    const g = gate();
+    let held = false;
+    w.beforeGit = async () => { if (!held) { held = true; await g.shut; } };
+    w.gitFails = true;
+    const first = w.svc.installed.runPendingApp('a1');
+    await vi.waitFor(() => expect(held).toBe(true));
+    // A start or a wake asks while it runs: the run goes round once more, after this request has failed.
+    await w.svc.installed.runPendingApp('a1');
+    g.open();
+    await first;
+    expect(w.traced.filter((e) => e === 'app.install_failed')).toHaveLength(1);
+    expect(w.store.getAppPending('a1')).toMatchObject({ error: expect.stringMatching(/not a git repository/) });
+    // Asked for afresh (Try again, the next start): it runs again.
+    await w.svc.installed.runPendingApp('a1');
+    expect(w.traced.filter((e) => e === 'app.install_failed')).toHaveLength(2);
+  });
+
   it('a waiting install never rejects, even when the store fails, and can run again after', async () => {
     const w = world();
     agent(w, 'a1');
@@ -278,6 +299,24 @@ describe('the data sources', () => {
     w.store.deleteDataSource('a1', row!.id);
     w.secrets.putGate = undefined;
     expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false)).toBeUndefined();
+  });
+
+  it('a repo being added counts toward the limit until its row is in (HB-1622)', async () => {
+    const w = world();
+    const a = agent(w, 'a1', { state: 'STOPPED' });
+    for (let i = 0; i < MAX_DATA_SOURCES - 1; i++) {
+      w.store.insertDataSource({ id: `d${i}`, agentId: 'a1', kind: 'git', access: 'ro', mountName: `repo${i}`, repoUrl: `https://git.example.org/o/repo${i}`, createdAt: 'now' });
+    }
+    const g = gate();
+    w.secrets.putGate = g.shut;
+    const first = w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false);
+    expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/recipes.git' }, () => false))
+      .toEqual({ refused: 'conflict', error: `"${a.name}" already has ${MAX_DATA_SOURCES} data sources, the most one agent can hold. Remove one first.` });
+    g.open();
+    expect(await first).toBeUndefined();
+    w.store.deleteDataSource('a1', 'd0');
+    w.secrets.putGate = undefined;
+    expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/recipes.git' }, () => false)).toBeUndefined();
   });
 
   it('an agent deleted while its key was saved keeps nothing', async () => {

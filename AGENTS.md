@@ -14,7 +14,9 @@ Use this when someone's Hatchabot misbehaves, or they ask how something
 works. The knowledge pack in `docs/` was written for exactly this, so start
 there before reading code:
 
-1. **`docs/troubleshooting.md`: known problems.** Search it for the symptom,
+1. **`docs/troubleshooting.md`: known problems.** It is the index: a link
+   per area to its file in `docs/troubleshooting/`, with what the area
+   covers. Search those files for the symptom,
    using the exact error text when there is one. Each entry gives:
    - how to **check** that it is this problem;
    - the **cause** and the **fix**;
@@ -22,7 +24,9 @@ there before reading code:
      means the fix starts with upgrading.
 
    Confirm with the entry's Check before you rely on it.
-2. **`docs/architecture-map.md`: where each feature's code is.**
+2. **`docs/architecture-map.md`: where each feature's code is.** It is the
+   index: a link per part of Hatchabot to its section's file in
+   `docs/architecture-map/`.
    Each feature's routes are a file in a folder of `src/api/` and its rules a service
    in `src/orchestrator/` (`src/api/routes.ts` only builds them), and the
    web app's code is spread over `web/app/`, so search for the route
@@ -50,7 +54,13 @@ key that expired), not a bug. Say which it is.
   is in the dev repo only, never published (`publish.toml` `exclude`), and
   is held to the privacy check like every other file. A report that comes
   in as a file is copied there first, item by item; a fix sets the item's
-  Status.
+  Status. Finished items move, word for word, to `backlog-archive.md`
+  (private and checked the same way; an id is in one file or the other):
+  `node scripts/docs-archive.mjs backlog`, at the latest when
+  `test/docsArchive.test.ts` counts more than 50 left. A fixed item with
+  work left says so in its Status ("Left: …", "Still open: …", "fixed in
+  part"), or names the items that carry it ("Left: HB-NNNN"), and stays
+  until then; one archived whose Status comes to say so moves back.
 - **Changes reach `main` only through a pull request** whose checks pass:
   `scripts/land.sh` opens it, waits for the checks and merges it.
 - **The gates, chained so one failure stops the rest:**
@@ -60,7 +70,14 @@ key that expired), not a bug. Say which it is.
   ```
 
   `test:ui` clicks through the real web page with a stubbed API. A UI change
-  gets a scenario in `scripts/ui-clickthrough.mjs`.
+  gets a scenario in a file of `scripts/ui/`, run in the order
+  `scripts/ui-clickthrough.mjs` lists them (`UI_FILES`).
+  `npm run -s test:ui -- --only <name>` runs that scenario alone (several:
+  commas or `--only` again; `name*` is every name that starts so), and
+  `-- --check` only checks the files, with no Chrome.
+  The page's scripts share one global scope: each `web/app/` file opens
+  with `/* offers: … */`, the names other files may use of it, and
+  `check:web` fails a use of another file's name it does not offer.
 - **The kit checks** run on every pull request (`kit-checks` job): known
   vulnerable pins in `package-lock.json` and unsafe code patterns. Locally,
   `python3 -I scripts/kit_checks.py`. Fix a hit rather than except it
@@ -68,7 +85,11 @@ key that expired), not a bug. Say which it is.
 - **A change to a public-access guard** (the sign-in and its limits in
   `src/api/signIn/auth.ts` and `src/api/signIn/accountsAuth.ts`, `src/api/publicAccess.ts`,
   `src/api/safeguards.ts`, `src/api/machine/reachRoutes.ts`, `src/api/publicRoutes.ts`,
-  the second factor, or any file `scripts/public-access-mutants.mjs` names):
+  the second factor (`src/api/signIn/secondFactor.ts`, and its changes and
+  passkey ceremonies in `src/orchestrator/accounts/secondFactors.ts`), the
+  sign-in's other changes (`src/orchestrator/accounts/localAccounts.ts`,
+  `src/orchestrator/accounts/security.ts`), or any file
+  `scripts/public-access-mutants.mjs` names):
   run `node scripts/public-access-mutants.mjs --check` (each mutant's text
   is still there, once), then the whole run, `node
   scripts/public-access-mutants.mjs` (every mutant killed; about a minute
@@ -81,7 +102,10 @@ key that expired), not a bug. Say which it is.
 - **Releasing:** `docs/releasing.md`. `scripts/release.sh X.Y.Z` tags the
   version commit in the dev repo; once the release is published,
   `scripts/promote.sh` moves a channel.
-  - The CHANGELOG headings are `## [x.y.z] — YYYY-MM-DD`.
+  - The CHANGELOG headings are `## [x.y.z] — YYYY-MM-DD`. It keeps the
+    newest two series of 50 minor versions; older ones are in
+    `docs/changelog/` (`node scripts/docs-archive.mjs changelog`, which
+    `test/docsArchive.test.ts` asks for once a series is due).
   - Moving a channel forward (`scripts/promote.sh`) checks CI first.
 - **Lists a test enforces:**
   - a new API route is classified in `src/api/publicRoutes.ts` (and the table
@@ -105,7 +129,8 @@ key that expired), not a bug. Say which it is.
   - a change to `scripts/upgrade-helpers.sh` (the helpers `upgrade.sh` and
     `deploy-release.sh` share) sets its new git blob id as `HELPERS_BLOB` in
     both scripts: each reads only the file it was made with, by that id, and
-    `test/upgradeHelpers.test.ts` prints the line to set;
+    `test/upgradeHelpers.test.ts` prints the line to set (`scripts/service-env.sh`,
+    how they read `.env`, the same way, as `SERVICE_ENV_BLOB`);
   - a Map or Set that outlives a request has a row in
     `docs/architecture.md` ("In-memory state, sorted"): a lock or a
     cache (`test/inMemoryState.test.ts`). What a restart may not lose is
@@ -125,6 +150,11 @@ key that expired), not a bug. Say which it is.
   publisher's gate checks every release against the same values before it
   is public, and CI's `privacy` job checks the public repo after.
 - **Keep the knowledge pack true.** A fix for a problem users can hit gets a
-  `docs/troubleshooting.md` entry, and moved code updates
-  `docs/architecture-map.md`. `test/knowledgePack.test.ts` fails when either
+  playbook entry, in its area's file in `docs/troubleshooting/` (a new
+  area is a new file there with a `Covers:` line under its title, then
+  `node scripts/docs-archive.mjs playbook` lists it in the index,
+  `docs/troubleshooting.md`; no file past 150 KB), and moved code updates
+  its section's file in `docs/architecture-map/` (a new section is a new
+  file there, then `node scripts/docs-archive.mjs map` links it from
+  `docs/architecture-map.md`). `test/knowledgePack.test.ts` fails when either
   names a file or function that is gone.

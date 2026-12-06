@@ -247,5 +247,5 @@ policy.
 ---
 
 *Sources: the 2026-08-25 and 2026-08-27 audits, and the audits since. The
-finding lists, including what was fixed, are in `CHANGELOG.md` under the
-releases named above.*
+finding lists, including what was fixed, are in `CHANGELOG.md` (the older
+releases in `docs/changelog/`) under the releases named above.*

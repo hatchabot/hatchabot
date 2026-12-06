@@ -24,7 +24,7 @@ applyLegacyEnv();
 
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /**
  * Default DB path: the new name, unless only the pre-rename file exists — an
@@ -34,6 +34,15 @@ export function defaultDbPath(dataDir = 'data'): string {
   const modern = join(dataDir, 'hatchabot.sqlite');
   const legacy = join(dataDir, 'agentclaw.sqlite');
   return !existsSync(modern) && existsSync(legacy) ? legacy : modern;
+}
+
+/**
+ * The folder the database is in, absolute (HATCHABOT_DB, else the default):
+ * build logs live beside it, not in the checkout (prod checkouts have no
+ * data/).
+ */
+export function databaseDir(env: NodeJS.ProcessEnv = process.env): string {
+  return dirname(resolve(env.HATCHABOT_DB ?? defaultDbPath()));
 }
 
 /** Default backups dir, same rule: prefer the old dir when only it exists. */

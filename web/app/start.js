@@ -2,18 +2,18 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: reportCur, reportFromHash, reportLoading, V2_BACK_SVG, v2RenderWho */
 
 // ---- icon picker ---------------------------------------------------------------------
 const V2_EMOJI = ['📈', '💹', '🧾', '⚖️', '💰', '🏢', '🏡', '🚗', '✈️', '🧭', '📅', '✅', '☑️', '🍳', '🥗', '🏃', '🩺', '🛡️',
   '💻', '🖥️', '🏛️', '🎓', '📚', '🎮', '📺', '💼', '🚀', '💡', '🎨', '🎵', '💐', '🎤', '📰', '🌮', '🌴', '🤖'];
 let v2IconFor = null, v2IconColor = null;
-/** Each opening of the dialog: a save that ends after it was closed and opened again leaves the new opening alone (HB-0367). */
-let v2IconGen = 0;
 /** Ideas the AI gave in this opening of the dialog: all on show, and left out of the next ask. */
 let v2IconIdeasShown = [];
 function openV2Icon(id) {
   const a = v2Find(id); if (!a) return;
-  v2IconFor = id; v2IconColor = a.iconColor || v2ColorFor(a.name); v2IconGen++;
+  // Each opening of the dialog is a turn (latest): a save that ends after it was closed and opened again leaves the new opening alone (HB-0367).
+  v2IconFor = id; v2IconColor = a.iconColor || v2ColorFor(a.name); latest('v2Icon');
   // A save from an earlier opening may still be going: its button is this one's.
   $('v2IconSaveBtn').disabled = false;
   $('v2IconName').textContent = a.name;
@@ -54,47 +54,47 @@ function v2IconDrawPreview() {
 }
 async function v2IconSave(btn) {
   const icon = $('v2IconInput').value.trim();
-  const id = v2IconFor, gen = v2IconGen;
-  const here = () => gen === v2IconGen && $('v2IconDlg').open;
-  btn.disabled = true;
-  try {
-    await api(`/v1/agents/${id}`, { method: 'PATCH', body: { icon: icon || null, iconColor: v2IconColor } });
-    if (here()) $('v2IconDlg').close();
-    await refresh(false);
-  } catch (e) {
-    const why = /single emoji/.test(e.message) ? 'That isn’t a single emoji. Pick one above, or paste just one.' : e.message;
-    if (here()) $('v2IconErr').textContent = why; else toast(`The icon was not saved: ${why}`, 10000);
-  }
+  const id = v2IconFor, gen = latest.now('v2Icon');
+  const here = () => gen.ok() && $('v2IconDlg').open;
   // Opened again since, the button is that opening's: its own save turns it back on.
-  finally { if (gen === v2IconGen) btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      await api(`/v1/agents/${id}`, { method: 'PATCH', body: { icon: icon || null, iconColor: v2IconColor } });
+      if (here()) $('v2IconDlg').close();
+      await refresh(false);
+    } catch (e) {
+      const why = /single emoji/.test(e.message) ? 'That isn’t a single emoji. Pick one above, or paste just one.' : e.message;
+      if (here()) $('v2IconErr').textContent = why; else toast(`The icon was not saved: ${why}`, 10000);
+    }
+  }, { current: () => gen.ok() });
 }
 /** The ✨ button: ideas to choose from, added to those already on show; nothing is saved until Save. */
 async function v2IconAskIdeas(btn) {
-  const id = v2IconFor, gen = v2IconGen, person = pagePerson;
-  const here = () => gen === v2IconGen && v2IconFor === id && $('v2IconDlg').open && person === pagePerson && !pagePersonAway && !pageSignedOut;
-  btn.disabled = true; btn.textContent = 'Thinking…';
+  const id = v2IconFor, gen = latest.now('v2Icon'), person = pagePerson;
+  const here = () => gen.ok() && v2IconFor === id && $('v2IconDlg').open && person === pagePerson && !pagePersonAway && !pageSignedOut;
   $('v2IconErr').textContent = '';
-  try {
-    const current = $('v2IconInput').value.trim();
-    const want = $('v2IconWant').value.trim();
-    const r = await api(`/v1/agents/${id}/icons/suggest`, { method: 'POST', body: { exclude: [...new Set([...v2IconIdeasShown, ...(current ? [current] : [])])], ...(want ? { want } : {}) } });
-    if (!here()) return;
-    const ideas = r.ideas || [];
-    v2IconIdeasShown.push(...ideas.map(i => i.icon));
-    $('v2IconIdeas').insertAdjacentHTML('beforeend', html`${ideas.map(i =>
-      html`<button type="button" data-emoji="${i.icon}" data-color="${i.color}" style="--tint:${i.color}" aria-label="${i.icon}" aria-pressed="false">${i.icon}</button>`)}`);
-    $('v2IconIdeasBox').hidden = !v2IconIdeasShown.length;
-    $('v2IconNote').textContent = r.via === 'keywords'
-      ? (r.why === 'no-ai' ? 'None of your AI sources can make ideas (that takes a Claude source of your own, in ⚙ Settings)'
-        : r.why === 'ai-no-ideas' ? 'The management AI answered, but no ideas could be read from its answer'
-        : 'The management AI didn’t answer (busy, or out of its limit)')
-        + (ideas.length ? `, so these come from ${want ? 'your words and ' : ''}its name. ` : '. ')
-        + 'You can also paste any emoji in the box above.'
-      : ideas.length ? 'Pick one, then Save. Press ✨ again for different ones.'
-      : 'No new ideas this time. Paste any emoji in the box above, or pick from the row below.';
-    v2IconDrawPreview();
-  } catch (e) { if (here()) $('v2IconErr').textContent = e.message; }
-  finally { if (gen === v2IconGen) { btn.disabled = false; btn.textContent = v2IconIdeasShown.length ? '✨ More ideas' : '✨ Ideas from Hatchabot'; } }
+  await withBusy(btn, async () => {
+    try {
+      const current = $('v2IconInput').value.trim();
+      const want = $('v2IconWant').value.trim();
+      const r = await api(`/v1/agents/${id}/icons/suggest`, { method: 'POST', body: { exclude: [...new Set([...v2IconIdeasShown, ...(current ? [current] : [])])], ...(want ? { want } : {}) } });
+      if (!here()) return;
+      const ideas = r.ideas || [];
+      v2IconIdeasShown.push(...ideas.map(i => i.icon));
+      $('v2IconIdeas').insertAdjacentHTML('beforeend', html`${ideas.map(i =>
+        html`<button type="button" data-emoji="${i.icon}" data-color="${i.color}" style="--tint:${i.color}" aria-label="${i.icon}" aria-pressed="false">${i.icon}</button>`)}`);
+      $('v2IconIdeasBox').hidden = !v2IconIdeasShown.length;
+      $('v2IconNote').textContent = r.via === 'keywords'
+        ? (r.why === 'no-ai' ? 'None of your AI sources can make ideas (that takes a Claude source of your own, in ⚙ Settings)'
+          : r.why === 'ai-no-ideas' ? 'The management AI answered, but no ideas could be read from its answer'
+          : 'The management AI didn’t answer (busy, or out of its limit)')
+          + (ideas.length ? `, so these come from ${want ? 'your words and ' : ''}its name. ` : '. ')
+          + 'You can also paste any emoji in the box above.'
+        : ideas.length ? 'Pick one, then Save. Press ✨ again for different ones.'
+        : 'No new ideas this time. Paste any emoji in the box above, or pick from the row below.';
+      v2IconDrawPreview();
+    } catch (e) { if (here()) $('v2IconErr').textContent = e.message; }
+  }, { busy: 'Thinking…', done: () => (v2IconIdeasShown.length ? '✨ More ideas' : '✨ Ideas from Hatchabot'), current: () => gen.ok() });
 }
 
 // ---- the header's account menu ---------------------------------------------------------
@@ -163,13 +163,12 @@ const V2_BACK_SVG = html`<svg viewBox="0 0 24 24" width="20" height="20" aria-hi
 // (prepare_problem_report). The server adds the facts and masks what must not
 // be public; the person reads it all, then opens the GitHub issue themselves.
 let reportCur = null;
-// Each draft load (and each new report) numbered: only the newest paints, so
+// Each opening, draft load and new report is a turn (latest('report')): only the newest paints, so
 // a slow load of the draft clicked first cannot replace the one clicked last (#146).
-let reportGen = 0;
 /** The draft the newest load is for, while it loads: a discard of that draft stops it painting (reportDiscard). */
 let reportLoading = null;
 async function openReport(id) {
-  reportCur = null; const gen = ++reportGen; reportLoading = null;
+  reportCur = null; const gen = latest('report'); reportLoading = null;
   $('reportReview').hidden = true; $('reportForm').hidden = false;
   $('reportDrafts').replaceChildren();
   $('reportGatherBtn').disabled = false; $('reportGatherBtn').textContent = 'Gather the details';
@@ -177,14 +176,14 @@ async function openReport(id) {
     .map(a => html`<option value="${a.id}">${a.name}</option>`)}`;
   if (!$('reportDlg').open) $('reportDlg').showModal();
   await reportLoadDrafts();
-  if (gen !== reportGen || !$('reportDlg').open) return;
+  if (!gen.ok() || !$('reportDlg').open) return;
   if (id) await reportShow(id);
 }
 async function reportLoadDrafts() {
-  const gen = reportGen, read = latest('reportDrafts'), person = pagePerson;
+  const gen = latest.now('report'), read = latest('reportDrafts'), person = pagePerson;
   let list = [];
   try { list = await api('/v1/problem-reports'); } catch { /* none */ }
-  if (gen !== reportGen || !read.ok() || person !== pagePerson || pagePersonAway || pageSignedOut || !$('reportDlg').open) return;
+  if (!gen.ok() || !read.ok() || person !== pagePerson || pagePersonAway || pageSignedOut || !$('reportDlg').open) return;
   // Opened on GitHub is not filed: this page cannot see Submit pressed there. So
   // one opened stays listed, marked, until it is discarded here (HB-0437).
   const open = [...list.filter(r => !r.sentAt).slice(0, 5), ...list.filter(r => r.sentAt).slice(0, 5)];
@@ -203,33 +202,34 @@ function reportPaint(r) {
   // The playbook may already explain it: say so before anything is filed (2026-10-07).
   const known = r.known || [];
   $('reportKnown').hidden = !known.length;
-  const knownItems = known.map(k => html`<li>${k.title}${k.fixedIn ? html` <span class="sub">— fixed in ${k.fixedIn}</span>` : ''}</li>`);
-  $('reportKnown').innerHTML = !known.length ? '' : html`<b>⚠ This may be a known problem.</b> The troubleshooting playbook (docs/troubleshooting.md) has:<ul style="margin:4px 0 0;padding-left:18px">${knownItems}</ul><div class="sub" style="margin-top:4px">Check it first: if it is that problem, its fix applies and there is nothing to report.</div>`;
+  // Each with the file it is in: the playbook's index lists its areas, not their entries (HB-1632).
+  const knownItems = known.map(k => html`<li>${k.title}${k.file || k.fixedIn ? html` <span class="sub">— ${k.file ? html`in <code>${k.file}</code>` : ''}${k.file && k.fixedIn ? ', ' : ''}${k.fixedIn ? `fixed in ${k.fixedIn}` : ''}</span>` : ''}</li>`);
+  $('reportKnown').innerHTML = !known.length ? '' : html`<b>⚠ This may be a known problem.</b> The troubleshooting playbook (docs/troubleshooting/) has:<ul style="margin:4px 0 0;padding-left:18px">${knownItems}</ul><div class="sub" style="margin-top:4px">Check it first: if it is that problem, its fix applies and there is nothing to report.</div>`;
   $('reportLinkNote').hidden = !r.trimmed;
   $('reportLinkNote').textContent = r.trimmed ? `It is too long for a GitHub link: Open on GitHub also saves ${r.fileName} — drag that file into the issue to attach the rest.` : '';
 }
 async function reportShow(id) {
-  const gen = ++reportGen, person = pagePerson;
+  const gen = latest('report'), person = pagePerson;
   reportLoading = id;
-  const current = () => gen === reportGen && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const current = () => gen.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
   try { const r = await api(`/v1/problem-reports/${encodeURIComponent(id)}`); if (current()) reportPaint(r); }
   catch (e) { if (current()) toast(e.message); }
-  finally { if (gen === reportGen) reportLoading = null; }
+  finally { if (gen.ok()) reportLoading = null; }
 }
 async function reportCreate() {
   const title = $('reportTitle').value.trim(), whatHappened = $('reportWhat').value.trim();
   if (!title || !whatHappened) { toast('Say what went wrong in a line, and what happened.'); return; }
-  const btn = $('reportGatherBtn'); btn.disabled = true; btn.textContent = 'Gathering…';
-  const gen = ++reportGen, person = pagePerson; reportLoading = null;
-  const current = () => gen === reportGen && person === pagePerson && !pagePersonAway && !pageSignedOut;
-  try {
-    const r = await api('/v1/problem-reports', { method: 'POST', body: { title, whatHappened, ...($('reportAgent').value ? { agent: $('reportAgent').value } : {}) } });
-    if (!current()) return;
-    reportPaint(r);
-    $('reportTitle').value = ''; $('reportWhat').value = '';
-    void reportLoadDrafts();
-  } catch (e) { if (current()) toast(e.message); }
-  finally { if (gen === reportGen) { btn.disabled = false; btn.textContent = 'Gather the details'; } }
+  const gen = latest('report'), person = pagePerson; reportLoading = null;
+  const current = () => gen.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  await withBusy($('reportGatherBtn'), async () => {
+    try {
+      const r = await api('/v1/problem-reports', { method: 'POST', body: { title, whatHappened, ...($('reportAgent').value ? { agent: $('reportAgent').value } : {}) } });
+      if (!current()) return;
+      reportPaint(r);
+      $('reportTitle').value = ''; $('reportWhat').value = '';
+      void reportLoadDrafts();
+    } catch (e) { if (current()) toast(e.message); }
+  }, { busy: 'Gathering…', done: 'Gather the details', current: () => gen.ok() });
 }
 /**
  * Keep the person's edits before anything leaves the page. Words typed while it saved are a
@@ -248,10 +248,10 @@ async function reportSaveEdits() {
     // Another draft opened (or a new report begun) while this saved: the saved
     // one is still what the button pressed goes on with, but the page keeps the
     // one shown now and its text (review, 2026-10-22).
-    const gen = reportGen;
+    const gen = latest.now('report');
     const saved = await api(`/v1/problem-reports/${encodeURIComponent(reportCur.id)}`, { method: 'PATCH', body: { title, body } });
     if (person !== pagePerson || pagePersonAway || pageSignedOut) return null;
-    if (gen !== reportGen) return saved;
+    if (!gen.ok()) return saved;
     reportCur = saved;
     // The server masks the edits too (private names, keys): show what will go
     // out, not what was typed (2026-10-10), in each field still as it was sent.
@@ -289,9 +289,9 @@ async function reportOpenIssue() {
 async function reportDiscard() {
   const r = reportCur;
   if (!r) return;
+  const gen = latest.now('report'); // the view as it was at the press, as before the question was the page's own dialog (HB-1626)
   // Asked first, like every other delete: a draft (the agent's too) is gone for good (review, 2026-10-09).
-  if (!confirm(`Discard the draft "${r.title || 'this report'}"? It is deleted, and cannot be brought back.`)) return;
-  const gen = reportGen;
+  if (!await askConfirm(`Discard the draft "${r.title || 'this report'}"? It is deleted, and cannot be brought back.`)) return;
   // Only "gone already" (404) counts as discarded: any other failure left the
   // draft on the server while the page showed it gone (#145).
   try { await api(`/v1/problem-reports/${encodeURIComponent(r.id)}`, { method: 'DELETE' }); }
@@ -302,7 +302,7 @@ async function reportDiscard() {
   // show. A load of it begun meanwhile is stopped (it would paint a draft that is gone); a load of
   // another draft is not: it paints when it comes.
   const shown = reportCur?.id === r.id, loading = reportLoading === r.id;
-  if (loading || (shown && reportGen === gen)) { reportGen++; reportLoading = null; }
+  if (loading || (shown && gen.ok())) { latest('report'); reportLoading = null; }
   if (shown) { reportCur = null; $('reportReview').hidden = true; $('reportForm').hidden = false; }
   void reportLoadDrafts();
 }

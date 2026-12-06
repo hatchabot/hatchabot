@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { markBusy } from '../src/orchestrator/coordination/busy.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createAgentSettings, type AgentSettings } from '../src/orchestrator/lifecycle/agentSettings.js';
 import { classChangedThrice, classKey, type ClassEdit } from '../src/orchestrator/lifecycle/classChanges.js';
-import { keptSaid, memoryCapProblem, swapAllowanceProblem } from '../src/orchestrator/lifecycle/memoryLimits.js';
+import { keptSaid, LimitsTurnNested, memoryCapProblem, swapAllowanceProblem } from '../src/orchestrator/lifecycle/memoryLimits.js';
 import { machineLoginOnly, modelOverrideProblem } from '../src/domain/sourceRules.js';
 import { createSourceHolds } from '../src/orchestrator/lifecycle/sourceHolds.js';
 import { keyedLock, sixAtATime } from '../src/util/queues.js';
@@ -155,9 +155,37 @@ describe('model application', () => {
     expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
     w.flights.delete(a.id);
     markBusy(a.id);
-    expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
+    try {
+      expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
+    } finally {
+      clearBusy(a.id); // busy is the process's: left held, it stayed for the tests after this one
+    }
     expect(modelsSet(w)).toEqual([]);
     expect(w.events.filter((e) => e.event === 'model.apply_deferred')).toHaveLength(2);
+  });
+
+  it('a model put off while its agent is busy has one waiter: a newer choice joins it, the newest goes on once free, and the next is a waiter of its own (HB-1622)', async () => {
+    const w = world(), a = await w.agent('w1', 'Porch');
+    markBusy(a.id);
+    try {
+      w.store.setAgentModel(a.id, OTHER);
+      expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
+      await tick();
+      w.store.setAgentModel(a.id, DEFAULT);
+      expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
+      await tick();
+      expect(modelsSet(w)).toEqual([]);
+      clearBusy(a.id);
+      await vi.waitFor(() => expect(modelsSet(w)).toEqual([`anthropic/${DEFAULT}`]));
+      await vi.waitFor(() => expect(w.store.agentHold(a.id, 'model-apply')).toBeUndefined());
+      // Over: a later one put off is waited for again.
+      markBusy(a.id);
+      w.store.setAgentModel(a.id, OTHER);
+      expect(await w.settings.models.applyModelToRuntime(a.id)).toBe('none');
+      await tick();
+      clearBusy(a.id);
+      await vi.waitFor(() => expect(modelsSet(w)).toEqual([`anthropic/${DEFAULT}`, `anthropic/${OTHER}`]));
+    } finally { clearBusy(a.id); }
   });
 
   it('says a source switch waits for its rebuild, a runtime that refused, and a volume that is gone', async () => {
@@ -257,6 +285,113 @@ describe('memory limits', () => {
     expect(swapAllowanceProblem('2g', '1g', member)).toMatchObject({ status: 400, error: expect.stringMatching(/At most the memory cap/) });
     expect(swapAllowanceProblem('some', '4g', member)).toMatchObject({ status: 400 });
     expect(swapAllowanceProblem('off', '4g', member)).toBeUndefined();
+  });
+
+  it('tells an agent its budget one run at a time: asks made meanwhile are one more round of it, and a later ask a run of its own (HB-1622)', async () => {
+    const w = world(), a = await w.agent('a1');
+    // One tell on its own, for what one round costs.
+    const before = w.provider.execLog.length;
+    await w.settings.limits.tellMemoryBudget(a.id);
+    const oneRound = w.provider.execLog.length - before;
+    expect(oneRound).toBeGreaterThan(0);
+    // A rebuild in flight holds the run where it is.
+    const g = gate();
+    w.flights.set(a.id, g.held);
+    const first = w.settings.limits.tellMemoryBudget(a.id);
+    await tick();
+    const second = w.settings.limits.tellMemoryBudget(a.id);
+    const third = w.settings.limits.tellMemoryBudget(a.id);
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+    const atHold = w.provider.execLog.length;
+    w.flights.delete(a.id);
+    g.open();
+    await first;
+    // The three asks were one more round, not three.
+    expect(w.provider.execLog.length - atHold).toBe(oneRound);
+    // Over: the next ask is a run of its own.
+    const later = w.settings.limits.tellMemoryBudget(a.id);
+    expect(later).not.toBe(first);
+    await later;
+    // A run that fails (its machine gone) never rejects, is traced, and the next ask starts afresh.
+    w.store.insertHost({ id: 'gone', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'gone', settings: {}, createdAt: 'now' });
+    (w.store as unknown as { db: Database.Database }).db.prepare(`UPDATE agents SET host_id = 'gone' WHERE id = ?`).run(a.id);
+    const failing = w.settings.limits.tellMemoryBudget(a.id);
+    await expect(failing).resolves.toBeUndefined();
+    expect(w.events.filter((e) => e.event === 'memory.budget_not_told').map((e) => e.detail.why)).toEqual(['no host gone']);
+    const afresh = w.settings.limits.tellMemoryBudget(a.id);
+    expect(afresh).not.toBe(failing);
+    await afresh;
+  });
+
+  it('after a restart, asks each machine once whether it answers, however many of its agents are told (HB-1622)', async () => {
+    const w = world();
+    await w.agent('a1', 'Kitchen');
+    await w.agent('a2', 'Garden');
+    const asked = vi.spyOn(w.provider, 'reachable');
+    const before = w.provider.execLog.length;
+    await w.settings.limits.tellRunning();
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(w.provider.execLog.length).toBeGreaterThan(before);
+    // Asleep: neither is told, and it is still asked once.
+    asked.mockClear();
+    w.provider.awake = false;
+    const atSleep = w.provider.execLog.length;
+    await w.settings.limits.tellRunning();
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(w.provider.execLog.length).toBe(atSleep);
+    // Each pass asks again.
+    w.provider.awake = true;
+    asked.mockClear();
+    await w.settings.limits.tellRunning();
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it("an agent's limits turn asked again inside its own is refused, not left waiting for itself; another agent's, and a detach's limits queued behind it, are not (HB-1622)", async () => {
+    const w = world(), a = await w.agent('a1'), b = await w.agent('a2', 'Garden');
+    const { inLimitsTurn, limitsAfterDetach } = w.settings.limits;
+    // The bug is a turn that waits for itself, for ever: the bound only turns that into a failure, so it is far
+    // from the milliseconds these turns take. At 500 ms the turn that ends 'outer' lost the race at load 328 on CI
+    // (HB-1631); a turn left waiting still fails here, at 10 s, inside the test's 30.
+    const late = Symbol('still waiting');
+    const within = <T>(p: Promise<T>) => Promise.race([p, new Promise<typeof late>((r) => setTimeout(() => r(late), 10_000).unref())]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let detached: Promise<unknown> | undefined;
+      const outer = inLimitsTurn(a.id, async () => {
+        // Was: waited for itself, and every later change of its limits behind it, until a restart.
+        await expect(within(inLimitsTurn(a.id, async () => 'inner'))).rejects.toBeInstanceOf(LimitsTurnNested);
+        expect(await within(inLimitsTurn(b.id, async () => 'other agent'))).toBe('other agent');
+        // A class taken off by this turn's write: its limits go on after the turn.
+        detached = limitsAfterDetach(a.id);
+        await tick();
+        expect(w.provider.memoryUpdates).toEqual([]);
+        return 'outer';
+      });
+      expect(await within(outer)).toBe('outer');
+      await detached;
+      expect(w.provider.memoryUpdates).toHaveLength(1);
+      // Its turn over: the agent's next turn is taken as any other.
+      expect(await within(inLimitsTurn(a.id, async () => 'next'))).toBe('next');
+      expect(errors).toHaveBeenCalled();
+    } finally { errors.mockRestore(); }
+  });
+
+  it("work a limits turn started, that asks the same agent's turn once that turn is over, is taken, not refused (HB-1622 review)", async () => {
+    const w = world(), a = await w.agent('a1');
+    const { inLimitsTurn } = w.settings.limits;
+    let ended!: () => void;
+    const over = new Promise<void>((r) => { ended = r; });
+    let later!: Promise<string>;
+    expect(await inLimitsTurn(a.id, async () => {
+      // A timer carries the turn's context with it, past the turn's end.
+      later = new Promise<string>((resolve, reject) => {
+        setTimeout(() => { void over.then(() => inLimitsTurn(a.id, async () => 'later')).then(resolve, reject); }, 0);
+      });
+      return 'turn';
+    })).toBe('turn');
+    ended();
+    expect(await later).toBe('later');
   });
 
   it('stop() ends the wait for an agent that stays busy, and nothing is told after it', async () => {

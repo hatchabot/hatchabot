@@ -10,6 +10,7 @@ import { sampleSourceUsage } from './sourceUsage.js';
 import type { RunningSource } from './tokenHealth.js';
 import { runTokenWatch } from './tokenWatch.js';
 import { runUsageAlerts } from './usageAlerts.js';
+import { coalescer } from '../../util/queues.js';
 
 /**
  * The usage pass (HB-0808): every ten
@@ -78,7 +79,8 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
   const { store, secrets, providerFor, trace, log, cappedModelOf, syncContextCap } = deps;
   const tellUsageSpike = deps.tell;
 
-  let usageSampling: Promise<unknown> | null = null;
+  /** The usage pass under way (a coalescer with one key): a pass asked for meanwhile is that one. */
+  const usageSampling = coalescer<unknown>();
   let usageSampledAt: string | undefined;
   /** The daily trend point, from the sampler's readings (fleetUsage.ts). */
   const snapshotUsageFromSamples = () => snapshotDailyUsage(store);
@@ -125,9 +127,8 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
     }
   };
   const capRetryAt = new Map<string, number>();
-  const runUsageSample = () => {
-    if (usageSampling) return usageSampling;
-    usageSampling = sampleSourceUsage({ store, secrets, providerFor, log: (e, d) => log.info(d, e) })
+  const runUsageSample = () => usageSampling.run('', () =>
+    sampleSourceUsage({ store, secrets, providerFor, log: (e, d) => log.info(d, e) })
       .then(async (r) => { usageSampledAt = new Date().toISOString(); if (r.limited) log.info(r, 'usage.sample_rate_limits_seen'); try { snapshotUsageFromSamples(); } catch (err) { log.warn({ err: String(err) }, 'usage.snapshot_failed'); }
         runModelGuard();
         // The loop watcher before the spike check: a loop told in this pass
@@ -136,10 +137,7 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
         await runUsageAlerts({ store, tell: tellUsageSpike, log: (e, d) => log.info(d, e) }).catch((err) => log.warn({ err: String(err) }, 'usage.alerts_failed'));
         await deps.budgetPass();
         return r; })
-      .catch((err) => log.warn({ err: String(err) }, 'usage.sample_failed'))
-      .finally(() => { usageSampling = null; });
-    return usageSampling;
-  };
+      .catch((err) => log.warn({ err: String(err) }, 'usage.sample_failed')));
 
   let firstPass: ReturnType<typeof setTimeout> | undefined;
   let passes: ReturnType<typeof setInterval> | undefined;
@@ -152,7 +150,7 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
   return {
     sample: runUsageSample,
     sampledAt: () => usageSampledAt,
-    sampling: () => !!usageSampling,
+    sampling: () => usageSampling.has(''),
     guardModels: runModelGuard,
     stewardTokens: runTokenSteward,
     stop: () => {

@@ -11,13 +11,18 @@
 // HB_CLI_FIXTURE_CLOCK=virtual: a virtual clock, so a test of a long wait
 // (the hand-over's, HB-1427) costs no real time. A timer of a second or more
 // fires at once and moves Date.now() on by its delay; shorter ones run as
-// they are. Each request then carries `at`, the virtual ms since the start.
+// they are. Each request then carries `at`, the virtual ms since the start,
+// and the process's last line is "FIXTURE_CLOCK {"at": ms}", the virtual ms
+// it ran: on the real clock its time was bounded by the test's timeout, and
+// this lets the test bound it still, a wait after the last request too.
+import { writeSync } from 'node:fs';
 const virtual = process.env.HB_CLI_FIXTURE_CLOCK === 'virtual';
 const realNow = Date.now.bind(Date);
 const started = realNow();
 let ahead = 0;
 if (virtual) {
   Date.now = () => realNow() + ahead;
+  process.on('exit', () => { writeSync(1, 'FIXTURE_CLOCK ' + JSON.stringify({ at: Date.now() - started }) + '\n'); });
   const realSetTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...args) => {
     const wait = Number(ms) || 0;

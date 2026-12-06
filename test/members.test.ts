@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { DISCORD_ID } from './support/fixtures.js';
+import { box } from './helpers/routesBox.js';
+import { makeWorld, seedRunningAgent, as } from './support/world.js';
 
 async function setup(sharedMemory = true) {
   const db = new Database(':memory:');
@@ -693,5 +695,94 @@ describe('admitting on Slack and Discord', () => {
     const r = await admitMember({ store, provider }, { ...opts, accountId: 'hatchabot', code: 'DSC1', kind: 'discord', asSelf: true });
     expect(r).toMatchObject({ userId: 'u1', alreadyMember: true });
     expect(store.memberIdentities('a1', 'u1')).toEqual({ discord: DISCORD_ID });
+  });
+});
+
+describe('removing a member clears their room access too (night review)', () => {
+  it('the revoke script drops them from Discord server and Slack channel user lists', async () => {
+    const Database = (await import('better-sqlite3')).default;
+    const { mkdtempSync, writeFileSync, readFileSync, mkdirSync } = await import('node:fs');
+    const { execFileSync } = await import('node:child_process');
+    const { tmpdir } = await import('node:os');
+    const { Store } = await import('../src/store/store.js');
+    const { revokeMember } = await import('../src/orchestrator/members/members.js');
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'b', settings: {}, createdAt: 'now' } as never);
+    store.insertAgent({ id: 'a1', ownerId: 'o', name: 'A', slug: 'a', state: 'STOPPED', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', runtimeRef: 'r1' } as never);
+    store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u2', role: 'user', status: 'active' } as never);
+    store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'discord', accountId: 'app1', secretRef: 's', deepLink: 'x', createdAt: 'now' } as never);
+    store.bindMemberIdentity('a1', 'u2', 'discord', DISCORD_ID);
+    let script = '';
+    const provider = { execShellOnVolume: async (_r: string, s: string) => { script = s; return { code: 0, stdout: '', stderr: '' }; } };
+    await revokeMember({ store, provider, log: () => {} } as never, 'a1', 'u2');
+    const dir = mkdtempSync(join(tmpdir(), 'rv-'));
+    mkdirSync(join(dir, 'credentials'), { recursive: true });
+    writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: { discord: { accounts: { hatchabot: { allowFrom: ['123456789012345678', '999'] } }, guilds: { g1: { users: ['123456789012345678', '999'] } } } } }));
+    const js = script.replace(/^node -e '/, '').replace(/'\s*$/, '').replaceAll('/home/node/.openclaw', dir);
+    execFileSync(process.execPath, ['-e', js]);
+    const out = JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8'));
+    expect(out.channels.discord.guilds.g1.users).toEqual(['999']);
+    expect(out.channels.discord.accounts.hatchabot.allowFrom).toEqual(['999']);
+    // A room the removed member was the only one in is removed, not left with
+    // an empty list (which OpenClaw reads as "anyone").
+    writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: { discord: { accounts: { hatchabot: { allowFrom: ['123456789012345678'] } }, guilds: { g1: { users: ['123456789012345678'] }, g2: { users: ['5'] } } } } }));
+    execFileSync(process.execPath, ['-e', js]);
+    const out2 = JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8'));
+    expect(out2.channels.discord.guilds).toEqual({ g2: { users: ['5'] } });
+  });
+});
+
+// From the 26th audit (2026-09-23): each test is the attack, or the failure, as reported.
+
+const OWNER = 'o';
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+describe('a member of someone else\'s agent', () => {
+  it('sees what it can do, not where the owner\'s files are, its env names or its port', async () => {
+    const b = await box();
+    b.agent('shared', { gatewayPort: 19176, gatewayToken: 'tok' });
+    b.store.setAgentSharedPaths('shared', ['/home/robin/condo-documents']);
+    b.store.insertMembership({ id: 'm1', agentId: 'shared', userId: 'member', role: 'user', status: 'active' } as never);
+    b.store.insertAgentEnv({ id: 'e1', agentId: 'shared', name: 'STRIPE_KEY', secretRef: 'agent-env/e1', createdAt: 'now' } as never);
+    const mine = (await b.f.inject({ method: 'GET', url: '/v1/agents/shared', headers: H })).json();
+    expect(mine.dataSources[0].hostPath).toBe('/home/robin/condo-documents');
+    expect(mine.envVars.map((e: any) => e.name)).toEqual(['STRIPE_KEY']);
+    const theirs = (await b.f.inject({ method: 'GET', url: '/v1/agents/shared', headers: { 'x-hatchabot-owner': 'member' } })).json();
+    expect(theirs.role).toBe('user');
+    expect(theirs.dataSources[0].mountName).toBe('condo-documents'); // what it can read
+    expect(theirs.dataSources[0].hostPath).toBeUndefined();          // not where
+    expect(theirs.sharedPaths).toBeUndefined();
+    expect(theirs.envVars).toEqual([]);
+    expect(theirs.gatewayPort).toBeUndefined();
+    const list = (await b.f.inject({ method: 'GET', url: '/v1/agents', headers: { 'x-hatchabot-owner': 'member' } })).json();
+    expect(list[0].dataSources[0].hostPath).toBeUndefined();
+    // Why it did not start names the owner's machines: theirs alone (HB-0416).
+    b.store.setAgentState('shared', 'STOPPED');
+    b.store.markNotStarted('shared', 'The move to Spare Box failed, and it did not start again on This machine.');
+    expect((await b.f.inject({ method: 'GET', url: '/v1/agents/shared', headers: H })).json().stateReason).toMatch(/Spare Box/);
+    expect((await b.f.inject({ method: 'GET', url: '/v1/agents/shared', headers: { 'x-hatchabot-owner': 'member' } })).json().stateReason).toBeUndefined();
+  });
+});
+
+describe('members: adding someone you know who was removed here before (audit #071)', () => {
+  it('takes up their old seat, active and linked, instead of failing on a second one', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1', name: 'Kitchen' });
+    await seedRunningAgent(w, { id: 'a2', name: 'Garden', slug: 'garden', accountId: 'gardenbot',
+      members: [{ userId: 'user-maria', displayName: 'Maria', channelUserId: '555' }] });
+    w.store.insertMembership({ id: 'm-old', agentId: 'a1', userId: 'user-maria', role: 'user', status: 'active', displayName: 'Maria', channelUserId: '555' });
+    w.store.revokeMembership('a1', 'user-maria');
+    const offered = await w.f.inject({ method: 'GET', url: '/v1/agents/a1/known-people', headers: as() });
+    expect(offered.json()).toContainEqual({ userId: 'user-maria', name: 'Maria', on: ['telegram'] });
+
+    const add = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/members/known', headers: as(), payload: { userId: 'user-maria' } });
+    expect(add.statusCode).toBe(200);
+    expect(add.json()).toEqual({ added: true, name: 'Maria' });
+    expect(w.store.getMembership('a1', 'user-maria')).toMatchObject({ status: 'active', channelUserId: '555', displayName: 'Maria' });
+    expect(w.store.listMemberships('a1').filter((m) => m.userId === 'user-maria')).toHaveLength(1);
+    // The runtime's allowlist and the seat agree: offered no longer, and a second add is refused.
+    expect((await w.f.inject({ method: 'GET', url: '/v1/agents/a1/known-people', headers: as() })).json()).toEqual([]);
+    expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/members/known', headers: as(), payload: { userId: 'user-maria' } })).statusCode).toBe(404);
   });
 });

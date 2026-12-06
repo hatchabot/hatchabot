@@ -66,7 +66,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       out.swapInEffect = running.memorySwapLimitBytes < 0 ? 'unlimited' : extra > 0 ? formatMemoryCap(extra) : 'off';
     }
     if (lim.swap) {
-      const host = await providerFor(a.hostId).compressedSwap?.().catch(() => undefined);
+      const host = await providerFor(a.hostId).resources?.compressedSwap().catch(() => undefined);
       if (host && !host.compressed) Object.assign(out, { swapWithheld: host.why, swapFix: COMPRESSED_SWAP_FIX });
     }
     return out;

@@ -2,6 +2,7 @@ import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import { pickIcons, suggestIcons, type IconCompleter } from './agentIcons.js';
 import { refused, said, type Answer } from '../consult/answers.js';
+import { underWay } from '../../util/queues.js';
 
 /** A line to the request's log: its detail, then its words. */
 export type IconLog = (detail: object, msg: string) => void;
@@ -16,7 +17,7 @@ export type IconIdeas = Omit<Awaited<ReturnType<typeof suggestIcons>>, 'error' |
  * ideas for one agent's icon. One call to the owner's management AI covers
  * the batch; without one (or if it fails) a keyword table picks
  * (agentIcons.ts). One of each at a time per owner (`iconRuns`,
- * `iconIdeaRuns`: locks). Nothing here knows HTTP or the management AI: its
+ * `iconIdeaRuns`: each an `underWay`). Nothing here knows HTTP or the management AI: its
  * completer is handed in.
  */
 export interface HomeIcons {
@@ -34,7 +35,7 @@ export interface HomeIconsDeps {
 
 export function createHomeIcons(deps: HomeIconsDeps): HomeIcons {
   const { store, completer } = deps;
-  const iconRuns = new Set<string>();
+  const iconRuns = underWay();
 
   // Pick home-screen icons (ui v2) for the caller's agents that have none —
   // or, with `redo`, for the named ones. Either way the result is validated
@@ -48,8 +49,8 @@ export function createHomeIcons(deps: HomeIconsDeps): HomeIcons {
       .filter((a) => (b.redo === true ? true : !a.icon))
       .slice(0, 80);
     if (!targets.length) return said({ assigned: 0, via: 'none' as const, icons: [] });
-    if (iconRuns.has(ownerId)) return refused(429, 'Already picking icons — give it a moment.');
-    iconRuns.add(ownerId);
+    const picking = iconRuns.tryEnter(ownerId);
+    if (!picking) return refused(429, 'Already picking icons — give it a moment.');
     try {
       // The icon and colour each had as the run began. A pick is written only
       // where they are still those, checked at the write itself (nothing is
@@ -70,17 +71,17 @@ export function createHomeIcons(deps: HomeIconsDeps): HomeIcons {
       const via = picks.some((p) => p.via === 'ai') ? 'ai' : 'keywords';
       return said({ assigned: written.length, via, icons: written.map(({ id, icon, color }) => ({ id, icon, color })) });
     } finally {
-      iconRuns.delete(ownerId);
+      picking();
     }
   };
 
   // Ideas for one agent's icon (the icon dialog's ✨ button): one AI call for a
   // handful of different emoji, none of those the dialog has already shown.
   // Nothing is saved: the person picks one, and the dialog's Save sets it.
-  const iconIdeaRuns = new Set<string>();
+  const iconIdeaRuns = underWay();
   const suggest: HomeIcons['suggest'] = async (agent, ownerId, b, warn) => {
-    if (iconIdeaRuns.has(ownerId)) return refused(429, 'Already thinking of icons — give it a moment.');
-    iconIdeaRuns.add(ownerId);
+    const thinking = iconIdeaRuns.tryEnter(ownerId);
+    if (!thinking) return refused(429, 'Already thinking of icons — give it a moment.');
     try {
       const r = await suggestIcons({ name: agent.name, persona: agent.persona }, {
         exclude: b.exclude ?? [],
@@ -93,7 +94,7 @@ export function createHomeIcons(deps: HomeIconsDeps): HomeIcons {
       const { error: _error, reply: _reply, ...out } = r;
       return said(out);
     } finally {
-      iconIdeaRuns.delete(ownerId);
+      thinking();
     }
   };
 

@@ -10,6 +10,7 @@ import type { DiscordBotRow } from './discordPool.js';
 import { announceToMembers } from '../members/members.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Store } from '../../store/store.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * The chat bots (HB-0808): the Telegram,
@@ -23,7 +24,8 @@ import type { Store } from '../../store/store.js';
  * Its state, sorted (HB-0809):
  *  - `botNameCache`: a cache (a Telegram bot's display name, ten minutes).
  *  - `channelRechecks`: an in-process lock (one re-check of an agent's
- *    channels at a time); gone after a restart, with the request it held.
+ *    channels at a time, an `underWay` by agent); gone after a restart,
+ *    with the request it held.
  *  - the name retry timer: a chat app's new bot name still owed is kept in
  *    the channel's settings (`pendingName`), so a restart loses nothing; the
  *    timer only asks again every ten minutes. `stop()` ends it.
@@ -62,9 +64,8 @@ export interface ChatBots {
   rememberBotName(agentId: string, value: string | undefined, secretRef: string): void;
   /** A rename or a sync makes the cached name stale. */
   forgetBotName(agentId: string): void;
-  /** One re-check of an agent's channels at a time: false when one is under way. `endRecheck` lets go. */
-  startRecheck(agentId: string): boolean;
-  endRecheck(agentId: string): void;
+  /** One re-check of an agent's channels at a time: what lets it go, or undefined when one is under way. */
+  startRecheck(agentId: string): (() => void) | undefined;
   /** Every bot this server holds a token for, username → where its secret is. */
   botSecretRefs(): Map<string, BotSecret>;
   /** End the name retry timer: at shutdown. */
@@ -290,8 +291,8 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
     return value;
   };
 
-  /** One re-check per agent at a time (CodeQL js/missing-rate-limiting #74, 2026-10-24). */
-  const channelRechecks = new Set<string>();
+  /** One re-check per agent at a time (CodeQL js/missing-rate-limiting #74, 2026-10-24): an `underWay` by agent. */
+  const channelRechecks = underWay();
 
   /**
    * Every bot this server holds a token for, username → where its secret is:
@@ -322,12 +323,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
     botDisplayNameFor,
     rememberBotName: (agentId, value, secretRef) => { botNameCache.set(agentId, { fetchedAt: Date.now(), value, secretRef }); },
     forgetBotName: (agentId) => { botNameCache.delete(agentId); },
-    startRecheck: (agentId) => {
-      if (channelRechecks.has(agentId)) return false;
-      channelRechecks.add(agentId);
-      return true;
-    },
-    endRecheck: (agentId) => { channelRechecks.delete(agentId); },
+    startRecheck: (agentId) => channelRechecks.tryEnter(agentId),
     botSecretRefs,
     stop: () => { if (nameRetry) clearInterval(nameRetry); },
   };

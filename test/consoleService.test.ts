@@ -58,8 +58,9 @@ function world(o: Partial<Pick<ConsolesDeps, 'browserSweepEveryMs'>> & { failSwe
     listRunnerHostIds: () => [],
     listAgents: () => [...w.agents.values()],
   };
-  const local = { gatewayEndpoint: undefined, containerIp: async () => '10.9.8.7' };
-  const runner = { gatewayEndpoint: (port: number) => ({ host: '127.0.0.1', port: port + 1000 }) };
+  // Its containers capability (provider.ts): this machine's agents at their port, a runner's tunnelled.
+  const local = { containers: { containerIp: async () => '10.9.8.7', gatewayEndpoint: (port: number) => ({ host: '127.0.0.1', port }) } };
+  const runner = { containers: { containerIp: async () => undefined, gatewayEndpoint: (port: number) => ({ host: '127.0.0.1', port: port + 1000 }) } };
   w.svc = createConsoles({
     store: store as never,
     providerFor: (hostId) => (hostId === 'h2' ? runner : local) as never,

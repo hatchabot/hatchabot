@@ -37,7 +37,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function world(opts: { streams?: boolean; uploads?: boolean } = {}): World {
+function world(opts: { files?: boolean } = {}): World {
   const store = new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
@@ -50,8 +50,11 @@ function world(opts: { streams?: boolean; uploads?: boolean } = {}): World {
   const provider = {
     execShell: async (_ref: string, script: string) => { w.shells.push(script); return w.shell(script); },
     execShellOnVolume: async (_ref: string, script: string) => { w.shells.push(script); return w.volume(script); },
-    ...(opts.streams === false ? {} : { streamFromVolume: () => Readable.from([Buffer.from('bytes')]) }),
-    ...(opts.uploads === false ? {} : { writeToVolume: async (_ref: string, argv: string[], body: Buffer) => { w.writes.push({ argv, body: body.toString('utf8') }); return w.write(); } }),
+    // Its files capability (provider.ts): downloads and uploads both, or neither.
+    ...(opts.files === false ? {} : { files: {
+      streamFromVolume: () => Readable.from([Buffer.from('bytes')]),
+      writeToVolume: async (_ref: string, argv: string[], body: Buffer) => { w.writes.push({ argv, body: body.toString('utf8') }); return w.write(); },
+    } }),
   };
   w.files = createFiles({
     store,
@@ -193,7 +196,7 @@ describe("the agent's home", () => {
     expect(await w.files.home.readable(a, 'dir', 'file')).toEqual({ ok: false, status: 400, error: 'That is a folder — download it as an archive.' });
     w.volume = () => ({ code: 0, stdout: '2048', stderr: '' });
     expect(await w.files.home.readable(a, 'dir', 'archive')).toMatchObject({ ok: false, status: 413 });
-    const noStream = world({ streams: false });
+    const noStream = world({ files: false });
     expect(await noStream.files.home.readable(noStream.agent('a1'), 'x', 'file')).toEqual({ ok: false, status: 501, error: 'Downloads are not available from this machine.' });
   });
 
@@ -217,7 +220,7 @@ describe("the agent's home", () => {
     expect(await w.files.home.upload({ ...a, runtimeRef: 'docker://elsewhere' }, 'inbox', 'n.txt', Buffer.from('x'), { overwrite: true, owned }))
       .toEqual({ ok: false, status: 409, error: 'The agent moved meanwhile; reload its files and try again.' });
     expect(await w.files.home.upload(a, 'inbox', 'n.txt', Buffer.from('x'), { overwrite: true, owned: () => undefined })).toEqual({ ok: false, status: 404, error: 'Not found' });
-    const noUploads = world({ uploads: false });
+    const noUploads = world({ files: false });
     const b = noUploads.agent('a2');
     expect(await noUploads.files.home.upload(b, 'inbox', 'n.txt', Buffer.from('x'), { overwrite: true, owned: (id) => noUploads.store.getAgent(id) }))
       .toEqual({ ok: false, status: 501, error: 'Uploads are not available to this machine.' });

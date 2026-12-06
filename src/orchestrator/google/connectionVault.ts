@@ -4,6 +4,7 @@ import { SecretNotFoundError } from '../../secrets/secretStore.js';
 import { REMOVED_OWNER, type ConnectionCleanup } from '../../store/store.js';
 import { COPY_NOT_DELETED, materializeConnection, offAgainIfDetached, removeQueuedNow, revokeGoogleToken, sameGoogleGrant, withConnectionLock, withGoogleGrantTurn, withVaultTurn } from './googleConnections.js';
 import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * The connection vault and which agent holds which account (HB-0808, from
@@ -13,7 +14,7 @@ import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
  * (`connection_removals`) before anything is deleted, and cleared only when
  * gog shows the account gone. Every change to what an agent holds runs in
  * its connection turn (`withConnectionLock`). A connection being deleted is
- * refused to an attach (`connectionsDeleting`, a lock). A deleted
+ * refused to an attach (`connectionsDeleting`, an `underWay`). A deleted
  * connection's row gives way to a record of its token still to end
  * (`connection_cleanups`), which goes only once the token has; the pass
  * (`retryCleanups`, every ten minutes and at the start) tries again what a
@@ -179,10 +180,10 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     return { done: await dropToken(c), revoked, ...(alreadyGone ? { alreadyGone: true as const } : {}), shared };
   };
 
-  let cleanupPassRunning = false;
+  const cleanupPassRunning = underWay();
   const retryCleanups: ConnectionVault['retryCleanups'] = async () => {
-    if (cleanupPassRunning) return 0;
-    cleanupPassRunning = true;
+    const pass = cleanupPassRunning.tryEnter();
+    if (!pass) return 0;
     let ended = 0;
     try {
       for (const listed of store.connectionCleanups()) {
@@ -214,12 +215,15 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
           trace()('connection.token_ended', { email: listed.email, revoked: out.revoked, ...(out.alreadyGone ? { alreadyGone: true } : {}), keptForOtherAccount: out.shared, tries: out.tries, ...(replacedToken(listed.secretRef) ? { replaced: true } : {}) });
         }
       }
-    } finally { cleanupPassRunning = false; }
+    } finally { pass(); }
     return ended;
   };
   // Every ten minutes, with the client-secret pass, and once as the service
   // is built: what a restart cut off, or a failure left, is tried again.
-  // Off in tests (routes.ts passes 0 there).
+  // Off in tests (routes.ts passes 0 there). The pass as it is built reads
+  // only the store and the secret store before its first await; what it asks
+  // of its deps comes after, once registerRoutes has built every service
+  // (test/wiringOrder.test.ts runs it so, with the sweeps on).
   let cleanupTimer: ReturnType<typeof setInterval> | undefined;
   if (deps.sweepEveryMs > 0) {
     const pass = () => { void retryCleanups().catch((err: unknown) => deps.warn({ err: String(err) }, 'connection cleanup pass failed')); };
@@ -356,8 +360,8 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     return !!c && store.dismissGivenUpCleanup(ownerId, c.secretRef);
   };
 
-  /** Connections whose DELETE is under way: an attach refuses them. */
-  const connectionsDeleting = new Set<string>();
+  /** Connections whose DELETE is under way, a hold per removal: an attach refuses them. */
+  const connectionsDeleting = underWay();
   const remove: ConnectionVault['remove'] = async (connectionId, ownerId) => {
     const conn = store.getConnection(connectionId);
     if (!conn || conn.ownerId !== ownerId) return undefined;
@@ -371,7 +375,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     // and finishes first): an attach landing between this agent's removal and
     // the vault row going put the account back with its record cleared
     // (issue #16, 2026-10-09).
-    connectionsDeleting.add(conn.id);
+    const deleting = connectionsDeleting.enter(conn.id);
     let pendingOn = 0;
     let revoked = false;
     let alreadyGone = false;
@@ -431,7 +435,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
         return false;
       });
     } finally {
-      connectionsDeleting.delete(conn.id);
+      deleting();
     }
     trace()('connection.unlinked', { email: conn.email, revoked, ...(alreadyGone ? { alreadyGone } : {}), keptForOtherAccount: shared, pendingOn, ...(connectedAgain ? { connectedAgain } : {}), ...(tokenLeft ? { tokenLeft } : {}) });
     return connectedAgain ? { removed: false, connectedAgain: true, pendingOn } : { removed: true, pendingOn, ...(stillEnding ? { stillEnding: true as const } : {}) };

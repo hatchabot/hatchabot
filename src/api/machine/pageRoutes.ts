@@ -95,6 +95,17 @@ export interface PageDeps {
   version: string;
 }
 
+/**
+ * The page's scripts, read from web/app/ beside the app page, or beside the
+ * join page when only it is served (a test); undefined when neither is, and
+ * then neither page's scripts are served. registerRoutes chose the folder
+ * until HB-1619.
+ */
+export function createPageScripts(deps: { webIndexPath?: string; webJoinPath?: string }): ReturnType<typeof pageScripts> | undefined {
+  const pageOf = deps.webIndexPath ?? deps.webJoinPath;
+  return pageOf ? pageScripts(dirname(pageOf)) : undefined;
+}
+
 /** `/` (with a page) and `/app/:name`. Public: the static shell, no data (the auth hooks let them through; src/api/publicRoutes.ts). */
 export function registerPageRoutes(app: FastifyInstance, deps: PageDeps, scripts: ReturnType<typeof pageScripts>): void {
   // With no cache headers the browser was free to keep an old copy, so a

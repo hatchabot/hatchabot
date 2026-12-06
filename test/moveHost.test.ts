@@ -5,12 +5,17 @@
  * one where the dangerous steps live: copying state across daemons and
  * retiring the source runtime afterwards.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { moveAgentToHost, resumeMoveHost } from '../src/orchestrator/transfer/moveHost.js';
-import { operationRefusal, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
+import { moveAgentToHost, resumeMoveHost, recoverMoveHost } from '../src/orchestrator/transfer/moveHost.js';
+import { operationRefusal, SimulatedCrash, setStepHookForTests, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { TransferError } from '../src/orchestrator/transfer/transfer.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { markBusy, clearBusy } from '../src/orchestrator/coordination/busy.js';
+import { box } from './helpers/routesBox.js';
+import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import { rmSync } from 'node:fs';
+import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 
 const channelStub = { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as any;
 
@@ -376,5 +381,158 @@ describe('moveAgentToHost — across two daemons', () => {
       expect(row.tokenHash).not.toBe('hash-old');
       expect(embedder.synced).toEqual([]);
     });
+  });
+});
+
+it('host move quiesces a stale STOPPED record before snapshot',async()=>{
+ const w=await makeWorld();const id=await seedRunningAgent(w,{name:'Fixture',slug:'fixture',accountId:'fixturebot',botToken:'fixture-value'});
+ const ref=w.store.getAgent(id)!.runtimeRef!;w.store.setAgentState(id,'STOPPED');
+ w.store.insertHost({id:'h2',ownerId:w.owner,kind:'cloud',provider:'mock',name:'Fixture runner',settings:{},createdAt:'now'});
+ const target=new MockProvider();w.provider.daemonId=async()=> 'fixture-source';target.daemonId=async()=> 'fixture-target';
+ let copiedRunning=false;const exp=w.provider.exportState.bind(w.provider);
+ w.provider.exportState=async r=>{copiedRunning=(await w.provider.status(r)).phase==='running';return exp(r);};
+ try {
+  await moveAgentToHost({store:w.store,secrets:w.secrets,channel:w.channel,source:w.provider,target,sleep:async()=>{}},id,'h2');
+  expect(copiedRunning).toBe(false);
+  expect(await w.provider.status(ref)).toMatchObject({phase:'absent'});
+ } finally {await w.f.close();}
+});
+
+// From the 26th audit (2026-09-23): each test is the attack, or the failure, as reported.
+
+const OWNER = 'o';
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+describe('move-host with dropPin', () => {
+  it('keeps the pin when the move is refused', async () => {
+    const b = await box();
+    b.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock2', name: 'Laptop', settings: {}, createdAt: 'now' } as never);
+    b.agent('pinned');
+    b.store.setAgentImage('pinned', 'hatchabot-runtime:derived-media');
+    markBusy('pinned');
+    try {
+      const r = await b.f.inject({ method: 'POST', url: '/v1/agents/pinned/move-host', headers: H, payload: { hostId: 'h2', dropPin: true } });
+      expect(r.statusCode).toBe(409);
+    } finally { clearBusy('pinned'); }
+    expect(b.store.getAgent('pinned')!.image).toBe('hatchabot-runtime:derived-media');
+  });
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  setStepHookForTests(undefined);
+  for (const w of worlds.splice(0)) await w.f.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe('moving between machines on this Hatchabot (audit #081, #085, #086, #087)', () => {
+  const runner = (w: World, n: string) => {
+    w.store.insertHost({ id: `h${n}`, ownerId: w.owner, name: `Runner ${n}`, kind: 'cloud', provider: `mock${n}`, settings: {}, createdAt: 'now' });
+    const p = new MockProvider();
+    w.providers.set(`mock${n}`, p);
+    return p;
+  };
+  const hasHookRun = (p: MockProvider) => p.execLog.some((c) => c[0] === 'sh' && String(c[1] ?? '').includes('on-rebuild.sh'));
+
+  it('a move undone puts back the record of what the source runs: its AI source and model', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const base = { store: w.store, secrets: w.secrets, channel: w.channel, provider: w.provider, sleep: async () => {} };
+    await w.provider.provision(await buildRuntimeSpec(base, id));
+    recordApplied(w.store, id);
+    w.store.insertHost({ id: 'h2', ownerId: w.owner, name: 'Runner 2', kind: 'cloud', provider: 'mock2', settings: {}, createdAt: 'now' });
+    w.store.insertAIProfile({ id: 'p2', ownerId: w.owner, name: 'Second source', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-4-6', secretRef: 'ai/p2', createdAt: 'now' });
+    await w.secrets.put('ai/p2', 'made-up-second-credential');
+    w.store.setAgentAIProfile(id, 'p2');
+    const target = new MockProvider({ failOn: 'start' });
+    await expect(moveAgentToHost({ ...base, source: w.provider, target }, id, 'h2')).rejects.toThrow(/rolled back/);
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p1', appliedModel: 'claude-opus-4-8' });
+  });
+
+  it('the machine a held move came from cannot be removed while Put back still needs it', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    runner(w, '2');
+    const target = runner(w, '3');
+    w.store.setAgentHost(id, 'h2');
+    const base = { store: w.store, secrets: w.secrets, channel: w.channel, sleep: async () => {} };
+    setStepHookForTests((_op, step) => { if (step === 'host-flipped') throw new SimulatedCrash(); });
+    await expect(moveAgentToHost({ ...base, source: w.provider, target }, id, 'h3')).rejects.toBeInstanceOf(SimulatedCrash);
+    setStepHookForTests(undefined);
+    const op = w.store.listOperations([id])[0]!;
+    const resume = { ...base, providerForHost: (h: string) => (w.store.getHost(h) ? (h === 'h3' ? target : w.provider) : undefined), answers: async () => false };
+    await resumeMoveHost(resume, op.id);
+    expect(w.store.getOperation(op.id)?.status).toBe('held');
+    const removal = await w.f.inject({ method: 'DELETE', url: '/v1/hosts/h2', headers: as() });
+    expect(removal.statusCode).toBe(409);
+    expect(removal.json().error).toMatch(/move to or from this host is not over/);
+    expect(w.store.getHost('h2')).toBeDefined();
+    await recoverMoveHost(resume, op.id, 'put-back');
+    expect(w.store.getOperation(op.id)?.status).toBe('rolled_back');
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+    expect((await w.f.inject({ method: 'DELETE', url: '/v1/hosts/h3', headers: as() })).statusCode).toBe(200);
+  });
+
+  it('a drop-pin move a restart undid keeps its image pin', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.setAgentImage(id, 'hatchabot-runtime:2026.7.1-2-plus-jq');
+    const target = runner(w, '2');
+    let reached!: () => void;
+    const provisioning = new Promise<void>((r) => { reached = r; });
+    // The process dies during the remote provision: this call never returns.
+    target.provision = async () => { reached(); return new Promise<never>(() => {}); };
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/move-host`, headers: as(), payload: { hostId: 'h2', dropPin: true } });
+    expect(res.statusCode).toBe(202);
+    await provisioning;
+    expect(w.store.getAgent(id)?.image).toBeUndefined(); // dropped for the move…
+    clearBusy(id);
+    newBootForTests();
+    await w.routes!.resumeOperations();
+    expect(w.store.listOperations([id])[0]?.status).toBe('rolled_back');
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING', image: 'hatchabot-runtime:2026.7.1-2-plus-jq' }); // …and back with it undone
+  });
+
+  it('a drop-pin move that fails in one go keeps its pin, and one that lands drops it', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.setAgentImage(id, 'hatchabot-runtime:2026.7.1-2-plus-jq');
+    w.store.insertHost({ id: 'h2', ownerId: w.owner, name: 'Runner 2', kind: 'cloud', provider: 'mock2', settings: {}, createdAt: 'now' });
+    w.providers.set('mock2', new MockProvider({ failOn: 'start' }));
+    const failed = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/move-host?wait=1`, headers: as(), payload: { hostId: 'h2', dropPin: true } });
+    expect(failed.statusCode).toBe(400);
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', image: 'hatchabot-runtime:2026.7.1-2-plus-jq' });
+    w.providers.set('mock2', new MockProvider());
+    const moved = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/move-host?wait=1`, headers: as(), payload: { hostId: 'h2', dropPin: true } });
+    expect(moved.statusCode).toBe(200);
+    expect(w.store.getAgent(id)?.hostId).toBe('h2');
+    expect(w.store.getAgent(id)?.image ?? null).toBeNull();
+  });
+
+  it('an agent moved while stopped stays stopped, and runs its rebuild hook when it is next started', async () => {
+    vi.stubEnv('HATCHABOT_REBUILD_POLICY', 'manual');
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    const target = runner(w, '2');
+    const moved = await moveAgentToHost({ store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
+    expect(moved.state).toBe('STOPPED');
+    expect(hasHookRun(target)).toBe(false);
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBeTruthy();
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() })).statusCode).toBe(200);
+    await vi.waitFor(() => expect(hasHookRun(target)).toBe(true));
+    await vi.waitFor(() => expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined());
+  });
+
+  it('a running agent moved runs its hook on the way, and owes nothing', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const target = runner(w, '2');
+    await moveAgentToHost({ store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
+    expect(hasHookRun(target)).toBe(true);
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
   });
 });

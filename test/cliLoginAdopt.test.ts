@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { HANDOVER_POST_BOUND_MS, botOf, gatewayRestartCommand, noAnswer, otherBotLine, tokenTurnedDown } from '../src/cli.js';
+import { HANDOVER_POST_BOUND_MS, STEP_GRACE_MS, botOf, gatewayRestartCommand, noAnswer, otherBotLine, tokenTurnedDown } from '../src/cli.js';
 
 /**
  * The deep audit of v2.177.0 (2026-11-07): what `hatchabot login` saves, and
@@ -11,6 +11,15 @@ import { HANDOVER_POST_BOUND_MS, botOf, gatewayRestartCommand, noAnswer, otherBo
  * child process against a made-up server (test/support/cliFetchFixture.mjs
  * answers fetch and refuses anything else), with a temporary HOME and a PATH
  * holding nothing.
+ *
+ * On the fixture's virtual clock (HB_CLI_FIXTURE_CLOCK=virtual): the CLI's
+ * waits of a second or more (a look every 3 s, posts sent again after 2, 4
+ * and 8 s, 30 s of grace) pass at once, with Date.now() moved on by each, so
+ * it takes every step it takes in real time, in the same order. On the real
+ * clock this file took over five minutes on GitHub's four-core runner, most of
+ * it asleep (HB-1640). How long the CLI chose to wait is the virtual time it
+ * ran (`ran`), whatever the machine's speed: the two tests that timed it on
+ * the real clock read that instead (HB-1631).
  */
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hb-cli-login-'));
@@ -30,13 +39,23 @@ function newHome(config?: string): { home: string; config: string } {
 }
 
 function cli(home: string, routes: Route[], args: string[], env: Record<string, string> = {}, input = '', timeout = 30_000) {
+  const all = { HOME: home, PATH: emptyPath, HATCHABOT_CWD: work, HB_CLI_FIXTURE: JSON.stringify(routes), HB_CLI_FIXTURE_CLOCK: 'virtual', ...env };
   const r = spawnSync(process.execPath, ['--import', './test/support/cliFetchFixture.mjs', '--import', 'tsx', 'src/cli.ts', ...args], {
-    cwd: resolve('.'), encoding: 'utf8', timeout, input,
-    env: { HOME: home, PATH: emptyPath, HATCHABOT_CWD: work, HB_CLI_FIXTURE: JSON.stringify(routes), ...env },
+    cwd: resolve('.'), encoding: 'utf8', timeout, input, env: all,
   });
   expect(r.error).toBeUndefined();
   const requests: Seen[] = r.stdout.split('\n').filter((l) => l.startsWith('FIXTURE_REQUEST ')).map((l) => JSON.parse(l.slice('FIXTURE_REQUEST '.length)));
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, requests };
+  // On the real clock spawnSync's timeout bounded how long the CLI may wait; on the virtual one its
+  // waits take no time, so the same bound is put on the virtual time it ran, to its exit (HB-1640).
+  let ran: number | undefined;
+  if (all.HB_CLI_FIXTURE_CLOCK === 'virtual') {
+    const clock = /^FIXTURE_CLOCK (\{.*\})$/m.exec(r.stdout);
+    expect(clock, 'the fixture says how long the CLI ran on its virtual clock').not.toBeNull();
+    ran = Math.max((JSON.parse(clock![1]!) as { at: number }).at, ...requests.map((x) => x.at!));
+    expect(ran, `the CLI's waits, on the virtual clock, fit in the ${timeout / 1000} s a run is given`).toBeLessThan(timeout);
+  }
+  /** `ran`: on the virtual clock, how long the CLI waited, in ms: what it chose to wait, whatever the machine's speed. */
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, requests, ran };
 }
 
 const accounts: Route = { path: '/v1/config', reply: { authMode: 'accounts' } };
@@ -245,12 +264,12 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
 
   it('a pasted token setup turns down: adopt says it is waiting, removes the agent and copies nothing', () => {
     // The step seen after the token is setup asking again: said at once, not
-    // after a 30-second guess (fifth review).
-    const started = Date.now();
+    // after a 30-second guess (fifth review). On the virtual clock: the wait
+    // it chose, not how long a loaded machine took to run it (HB-1631).
     const r = cli(newHome().home, [...base(false), { path: `/v1/agents/${agent.id}`, method: 'GET', reply: waiting },
       { path: `/v1/agents/${agent.id}/channel-token`, method: 'POST', status: 202, reply: { username: 'made_up_new_bot', stepAnswered: true } }],
     ['adopt', '/made-up/workspace', 'Kitchen Helper'], { ...env, HATCHABOT_BOT_TOKEN: '123:made-up-token' });
-    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(r.ran, 'the virtual ms the CLI waited: one look after the hand-over, not the 30 s grace').toBeLessThan(STEP_GRACE_MS);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/"Kitchen Helper" is PROVISIONING and waiting on you/);
     expect(r.requests.some((x) => x.path.endsWith('/adopt-workspace'))).toBe(false);
@@ -520,7 +539,7 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
     { status: 504, reply: { error: 'Gateway Timeout' } }, { status: 502, reply: { error: 'Bad Gateway' } }] };
   const reads = (r: { requests: Seen[] }) => r.requests.filter((x) => x.method === 'GET' && x.path === `/v1/agents/${agent.id}`).length;
   const posts = (r: { requests: Seen[] }) => r.requests.filter((x) => x.path.endsWith('/channel-token')).length;
-  /** The fixture's virtual clock (HB-1427): the CLI's waits pass at once, each request timed. */
+  /** The fixture's virtual clock (HB-1427): the CLI's waits pass at once, each request timed. Every run here is on it now (cli()); named where a test reads the requests' times. */
   const VIRTUAL = (e: Record<string, string>) => ({ ...e, HB_CLI_FIXTURE_CLOCK: 'virtual' });
   /** When each read of the agent after the last hand-over post came, in virtual ms after that post. */
   const sinceLastPost = (r: { requests: Seen[] }) => {
@@ -716,12 +735,11 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
   }, 300_000);
 
   it('a server that says: a step after the hand-over is a refusal at once, with no 30 s grace and no word of an older server', () => {
-    const started = Date.now();
     const r = cli(newHome().home, [saying, ...base(false), { path: `/v1/agents/${agent.id}`, method: 'GET', reply: waiting },
       { path: `/v1/agents/${agent.id}/channel-token`, method: 'POST', status: 202, reply: { username: 'made_up_new_bot' } }],
     ['adopt', '/made-up/workspace', 'Kitchen Helper'], BOT_ENV);
     expect(r.status).toBe(1);
-    expect(Date.now() - started).toBeLessThan(25_000);
+    expect(r.ran, 'the virtual ms the CLI waited: one look after the hand-over, not the 30 s grace').toBeLessThan(STEP_GRACE_MS);
     expect(r.stderr).toMatch(/"Kitchen Helper" is PROVISIONING and waiting on you/);
     expect(r.stderr).not.toMatch(/v2\.177/);
     expect(r.requests.some((x) => x.method === 'DELETE')).toBe(true);

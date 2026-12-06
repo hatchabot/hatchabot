@@ -15,6 +15,7 @@ import { checkpointMemory } from '../memory/checkpoint.js';
 import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
 import { slugify } from '../../domain/slug.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
+import { underWay } from '../../util/queues.js';
 
 /** A new agent as the create route's body gives it (`CreateAgent` in src/api/agents/lifecycleRoutes.ts). */
 export interface NewAgent {
@@ -123,8 +124,9 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
    * Deletes under way in this process. The page offers Delete on a DELETING
    * agent too (one a restart interrupted, HB-0265), so a second Delete while
    * the first still tears down is turned away rather than run beside it.
+   * (An underWay: the route asks `isDeleting` and turns a second away.)
    */
-  const deletesRunning = new Set<string>();
+  const deletesRunning = underWay();
 
   const create: AgentRecords['create'] = (ownerId, data, guards) => {
     // Ownership, not mere existence: without this any authenticated caller
@@ -337,9 +339,9 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
   };
 
   const whileDeleting: AgentRecords['whileDeleting'] = async (agentId, fn) => {
-    deletesRunning.add(agentId);
+    const done = deletesRunning.enter(agentId);
     try { return await fn(); } finally {
-      deletesRunning.delete(agentId);
+      done();
       // Refused before it began (another change held the agent): setup for an
       // answered bot-token step, skipped while the delete ran, goes on.
       const after = store.getAgent(agentId);
@@ -381,7 +383,7 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
     // that could not remove it leaves the hold, and Start still waits.
     { const held = holdDeleteEnds(store, agent.id); if (held) handleFor(store, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
     // A management agent takes its jail with it: the doorman and the network.
-    if (agent.ops) await providerFor(agent.hostId).removeOpsJail?.(agent.id).catch(() => {});
+    if (agent.ops) await providerFor(agent.hostId).opsJails?.removeOpsJail(agent.id).catch(() => {});
     // The runtime is gone; everything below is idempotent, so a retry after an
     // interrupted delete safely finishes the teardown.
     const channel = store.getChannelForAgent(agent.id);

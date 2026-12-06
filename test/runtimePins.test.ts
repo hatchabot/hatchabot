@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { clearStaleRuntimePins, clearStaleRuntimePinsWhenUp, listRuntimePins } from '../src/orchestrator/sources/runtimePins.js';
-import { as, makeWorld, seedRunningAgent } from './support/world.js';
+import { describe, expect, it, afterEach, vi } from 'vitest';
+import { clearStaleRuntimePins, clearStaleRuntimePinsWhenUp, createBootPinSweep, listRuntimePins } from '../src/orchestrator/sources/runtimePins.js';
+import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
+import { worlds, world } from './helpers/trackedWorlds.js';
 
 /**
  * Stale runtime pins (runtimePins.ts): a conversation pinned to a runtime the
@@ -169,5 +171,103 @@ describe('more conversations than one list call returns (report B27, 2026-10-22)
     // The first page is still the whole answer or none: one that throws is the caller's to log.
     const provider: any = { exec: async () => { throw new Error('connection closed'); } };
     await expect(listRuntimePins(provider, 'ref', 'sample')).rejects.toThrow('connection closed');
+  });
+});
+
+afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
+
+describe('an import clears conversations pinned to a runtime this machine does not configure (audit #100)', () => {
+  it('a copy made on a machine-login source, imported onto an API key, answers at once', async () => {
+    const source = await world(), target = await world();
+    const deps = (w: World) => ({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+    const id = await seedRunningAgent(source);
+    const ref = source.store.getAgent(id)!.runtimeRef!;
+    source.store.insertAIProfile({ id: 'machine-login', ownerId: source.owner, name: 'Made-up machine login', vendor: 'anthropic', kind: 'subscription', model: 'claude-opus-4-8', createdAt: 'now' });
+    source.store.setAgentAIProfile(id, 'machine-login');
+    // The made-up state carries one conversation, pinned to the Claude CLI runtime.
+    source.provider.stateStore.set(ref, Buffer.from(JSON.stringify({ runtime: 'claude-cli' })));
+    let pin: string | null = null;
+    const importState = target.provider.importState.bind(target.provider);
+    target.provider.importState = async (r, data) => { pin = (JSON.parse(data.toString()) as { runtime: string }).runtime; await importState(r, data); };
+    const exec = target.provider.exec.bind(target.provider);
+    target.provider.exec = async (r, args, opts) => {
+      const command = args.slice(0, 3).join(' ');
+      if (command === 'gateway call sessions.list') return { code: 0, stdout: JSON.stringify({ sessions: [{ key: 'agent:kitchen:main', agentRuntime: pin, runtimeSelectionLocked: false }] }), stderr: '' };
+      if (command === 'config get agents.defaults.models') return { code: 0, stdout: '{}', stderr: '' };
+      if (command === 'gateway call sessions.patch') { pin = null; return { code: 0, stdout: '{"ok":true}', stderr: '' }; }
+      // OpenClaw's answer for a stale CLI pin on a token source (docs/troubleshooting.md); nothing real is asked.
+      if (args[0] === 'agent') return pin === 'claude-cli' ? { code: 1, stdout: '', stderr: 'Not logged in · Please run /login' } : { code: 0, stdout: 'made-up answer', stderr: '' };
+      return exec(r, args, opts);
+    };
+    const copy = await exportAgent(deps(source), id);
+    const remote = await importAgent(deps(target), copy.data, { ownerId: target.owner });
+    expect(remote.state).toBe('RUNNING');
+    expect(target.provider.lastSpec?.workspace.configPatch.authMode).toBe('api-key');
+    expect(pin).toBeNull();
+    expect((await target.provider.exec(remote.runtimeRef!, ['agent', '--agent', remote.slug, '-m', 'made-up question'])).code).toBe(0);
+  });
+});
+
+describe('the boot\'s sweep of stale pins (HB-1619: its timer ends with stop())', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const sweep = (delayMs: number | undefined, agents: () => Array<Record<string, unknown>>) => {
+    const reads: string[] = [];
+    const warned: string[] = [];
+    const s = createBootPinSweep({
+      store: { localHostId: () => 'h-here', listAllActiveAgents: () => { reads.push('agents'); return agents() as never; } },
+      providerFor: () => { throw new Error('no agent here to reach'); },
+      trace: () => () => {},
+      warn: (_d, msg) => { warned.push(msg); },
+      delayMs,
+    });
+    return { s, reads, warned };
+  };
+
+  it('runs once, its delay after the start, over this machine\'s running agents; a failure is said', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { reads, warned } = sweep(60_000, () => { throw new Error('the database is closing'); });
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(reads).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toEqual(['agents']);
+    expect(warned).toEqual(['runtime.pin_sweep_failed']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('an agent stopped, or on a runner, is not asked', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { reads, warned } = sweep(1_000, () => [
+      { id: 'a1', slug: 'meal-planner', state: 'STOPPED', runtimeRef: 'docker://a1', hostId: 'h-here' },
+      { id: 'a2', slug: 'garden-notes', state: 'RUNNING', runtimeRef: 'docker://a2', hostId: 'r-away' },
+      { id: 'a3', slug: 'recipe-box', state: 'RUNNING', hostId: 'h-here' },
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reads).toEqual(['agents']);
+    expect(warned).toEqual([]);
+  });
+
+  it('stop() before it runs clears its timer, and nothing is read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { s, reads } = sweep(60_000, () => []);
+    s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reads).toEqual([]);
+  });
+
+  it('no delay is no sweep at all, as under test', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { s } = sweep(undefined, () => []);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(() => s.stop()).not.toThrow();
+  });
+
+  it('a negative delay (HATCHABOT_PINS_BOOT_MS=-5) runs it at once, as the bare timer did', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { reads } = sweep(-5, () => []);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toEqual(['agents']);
   });
 });

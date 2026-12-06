@@ -144,6 +144,48 @@ describe('coalescer', () => {
     expect(await again).toBe(3);
   });
 
+  it('keeps what a run is for (about): a joiner leaves it, and may change an object kept', async () => {
+    const runs = coalescer<string, { ask: string }>();
+    const g = gate<string>();
+    const mine = { ask: 'first' };
+    const first = runs.run('a', async () => { await g.held; return mine.ask; }, mine);
+    expect(runs.about('a')).toBe(mine);
+    expect(runs.run('a', async () => 'never', { ask: 'ignored' })).toBe(first);
+    expect(runs.about('a')).toBe(mine);
+    runs.about('a')!.ask = 'newer';
+    g.open('');
+    expect(await first).toBe('newer');
+    await settle();
+    expect(runs.about('a')).toBeUndefined();
+    expect(runs.about('never asked')).toBeUndefined();
+  });
+
+  it('a run for another thing: let go and started afresh, the older one\'s end leaving it be', async () => {
+    const runs = coalescer<string, string>();
+    const old = gate<string>();
+    const oldRun = runs.run('agent', () => old.held, 'names v1');
+    // Another list of names: not joined.
+    expect(runs.about('agent')).not.toBe('names v2');
+    runs.forget('agent');
+    const newRun = runs.run('agent', async () => 'v2', 'names v2');
+    expect(newRun).not.toBe(oldRun);
+    expect(runs.about('agent')).toBe('names v2');
+    old.open('v1');
+    expect(await oldRun).toBe('v1');
+    expect(await newRun).toBe('v2');
+  });
+
+  it('a run can let itself go in its last step, before its promise settles', async () => {
+    const runs = coalescer<string>();
+    let seenAfter: boolean | undefined;
+    const run = runs.run('a', async (current) => {
+      await Promise.resolve();
+      try { return 'done'; } finally { if (current()) runs.forget('a'); seenAfter = runs.has('a'); }
+    });
+    expect(await run).toBe('done');
+    expect(seenAfter).toBe(false);
+  });
+
   it('tells fn whether its run is still the key\'s: not after a forget', async () => {
     const runs = coalescer<boolean>();
     const kept = gate(), disowned = gate();

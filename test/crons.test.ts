@@ -4,8 +4,9 @@ import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk } from '../src/orchestrator/schedules/crons.js';
+import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk, msToEvery } from '../src/orchestrator/schedules/crons.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { until } from './helpers/until.js';
 
 /**
  * Scheduled tasks are driven entirely through the in-container `openclaw cron`
@@ -152,7 +153,6 @@ async function world(state = 'RUNNING') {
 
 describe('template tasks still waiting (HB-0231)', () => {
   const PARKED = { name: 'Weekly menu', message: 'Plan next week\'s dinners', cron: '0 9 * * 1', tz: 'UTC' };
-  const until = async (f: () => boolean) => { for (let i = 0; i < 100 && !f(); i++) await new Promise((r) => setTimeout(r, 10)); };
 
   it('the Tasks list shows them with why, and Try again adds them', async () => {
     const { store, provider, f } = await world();
@@ -179,7 +179,7 @@ describe('template tasks still waiting (HB-0231)', () => {
     store.setPendingSchedules('a1', [PARKED]);
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: as });
     expect(res.statusCode, res.body).toBe(200);
-    await until(() => store.getPendingSchedules('a1').length === 0);
+    await until('the waiting task added once the agent answered', () => store.getPendingSchedules('a1').length === 0);
     expect(store.getPendingSchedules('a1')).toEqual([]);
     expect(provider.execLog.some((c) => c[0] === 'cron' && c[1] === 'add' && c.includes('Weekly menu'))).toBe(true);
   });
@@ -985,3 +985,13 @@ describe("OpenClaw's own tasks (2026-09-25)", () => {
   });
 });
 
+describe('msToEvery (10th audit: 20s intervals became "0m")', () => {
+  it('is seconds-accurate and never emits a zero interval', () => {
+    expect(msToEvery(20_000)).toBe('20s');
+    expect(msToEvery(90_000)).toBe('90s');
+    expect(msToEvery(60_000)).toBe('1m');
+    expect(msToEvery(15 * 60_000)).toBe('15m');
+    expect(msToEvery(2 * 3_600_000)).toBe('2h');
+    expect(msToEvery(1)).toBe('1s'); // floor, not 0
+  });
+});

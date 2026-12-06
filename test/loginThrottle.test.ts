@@ -1,6 +1,9 @@
 import Fastify from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, beforeEach } from 'vitest';
 import { registerAuth, _resetLoginThrottle } from '../src/api/signIn/auth.js';
+import { Store } from '../src/store/store.js';
+import Database from 'better-sqlite3';
+import { viaServe } from './helpers/viaServe.js';
 
 async function app(password = 'pw') {
   const f = Fastify();
@@ -21,4 +24,36 @@ describe('password login throttle (audit 2026-09-13)', () => {
     expect((await f.inject({ method: 'POST', url: '/v1/login', payload: { password: 'pw' } })).statusCode).toBe(429);
     await f.close();
   }, 15_000);
+});
+
+describe('login throttle', () => {
+  beforeEach(() => _resetLoginThrottle());
+  afterEach(() => { delete process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; });
+
+  async function accounts() {
+    const store = new Store(new Database(':memory:'));
+    const f = Fastify();
+    await registerAuth(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
+    await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'robin', password: 'correct-horse' } });
+    return f;
+  }
+  // Through tailscale serve's listener, the only one where the forwarded address is the client's (HB-1239).
+  const attempt = async (f: any, username: string, from: string) =>
+    (await viaServe(f)).inject({ method: 'POST', url: '/v1/login', payload: { username, password: 'wrong-guess' }, headers: { 'x-forwarded-for': from } });
+
+  it('behind a proxy, one client cannot lock everyone out', async () => {
+    process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '3';
+    const f = await accounts();
+    for (let i = 0; i < 3; i++) await attempt(f, `guess${i}`, '100.64.0.7');
+    expect((await attempt(f, 'guess9', '100.64.0.7')).statusCode).toBe(429); // that client is done
+    expect((await attempt(f, 'guess9', '100.64.0.8')).statusCode).toBe(401); // the next person is not
+  });
+
+  it('the account under attack is throttled even from a new address each time', async () => {
+    process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '3';
+    const f = await accounts();
+    for (let i = 0; i < 3; i++) await attempt(f, 'robin', `100.64.1.${i}`);
+    expect((await attempt(f, 'robin', '100.64.1.99')).statusCode).toBe(429);
+    expect((await attempt(f, 'someone-else', '100.64.1.99')).statusCode).toBe(401);
+  });
 });

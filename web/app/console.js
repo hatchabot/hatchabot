@@ -2,6 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleFromHash, consoleGuest, consoleGuestAgentId,
+   consoleHashTried, consoleTabs, consoleUnloadAll, consoleUrl, markConsoleSeen, openGateway, renderConsoleTabs */
 
 // ---- Console tabs and the quick switcher (Chris, 2026-10-07) ------------------
 // One frame per open agent, so switching is instant and keeps its place. At
@@ -10,7 +12,9 @@
 // unloads them all, so no WebSocket or token outlives the panel; the tab list
 // itself is remembered on this device.
 const CONSOLE_TABS_KEY = 'hb-console-tabs', CONSOLE_LIVE = 5;
-let consoleTicket = 0, consoleOpening = 0, consoleHashTried = false;
+// Each pick, switch or close of the console is a turn of latest('console'): an open still waiting on the network is no
+// longer wanted once another is taken (and openWebChat, web/app/sheet.js, takes one too).
+let consoleOpening = 0, consoleHashTried = false;
 let consoleTabs = []; // { id, slug, frame?, url?, used }
 function consoleSaveTabs() { try { localStorage.setItem(CONSOLE_TABS_KEY, JSON.stringify(consoleTabs.map(t => t.id))); } catch {} }
 function consoleSavedTabIds() {
@@ -134,7 +138,7 @@ function renderConsoleChannels(a) {
 function consoleSwitchTo(id, view) {
   const t = consoleTabs.find(x => x.id === id);
   if (!$('consoleDlg').open || consoleGuest || !t?.frame || !t.url) return false;
-  consoleTicket++; // an open still waiting on the network is no longer wanted
+  latest('console'); // an open still waiting on the network is no longer wanted
   consoleShow(id);
   const a = (agents || []).find(x => x.id === id);
   if (view) { t.url = consoleViewUrl(id, t.slug, view, t.url); t.frame.src = t.url; }
@@ -179,7 +183,7 @@ function consoleMoveTab(id, to) {
   return true;
 }
 function renderConsoleTabs() {
-  const box = $('consoleTabs');
+  const box = $('consoleTabBar');
   // Drawn again under a drag (a poll), the tab in hand is gone and the drag with it: drawn when it ends.
   if (consoleDragId) return;
   box.hidden = consoleGuest || !consoleTabs.length;
@@ -193,7 +197,7 @@ function renderConsoleTabs() {
   })}`;
   box.querySelector('.ctab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
-$('consoleTabs')?.addEventListener('click', (e) => {
+$('consoleTabBar')?.addEventListener('click', (e) => {
   const x = e.target.closest('[data-x]'); if (x) { closeConsoleTab(x.dataset.x); return; }
   const go = e.target.closest('[data-id]'); if (!go) return;
   const t = consoleTabs.find(y => y.id === go.dataset.id); if (t) void openGateway(t.id, t.slug);
@@ -202,7 +206,7 @@ $('consoleTabs')?.addEventListener('click', (e) => {
 // The tabs in the order you want: drag one onto another (it lands on the side you drop it), or with
 // the keyboard on a tab, Alt+← and Alt+→. A phone has no tab bar (its title opens the switcher).
 {
-  const box = $('consoleTabs');
+  const box = $('consoleTabBar');
   const clear = () => { for (const el of box.querySelectorAll('.dropb, .dropa, .dragging')) el.classList.remove('dropb', 'dropa', 'dragging'); };
   /** The tab under the pointer and whether the pointer is past its middle; none when it is the one in hand. */
   const over = (e) => {
@@ -316,7 +320,7 @@ document.addEventListener('keydown', consoleKeys);
 $('consoleDlg')?.addEventListener('close', () => {
   markConsoleSeen(consoleSeenAgent());
   if ($('consoleDlg').open) return;
-  consoleTicket++;
+  latest('console');
   // Only an address this console put there (Esc): after closeConsole() it is
   // gone already, and one in the bar now was set since — a #console= link
   // whose hashchange has not run yet, which clearing left unopened (2026-10-10).
@@ -417,9 +421,9 @@ async function consoleNothingWaiting(id) {
  * only while this panel, for this agent, is still open.
  */
 async function autoApproveConsole(id) {
-  const frame = $('consoleFrame'), ticket = consoleTicket, epoch = voiceEpoch, person = pagePerson;
+  const frame = $('consoleFrame'), ticket = latest.now('console'), epoch = latest.now('voice'), person = pagePerson;
   const stillOurs = () => $('consoleDlg').open && consoleAgentId === id && $('consoleFrame') === frame && frame.isConnected
-    && ticket === consoleTicket && epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut;
+    && ticket.ok() && epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
   if (!stillOurs()) return;
   // The first time this browser opens this agent, OpenClaw shows a "pairing
   // required" screen until it is approved. Cover it with our own calm
@@ -486,14 +490,13 @@ async function autoApproveConsole(id) {
 }
 
 async function approveConsoleBrowser(btn) {
-  const id = consoleAgentId, frame = $('consoleFrame'), url = consoleUrl, ticket = consoleTicket, epoch = voiceEpoch, person = pagePerson;
+  const id = consoleAgentId, frame = $('consoleFrame'), url = consoleUrl, ticket = latest.now('console'), epoch = latest.now('voice'), person = pagePerson;
   const current = () => $('consoleDlg').open && consoleAgentId === id && $('consoleFrame') === frame && frame.isConnected
-    && ticket === consoleTicket && epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut;
+    && ticket.ok() && epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
   if (!current()) return;
-  btn.disabled = true;
   /** Not sure the approval was this browser's: its pairing screen is looked for once it has reloaded. */
   let watch = false;
-  try {
+  await withBusy(btn, async () => {
     let r, err;
     try { r = await api(`/v1/agents/${id}/console/approve`, { method: 'POST', body: {} }); } catch (e) { err = e; }
     if (!current()) return;
@@ -515,7 +518,7 @@ async function approveConsoleBrowser(btn) {
       // A request found and not approved stays on the button (HB-1134); it was "Nothing to approve."
       toast(err ? err.message : 'This browser was not approved. Try again in a moment.', 9000);
     }
-  } finally { if (current()) btn.disabled = false; }
+  }, { current });
   if (!watch) return;
   await sleep(1500);
   await consolePairingWatch(frame, current);
@@ -584,8 +587,8 @@ function consoleViewUrl(id, slug, view, existing = '') {
 let consoleLoadWait = 0;
 async function openGateway(id, slug, view) {
   if (view !== undefined && view !== 'voice-settings' && view !== 'chat') return toast('That console view is not available.');
-  const epoch = voiceEpoch, person = pagePerson;
-  const viewAllowed = () => !view || (epoch === voiceEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut && !!v2Find(id) && v2Mine(v2Find(id)));
+  const epoch = latest.now('voice'), person = pagePerson;
+  const viewAllowed = () => !view || (epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut && !!v2Find(id) && v2Mine(v2Find(id)));
   if (!viewAllowed()) return;
   if (view) slug = v2Find(id).slug;
   // OpenClaw's own Control UI: an ADMIN console with a terminal, not a chat
@@ -619,8 +622,8 @@ async function openGateway(id, slug, view) {
   // A newer pick (another tab, the switcher) or closing this tab supersedes
   // this open while it waits on the network: it then stops, rather than take
   // the panel back when its answer lands.
-  const ticket = ++consoleTicket;
-  const current = () => $('consoleDlg').open && ticket === consoleTicket && consoleTabs.some(t => t.id === id && t.frame) && viewAllowed();
+  const ticket = latest('console');
+  const current = () => $('consoleDlg').open && ticket.ok() && consoleTabs.some(t => t.id === id && t.frame) && viewAllowed();
   // The panel opens NOW, with a spinner: the access and gateway reads below,
   // and then the console's own load, took seconds on a slow link, during
   // which a tap on the icon seemed to do nothing (Chris, 2026-10-23).
@@ -723,7 +726,7 @@ function consoleCoverSay(text) {
 }
 
 function closeConsole() {
-  consoleTicket++;
+  latest('console');
   clearTimeout(consoleLoadWait); consoleLoadWait = 0;
   markConsoleSeen(consoleSeenAgent()); // what it showed, before its frames go (the close event comes after)
   // Drop the frames so their WebSockets close and the tokens leave the DOM.

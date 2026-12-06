@@ -135,7 +135,7 @@ export interface EditCaller {
   holdName(key: string): boolean;
   /** At the public address, the second factor again: the refusal to answer, or undefined. */
   stepUp(): EditRefusal | undefined;
-  /** The model change in the ledger, with who made it and how (the routes' recordLedger, against the models as they were before the body was read). */
+  /** The model change in the ledger, with who made it and how (the request ledger's recordLedger, src/api/usage/requestLedger.ts, against the models as they were before the body was read). */
   ledger(source: 'model' | 'source-switch'): void;
 }
 

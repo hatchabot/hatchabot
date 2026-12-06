@@ -153,7 +153,7 @@ describe('which builds get it (buildRuntimeSpec)', () => {
     const secrets = { put: async (r: string, v: string) => { map.set(r, v); }, get: async (r: string) => map.get(r) ?? '', delete: async (r: string) => { map.delete(r); } };
     const provider = new MockProvider();
     provider.imageOpenclawVersion = version;
-    (provider as any).agentProxySource = async () => '172.18.0.1';
+    provider.hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, hostAddressForAgents: async () => undefined, agentProxySource: async () => '172.18.0.1' };
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'sk-test');

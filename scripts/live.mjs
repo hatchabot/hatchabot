@@ -48,6 +48,21 @@ const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agen
   'src/orchestrator/coordination/renderRefusals.ts', 'src/domain/modelRefs.ts', 'src/domain/sharePaths.ts', 'src/domain/slug.ts',
   'src/domain/memoryCap.ts', 'src/orchestrator/settings/fleetKeys.ts',
   { path: 'src/orchestrator/lifecycle/modelRuntime.ts', near: /switchableModelsFor/ }];
+/**
+ * The clean installs' area: what an install or an upgrade runs, and what
+ * changes an install in place. The installer and setup; the upgrade every
+ * user runs (`hbt upgrade`, which the test runs), its helpers, the restart
+ * onto the new release and what it resolves and checks; the timers that
+ * start an upgrade (follow-channel.sh, and follow-latest.sh with
+ * deploy-release.sh, which put every release on the main machine before any
+ * live test runs); and the uninstall. A change to none of them made any test
+ * due (HB-1630); test/liveTests.test.ts fails when a script the install or
+ * an upgrade runs is in no test's area.
+ */
+const INSTALL = ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/systemd-quote.sh', 'scripts/with-docker.sh', 'scripts/build-bundle.sh',
+  'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json',
+  'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/release-target.sh', 'scripts/release-manifest.sh',
+  'scripts/follow-channel.sh', 'scripts/follow-tries.sh', 'scripts/follow-latest.sh', 'scripts/deploy-release.sh', 'scripts/uninstall.sh'];
 export const LIVE_TESTS = [
   {
     // --check-hook: this checkout's pre-push must run the check too; anything
@@ -61,7 +76,7 @@ export const LIVE_TESTS = [
     name: 'runner-scenarios', cmd: ['node', 'scripts/runner-scenarios.mjs'], against: 'install', minutes: '20–40', aiTurns: false,
     needs: 'a runner (Settings → Hosts); pass -- --runner "<name>", and --old-image <a pre-2026.8 image on it> once it is current',
     proves: 'moves and rebuilds between this machine and a runner across OpenClaw versions; each machine\'s memory search; Install image',
-    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
+    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/domain/dockerNames.ts', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
       { path: ROUTES, near: /'\/v1\/agents\/:id\/(rebuild|events)'/ }, { path: 'src/api/machine/embedderRoutes.ts', near: /'\/v1\/(embedder|embed-)/ }, { path: 'src/api/machine/machineRoutes.ts', near: /'\/v1\/hosts/ }, { path: 'src/api/machine/healthRoutes.ts', near: /'\/v1\/agents\/:id\/events'/ },
       // Move-host's route and its rules moved to the moves, import and export service (HB-0808 step 12).
       'src/orchestrator/transfer/moves.ts', { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/:id\/move-host'/ },
@@ -160,7 +175,7 @@ export const LIVE_TESTS = [
     name: 'restore-drill', cmd: ['bash', 'scripts/restore-drill.sh'], against: 'install', minutes: '10–60', aiTurns: false,
     needs: 'a nightly backup set (newest by default)',
     proves: 'the newest complete backup restores, every agent\'s archive into its own throwaway volume with no network, without touching the live system; its record lands under <backups>/drills',
-    area: ['scripts/backup-volumes.sh', 'scripts/restore-drill.sh', 'src/orchestrator/backups/backupFiles.ts', 'src/orchestrator/backups/drills.ts', 'src/orchestrator/transfer/transfer.ts'],
+    area: ['scripts/backup-volumes.sh', 'scripts/restore-drill.sh', 'scripts/backup-owner.sh', 'scripts/service-env.sh', 'src/orchestrator/backups/backupFiles.ts', 'src/orchestrator/backups/drills.ts', 'src/orchestrator/transfer/transfer.ts'],
   },
   {
     name: 'upgrade-check', cmd: ['bash', 'scripts/upgrade-check.sh'], against: 'checkout', minutes: '2–5', aiTurns: false, parallel: true,
@@ -179,13 +194,13 @@ export const LIVE_TESTS = [
     name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'checkout', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
     needs: 'LXD on this machine; pass -- --ai-source "<an AI source name>"; stop the VM afterwards',
     proves: 'a stranger\'s install on a brand-new Linux machine, and the first things a new owner does',
-    area: ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/build-bundle.sh', 'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json'],
+    area: INSTALL,
   },
   {
     name: 'clean-install-ubuntu-2204', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'ubuntu:22.04'], against: 'checkout', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
     needs: 'as clean-install; the oldest glibc the bundle supports (2.35)',
     proves: 'the clean install on Ubuntu 22.04 (a glibc bug broke stable there once)',
-    area: ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/build-bundle.sh', 'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json'],
+    area: INSTALL,
   },
   {
     name: 'clean-install-debian-12', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'hb-debian-12'], against: 'checkout', endsOnRelease: true, minutes: '5–40', aiTurns: 'about eight',
@@ -193,7 +208,7 @@ export const LIVE_TESTS = [
     // image, prepared once into a local LXD image, runs on either CPU (2026-10-09).
     needs: 'as clean-install, plus the local LXD image hb-debian-12 (scripts/make-debian-test-image.sh, once)',
     proves: 'the clean install on Debian 12',
-    area: ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/build-bundle.sh', 'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'scripts/make-debian-test-image.sh', 'package.json', 'package-lock.json'],
+    area: [...INSTALL, 'scripts/make-debian-test-image.sh'],
   },
   {
     name: 'shared-host', cmd: ['bash', 'scripts/shared-host-test.sh'], against: 'checkout', minutes: '30+', aiTurns: false,

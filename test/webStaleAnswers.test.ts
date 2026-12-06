@@ -12,6 +12,7 @@ import vm from 'node:vm';
 import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 import { resolveParamValues, type TemplateParam } from '../src/orchestrator/transfer/template.js';
+import { regexpEscape } from '../src/domain/regexpEscape.js';
 
 const html = readPage(new URL('../web/index.html', import.meta.url).pathname); // with its scripts (web/app/, HB-0811)
 const js = readPageScripts(new URL('../web/index.html', import.meta.url).pathname).map((s) => s.code).join('\n');
@@ -96,6 +97,8 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     agents: AGENTS.map((a) => ({ ...a })), profiles: PROFILES, agentClasses: [], appConfig: { authMode: 'accounts' },
     api: async (url: string, init?: { method?: string; body?: Record<string, unknown> }) => { calls.push({ url, ...init }); return {}; },
     confirm: () => true, prompt: () => '', toast: noop, refresh: async () => {},
+    // The page's own dialog (askConfirm, askText: HB-1626), answered as the browser's box was, by this page's confirm and prompt.
+    askConfirm: async (text: string) => c.confirm(text), askText: async (text: string, o?: { value?: string }) => c.prompt(text, o?.value ?? ''),
     editDlg: { open: false, close: () => closed.push('edit') }, v2AgentDlg: { open: false }, v2AgentId: null, editParamsFills: 0, inviteDlg: { open: false, showModal() { this.open = true; } }, proposalsDlg: { showModal: noop },
     peersLoadedFor: null, peersCurrent: null, peerCandidates: [], sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, ago: () => 'just now',
@@ -107,14 +110,14 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), // the sheet's record of unsaved edits (HB-0475): not what these check
     onRepoPublic: noop, onParamTypeChange: noop, v2CtlDrawn: () => '',
     invWebFor: null, invShare: null, proposalsMasterId: null,
-    sharingEpoch: 0, sharingView: 0, sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
-    spendRange: 'week', spendAgents: [], spendChartSeq: 0, spendChartHTML: (d: unknown) => JSON.stringify(d),
+    sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
+    spendRange: 'week', spendAgents: [], spendChartHTML: (d: unknown) => JSON.stringify(d),
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
   // Whose forms an answer is drawn in, and where it is said: the page's own helpers (forAgent, agentPrefix, and the saves, reads and fills
   // built on it), and the forms' shared buttons, held by a press and given back to its own agent's forms (HB-1484).
-  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'inviteCurrent', 'sharingRead', 'sharingPage', ...names]) vm.runInContext(source(n), c);
+  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'inviteCurrent', 'sharingRead', 'sharingPage', 'withBusy', ...names]) vm.runInContext(source(n), c);
   for (const n of ['sheetPresses', 'sheetListSaves', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS', 'HANDLE_LINK', 'HANDLE_MAX']) vm.runInContext(constant(n), c);
   vm.runInContext("const v2Find = id => agents.find(a => a.id === id); const v2Mine = a => !a.role || a.role === 'owner';", c);
   return { c: c as Record<string, any>, $, calls, closed };
@@ -234,7 +237,7 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     expect(peers.calls.map((x) => [x.method, x.url, x.body])).toEqual([
       ['PUT', '/v1/agents/a1/peers/a2', { allowActions: false, asksBack: true }],
       ['POST', '/v1/agents/a1/rebuild', { stoppedWaits: true }], ['POST', '/v1/agents/a2/rebuild', { stoppedWaits: true }]]);
-    expect(asked).toEqual([expect.stringMatching(new RegExp(`^Saved: Soccer Schedule answers Homework Helper's questions, and can ask Homework Helper too\\.\\n\\nRebuild "Homework Helper" and "Soccer Schedule" now so both take the change\\?[^]*\\n\\n${note.replace(/[.?]/g, '\\$&')}$`))]);
+    expect(asked).toEqual([expect.stringMatching(new RegExp(`^Saved: Soccer Schedule answers Homework Helper's questions, and can ask Homework Helper too\\.\\n\\nRebuild "Homework Helper" and "Soccer Schedule" now so both take the change\\?[^]*\\n\\n${regexpEscape(note)}$`))]);
     expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper… Soccer Schedule is not running, so it stays that way and takes the change at its next start.']);
     expect(peers.$('agentPeerList').innerHTML).toMatch(/both ways: it can ask Homework Helper too/);
   });
@@ -292,6 +295,8 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     peerPicked(peers);
     peers.c.peerCandidates = LINKED.candidates;
     const first = peers.c.removePeer('a2', 'Soccer Schedule');
+    // Sent once its question is answered (the page's own dialog, HB-1626, which takes the taps meanwhile).
+    for (let i = 0; i < 20 && !peers.calls.length; i++) await Promise.resolve();
     // Was: nothing held, so a second × (a double tap) sent a second DELETE, and both offered the same rebuilds.
     expect([peers.$('peerApplyBtn').disabled, xs.map((x) => x.disabled)]).toEqual([true, [true, true]]);
     await peers.c.removePeer('a2', 'Soccer Schedule');
@@ -303,6 +308,7 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     // Its answer under another agent's forms: their Apply and ×s left as that agent has them.
     del = gate();
     const second = peers.c.removePeer('a2', 'Soccer Schedule');
+    for (let i = 0; i < 20 && peers.calls.length < 2; i++) await Promise.resolve();
     peers.c.editAgentId = 'a2'; peers.c.sheetButton('peerApplyBtn', 'a2');
     xs.forEach((x) => { x.disabled = false; });
     del.open({ candidates: [], needRebuild: [] }); await second;
@@ -430,7 +436,7 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
       ['signed out', (c) => { c.pageSignedOut = true; }],
       ['another person', (c) => { c.pagePerson = 'synthetic-other'; }],
       ['away', (c) => { c.pagePersonAway = true; }],
-      ['sharing put away', (c) => { c.sharingEpoch++; }],
+      ['sharing put away', (c) => { c.latest('sharing'); }],
     ];
     for (const [end, change] of ends) {
       for (const fails of [false, true]) {

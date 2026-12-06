@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
+import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import type { Host } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { pingRunner } from '../../providers/resolveProvider.js';
@@ -27,10 +28,10 @@ export const IMAGE_COPY = 'image_copy';
  * drained and removed.
  *
  * Its state, sorted (HB-0809): none of its own. A removal under way holds
- * the registry's `removingHosts` (moves, imports and new agents refuse such a
- * host too), reached through `beginRemoval` and `endRemoval`; the providers
- * and the runners' memory search services it forgets are the registry's
- * caches.
+ * the host providers' `removingHosts` (hostProviders.ts: moves, imports and
+ * new agents refuse such a host too), reached through `beginRemoval`, which
+ * hands back what lets it go; the providers it forgets are theirs, and the
+ * runners' memory search services the memory search service's.
  *
  * Nothing here knows about HTTP: a route checks who is asking (only the
  * machine's owner adds, drains or removes one), asks this, and words the
@@ -74,9 +75,8 @@ export interface HostsDeps {
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** A stop by hand: a budget's pause no longer holds the agent (budgets.ts). */
   disownPauseOnStop: (agentId: string) => void;
-  /** Hold the host for its removal: false when one is under way. Nothing new is placed on a held host. */
-  beginRemoval: (hostId: string) => boolean;
-  endRemoval: (hostId: string) => void;
+  /** Hold the host for its removal: what lets it go, or undefined when one is under way. Nothing new is placed on a held host. */
+  beginRemoval: (hostId: string) => (() => void) | undefined;
   /** The runner's memory search service, and forgetting it and the host's providers once the row is gone. */
   embedderOf: (hostId: string) => { remove(onMachine: boolean): Promise<{ leftThere?: string }> };
   forgetEmbedder: (hostId: string) => void;
@@ -89,7 +89,7 @@ export interface HostsDeps {
  * A Docker address as one spelling, whatever its case or trailing slash: what
  * sameEndpoint compares, and the key Add holds one address at a time by (HB-1119).
  */
-export const endpointKey = (v: unknown): string => String(v ?? '').trim().replace(/\/+$/, '').toLowerCase();
+export const endpointKey = (v: unknown): string => withoutTrailingSlashes(String(v ?? '').trim()).toLowerCase();
 
 /** One Docker address written two ways (case, a trailing slash) is the same. */
 export const sameEndpoint = (a: unknown, b: unknown) => !!endpointKey(a) && endpointKey(a) === endpointKey(b);
@@ -135,7 +135,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     // cached probe, the same one every call to it goes through): the home
     // screen's machine line and its alert (2026-10-05).
     const reach = new Map(await Promise.all(hosts.filter((h) => h.kind !== 'local').map(async (h) =>
-      [h.id, await (async () => (await providerFor(h.id).reachable?.()) ?? true)().catch(() => undefined)] as const)));
+      [h.id, await (async () => (await providerFor(h.id).runner?.reachable()) ?? true)().catch(() => undefined)] as const)));
     // A machine's settings (a runner's Docker address) are its owner's: a
     // member is listed only this machine and their own, and gets no settings
     // of a machine that is not theirs (HB-0059).
@@ -291,7 +291,8 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     { const busy = inUse(host.id); if (busy && !(busy.code === IMAGE_COPY && opts.stopImageCopy)) return { refused: busy }; }
     // Reserved until the row is gone: nothing new is placed on it meanwhile,
     // and no new copy starts there once this one is stopped.
-    if (!deps.beginRemoval(host.id)) return { going: true };
+    const held = deps.beginRemoval(host.id);
+    if (!held) return { going: true };
     try {
       // Remove anyway (HB-1254): the copy's docker killed, its operation failed
       // "Stopped: …", and waited for. Before, it went on pulling or loading
@@ -306,7 +307,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
       // and the service's key and state here either way. Not answering, they
       // stay there, and the owner is told what to remove by hand.
       const p = providerFor(host.id);
-      const answers = p.reachable ? await p.reachable().catch(() => false) : true;
+      const answers = p.runner ? await p.runner.reachable().catch(() => false) : true;
       // A runner row that is this machine's own Docker under another name (the
       // move's cardinal hazard, moveHost.ts) holds THIS machine's service and
       // browsers: nothing there is touched unless the daemons are known to differ.
@@ -323,16 +324,17 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
       // machine was asked keeps its browser and memory search key (HB-0275).
       { const busy = inUse(host.id); if (busy) return { refused: busy }; }
       const left: string[] = [];
-      if (reachable && p.listBrowsers && p.stopBrowser) {
-        for (const b of await p.listBrowsers().catch(() => [])) {
-          await p.stopBrowser(b.agentContainer).catch(() => { left.push(b.name); });
+      const browsers = p.agentBrowsers;
+      if (reachable && browsers) {
+        for (const b of await browsers.listBrowsers().catch(() => [])) {
+          await browsers.stopBrowser(b.agentContainer).catch(() => { left.push(b.name); });
         }
       }
       // Finished one-shots too: one Docker stopped mid-restore keeps the
       // agent's archive (/tmp/s.tgz), and the 10-minute sweep never visits a
       // runner Hatchabot no longer knows (HB-0512). Exited ones only.
-      if (reachable && p.sweepOneShots) {
-        await p.sweepOneShots({ created: false, orThrow: true }).catch(() => { left.push('stopped helper containers labelled hatchabot.oneshot'); });
+      if (reachable && p.oneShots) {
+        await p.oneShots.sweepOneShots({ created: false, orThrow: true }).catch(() => { left.push('stopped helper containers labelled hatchabot.oneshot'); });
       }
       const svc = deps.embedderOf(host.id);
       const emb = await svc.remove(reachable).catch((err) => ({ leftThere: String((err as Error)?.message ?? err).slice(0, 200) }));
@@ -357,7 +359,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
           : undefined;
       trace()('host.removed', { host: host.id, reachable, ...(warning ? { leftThere: warning } : {}) });
       return { ok: true, ...(warning ? { warning } : {}) };
-    } finally { deps.endRemoval(host.id); }
+    } finally { held(); }
   };
 
   return { list, addProblem, add, drain, inUse, remove };

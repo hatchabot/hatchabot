@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { coalescer } from '../src/util/queues.js';
 import Database from 'better-sqlite3';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -297,7 +298,7 @@ describe('the sweep keeps each machine\'s profiles in step with its agents', () 
     }
     const p = new MockProvider();
     const logs: Array<[string | undefined, string, Record<string, unknown>]> = [];
-    const deps = { store, hostIds: () => ['h1'], providerFor: () => p, log: (a: string | undefined, e: string, d: Record<string, unknown>) => { logs.push([a, e, d]); }, state: { sweeping: new Map(), buildFailed: new Map(), sizes: new Map() } };
+    const deps = { store, hostIds: () => ['h1'], providerFor: () => p, log: (a: string | undefined, e: string, d: Record<string, unknown>) => { logs.push([a, e, d]); }, state: { sweeping: coalescer<void>(), buildFailed: new Map(), sizes: new Map() } };
     return { store, p, deps, logs };
   }
 

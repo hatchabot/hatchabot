@@ -23,6 +23,7 @@ function run(env: string, serving = '', os = 'Linux') {
   const home = join(root, 'home'), bin = join(root, 'bin'), work = join(root, 'work');
   for (const d of [home, bin, join(work, 'scripts')]) mkdirSync(d, { recursive: true });
   writeFileSync(join(work, 'scripts', 'first-run-link.sh'), readFileSync('scripts/first-run-link.sh'), { mode: 0o755 });
+  writeFileSync(join(work, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(work, '.env'), env);
   // Answers (a first run, setup code needed) only at `serving`.
   writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(join(root, 'curl.log'))}\n[ -n ${JSON.stringify(serving)} ] && [ "\${@: -1}" = ${JSON.stringify(serving)} ] && { echo '{"needsSetup":true}'; exit 0; }\nexit 7\n`, { mode: 0o755 });

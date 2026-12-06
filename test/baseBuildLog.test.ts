@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createRuntimeImages, type RuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
+import { until } from './helpers/until.js';
 
 /**
  * The base build's log (HB-0878). It could not be opened (a directory at its
@@ -35,14 +36,32 @@ function shim(body: string): void {
 
 const logPath = () => join(dir, 'data', 'derived-builds', '_base.log');
 
-async function settled(): Promise<ReturnType<RuntimeImages['baseBuildNow']>> {
-  const until = Date.now() + 10_000;
-  while (images.baseBuildNow().running) {
-    if (Date.now() > until) throw new Error('the base build never ended');
-    await new Promise((r) => setTimeout(r, 20));
-  }
+/**
+ * The build's outcome, once it has ended. How soon is not the check (a loaded machine stretches it, HB-1631): a build
+ * that does not end when it should (a log failed under a script that prints for ever, a part that holds its output a
+ * minute) fails here, at 25 s, saying so.
+ */
+async function settled(ms = 25_000): Promise<ReturnType<RuntimeImages['baseBuildNow']>> {
+  await until('the base build to end', () => !images.baseBuildNow().running, { ms });
   return images.baseBuildNow();
 }
+/**
+ * The log's grace in these tests: past every wait here, so an outcome comes from the log's end (its close, or its
+ * error), never from the grace running out. With `out.end(byExitCode)` made `out.end()`, every build here ended at
+ * the default grace of 10 s, inside settled's wait, and passed (HB-1631 review). test/buildLog.test.ts holds the
+ * grace itself to the time it is given.
+ */
+const GRACE_PAST_EVERY_WAIT = 60 * 60_000;
+/**
+ * The wait for a build that was stopped (its time limit, the service) to end, and for what it ran to be gone: its
+ * processes are killed, so well inside the test's own 30 s, and far short of the two minutes its hung part would
+ * live, so a part not killed fails this wait by name, not the test's timeout (HB-1631 review).
+ */
+const STOPPED_MS = 10_000;
+/** Gone, once its parent's end has let it be reaped (a zombie still answers a signal). */
+const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+/** The pid a shim wrote to `file`, once it has. */
+const pidIn = async (file: string) => Number(await until(`the shim to write its pid to ${file}`, () => existsSync(file) && readFileSync(file, 'utf8').trim()));
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'hb-base-log-'));
@@ -56,6 +75,7 @@ beforeEach(() => {
     dataDir: join(dir, 'data'),
     notify: async (_owner, body) => { told.push(body); },
     log: { info: () => {}, error: () => {} },
+    baseLogGraceMs: GRACE_PAST_EVERY_WAIT,
   });
 });
 
@@ -74,8 +94,7 @@ describe('the base build log (HB-0878)', () => {
     expect(b.ok).toBe(false);
     expect(b.error).toMatch(/build log .*_base\.log could not be written: .*EISDIR/);
     expect(existsSync(join(dir, 'ran'))).toBe(false);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(told.join('\n')).toMatch(/FAILED to build/);
+    await until('the owner to be told the build failed', () => /FAILED to build/.test(told.join('\n')));
   });
 
   it.runIf(existsSync('/dev/full'))('a log that fails part-way stops the script, and the build is running until it has stopped', async () => {
@@ -85,16 +104,14 @@ describe('the base build log (HB-0878)', () => {
     shim(`echo $$ > "${pidFile}"; while :; do echo step; done`);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     symlinkSync('/dev/full', logPath()); // opens, then every write is ENOSPC
-    const started = Date.now();
     images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
     const b = await settled();
-    expect(Date.now() - started).toBeLessThan(8_000);
     expect(b.ok).toBe(false);
     expect(b.error).toMatch(/could not be written: .*ENOSPC/);
     const pid = Number(readFileSync(pidFile, 'utf8'));
     expect(pid).toBeGreaterThan(1);
     expect(() => process.kill(pid, 0)).toThrow(); // gone, not left building
-  }, 15_000);
+  });
 
   it.runIf(existsSync(tool('mkfifo')) && existsSync(tool('sleep')))('a log that fails after the script has exited, while its output is still open, still settles', async () => {
     // The script exits at once; a part it left running holds its output open
@@ -107,7 +124,8 @@ describe('the base build log (HB-0878)', () => {
     const sleep = tool('sleep');
     const pidFile = join(dir, 'pid');
     const go = join(dir, 'go');
-    shim(`echo $$ > "${pidFile}"; echo first; (while [ ! -e "${go}" ]; do ${sleep} 0.05; done; echo late; ${sleep} 0.5; echo later; ${sleep} 0.5) & exit 0`);
+    // The part's wait is bounded (20 s), and the test lets it go in a finally, so none outlives the test's folder.
+    shim(`echo $$ > "${pidFile}"; echo first; (n=0; while [ ! -e "${go}" ] && [ "$n" -lt 400 ]; do ${sleep} 0.05; n=$((n + 1)); done; echo late; ${sleep} 0.5; echo later; ${sleep} 0.5) & exit 0`);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     execFileSync(tool('mkfifo'), [logPath()]);
     // Read by hand, without blocking: a ReadStream keeps a read waiting on
@@ -115,26 +133,26 @@ describe('the base build log (HB-0878)', () => {
     const reader = openSync(logPath(), constants.O_RDONLY | constants.O_NONBLOCK);
     let read = '';
     const buf = Buffer.alloc(4096);
-    images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-    const until = Date.now() + 5_000;
-    while (!read.includes('first') && Date.now() < until) {
-      try { read += buf.toString('utf8', 0, readSync(reader, buf)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EAGAIN') throw e; }
-      await new Promise((r) => setTimeout(r, 20));
+    try {
+      images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
+      await until('the log to take the script\'s first line', () => {
+        try { read += buf.toString('utf8', 0, readSync(reader, buf)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EAGAIN') throw e; }
+        return read.includes('first');
+      });
+      // The script has exited and been reaped (a zombie still answers a
+      // signal), so its exit has been handled before the log fails.
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      expect(pid).toBeGreaterThan(1);
+      await until('the script to exit and be reaped', () => gone(pid));
+      closeSync(reader);
+      writeFileSync(go, '');
+      const b = await settled();
+      expect(b.ok).toBe(false);
+      expect(b.error).toMatch(/could not be written: .*EPIPE/);
+    } finally {
+      writeFileSync(go, ''); // the part let go before the folder goes, whatever happened above
     }
-    expect(read).toContain('first');
-    // The script has exited and been reaped (a zombie still answers a
-    // signal), so its exit has been handled before the log fails.
-    const pid = Number(readFileSync(pidFile, 'utf8'));
-    expect(pid).toBeGreaterThan(1);
-    const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
-    while (!gone() && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
-    expect(gone()).toBe(true);
-    closeSync(reader);
-    writeFileSync(go, '');
-    const b = await settled();
-    expect(b.ok).toBe(false);
-    expect(b.error).toMatch(/could not be written: .*EPIPE/);
-  }, 15_000);
+  });
 
   it.runIf(process.platform === 'linux')('a script that cannot be started at all fails the build, not the process', async () => {
     // An environment value longer than Linux allows one to be (128 KB):
@@ -158,33 +176,37 @@ describe('the base build log (HB-0878)', () => {
     // the part stayed: the output never closed, and the build was running
     // until the part ended on its own.
     const partPid = join(dir, 'part-pid');
-    shim(`${tool('sleep')} 30 & echo $! > "${partPid}"; echo waiting; wait`);
+    // The part would hold the output two minutes: past every wait here, so a build the limit did not end fails.
+    shim(`${tool('sleep')} 120 & echo $! > "${partPid}"; echo waiting; wait`);
     const was = process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS;
     process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS = '500';
     let part = 0;
     let ended = false;
+    // The time limit is a timer the test moves (setTimeout faked), set as the script starts: still running at
+    // 499 ms of its 500, stopped at 500. A wait on the wall clock alone also passed a limit floored at 10 s, where
+    // main's 8 s budget stood (HB-1631 review).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const started = Date.now();
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-      const b = await settled();
-      expect(Date.now() - started).toBeLessThan(8_000);
-      expect(b).toMatchObject({ ok: false, error: 'The build ran past its time limit and was stopped.' });
-      part = Number(readFileSync(partPid, 'utf8'));
+      part = await pidIn(partPid);
       expect(part).toBeGreaterThan(1);
-      // Gone, once its parent's end has let it be reaped (a zombie still answers a signal).
-      const gone = () => { try { process.kill(part, 0); return false; } catch { return true; } };
-      const until = Date.now() + 5_000;
-      while (!gone() && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
-      ended = gone();
-      expect(ended).toBe(true);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(images.baseBuildNow().running, 'the build was stopped before its time limit').toBe(true);
+      expect(gone(part), 'the part was ended before the time limit').toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const b = await settled(STOPPED_MS);
+      expect(b).toMatchObject({ ok: false, error: 'The build ran past its time limit and was stopped.' });
+      await until('the part the script started to be ended', () => gone(part), { ms: STOPPED_MS });
+      ended = true;
       expect(readFileSync(logPath(), 'utf8')).toContain('waiting');
     } finally {
+      vi.useRealTimers();
       if (was === undefined) delete process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS; else process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS = was;
       if (!part && existsSync(partPid)) part = Number(readFileSync(partPid, 'utf8'));
       // Left running (the old way): ended here, by its own pid only.
       if (!ended && part > 1) try { process.kill(part, 'SIGKILL'); } catch { /* gone */ }
     }
-  }, 20_000);
+  });
 
   it.runIf(existsSync(tool('sleep')))('the service stopping stops the build with it: the script and what it started are ended (HB-0883)', async () => {
     // A build of its own process group outlived the service: launchd ends a
@@ -193,26 +215,23 @@ describe('the base build log (HB-0878)', () => {
     // same tag and log.
     const buildPid = join(dir, 'build-pid');
     const partPid = join(dir, 'part-pid');
-    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 30 & echo $! > "${partPid}"; wait`);
+    // The part lives two minutes, past every wait here: one the stop did not end fails them, not the test's timeout.
+    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 120 & echo $! > "${partPid}"; wait`);
     const pids: number[] = [];
-    const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-      const until = Date.now() + 5_000;
-      while (!(existsSync(partPid) && readFileSync(partPid, 'utf8').trim()) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
-      pids.push(Number(readFileSync(buildPid, 'utf8')), Number(readFileSync(partPid, 'utf8')));
+      const part = await pidIn(partPid);
+      pids.push(Number(readFileSync(buildPid, 'utf8')), part);
       expect(pids.every((p) => p > 1)).toBe(true);
       images.stop();
-      const b = await settled();
+      const b = await settled(STOPPED_MS);
       expect(b).toMatchObject({ ok: false, error: 'The build was stopped as Hatchabot stopped.' });
-      const reaped = Date.now() + 5_000;
-      while (!pids.every(gone) && Date.now() < reaped) await new Promise((r) => setTimeout(r, 20));
-      expect(pids.filter((p) => !gone(p))).toEqual([]);
+      await until('the script and the part it started to be ended', () => pids.every(gone), { ms: STOPPED_MS });
     } finally {
       // Left running (the old way): ended here, by their own pids only.
       for (const p of pids) if (p > 1 && !gone(p)) try { process.kill(p, 'SIGKILL'); } catch { /* gone */ }
     }
-  }, 20_000);
+  });
 
   it.runIf(existsSync(tool('sleep')) && ['/bin/ps', '/usr/bin/ps'].some((p) => existsSync(p)))('a default build the process before left running as it died is stopped at the next start, and said so (HB-1507)', async () => {
     // Under launchd a crash or a SIGKILL of the service left the build's
@@ -220,8 +239,8 @@ describe('the base build log (HB-0878)', () => {
     // to end unseen onto the tag and log the next build takes.
     const buildPid = join(dir, 'build-pid');
     const partPid = join(dir, 'part-pid');
-    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 30 & echo $! > "${partPid}"; wait`);
-    const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+    // The part lives two minutes, past every wait here: one the start did not end fails them, not the test's timeout.
+    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 120 & echo $! > "${partPid}"; wait`);
     const pids: number[] = [];
     const file = join(dir, 'hatchabot.db');
     const deps = (store: Store) => ({
@@ -231,8 +250,9 @@ describe('the base build log (HB-0878)', () => {
     const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.9.8', latest: 'hatchabot-runtime:latest', version: '2026.9.8' };
     const opOf = (store: Store) => store.listMachineOperations(['h1']).find((o) => o.kind === 'base-build')!;
     // Another process now under a pid a record kept: one that is no build, and one that looks like one, started long after its record.
-    const stray = spawn(tool('sleep'), ['30'], { detached: true, stdio: 'ignore' });
-    const lookalike = spawn('/bin/sh', ['-c', `${tool('sleep')} 30; :`, 'scripts/build-runtime-image.sh'], { detached: true, stdio: 'ignore' });
+    // Each lives past the test, so one found gone was stopped (each is ended in the finally).
+    const stray = spawn(tool('sleep'), ['120'], { detached: true, stdio: 'ignore' });
+    const lookalike = spawn('/bin/sh', ['-c', `${tool('sleep')} 120; :`, 'scripts/build-runtime-image.sh'], { detached: true, stdio: 'ignore' });
     const opened: Database.Database[] = [];
     const open = () => { const db = new Database(file); opened.push(db); return new Store(db); };
     let before: RuntimeImages | undefined, after: RuntimeImages | undefined, again: RuntimeImages | undefined;
@@ -240,9 +260,8 @@ describe('the base build log (HB-0878)', () => {
       const first = open();
       before = createRuntimeImages(deps(first));
       before.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: 'owner-a', makeDefault });
-      const until = Date.now() + 5_000;
-      while (!(existsSync(partPid) && readFileSync(partPid, 'utf8').trim()) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
-      pids.push(Number(readFileSync(buildPid, 'utf8')), Number(readFileSync(partPid, 'utf8')));
+      const part = await pidIn(partPid);
+      pids.push(Number(readFileSync(buildPid, 'utf8')), part);
       expect(pids.every((p) => p > 1)).toBe(true);
       // Its group's leader is on the record.
       expect(opOf(first).params).toMatchObject({ pid: pids[0], pidAt: expect.any(String) });
@@ -254,9 +273,7 @@ describe('the base build log (HB-0878)', () => {
       const said = 'The default base image build for OpenClaw 2026.9.8 was cut off by a restart, so it was not made the fleet default. It was still running after the restart, and was stopped before its end: build it again.';
       expect(after.baseBuildNow()).toMatchObject({ running: false, ok: false, error: said });
       expect(opOf(second)).toMatchObject({ status: 'failed', outcome: said });
-      const reaped = Date.now() + 5_000;
-      while (!pids.every(gone) && Date.now() < reaped) await new Promise((r) => setTimeout(r, 20));
-      expect(pids.filter((p) => !gone(p))).toEqual([]);
+      await until('the build left running and its part to be ended at the start', () => pids.every(gone), { ms: STOPPED_MS });
       // A record whose pid is now another process's (not the build script, or not started then) stops nothing: said as cut off, as before.
       for (const [pid, pidAt] of [[stray.pid!, new Date().toISOString()], [process.pid, new Date().toISOString()], [lookalike.pid!, '2026-01-01T00:00:00.000Z']] as const) {
         beginOperation(second, 'base-build', null, { version: '2026.9.8', tag: makeDefault.tag, latest: makeDefault.latest, pid, pidAt }, { hostId: 'h1', requestedBy: 'owner-a' });
@@ -273,39 +290,32 @@ describe('the base build log (HB-0878)', () => {
       for (const p of [...pids, stray.pid ?? 0, lookalike.pid ?? 0]) if (p > 1 && !gone(p)) try { process.kill(p, 'SIGKILL'); } catch { /* gone */ }
       for (const c of [stray, lookalike]) if (c.pid) try { process.kill(-c.pid, 'SIGKILL'); } catch { /* gone */ }
     }
-  }, 20_000);
+  });
 
   it.runIf(existsSync(tool('setsid')) && existsSync(tool('sleep')))('a step that starts a session of its own is stopped with the build (HB-1186)', async () => {
     // setsid puts the step in a session, and so a process group, of its own:
     // the kill of the build's group did not reach it, and it ran on after
     // the service had stopped.
     const partPid = join(dir, 'part-pid');
-    shim(`${tool('setsid')} ${tool('sleep')} 30 & echo $! > "${partPid}"; echo waiting; wait`);
-    const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+    // The part lives two minutes, past every wait here: one the stop did not end fails them, not the test's timeout.
+    shim(`${tool('setsid')} ${tool('sleep')} 120 & echo $! > "${partPid}"; echo waiting; wait`);
     let part = 0;
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
-      const until = Date.now() + 5_000;
-      while (!(existsSync(partPid) && readFileSync(partPid, 'utf8').trim()) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
-      part = Number(readFileSync(partPid, 'utf8'));
+      part = await pidIn(partPid);
       expect(part).toBeGreaterThan(1);
       // In a session of its own, as setsid makes it (its session id is its own pid).
       const sid = () => readFileSync(`/proc/${part}/stat`, 'utf8').replace(/^.*\) /, '').split(' ')[3];
-      if (existsSync(`/proc/${part}/stat`)) {
-        for (const t0 = Date.now(); sid() !== String(part) && Date.now() - t0 < 2000;) await new Promise((r) => setTimeout(r, 20));
-        expect(sid()).toBe(String(part));
-      }
+      if (existsSync(`/proc/${part}/stat`)) await until('setsid to give the part a session of its own', () => sid() === String(part));
       images.stop();
-      const b = await settled();
+      const b = await settled(STOPPED_MS);
       expect(b).toMatchObject({ ok: false, error: 'The build was stopped as Hatchabot stopped.' });
-      const reaped = Date.now() + 5_000;
-      while (!gone(part) && Date.now() < reaped) await new Promise((r) => setTimeout(r, 20));
-      expect(gone(part)).toBe(true);
+      await until('the part in a session of its own to be ended with the build', () => gone(part), { ms: STOPPED_MS });
     } finally {
       // Left running (the old way): ended here, by its own pid only.
       if (part > 1 && !gone(part)) try { process.kill(part, 'SIGKILL'); } catch { /* gone */ }
     }
-  }, 20_000);
+  });
 
   it('a log that works: success by the exit code, with the output in the log', async () => {
     shim('echo the image is built');
@@ -338,7 +348,7 @@ describe('the base build log (HB-0878)', () => {
     expect(log).toMatch(/\[\.\.\. \d+ bytes of output left out here/);
     expect(log).toMatch(/a line of a long build\n✗ the build failed here\n$/);
     expect(readFileSync(`${logPath()}.1`, 'utf8')).toBe('the build before\n');
-  }, 20_000);
+  });
 });
 
 describe('the repository the base build writes to (HB-1352)', () => {
@@ -364,6 +374,7 @@ describe('the repository the base build writes to (HB-1352)', () => {
         dataDir: join(dir, 'data'),
         notify: async () => {},
         log: { info: () => {}, error: () => {} },
+        baseLogGraceMs: GRACE_PAST_EVERY_WAIT,
       });
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
       expect((await settled()).ok).toBe(true);

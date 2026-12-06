@@ -126,7 +126,7 @@ export function gitSyncReason(stderr: string, mode: 'deploy-key' | 'public' = 'd
   if (/host key verification failed|no matching host key/i.test(s)) {
     // The key it trusted is kept (hostKeyTrustLine): a host that really
     // changed its key needs the owner to confirm it and clear the old one.
-    return "Couldn't verify the git host's SSH key: it is not the key this agent trusted. If the host really changed its key, see \"git host key\" in docs/troubleshooting.md.";
+    return "Couldn't verify the git host's SSH key: it is not the key this agent trusted. If the host really changed its key, see \"git host key\" in docs/troubleshooting/agents-builds-and-rebuilds-1.md.";
   }
   if (/could not resolve hostname|network is unreachable|connection timed out/i.test(s)) {
     return "Couldn't reach the git host from this agent — network or DNS.";

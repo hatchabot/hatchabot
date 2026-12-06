@@ -2,6 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: deleteDerivedImage, imageOptionsHtml, loadRuntime, loadRuntimeImages, populateImagePicker,
+   rebuildDerivedImage, rtCapsOpen, showDerivedLog */
 
 // ---- Runtime images dialog ---------------------------------------------------
 let rtData = null, rtBuildPoll = null;
@@ -100,7 +102,7 @@ async function toggleImageDetails(tag, key) {
   } catch (e) { pre.textContent = e.message; }
 }
 async function deleteImageTag(tag) {
-  if (!confirm(`Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`)) return;
+  if (!await askConfirm(`Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`)) return;
   try { await api(`/v1/runtime/images/${encodeURIComponent(tag)}`, { method: 'DELETE' }); toast(`Removed ${tag}.`); await loadRuntimeImages(); }
   catch (e) { $('rtErr').textContent = e.message; }
 }
@@ -172,7 +174,7 @@ async function runTryOnAgents() {
     up ? `${up === ids.length ? (up === 1 ? 'It rebuilds' : 'They rebuild') : `The ${up} running rebuild`} now: Chat → Memory runs first, and memory is kept.` : '',
     down ? `${down === ids.length ? (down === 1 ? 'It is' : 'They are') : `The ${down} other${down === 1 ? ' is' : 's are'}`} not running, so ${down === 1 ? 'it stays' : 'they stay'} that way and ${down === 1 ? 'moves' : 'move'} onto it when ${down === 1 ? 'it next starts' : 'each next starts'}.` : '',
   ].filter(Boolean).join(' ');
-  if (!confirm(`Pin ${ids.length} agent${ids.length === 1 ? '' : 's'} to ${tag}?\n\n${shown}\n\n${what} Discard a trial later with ✕ next to the agent's name.`)) return;
+  if (!await askConfirm(`Pin ${ids.length} agent${ids.length === 1 ? '' : 's'} to ${tag}?\n\n${shown}\n\n${what} Discard a trial later with ✕ next to the agent's name.`)) return;
   $('tryBtn').disabled = true;
   const failed = [];
   let rebuilding = 0, waiting = 0, same = 0, held = 0;
@@ -214,7 +216,7 @@ async function discardTrial(id, name) {
   // As the manager's end of a trial does (HB-0469): only a running agent rebuilds now.
   // The page's view words the question; the server's answer says what happened.
   const running = (agents.find(a => a.id === id) ?? rtData?.tags.flatMap(t => t.pinned).find(p => p.id === id))?.state === 'RUNNING';
-  if (!confirm(running
+  if (!await askConfirm(running
     ? `Discard the trial: return "${name}" to the fleet default image and rebuild it now?`
     : `Discard the trial: return "${name}" to the fleet default image?\n\nIt is not running, so it stays that way and moves onto the fleet default when it next starts.`)) return;
   let r;
@@ -238,7 +240,7 @@ async function promoteImage(tag) {
   // HATCHABOT_IMAGE pins the fleet default to a version tag or a digest: the
   // server refuses a promote, so it is said here, before a confirm (HB-1256).
   if (rtData?.promoteRefused) { $('rtErr').textContent = rtData.promoteRefused; return; }
-  if (!confirm(`Make ${tag} the fleet default?\n\nNothing restarts by itself: every agent without a pin shows "newer image available" and moves over when you rebuild it (Bulk actions → Needs rebuild).`)) return;
+  if (!await askConfirm(`Make ${tag} the fleet default?\n\nNothing restarts by itself: every agent without a pin shows "newer image available" and moves over when you rebuild it (Bulk actions → Needs rebuild).`)) return;
   try {
     const r = await api('/v1/runtime/images/promote', { method: 'POST', body: { tag } });
     toast(`${r.promoted} is now the fleet default — ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} will adopt it on rebuild.`, 9000);
@@ -246,7 +248,7 @@ async function promoteImage(tag) {
     // The promote's own answer names the followers; the list's "needs rebuild"
     // flag lags behind it (the image check is cached a few seconds), so ticking
     // by that flag selected nobody (Chris, 2026-09-24).
-    if (r.followers.length && confirm(`Open Bulk actions with the ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} that follow the fleet default selected?`)) {
+    if (r.followers.length && await askConfirm(`Open Bulk actions with the ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} that follow the fleet default selected?`)) {
       $('aiDlg').close();
       await openFleetActions({ ids: r.followers.filter(f => f.mine !== false).map(f => f.id), label: 'Following the fleet default' });
     }
@@ -256,13 +258,15 @@ async function promoteImage(tag) {
  * The base build's line on the Runtime tab, read again every 3 s while one runs and Settings is open (poll; a read
  * asked again stops the one before). The first read is the tab's own as it is drawn, which comes before Settings opens
  * when Settings opens on it (openAiDlg('runtime') with the drawer open): it returned unread there, and the tab said
- * nothing (HB-1510); only the reads after it wait for Settings to be open.
+ * nothing (HB-1510); only the reads after it wait for Settings to be open. A read that answers once its poll was
+ * stopped draws nothing: an older one, come last, put "Building an image…" back over the newer one's line (HB-1624).
  */
 function pollBaseBuild() {
   rtBuildPoll?.();
-  rtBuildPoll = poll(async () => {
+  rtBuildPoll = poll(async (stopped) => {
     try {
       const b = await api('/v1/runtime/build');
+      if (stopped()) return true;
       // No build log here: the Hatchabot agent runs builds and reads their log.
       // The tab shows one line while one is running, and how the last one ended
       // until another starts: its failure, and the words for one a restart cut
@@ -488,7 +492,7 @@ function askMgmtForImage() {
 /** `without`: its base packages (an import's), which every build otherwise lays on again, are let go of (HB-1562). */
 async function rebuildDerivedImage(name, without) {
   const pkgs = Array.isArray(without) ? without.filter(p => typeof p === 'string' && p) : [];
-  if (pkgs.length && !confirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`)) return;
+  if (pkgs.length && !await askConfirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`)) return;
   try {
     await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: pkgs.length ? { withoutBasePackages: true } : {} });
     toast(pkgs.length ? `Rebuilding ${name} without its base packages…` : `Rebuilding ${name}…`);
@@ -498,7 +502,7 @@ async function rebuildDerivedImage(name, without) {
 }
 
 async function deleteDerivedImage(name) {
-  if (!confirm(`Delete derived image "${name}"? This removes it from docker.`)) return;
+  if (!await askConfirm(`Delete derived image "${name}"? This removes it from docker.`)) return;
   try {
     await api(`/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' });
     toast(`Removed "${name}".`);
@@ -533,30 +537,34 @@ const derivedPanelShown = () => $('aiDlg').open && !$(TABS.derived).hidden && !s
  * not this person's) shows the list again. Followed only while its panel is
  * shown: it was read every 30 s or less with the panel closed, for as long as
  * the page was open (HB-1220). Opening the panel, or unfolding its drawer,
- * follows it again (loadRuntime, loadDerivedImages).
+ * follows it again (loadRuntime, loadDerivedImages). A poll (web/app/core.js):
+ * its wait, `wait`, is asked as each starts.
  */
 async function pollDerivedBuild(name) {
   if (derivedBuilding.has(name)) return;
   derivedBuilding.add(name);
   const pre = $('derivedBuildOut');
   pre.hidden = false;
-  let ended = false;
+  let ended = false, fails = 0, wait = DERIVED_POLL_MS;
   try {
-    for (let fails = 0, wait = DERIVED_POLL_MS; ; await sleep(wait)) {
-      if (!derivedPanelShown()) break;
+    if (!derivedPanelShown()) return;
+    // Each read's answer: true, the build has ended (poll stops, and the list is shown again).
+    const following = poll(async () => {
       let r;
       try { r = await api(`/v1/images/${encodeURIComponent(name)}/log`); }
       catch (e) {
-        if (e.status === 401 || e.status === 403 || e.status === 404) { ended = true; break; }
+        if (e.status === 401 || e.status === 403 || e.status === 404) return true;
         if (!fails++) toast(e.message);
         wait = Math.min(DERIVED_POLL_MS * 2 ** fails, DERIVED_RETRY_MAX_MS);
-        continue;
+        return false;
       }
       fails = 0; wait = DERIVED_POLL_MS;
       pre.textContent = r.log || '';
       pre.scrollTop = pre.scrollHeight;
-      if (r.status === 'READY') { toast(`✓ Built ${name}.`); ended = true; break; }
-      if (r.status === 'FAILED') { toast(`✗ ${name} failed to build — see the log.`); ended = true; break; }
-    }
+      if (r.status === 'READY') { toast(`✓ Built ${name}.`); return true; }
+      if (r.status === 'FAILED') { toast(`✗ ${name} failed to build — see the log.`); return true; }
+      return false;
+    }, { every: () => wait, until: () => !derivedPanelShown() });
+    ended = (await following.ended) === true;
   } finally { derivedBuilding.delete(name); if (ended) loadDerivedImages(); }
 }

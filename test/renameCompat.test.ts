@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { applyLegacyEnv } from '../src/envCompat.js';
+import { applyLegacyEnv, defaultDbPath, defaultBackupsDir } from '../src/envCompat.js';
 import { baseProblem, deriveTag } from '../src/orchestrator/machines/derivedImage.js';
 import { DEFAULT_PREFIX, LEGACY_PREFIXES } from '../src/providers/localDockerProvider.js';
 import { EXPORT_FORMAT, LEGACY_EXPORT_FORMAT } from '../src/orchestrator/transfer/transfer.js';
 import { LEGACY_TEMPLATE_FORMAT, TEMPLATE_FORMAT } from '../src/orchestrator/transfer/template.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 // Hatchabot shipped as AgentClaw first; a host that upgraded in place keeps
 // AGENTCLAW_* env files, agentclaw-* docker objects and agentclaw_ tokens.
@@ -42,5 +45,17 @@ describe('file formats', () => {
     expect(LEGACY_EXPORT_FORMAT).toBe('agentclaw-export');
     expect(TEMPLATE_FORMAT).toBe('hatchabot-template');
     expect(LEGACY_TEMPLATE_FORMAT).toBe('agentclaw-template');
+  });
+});
+
+describe('legacy default paths', () => {
+  it('prefers the pre-rename file/dir only when the new one is absent', () => {
+    const d = mkdtempSync(join(tmpdir(), 'db-'));
+    expect(defaultDbPath(d)).toBe(join(d, 'hatchabot.sqlite'));
+    writeFileSync(join(d, 'agentclaw.sqlite'), '');
+    expect(defaultDbPath(d)).toBe(join(d, 'agentclaw.sqlite'));
+    writeFileSync(join(d, 'hatchabot.sqlite'), '');
+    expect(defaultDbPath(d)).toBe(join(d, 'hatchabot.sqlite'));
+    expect(defaultBackupsDir()).toMatch(/(hatchabot|agentclaw)-backups$/);
   });
 });

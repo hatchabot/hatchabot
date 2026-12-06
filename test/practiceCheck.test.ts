@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { PRACTICE_OPENCLAW } from '../src/orchestrator/skills/skillTrials.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
+import { bounded } from './helpers/scriptRun.js';
 
 /**
  * The candidate gate's practice turn (HB-1418) with no Docker and no OpenClaw:
@@ -21,12 +22,23 @@ const TSX = join(ROOT, 'node_modules', '.bin', 'tsx');
 const SLUG = 'gate-agent';
 const CONTAINER = `hatchabot-${SLUG}-1`;
 const P = PRACTICE_OPENCLAW;
+/** The practice run's two calls, as the stand-in keeps them: each one's event id and usage. */
+const RUN = [['e1', { input: 100, output: 40, cacheRead: 2000, cacheWrite: 300 }], ['e2', { input: 50, output: 10, cacheRead: 2100, cacheWrite: 0 }]] as const;
 const TOOLS = ['bash', 'sh', 'date', 'od', 'tr', 'sed', 'sort', 'grep', 'tail', 'head', 'seq', 'sleep', 'cat', 'dirname', 'mkdir', 'mktemp', 'paste', 'rm'];
+/** Where each of TOOLS is on this machine, looked up once for the file: one shell, not eighteen a sandbox (HB-1631). */
+const TOOL_PATHS = spawnSync('bash', ['-c', 'for t; do command -v "$t" || echo; done', '_', ...TOOLS], { encoding: 'utf8' }).stdout.split('\n');
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 // One temp folder for tsx's compile cache across the file's runs.
 const shared = mkdtempSync(join(tmpdir(), 'hb-practice-check-tsx-'));
 afterAll(() => rmSync(shared, { recursive: true, force: true }));
+/** A check's bound (`bounded`): inside a test's thirty seconds, so one that hangs fails there, named. */
+const CHECK_MS = 25_000;
+/**
+ * The gate's: its twenty steps, each a few process starts, the practice check among them with the
+ * gate's own settle of 8 s, which the first gate test is there to see. Its tests have 150 s.
+ */
+const GATE_MS = 120_000;
 
 /**
  * Where the stand-in's practice run keeps its two calls: its state folder, the
@@ -36,23 +48,22 @@ afterAll(() => rmSync(shared, { recursive: true, force: true }));
  */
 type Keeps = 'state' | 'both' | 'own' | 'part' | 'part-new-id' | 'no-ids' | 'no-ids-both';
 /**
- * `ends`: how the run ends, answered (ok) or cut off at its limit (timeout). `slowRead`: the first usage
- * read takes 2 s. `seen`: whether the agent's own transcripts hold a call from before ('before'), and
+ * `ends`: how the run ends, answered (ok) or cut off at its limit (timeout). `seen`: whether the agent's own transcripts hold a call from before ('before'), and
  * whether the gate's ask adds one where the usage reader reads ('ask'), or neither ('none'). `repeats`:
  * the call from before has the id of the run's first. `many`: 100000 more calls from before, more than
  * the usage reader lists by id. `date`: the container's `date` knows no %N, and prints seconds alone.
  */
-function sandbox({ keeps = 'state', runs = '2026.10.1', harness = false, heartbeat = '"0m"', ends = 'ok', slowRead = false, seen = 'ask', later, repeats = false, many = false, date }: { keeps?: Keeps; runs?: string; harness?: boolean; heartbeat?: string; ends?: 'ok' | 'timeout'; slowRead?: boolean; seen?: 'ask' | 'before' | 'none'; later?: 'copy' | 'other' | 'drop' | 'rename'; repeats?: boolean; many?: boolean; date?: 'seconds' } = {}) {
+function sandbox({ keeps = 'state', runs = '2026.10.1', harness = false, heartbeat = '"0m"', ends = 'ok', seen = 'ask', later, repeats = false, many = false, date }: { keeps?: Keeps; runs?: string; harness?: boolean; heartbeat?: string; ends?: 'ok' | 'timeout'; seen?: 'ask' | 'before' | 'none'; later?: 'copy' | 'other' | 'drop' | 'rename'; repeats?: boolean; many?: boolean; date?: 'seconds' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-practice-check-')); dirs.push(root);
   const bin = join(root, 'bin'), home = join(root, 'home'), state = join(home, '.openclaw'), inside = join(root, 'container-tmp');
   const agentDir = join(state, 'agents', SLUG, 'agent');
   for (const d of [bin, home, inside, agentDir, join(state, 'agents', SLUG, 'sessions'), join(state, 'devices'), join(state, 'credentials')]) mkdirSync(d, { recursive: true });
   symlinkSync(process.execPath, join(bin, 'node'));
-  for (const t of TOOLS) {
-    const p = spawnSync('bash', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim();
+  TOOLS.forEach((t, i) => {
+    const p = TOOL_PATHS[i]!.trim();
     expect(p, t).not.toBe('');
     symlinkSync(p, join(bin, t));
-  }
+  });
   // The agent's config, the files the gate looks for, and its own transcripts, with one call from before.
   writeFileSync(join(state, 'openclaw.json'), JSON.stringify({ agents: { defaults: { model: { primary: 'anthropic/fixture' }, models: harness ? { 'anthropic/fixture': { agentRuntime: { id: 'claude-cli' } } } : {} }, entries: { [SLUG]: {} } } }));
   writeFileSync(join(state, 'agents', SLUG, 'sessions', 'sessions.json'), JSON.stringify({ [`agent:${SLUG}:main`]: { updatedAt: 1 } }));
@@ -71,14 +82,19 @@ function sandbox({ keeps = 'state', runs = '2026.10.1', harness = false, heartbe
   const askLands = join(root, 'ask-lands.js');
   writeFileSync(askLands, `const db=new (require('node:sqlite').DatabaseSync)(${JSON.stringify(join(agentDir, 'openclaw-agent.sqlite'))});
 db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, NULL)').run('main',2,Date.now(),JSON.stringify({type:'message',id:'a1',timestamp:new Date().toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage:{input:300,output:5,cacheRead:0,cacheWrite:0}}}));db.close();`);
-  // later: a writer, left running as the run ends, puts a copy of it (its ids, or other ones) in the agent's own store 1 s on,
-  // or takes the agent's call from before out of it ('drop'), or gives that call another id ('rename').
+  // later: what a release does in the agent's own store a moment after the run ends, after the read just
+  // after it and before the read once the run has settled (the third): a copy of the run (its ids, or
+  // other ones), the agent's call from before taken out ('drop'), or that call given another id ('rename').
+  // Made then, by the docker stand-in, not by a writer left running on a timer that a loaded machine
+  // could make land before the first of those reads or after the second (HB-1631).
   const laterJs = join(root, 'later.js');
-  writeFileSync(laterJs, `const [file,rows]=process.argv.slice(2);setTimeout(()=>{const db=new (require('node:sqlite').DatabaseSync)(file);
-if(rows==='drop'){db.exec("DELETE FROM transcript_events WHERE session_id='main' AND seq=1");db.close();return;}
-if(rows==='rename'){db.exec("UPDATE transcript_events SET event_json=replace(event_json,'\\"id\\":\\"m1\\"','\\"id\\":\\"m1-moved\\"') WHERE session_id='main' AND seq=1");db.close();return;}
-const put=db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, NULL)');
-JSON.parse(rows).forEach(([id,u],i)=>put.run('p1-later',i+1,Date.now(),JSON.stringify({type:'message',id,timestamp:new Date().toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage:u}})));db.close();},1000);`);
+  writeFileSync(laterJs, `const [file,rows]=process.argv.slice(2);const db=new (require('node:sqlite').DatabaseSync)(file);
+if(rows==='drop')db.exec("DELETE FROM transcript_events WHERE session_id='main' AND seq=1");
+else if(rows==='rename')db.exec("UPDATE transcript_events SET event_json=replace(event_json,'\\"id\\":\\"m1\\"','\\"id\\":\\"m1-moved\\"') WHERE session_id='main' AND seq=1");
+else{const put=db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, NULL)');
+JSON.parse(rows).forEach(([id,u],i)=>put.run('p1-later',i+1,Date.now(),JSON.stringify({type:'message',id,timestamp:new Date().toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage:u}})));}
+db.close();`);
+  const laterRows = later === 'drop' || later === 'rename' ? later : JSON.stringify(later === 'copy' ? RUN : [['e9-later', RUN[1][1]]]);
   const log = join(root, 'docker.log'), timing = join(root, 'timing.log');
   // docker: `exec` runs in the stand-in container; the gate's image questions get the candidate's answers.
   writeFileSync(join(bin, 'docker'), `#!/usr/bin/env node
@@ -95,7 +111,8 @@ if(a[0]==='exec'){
   // A login shell would read the machine's profile: plain bash here.
   const cmd=a.slice(i+1).map(sub).map(x=>x==='-lc'?'-c':x);
   const reader=cmd[0]==='node'&&cmd[1]==='-e',input=stdin?fs.readFileSync(0,'utf8'):'';
-  if(reader&&${JSON.stringify(slowRead)}&&!fs.existsSync(${JSON.stringify(timing)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2000);
+  if(reader&&${JSON.stringify(Boolean(later))}&&fs.existsSync(${JSON.stringify(timing)})&&fs.readFileSync(${JSON.stringify(timing)},'utf8').split('\\n').filter(l=>l.includes('readEnded')).length===2)
+    cp.execFileSync(process.execPath,[${JSON.stringify(laterJs)},${JSON.stringify(join(agentDir, 'openclaw-agent.sqlite'))},${JSON.stringify(laterRows)}]);
   // When each usage read ended, and the deadline the practice was given.
   const payload=/'([A-Za-z0-9+\\/=]+)'\\s*\\}\\s*<\\/dev\\/null\\s*$/.exec(input);
   if(payload)fs.appendFileSync(${JSON.stringify(timing)},JSON.stringify({practiceExpiresAt:JSON.parse(Buffer.from(payload[1],'base64').toString()).expiresAt})+'\\n');
@@ -129,7 +146,7 @@ const config=JSON.parse(fs.readFileSync(argv[argv.indexOf('--config')+1],'utf8')
 const workspace=argv[argv.indexOf('--cwd')+1];
 const keeps=${JSON.stringify(keeps)},noIds=keeps.startsWith('no-ids');
 const call=(id,usage)=>JSON.stringify({type:'message',...(noIds?{}:{id}),timestamp:new Date().toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage}});
-const RUN=[['e1',{input:100,output:40,cacheRead:2000,cacheWrite:300}],['e2',{input:50,output:10,cacheRead:2100,cacheWrite:0}]];
+const RUN=${JSON.stringify(RUN)};
 const keep=(file,which)=>{
   fs.mkdirSync(path.dirname(file),{recursive:true});
   const db=new sq.DatabaseSync(file);
@@ -141,8 +158,6 @@ const keep=(file,which)=>{
 if(keeps!=='own')keep(path.join(argv[argv.indexOf('--state-dir')+1],'agents',${JSON.stringify(SLUG)},'agent','openclaw-agent.sqlite'),RUN);
 const ownCopy={own:RUN,both:RUN,'no-ids-both':RUN,part:[RUN[1]],'part-new-id':[['e2-copy',RUN[1][1]]]}[keeps];
 if(ownCopy)keep(path.join(config.agents.entries[${JSON.stringify(SLUG)}].agentDir,'openclaw-agent.sqlite'),ownCopy);
-const later=${JSON.stringify(later ?? null)};
-if(later)require('node:child_process').spawn(process.execPath,[${JSON.stringify(laterJs)},path.join(config.agents.entries[${JSON.stringify(SLUG)}].agentDir,'openclaw-agent.sqlite'),later==='drop'||later==='rename'?later:JSON.stringify(later==='copy'?RUN:[['e9-later',RUN[1][1]]])],{detached:true,stdio:'ignore'}).unref();
 if(${JSON.stringify(ends)}==='timeout'){process.stdout.write(JSON.stringify({ok:false,status:'timeout',usage:{input:150,output:50,total:200}}));process.exit(2);}
 const skill=/\\[skill-check:[a-f0-9]+\\]/.exec(fs.readFileSync(path.join(workspace,'skills','hatchabot-writing','SKILL.md'),'utf8'))[0];
 const sample=/\\[sample-check:[a-f0-9]+\\]/.exec(fs.readFileSync(path.join(workspace,'sample.md'),'utf8'))[0];
@@ -166,7 +181,7 @@ esac
   const check = (release = runs, more: string[] = []) => {
     // A short settle, so each check is quick, unless the test names one; the gate's own is 8 s.
     const settle = more.includes('--settle-ms') ? [] : ['--settle-ms', '100'];
-    const r = spawnSync(TSX, ['scripts/practice-check.ts', CONTAINER, SLUG, release, ...more, ...settle], { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
+    const r = bounded('practice-check.ts', CHECK_MS, spawnSync(TSX, ['scripts/practice-check.ts', CONTAINER, SLUG, release, ...more, ...settle], { cwd: ROOT, env, encoding: 'utf8', timeout: CHECK_MS }));
     return { code: r.status, last: r.stdout.trim().split('\n').pop() ?? '', stderr: r.stderr };
   };
   // noTsx: the gate run from a copy of the repo with no node_modules, its practice source beside it;
@@ -185,7 +200,7 @@ esac
         writeFileSync(join(from, 'node_modules', '.bin', 'tsx'), '#!/bin/bash\ncat >&2 <<\'EOF\'\n/w/scripts/practice-check.ts:1\nconst made = up();\n             ^\n\nTypeError: a made-up crash\n    at made-up frame (practice-check.ts:1:1)\n\nNode.js v22.0.0\nEOF\nexit 1\n', { mode: 0o755 });
       }
     }
-    const r = spawnSync('bash', [join(from, 'scripts', 'candidate-gate.sh'), `hatchabot-runtime:${runs}`], { cwd: root, env, encoding: 'utf8', timeout: 120_000 });
+    const r = bounded('candidate-gate.sh', GATE_MS, spawnSync('bash', [join(from, 'scripts', 'candidate-gate.sh'), `hatchabot-runtime:${runs}`], { cwd: root, env, encoding: 'utf8', timeout: GATE_MS }));
     return { code: r.status, out: r.stdout + r.stderr, from };
   };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
@@ -252,10 +267,10 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
 
   // Review (N1): a copy written into the agent's own store a moment after the run ended passed as "may move".
   it('does not hold, or could not check, when the agent\'s own usage changes in the moment after the run ends', () => {
-    const copy = sandbox({ later: 'copy' }).check('2026.10.1', ['--settle-ms', '3000']);
-    expect(copy).toMatchObject({ code: 1, last: `Practice stays on OpenClaw ${P}: the agent's own transcripts hold 2 of the run's 2 calls too (by their ids), copied there within 3 s of the run's end, where the usage sampler counts them again: counted twice` });
-    const other = sandbox({ later: 'other' }).check('2026.10.1', ['--settle-ms', '3000']);
-    expect(other).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (by 2160 tokens in 1 call within 3 s): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
+    const copy = sandbox({ later: 'copy' }).check();
+    expect(copy).toMatchObject({ code: 1, last: `Practice stays on OpenClaw ${P}: the agent's own transcripts hold 2 of the run's 2 calls too (by their ids), copied there within 0.1 s of the run's end, where the usage sampler counts them again: counted twice` });
+    const other = sandbox({ later: 'other' }).check();
+    expect(other).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (by 2160 tokens in 1 call within 0.1 s): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
   });
 
   // HB-1453: an id a call of the agent's own had before the run is no copy of it, but was read as one.
@@ -269,15 +284,15 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
   it('could not check when the agent has more calls than the usage reader lists by id, and says that is why', () => {
     const r = sandbox({ many: true, keeps: 'both' }).check();
     expect(r).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage rose by 4600 tokens in 2 calls while the practice ran, and the agent has more calls than the usage reader lists by id (100000), too many for its ids to tell them apart. Run the gate again` });
-  }, 60_000);
+  });
 
   // HB-1453: a fall read "by -5000 tokens in -1 calls".
   it('says the agent\'s own usage fell, in plain numbers, when it falls in the moment after the run ends', () => {
-    const r = sandbox({ later: 'drop' }).check('2026.10.1', ['--settle-ms', '3000']);
-    expect(r).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (it fell by 5000 tokens and 1 call within 3 s): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
+    const r = sandbox({ later: 'drop' }).check();
+    expect(r).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (it fell by 5000 tokens and 1 call within 0.1 s): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
     // Its calls' ids alone, in words that read (review: "(in its calls' ids, not their totals within 3 s)").
-    const ids = sandbox({ later: 'rename' }).check('2026.10.1', ['--settle-ms', '3000']);
-    expect(ids).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (its calls' ids changed within 3 s, not their totals): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
+    const ids = sandbox({ later: 'rename' }).check();
+    expect(ids).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the agent's own usage changed after the run ended (its calls' ids changed within 0.1 s, not their totals): this release may keep a copy of the run there a moment later, or another turn ran. Run the gate again` });
   });
 
   // HB-1453: a settle of any length was waited out, with nothing to end it.
@@ -287,7 +302,7 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     expect(r.code).toBe(2);
     expect(r.stderr).toContain('[--settle-ms <ms, at most 60000>]');
     expect(existsSync(join(s.root, 'docker.log'))).toBe(false);
-  }, 90_000);
+  });
 
   // Review (L1): a run cut off at its limit, its calls in its state folder, passed as "counted once".
   it('could not check when the practice did not finish, wherever its calls were', () => {
@@ -296,11 +311,15 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     expect(r.last).toBe(`Practice stays on OpenClaw ${P}: could not check: the practice did not finish (timeout), and a run cut short tells nothing of where a finished one is kept. Check the agent's AI source, then run the gate again`);
   });
 
+  // Its whole 75 s from the first read's end, as the docker stand-in timed it before it exited, whatever
+  // the read took: a deadline taken after the read can be no less, and one taken before it falls short
+  // by the time the read took, a few milliseconds at the least. No read made slow, so no machine is too
+  // slow for it (HB-1631).
   it('gives the practice its whole time from after the first usage read, however long that took', () => {
-    const s = sandbox({ slowRead: true });
+    const s = sandbox();
     expect(s.check().code).toBe(0);
     const t = s.timings(), firstRead = t.find((x) => x.readEnded)!.readEnded!, deadline = t.find((x) => x.practiceExpiresAt)!.practiceExpiresAt!;
-    expect(deadline - firstRead).toBeGreaterThanOrEqual(74_000);
+    expect(deadline - firstRead).toBeGreaterThanOrEqual(75_000);
   });
 
   // Review (L2): with the agent's own transcripts where the usage reader does not read, before and after

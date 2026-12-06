@@ -18,6 +18,7 @@ import { funnelOn, listenerDownWords, parseFunnelStatus, parseServeStatus, repoi
 import { evaluateSafeguards, failingSafeguards, type SafeguardFacts } from '../src/api/safeguards.js';
 import { doctorReport, hatchabotUid, probeProxyListener, publicAccessFacts, type DoctorFacts } from '../src/doctor.js';
 import { funnelOnPrivatePort } from '../src/api/machine/reachRoutes.js';
+import { until } from './helpers/until.js';
 
 /**
  * HB-1239 and HB-1435, the owner's choice (a), 2026-11-24. The sign-in
@@ -168,16 +169,16 @@ describe('X-Forwarded-For is believed only from a peer of another user (HB-1239,
     await once(c, 'connect');
     c.write('GET /console HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
     // Handed on without waiting for the lookup: nothing on the upgrade path reads whether the peer is believed.
-    await vi.waitFor(() => expect(handed).toHaveLength(1), { timeout: 1000 }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 30));
+    await until('the upgrade to be handed on while its lookup waits', () => handed.length === 1);
     c.resetAndDestroy();
-    await new Promise((r) => setTimeout(r, 100));
+    // Each step waited for, not slept for (HB-1631): the reset reaches the socket handed on, then the lookup ends,
+    // and a later request through the listener comes after whatever its end set off.
+    await until("the reset to reach the socket handed on", () => handed[0]!.destroyed);
     release();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(uncaught).toEqual([]);
-    expect(handed).toHaveLength(1);
     const r = await fetch(`http://127.0.0.1:${l!.port}/x`);
     expect([r.status, await r.text()]).toEqual([200, 'ok']);
+    expect(uncaught).toEqual([]);
+    expect(handed).toHaveLength(1);
   });
 
   /** Misses on one keep-alive connection, as tailscaled sends them. */
@@ -674,6 +675,24 @@ describe('a reverse proxy still pointed at the app\'s own port (HB-1239 review)'
     expect(forwardedOnAppPort()).toMatchObject({ port: 8080 });
     await app.inject({ url: '/x', headers: { 'x-forwarded-for': '198.51.100.9' } });
     expect(asked()).toBe(2);
+    await app.close();
+  });
+
+  it('a lookup that fails lets the next request be looked up (HB-1622)', async () => {
+    _resetForwardedOnAppPort();
+    let fail!: (e: Error) => void;
+    let first = true;
+    const { app, asked } = watched({ who: () => (first ? (first = false, new Promise((_, j) => { fail = j; })) : Promise.resolve(0)) });
+    await app.inject({ url: '/x', headers: { 'x-forwarded-for': '198.51.100.1' } });
+    await app.inject({ url: '/x', headers: { 'x-forwarded-for': '198.51.100.2' } });
+    expect(asked()).toBe(1);
+    fail(new Error('ss could not be run'));
+    await settle();
+    expect(forwardedOnAppPort()).toBeUndefined();
+    await app.inject({ url: '/x', headers: { 'x-forwarded-for': '198.51.100.3' } });
+    expect(asked()).toBe(2);
+    await settle();
+    expect(forwardedOnAppPort()).toMatchObject({ port: 8080 });
     await app.close();
   });
 

@@ -24,7 +24,7 @@ class Scheduler extends MockProvider {
     { id: 'personal', name: 'demoapp-tick', enabled: true, payload: { kind: 'agentTurn' } },
     { id: 'unrelated', name: 'daily-brief', enabled: true, every: '1h', payload: { kind: 'command', argv: ['echo', 'personal'] } },
   ];
-  files = new Map<string, string>();
+  taskFiles = new Map<string, string>();
   commands: string[][] = [];
   states: Scheduled[][] = [];
   fault: Fault | undefined;
@@ -61,17 +61,17 @@ class Scheduler extends MockProvider {
     const files = [...new Set(script.match(/\.tasks-(?:transition|settled)\.json/g))];
     if (!files.length) throw new Error('Unexpected non-task-state shell operation');
     if (script.startsWith('if [ -e') && files.length === 1) {
-      const data = this.files.get(files[0]!);
+      const data = this.taskFiles.get(files[0]!);
       return ok(data === undefined ? '' : `present\n${data}`);
     }
-    if (script.startsWith('rm -f')) { for (const file of files) this.files.delete(file); return ok(''); }
+    if (script.startsWith('rm -f')) { for (const file of files) this.taskFiles.delete(file); return ok(''); }
     throw new Error('Unexpected task-state shell operation');
   }
 
   override async writeToVolume(_ref: string, argv: string[], input: Buffer): Promise<ExecResult> {
     const file = argv.join(' ').match(/(\.tasks-(?:transition|settled)\.json)\.tmp/)?.[1];
     if (!file) throw new Error('Unexpected non-task-state write');
-    this.files.set(file, input.toString());
+    this.taskFiles.set(file, input.toString());
     return ok('');
   }
 }

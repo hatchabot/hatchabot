@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { checkInvite, createInvite, redeemInvite, InviteInvalidError } from '../src/orchestrator/members/invite.js';
+import { type World, makeWorld, seedRunningAgent } from './support/world.js';
 
 function makeStore(): Store {
   const store = new Store(new Database(':memory:'));
@@ -89,5 +90,40 @@ describe('invites (§12.3)', () => {
     redeemInvite(store, code, 'Returning guest', 'returning-account');
     expect(store.getMembership('a1', 'returning-account')).toMatchObject({ status: 'active', role: 'user', webChat: true });
     expect(store.accessRole('a1', 'returning-account')).toBe('user');
+  });
+});
+
+describe('invites: the app chosen on the page must still be there (audit #072)', () => {
+  const invite = (w: World, code: string) => w.store.insertInvite({ id: `inv-${code}`, agentId: 'a1', code, role: 'user', createdBy: w.owner, createdAt: 'now', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+
+  it('an app removed after the page loaded is refused without spending the invite', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    w.store.insertChannel({ id: 'c-discord', agentId: 'a1', kind: 'discord', accountId: 'default', secretRef: 'chan/a1-discord', deepLink: 'https://example.test/discord-invite', createdAt: 'now' });
+    invite(w, 'PANTRYCODE');
+    const page = await w.f.inject({ method: 'GET', url: '/v1/invites/PANTRYCODE' });
+    expect(page.json().channels.map((c: { kind: string }) => c.kind)).toEqual(['telegram', 'discord']);
+    w.store.deleteChannelForAgent('a1', 'discord'); // the owner removes Discord meanwhile
+
+    const joined = await w.f.inject({ method: 'POST', url: '/v1/join', payload: { code: 'PANTRYCODE', name: 'Sam', channel: 'discord' } });
+    expect(joined.statusCode).toBe(409);
+    expect(joined.json().error).toMatch(/no longer on Discord.*reload this page/);
+    expect(w.store.getInviteByCode('PANTRYCODE')!.redeemedAt).toBeFalsy();
+    expect(w.store.listMemberships('a1').map((m) => m.userId)).toEqual([w.owner]);
+
+    // Reloaded, the page offers Telegram, and the same invite works there.
+    const again = await w.f.inject({ method: 'POST', url: '/v1/join', payload: { code: 'PANTRYCODE', name: 'Sam', channel: 'telegram' } });
+    expect(again.statusCode).toBe(201);
+    expect(again.json()).toMatchObject({ channel: 'telegram', deepLink: 'https://t.me/kitchenbot' });
+  });
+
+  it('an agent on no app yet still takes a Telegram join, as its invite page offers', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    w.store.deleteChannelForAgent('a1', 'telegram');
+    invite(w, 'GARDENCODE');
+    const joined = await w.f.inject({ method: 'POST', url: '/v1/join', payload: { code: 'GARDENCODE', name: 'Sam' } });
+    expect(joined.statusCode).toBe(201);
+    expect(w.store.getInviteByCode('GARDENCODE')!.redeemedAt).toBeTruthy();
   });
 });

@@ -32,8 +32,7 @@ const NOTICES = 'test/publicNotices.test.ts';
 const REACH = 'test/reach.test.ts';
 const GUARDS = 'test/safeguards.test.ts';
 const ROUTES = 'test/publicRoutes.test.ts';
-const REVIEW = 'test/publicReview.test.ts';
-const REVIEW2 = 'test/publicReview2.test.ts';
+const SESSIONS = 'test/publicSessions.test.ts';
 // The owner's decisions after the second review (2026-10-01), a file per subject so a mutant runs only what watches it.
 const DEFAULT2FA = 'test/publicSecondFactorDefault.test.ts';
 const RECOVERY = 'test/publicRecovery.test.ts';
@@ -41,7 +40,9 @@ const NOTICE_LIMITS = 'test/publicNoticeLimits.test.ts';
 const CRASH = 'test/publicCrash.test.ts';
 const SMALLER = 'test/publicSmaller.test.ts';
 /** The sign-in limits' buckets (HB-1434). */
-const NIGHT = 'test/nightAuth.test.ts';
+const NIGHT = 'test/signIn.test.ts';
+/** Account #1 and the accounts after it (src/orchestrator/accounts/localAccounts.ts, HB-1621). */
+const ACCOUNTS = 'test/accountsAuth.test.ts';
 const PROXY = 'test/proxyListener.test.ts';
 const REACH_SERVICE = 'test/reachService.test.ts';
 const PEER_USER = 'test/peerUser.test.ts';
@@ -50,6 +51,8 @@ const GUEST_DOOR = 'test/guestAdmission.test.ts';
 const CONSOLE_GUESTS = 'test/consoleGuests.test.ts';
 /** A door held for one person: the @handle an invite or a Reopen is for (HB-1439 review). */
 const HANDLES = 'test/accessPromises.test.ts';
+/** The checks a by-id route makes before it acts on an agent (src/api/agentChecks.ts, HB-1619). */
+const CHECKS = 'test/agentChecks.test.ts';
 
 /**
  * name, file, the guard's exact text, what replaces it, the tests that must then fail,
@@ -95,13 +98,13 @@ const MUTANTS = [
   // A flood of connections costs a bounded number of reads and lookups (the review of HB-1239).
   ['proxy: every lookup reads the tables itself', 'src/ops/peerUser.ts', "    if (next) return next;\n    const mine = last.then(", "    if (false) return next;\n    const mine = last.then(", [PEER_USER]],
   ['proxy: a lookup is given a read already under way', 'src/ops/peerUser.ts', "      next = undefined;\n      const r = read();", "      const r = read();", [PEER_USER]],
-  ['proxy: lookups waiting at once have no cap', 'src/ops/peerUser.ts', "    if (waiting >= max) return undefined;", "    if (false) return undefined;", [PEER_USER, PROXY]],
+  ['proxy: lookups waiting at once have no cap', 'src/ops/peerUser.ts', "    if (waiting.total >= max) return undefined;", "    if (false) return undefined;", [PEER_USER, PROXY]],
   ['proxy: a socket handed to upgrade has no error listener (a reset ends the process)', 'src/api/proxyListener.ts', "    socket.on('error', () => socket.destroy());\n", "", [PROXY]],
   ['proxy: lsof runs on a Mac for every connection, though nothing it finds is believed unlisted', 'src/ops/peerUser.ts', "    if (o.own === undefined || !o.trusted.includes(o.own)) return async () => undefined;", "", [PEER_USER]],
   ['proxy: a connection left "cannot tell" is never asked again (a flood keeps tailscaled\'s in one bucket)', 'src/api/proxyListener.ts', "      if (d && afterAnswer && d.peer === undefined && !d.retrying) {", "      if (false) {", [PROXY]],
   ['proxy: a connection is asked again while it is being asked', 'src/api/proxyListener.ts', "      if (d && afterAnswer && d.peer === undefined && !d.retrying) {", "      if (d && afterAnswer && d.peer === undefined) {", [PROXY]],
   // The alert for a proxy still on the app's port (the review of HB-1239): only true sightings.
-  ['alert: a proxy on the app\'s port counted before serve has left it', 'src/api/proxyListener.ts', "    if (!armed || asking || req.headers['x-forwarded-for'] === undefined) return;", "    if (asking || req.headers['x-forwarded-for'] === undefined) return;", [PROXY]],
+  ['alert: a proxy on the app\'s port counted before serve has left it', 'src/api/proxyListener.ts', "    if (!armed || asking.has() || req.headers['x-forwarded-for'] === undefined) return;", "    if (asking.has() || req.headers['x-forwarded-for'] === undefined) return;", [PROXY]],
   ['alert: counted when serve\'s configuration could not be read', 'src/api/proxyListener.ts', "!r.left.length && !r.error;", "!r.left.length;", [PROXY]],
   ['alert: counted from a peer the listener would not believe (a container)', 'src/api/proxyListener.ts', "        if (!believePeer(peer, own, trusted)) return;\n", "", [PROXY]],
   ['alert: counted from the public listener', 'src/api/proxyListener.ts', "    if (viaProxy(req) || isPublic(req) || !LOOPBACK", "    if (viaProxy(req) || !LOOPBACK", [PROXY]],
@@ -130,9 +133,9 @@ const MUTANTS = [
   ['2fa: step-up open to people without a factor', 'src/api/publicAccess.ts', "          if (rule.firstFactorOk) return;\n          return reply.code(403)", "          return;\n          return reply.code(403)", [DEFAULT2FA], undefined, 'Google sign-in'],
   ['2fa: the socket skips the second factor', 'src/api/publicAccess.ts', "    if (need === 'yes' && factorAt({ headers }, pass, ownerId) === 0) return 'second factor not given';\n    return undefined;\n  };\n\n  const factorRefusal", "    return undefined;\n  };\n\n  const factorRefusal", [NOTICES]],
   ['2fa: the socket needs no pass', 'src/api/publicAccess.ts', "if (!pass) return 'no public pass';", "if (!pass) return undefined;", [NOTICES]],
-  ['2fa: a TOTP code works twice', 'src/api/signIn/secondFactor.ts', "if (step !== undefined && store.advanceTotpStep(row.id, step)) { method = 'totp'; break; }", "if (step !== undefined) { method = 'totp'; break; }", [SF]],
+  ['2fa: a TOTP code works twice', 'src/api/signIn/secondFactor.ts', "if (step !== undefined && factors.useAppStep(row.id, step)) { method = 'totp'; break; }", "if (step !== undefined) { method = 'totp'; break; }", [SF]],
   ['2fa: any passkey of anyone', 'src/api/signIn/secondFactor.ts', "row.ownerId === ownerId && row.kind === 'passkey'", "row.kind === 'passkey'", [SF]],
-  ['2fa: the passkey challenge can be reused', 'src/api/signIn/secondFactor.ts', "    if (sent) mine?.delete(sent);\n", '', [SF]],
+  ['2fa: the passkey challenge can be reused', 'src/orchestrator/accounts/secondFactors.ts', "      if (sent) mine?.delete(sent);\n", '', [SF]],
   ['2fa: factors change without proof', 'src/api/signIn/secondFactor.ts', "    if (!local) return true; // a Google account: Google is its password", "    return true;", [SF]],
   ['2fa: guesses are not limited', 'src/api/signIn/secondFactor.ts', "if (api.throttle.throttled(req, bucket, '2fa')) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });\n    const body", "const body", [TRUST]],
   ['2fa: the owner may drop the last factor with public access on', 'src/api/signIn/secondFactor.ts', "return api.config().on && api.hasOwnerRights(ownerId) && usableAfter === 0;", "return false;", [SF]],
@@ -148,7 +151,7 @@ const MUTANTS = [
   ['notice: every sign-in is "known"', 'src/api/publicAccess.ts', "if (device && store) isNew = store.noteDevice(ownerId, sha(device), label, source);", "isNew = false;", [NOTICES]],
   ['record: public sign-ins are not recorded', 'src/api/publicAccess.ts', "record('public.signin', ownerId, { from, device: label, newDevice: isNew });", '', [NOTICES]],
   ['record: failure bursts are not recorded', 'src/api/signIn/auth.ts', "req.server.publicAccess?.failureBurst(req, k, cur.until);", '', [TRUST]],
-  ['record: the switch is not recorded', 'src/api/machine/reachRoutes.ts', "store.recordSecurity('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });", '', [REACH]],
+  ['record: the switch is not recorded', 'src/api/machine/reachRoutes.ts', "security.record('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });", '', [REACH]],
   ['headers: the app policy is public-only again', 'src/api/publicAccess.ts', "    // LAN and tailnet pages need the same script policy as the public address", "    if (!isPublic(req)) return payload;\n    // LAN and tailnet pages need the same script policy as the public address", ['test/appCsp.test.ts']],
   ['headers: a page-specific policy is overwritten', 'src/api/publicAccess.ts', "if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', publicCsp(opts.mode));", "reply.header('content-security-policy', publicCsp(opts.mode));", ['test/appCsp.test.ts']],
   ['headers: app policy imposed on the console', 'src/api/publicAccess.ts', "    if (!CONSOLE_PATH.test(path)) {\n      if (!reply.hasHeader('content-security-policy'))", "    if (true) {\n      if (!reply.hasHeader('content-security-policy'))", ['test/appCsp.test.ts']],
@@ -158,41 +161,41 @@ const MUTANTS = [
   ['switch: on without a confirmation', 'src/api/machine/reachRoutes.ts', "if (req.body?.confirm !== true) {", "if (false) {", [REACH]],
   ['switch: a member may flip it', 'src/api/machine/reachRoutes.ts', "return deps.ownsLocalHost(req) ? undefined : OWNER_ONLY;", "return undefined;", [REACH]],
   ['switch: Funnel on the private port is not noticed', 'src/api/safeguards.ts', "const listenerOk = !clash && !f.ownerHeader && f.funnelOnPrivatePort !== true && !unreadable;", "const listenerOk = !clash && !f.ownerHeader && !unreadable;", [GUARDS, REACH]],
-  ['switch: unreadable Funnel passes while on', 'src/api/safeguards.ts', "const unreadable = !!f.publicOn && f.funnelOnPrivatePort === undefined;", "const unreadable = false;", [REVIEW]],
-  ['switch: only loopback Funnel targets are seen', 'src/ops/tailnet.ts', "return entry.targets.some((t) => new RegExp(`:${localPort}(/|$)`).test(t) || t === String(localPort));", "return entry.targets.some((t) => new RegExp(`(127\\.0\\.0\\.1|localhost):${localPort}(/|$)`).test(t));", [REVIEW]],
-  ['review: large bodies are read before sign-in', 'src/api/publicAccess.ts', "if ((rule.cls === 'open' || rule.cls === 'second-step') && len > PRE_SIGNIN_BODY_MAX) {", "if (false) {", [REVIEW]],
-  ['review: bodies with no length are read', 'src/api/publicAccess.ts', "if (te !== undefined || !Number.isFinite(len) || len < 0) return reply.code(411)", "if (false) return reply.code(411)", [REVIEW]],
-  ['review: undecodable addresses reach the router', 'src/api/publicAccess.ts', "catch { res.writeHead(400,", "catch { app.routing(req, res); return; res.writeHead(400,", [REVIEW]],
-  ['review: sockets outlive a failed safeguard', 'src/api/publicAccess.ts', "        dropUpgraded(); // open console sockets do not outlive the safeguard\n", "", [REVIEW]],
-  ['review: off waits for open sockets', 'src/api/publicAccess.ts', "    dropUpgraded();\n    if (!s) return;\n    await new Promise<void>((resolve) => {\n      s.close(() => resolve());\n      for (const sock of sockets) sock.destroy();\n      sockets.clear();", "    if (!s) return;\n    await new Promise<void>((resolve) => {\n      s.close(() => resolve());\n      s.closeAllConnections?.();", [REVIEW]],
-  ['review: a socket-only sign-in is not recorded', 'src/api/publicAccess.ts', "if (!pass.used) firstUse({ headers }, ownerId, pass);", "", [REVIEW]],
-  ['review: usernames are throttle keys at any length', 'src/api/signIn/auth.ts', "return w.length <= 64 && !w.startsWith('*') ? w : `#${createHash('sha256').update(w).digest('hex').slice(0, 32)}`;", "return w;", [REVIEW]],
+  ['switch: unreadable Funnel passes while on', 'src/api/safeguards.ts', "const unreadable = !!f.publicOn && f.funnelOnPrivatePort === undefined;", "const unreadable = false;", [GATE]],
+  ['switch: only loopback Funnel targets are seen', 'src/ops/tailnet.ts', "return entry.targets.some((t) => new RegExp(`:${localPort}(/|$)`).test(t) || t === String(localPort));", "return entry.targets.some((t) => new RegExp(`(127\\.0\\.0\\.1|localhost):${localPort}(/|$)`).test(t));", [GATE]],
+  ['review: large bodies are read before sign-in', 'src/api/publicAccess.ts', "if ((rule.cls === 'open' || rule.cls === 'second-step') && len > PRE_SIGNIN_BODY_MAX) {", "if (false) {", [GATE]],
+  ['review: bodies with no length are read', 'src/api/publicAccess.ts', "if (te !== undefined || !Number.isFinite(len) || len < 0) return reply.code(411)", "if (false) return reply.code(411)", [GATE]],
+  ['review: undecodable addresses reach the router', 'src/api/publicAccess.ts', "catch { res.writeHead(400,", "catch { app.routing(req, res); return; res.writeHead(400,", [GATE]],
+  ['review: sockets outlive a failed safeguard', 'src/api/publicAccess.ts', "        dropUpgraded(); // open console sockets do not outlive the safeguard\n", "", [GATE]],
+  ['review: off waits for open sockets', 'src/api/publicAccess.ts', "    dropUpgraded();\n    if (!s) return;\n    await new Promise<void>((resolve) => {\n      s.close(() => resolve());\n      for (const sock of sockets) sock.destroy();\n      sockets.clear();", "    if (!s) return;\n    await new Promise<void>((resolve) => {\n      s.close(() => resolve());\n      s.closeAllConnections?.();", [GATE]],
+  ['review: a socket-only sign-in is not recorded', 'src/api/publicAccess.ts', "if (!pass.used) firstUse({ headers }, ownerId, pass);", "", [GATE]],
+  ['review: usernames are throttle keys at any length', 'src/api/signIn/auth.ts', "return w.length <= 64 && !w.startsWith('*') ? w : `#${createHash('sha256').update(w).digest('hex').slice(0, 32)}`;", "return w;", [TRUST]],
   ['limits: a typed name can be a shared bucket', 'src/api/signIn/auth.ts', "w.length <= 64 && !w.startsWith('*') ? w", "w.length <= 64 ? w", [NIGHT], undefined, 'HB-1434'],
   // A second lock behind the one above (a typed name never makes a shared bucket's key): removing it alone changes nothing, by design.
   ['limits: a shared bucket is ranked with made-up names', 'src/api/signIn/auth.ts', "PUBLIC_KEY.test(k) || SHARED_KEY.test(k) ? 2", "PUBLIC_KEY.test(k) ? 2", [NIGHT], 'equivalent', 'HB-1434'],
-  ['review: IPv6 addresses are their own buckets', 'src/api/signIn/auth.ts', "const keys = [`pub:ip:${addressBucket(publicClientAddress(req))}`];", "const keys = [`pub:ip:${publicClientAddress(req)}`];", [REVIEW]],
-  ['review: the roster lists claim codes publicly', 'src/api/signIn/accountsAuth.ts', "claimPath: pending && !isPublic(req) ?", "claimPath: pending ?", [REVIEW]],
-  ['review: Files are signed-in', 'src/api/publicRoutes.ts', "r('*', /^\\/v1\\/agents\\/:id\\/fs(\\/file)?$/, 'step-up',", "r('*', /^\\/v1\\/agents\\/:id\\/fs(\\/file)?$/, 'signed-in',", [REVIEW]],
-  ['review: join accepts a session the gate has not passed', 'src/api/chat/memberRoutes.ts', "    if (fromCookie && isPublic(req)) {\n      const refused = app.publicAccess", "    if (false) {\n      const refused = app.publicAccess", [REVIEW]],
-  ['review: config tells strangers the private address', 'src/orchestrator/reach/appConfig.ts', "  if (!fromPublic) return full;\n  const { appUrl", "  if (true) return full;\n  const { appUrl", [REVIEW]],
-  ['review: the pass and device cookies go to the gateway', 'src/api/signIn/sessionCookie.ts', "_(session|pub|factor|device)$/;", "_session$/;", [REVIEW]],
-  ['review: any factor counts as proof publicly', 'src/api/signIn/secondFactor.ts', "if (isPublic(req) && api.secondFactorNeed(ownerId) === 'yes') return true;", "if (isPublic(req) && real(ownerId).length > 0) return true;", [REVIEW]],
-  ['review: passkey origins include unserved ports', 'src/api/publicAccess.ts', "const out = new Set<string>([`https://${host}${fp === 443 ? '' : `:${fp}`}`]);", "const out = new Set<string>([`https://${host}`, `https://${host}:8443`, `https://${host}:10000`]);", [REVIEW]],
-  // The second review (test/publicReview2.test.ts).
-  ['review 2: a burst of guesses outruns the sign-in limit', 'src/api/signIn/auth.ts', "    if (counted >= limitFor(k)) return undefined;\n", '', [REVIEW2]],
-  ['review 2: a guess in flight is not counted', 'src/api/signIn/auth.ts', "const counted = (f && now <= f.until ? f.n : 0) + (pending.get(k) ?? 0);", "const counted = (f && now <= f.until ? f.n : 0);", [REVIEW2]],
-  ['review 2: foreground Funnel sessions are not read', 'src/ops/tailnet.ts', "  for (const fg of Object.values(cfg.Foreground ?? {})) if (fg && typeof fg === 'object') read(fg);\n", '', [REVIEW2]],
-  ['review 2: a signed-out pass still works', 'src/api/publicAccess.ts', "if (!evenIfSignedOut && (!readRevocations() || revoked.has(passName(pass)))) return undefined;", "if (!evenIfSignedOut && !readRevocations()) return undefined;", [REVIEW2]],
-  ['review 2: signing out revokes nothing', 'src/api/publicAccess.ts', "      revoked.add(name);\n", '', [REVIEW2]],
-  ['review 2: a signed-out pass is not kept across a restart', 'src/api/publicAccess.ts', "try { store?.revokePublicPass(name, until); unsaved.delete(name); }", "try { /* not kept */ unsaved.delete(name); }", [REVIEW2]],
-  ['review 2: open sockets are not re-judged after a change', 'src/api/console/consoleRoutes.ts', "        if (ended) signedOut(ended);\n      }\n      revalidateConsoleSockets();", "        if (ended) signedOut(ended);\n      }", [REVIEW2]],
-  ['review 2: an open socket\'s session is not checked again', 'src/orchestrator/console/consoleGate.ts', "    if (!who || who.ownerId !== s.ownerId) return 'signed out';\n", '', [REVIEW2]],
-  ['review 2: an open public socket is not held to the public rules', 'src/orchestrator/console/consoleGate.ts', "      if (why) return why;\n    }\n    const now = consoleCaller", "    }\n    const now = consoleCaller", [REVIEW2]],
-  ['review 2: an open public socket never idles out', 'src/api/publicAccess.ts', "    if (Date.now() - lastActive > publicConfig().idleMs) return 'idle';\n", '', [REVIEW2]],
-  ['review 2: an open socket outlives the caller\'s standing on the agent', 'src/orchestrator/console/consoleGate.ts', "    if (!now || now.role !== s.role) return 'no longer allowed on this agent';\n", '', [REVIEW2]],
-  ['review 2: a socket that cannot be re-judged is kept', 'src/orchestrator/console/consoleSockets.ts', "catch { why = 'could not be checked'; }", "catch { why = undefined; }", [REVIEW2]],
-  ['review 2: a factor reset leaves public consoles open', 'src/api/signIn/secondFactor.ts', "    app.consoleSockets?.closeFor(target, { publicOnly: true });\n", '', [REVIEW2]],
-  ['review 2: removing a factor leaves public consoles open', 'src/api/signIn/secondFactor.ts', "    app.consoleSockets?.closeFor(ownerId, { publicOnly: true });\n", '', [REVIEW2]],
+  ['review: IPv6 addresses are their own buckets', 'src/api/signIn/auth.ts', "const keys = [`pub:ip:${addressBucket(publicClientAddress(req))}`];", "const keys = [`pub:ip:${publicClientAddress(req)}`];", [TRUST]],
+  ['review: the roster lists claim codes publicly', 'src/api/signIn/accountsAuth.ts', "claimPath: pending && !isPublic(req) ?", "claimPath: pending ?", [SF]],
+  ['review: Files are signed-in', 'src/api/publicRoutes.ts', "r('*', /^\\/v1\\/agents\\/:id\\/fs(\\/file)?$/, 'step-up',", "r('*', /^\\/v1\\/agents\\/:id\\/fs(\\/file)?$/, 'signed-in',", [SF]],
+  ['review: join accepts a session the gate has not passed', 'src/api/chat/memberRoutes.ts', "    if (fromCookie && isPublic(req)) {\n      const refused = app.publicAccess", "    if (false) {\n      const refused = app.publicAccess", [SF]],
+  ['review: config tells strangers the private address', 'src/orchestrator/reach/appConfig.ts', "  if (!fromPublic) return full;\n  const { appUrl", "  if (true) return full;\n  const { appUrl", [GATE]],
+  ['review: the pass and device cookies go to the gateway', 'src/api/signIn/sessionCookie.ts', "_(session|pub|factor|device)$/;", "_session$/;", [GATE]],
+  ['review: any factor counts as proof publicly', 'src/api/signIn/secondFactor.ts', "if (isPublic(req) && api.secondFactorNeed(ownerId) === 'yes') return true;", "if (isPublic(req) && real(ownerId).length > 0) return true;", [SF]],
+  ['review: passkey origins include unserved ports', 'src/api/publicAccess.ts', "const out = new Set<string>([`https://${host}${fp === 443 ? '' : `:${fp}`}`]);", "const out = new Set<string>([`https://${host}`, `https://${host}:8443`, `https://${host}:10000`]);", [SF]],
+  // The second review (its cases are in test/publicSessions.test.ts, the Funnel one in test/safeguards.test.ts).
+  ['review 2: a burst of guesses outruns the sign-in limit', 'src/api/signIn/auth.ts', "    if (counted >= limitFor(k)) return undefined;\n", '', [SESSIONS]],
+  ['review 2: a guess in flight is not counted', 'src/api/signIn/auth.ts', "const counted = (f && now <= f.until ? f.n : 0) + pending.count(k);", "const counted = (f && now <= f.until ? f.n : 0);", [SESSIONS]],
+  ['review 2: foreground Funnel sessions are not read', 'src/ops/tailnet.ts', "  for (const fg of Object.values(cfg.Foreground ?? {})) if (fg && typeof fg === 'object') read(fg);\n", '', [GUARDS]],
+  ['review 2: a signed-out pass still works', 'src/api/publicAccess.ts', "if (!evenIfSignedOut && (!readRevocations() || revoked.has(passName(pass)))) return undefined;", "if (!evenIfSignedOut && !readRevocations()) return undefined;", [SESSIONS]],
+  ['review 2: signing out revokes nothing', 'src/api/publicAccess.ts', "      revoked.add(name);\n", '', [SESSIONS]],
+  ['review 2: a signed-out pass is not kept across a restart', 'src/api/publicAccess.ts', "try { store?.revokePublicPass(name, until); unsaved.delete(name); }", "try { /* not kept */ unsaved.delete(name); }", [SESSIONS]],
+  ['review 2: open sockets are not re-judged after a change', 'src/api/console/consoleRoutes.ts', "        if (ended) signedOut(ended);\n      }\n      revalidateConsoleSockets();", "        if (ended) signedOut(ended);\n      }", [SESSIONS]],
+  ['review 2: an open socket\'s session is not checked again', 'src/orchestrator/console/consoleGate.ts', "    if (!who || who.ownerId !== s.ownerId) return 'signed out';\n", '', [SESSIONS]],
+  ['review 2: an open public socket is not held to the public rules', 'src/orchestrator/console/consoleGate.ts', "      if (why) return why;\n    }\n    const now = consoleCaller", "    }\n    const now = consoleCaller", [SESSIONS]],
+  ['review 2: an open public socket never idles out', 'src/api/publicAccess.ts', "    if (Date.now() - lastActive > publicConfig().idleMs) return 'idle';\n", '', [SESSIONS]],
+  ['review 2: an open socket outlives the caller\'s standing on the agent', 'src/orchestrator/console/consoleGate.ts', "    if (!now || now.role !== s.role) return 'no longer allowed on this agent';\n", '', [SESSIONS]],
+  ['review 2: a socket that cannot be re-judged is kept', 'src/orchestrator/console/consoleSockets.ts', "catch { why = 'could not be checked'; }", "catch { why = undefined; }", [SESSIONS]],
+  ['review 2: a factor reset leaves public consoles open', 'src/api/signIn/secondFactor.ts', "    app.consoleSockets?.closeFor(target, { publicOnly: true });\n", '', [SESSIONS]],
+  ['review 2: removing a factor leaves public consoles open', 'src/api/signIn/secondFactor.ts', "    app.consoleSockets?.closeFor(ownerId, { publicOnly: true });\n", '', [SESSIONS]],
   // A guest's consoles at the door (HB-0645): each may hold up to its queue limit, so how many is the bound on what one guest makes this process hold.
   // Elsewhere the one more is refused as 'full' anyway: this rule tells only while one timed out is still closing, with room it gave back.
   ['guest door: one more than the limit connects, on room a timed-out one gave back before its socket closed', 'src/orchestrator/console/consoleAccess.ts', "    if (seen.connecting >= door.max) return { refused: 'connecting' };\n", '', [GUEST_DOOR], undefined, 'its socket closing'],
@@ -204,24 +207,24 @@ const MUTANTS = [
   ['guest door: a chat being answered counts as idle', 'src/orchestrator/console/consoleAccess.ts', "      lastActive: () => line?.answering() ? performance.now() : usedAt,", "      lastActive: () => usedAt,", [GUEST_DOOR, CONSOLE_GUESTS], undefined, 'being answered'],
   ['guest door: a console may take forever to connect', 'src/orchestrator/console/consoleAccess.ts', "    timer = setTimeout(() => { door.timedOut?.(); drop(); }, door.connectTimeoutMs);\n    timer.unref?.();\n", '', [GUEST_DOOR, CONSOLE_GUESTS], undefined, 'connectTimeoutMs|time to connect|times out'],
   // Issue #9: a second factor given before a reset or a removal must not count again once a new factor is added.
-  ['generation: a factor given before a reset counts again', 'src/api/publicAccess.ts', "return Math.max(pass.sfAt > 0 && pass.g === g ? pass.sfAt : 0, f && f.sfAt > 0 && f.g === g ? f.sfAt : 0);", "return Math.max(pass.sfAt, f?.sfAt ?? 0);", [REVIEW2], undefined, 'before a reset or a removal'],
-  ['generation: a reset does not move it', 'src/api/signIn/secondFactor.ts', "    api.secondFactorsChanged(target);\n", '', [REVIEW2], undefined, 'before a reset or a removal'],
-  ['generation: removing a factor does not move it', 'src/api/signIn/secondFactor.ts', "    api.secondFactorsChanged(ownerId, { req, reply });\n", '', [REVIEW2], undefined, 'before a reset or a removal'],
-  ['review 2: a factor change is not on the record', 'src/api/signIn/secondFactor.ts', "try { store.recordSecurity(kind, ownerId, {", "try { void ({", [REVIEW2]],
-  ['review 2: a slow sign-in form is held for minutes', 'src/api/publicAccess.ts', "const slow = setTimeout(() => { if (!raw.complete) raw.destroy(); }, PRE_SIGNIN_READ_MS);", "const slow = setTimeout(() => {}, PRE_SIGNIN_READ_MS);", [REVIEW2]],
-  ['review 2: no limit on public connections', 'src/api/publicAccess.ts', "    s.maxConnections = PUBLIC_MAX_CONNECTIONS;\n", '', [REVIEW2]],
-  ['review 2: sockets are outside the request ceiling', 'src/api/publicAccess.ts', "      if (overCeiling(publicClientAddress(req as never))) { socket.destroy(); return; }\n", '', [REVIEW2]],
-  ['review 2: client data that is not an object crashes', 'src/api/signIn/webauthn.ts', "  if (c === null || typeof c !== 'object' || Array.isArray(c)) return fail('client data is not an object');\n", '', [REVIEW2]],
-  ['review 2: client data fields of any type', 'src/api/signIn/webauthn.ts', "  if (typeof c.type !== 'string' || typeof c.challenge !== 'string' || typeof c.origin !== 'string') return fail('client data is malformed');\n", '', [REVIEW2]],
+  ['generation: a factor given before a reset counts again', 'src/api/publicAccess.ts', "return Math.max(pass.sfAt > 0 && pass.g === g ? pass.sfAt : 0, f && f.sfAt > 0 && f.g === g ? f.sfAt : 0);", "return Math.max(pass.sfAt, f?.sfAt ?? 0);", [SESSIONS], undefined, 'before a reset or a removal'],
+  ['generation: a reset does not move it', 'src/api/signIn/secondFactor.ts', "    api.secondFactorsChanged(target);\n", '', [SESSIONS], undefined, 'before a reset or a removal'],
+  ['generation: removing a factor does not move it', 'src/api/signIn/secondFactor.ts', "    api.secondFactorsChanged(ownerId, { req, reply });\n", '', [SESSIONS], undefined, 'before a reset or a removal'],
+  ['review 2: a factor change is not on the record', 'src/api/signIn/secondFactor.ts', "try { security.record(kind, ownerId, {", "try { void ({", [SESSIONS]],
+  ['review 2: a slow sign-in form is held for minutes', 'src/api/publicAccess.ts', "const slow = setTimeout(() => { if (!raw.complete) raw.destroy(); }, PRE_SIGNIN_READ_MS);", "const slow = setTimeout(() => {}, PRE_SIGNIN_READ_MS);", [SESSIONS]],
+  ['review 2: no limit on public connections', 'src/api/publicAccess.ts', "    s.maxConnections = PUBLIC_MAX_CONNECTIONS;\n", '', [SESSIONS]],
+  ['review 2: sockets are outside the request ceiling', 'src/api/publicAccess.ts', "      if (overCeiling(publicClientAddress(req as never))) { socket.destroy(); return; }\n", '', [SESSIONS]],
+  ['review 2: client data that is not an object crashes', 'src/api/signIn/webauthn.ts', "  if (c === null || typeof c !== 'object' || Array.isArray(c)) return fail('client data is not an object');\n", '', [SESSIONS]],
+  ['review 2: client data fields of any type', 'src/api/signIn/webauthn.ts', "  if (typeof c.type !== 'string' || typeof c.challenge !== 'string' || typeof c.origin !== 'string') return fail('client data is malformed');\n", '', [SESSIONS]],
   // PATCH /v1/agents/:id's checks are the agent edits service's (HB-0825); its route hands it the step-up.
-  ['review 2: host folders need no step-up publicly', 'src/orchestrator/lifecycle/agentEdits.ts', "        if (again) return again;\n", '', [REVIEW2]],
-  ['review 2: the route hands no step-up for host folders', 'src/api/agents/lifecycleRoutes.ts', "          if (!again) return undefined;\n", "          if (again) return undefined;\n", [REVIEW2]],
-  ['review 2: a stale judgement says serving after off', 'src/api/publicAccess.ts', "  const evaluate = async (): Promise<SafeguardCheck[]> => {\n    const [autoUpgrade, funnelOnPrivatePort] = await Promise.all([\n      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Automatic upgrades could not be checked (${String((err as Error)?.message ?? err).slice(0, 80)}).` })),\n      probes.funnelOnPrivatePort(mainPort()).catch(() => undefined),\n    ]);\n    // Read AFTER the probes answered: a judgement that began while public\n    // access was on must not say \"serving\" once it has been turned off.\n    const cfg = publicConfig();", "  const evaluate = async (): Promise<SafeguardCheck[]> => {\n    const cfg = publicConfig();\n    const [autoUpgrade, funnelOnPrivatePort] = await Promise.all([\n      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Automatic upgrades could not be checked (${String((err as Error)?.message ?? err).slice(0, 80)}).` })),\n      probes.funnelOnPrivatePort(mainPort()).catch(() => undefined),\n    ]);\n    // Read AFTER the probes answered: a judgement that began while public\n    // access was on must not say \"serving\" once it has been turned off.", [REVIEW2]],
+  ['review 2: host folders need no step-up publicly', 'src/orchestrator/lifecycle/agentEdits.ts', "        if (again) return again;\n", '', [SESSIONS]],
+  ['review 2: the route hands no step-up for host folders', 'src/api/agents/lifecycleRoutes.ts', "          if (!again) return undefined;\n", "          if (again) return undefined;\n", [SESSIONS]],
+  ['review 2: a stale judgement says serving after off', 'src/api/publicAccess.ts', "  const evaluate = async (): Promise<SafeguardCheck[]> => {\n    const [autoUpgrade, funnelOnPrivatePort] = await Promise.all([\n      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Automatic upgrades could not be checked (${String((err as Error)?.message ?? err).slice(0, 80)}).` })),\n      probes.funnelOnPrivatePort(mainPort()).catch(() => undefined),\n    ]);\n    // Read AFTER the probes answered: a judgement that began while public\n    // access was on must not say \"serving\" once it has been turned off.\n    const cfg = publicConfig();", "  const evaluate = async (): Promise<SafeguardCheck[]> => {\n    const cfg = publicConfig();\n    const [autoUpgrade, funnelOnPrivatePort] = await Promise.all([\n      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Automatic upgrades could not be checked (${String((err as Error)?.message ?? err).slice(0, 80)}).` })),\n      probes.funnelOnPrivatePort(mainPort()).catch(() => undefined),\n    ]);\n    // Read AFTER the probes answered: a judgement that began while public\n    // access was on must not say \"serving\" once it has been turned off.", [SESSIONS]],
   ['review 2: a password alone adds the first factor publicly', 'src/api/publicAccess.ts', "          if (rule.firstFactorOk && rule.enrols && !(pass.en > now)) return reply.code(403).send({ error: rule.refusal ?? FIRST_FACTOR_NEEDS_LINK, secondFactor: 'enrol-link' });\n", '', [DEFAULT2FA], undefined, 'Google sign-in'],
   ['review 2: a password alone adds the first factor publicly (everyone must have one)', 'src/api/publicAccess.ts', "          if (rule.enrols && !(pass.en > now)) return reply.code(403).send({ error: rule.refusal ?? FIRST_FACTOR_NEEDS_LINK, secondFactor: 'enrol-link' });\n", '', [TRUST]],
   ['review 2: any sign-in may add the first factor publicly', 'src/api/publicAccess.ts', "let en = FIRST_FACTOR_PROOF.test(req.routeOptions?.url ?? '') ? now + FIRST_FACTOR_WINDOW_MS : 0;", "let en = now + FIRST_FACTOR_WINDOW_MS;", [SF, TRUST]],
   ['review 2: the first-factor window never closes', 'src/api/publicAccess.ts', "? now + FIRST_FACTOR_WINDOW_MS : 0;", "? now + 400 * 86_400_000 : 0;", [DEFAULT2FA], undefined, 'half an hour later'],
-  ['review 2: the request ceiling counts single IPv6 addresses', 'src/api/publicAccess.ts', "const addr = addressBucket(visitor);", "const addr = visitor;", [REVIEW2]],
+  ['review 2: the request ceiling counts single IPv6 addresses', 'src/api/publicAccess.ts', "const addr = addressBucket(visitor);", "const addr = visitor;", [SESSIONS]],
   // ---- The owner's decisions after the second review (2026-10-01) ----
   // A. A second factor for every password account, by default.
   ['default: a member with a password needs no second factor', 'src/api/publicAccess.ts', "    if (publicConfig().guestsWithoutSecondFactor && store.isChatOnlyGuest(ownerId)) return 'guest';\n    return 'missing';", "    if (publicConfig().guestsWithoutSecondFactor && store.isChatOnlyGuest(ownerId)) return 'guest';\n    return 'no';", [GATE, DEFAULT2FA], undefined, 'member'],
@@ -249,7 +252,7 @@ const MUTANTS = [
   ['guests: the switch needs no confirmation', 'src/api/machine/reachRoutes.ts', "    if (on && req.body?.confirm !== true) return reply.code(400)", "    if (false) return reply.code(400)", [DEFAULT2FA], undefined, 'guest switch'],
   ['guests: the switch can be turned on from the public address', 'src/api/machine/reachRoutes.ts', "    if (on && isPublic(req)) return reply.code(403).send({ error: 'This is turned on from the private address.' });\n", "", [DEFAULT2FA], undefined, 'guest switch'],
   ['guests: a member may flip the guest switch', 'src/api/machine/reachRoutes.ts', "    if (no) return reply.code(403).send({ error: no });\n    const on = req.body?.on === true;\n    if (on && isPublic(req))", "    const on = req.body?.on === true;\n    if (on && isPublic(req))", [DEFAULT2FA], undefined, 'guest switch'],
-  ['guests: the switch is not written down', 'src/api/machine/reachRoutes.ts', "    store.recordSecurity('public.guests_without_second_factor', req.principal?.ownerId, { on });\n", "", [DEFAULT2FA], undefined, 'guest switch'],
+  ['guests: the switch is not written down', 'src/api/machine/reachRoutes.ts', "    security.record('public.guests_without_second_factor', req.principal?.ownerId, { on });\n", "", [DEFAULT2FA], undefined, 'guest switch'],
   ['guests: accepting an invitation without a factor needs no switch', 'src/api/publicAccess.ts', "!!o.acceptingWebChat && publicConfig().guestsWithoutSecondFactor && ", "!!o.acceptingWebChat && ", [DEFAULT2FA], undefined, 'accepting a web-chat invitation'],
   ['guests: someone with an agent may accept an invitation without a factor', 'src/api/publicAccess.ts', " && !hasOwnerRights(ownerId) && !!store?.ownsNothing(ownerId);", " && !hasOwnerRights(ownerId);", [DEFAULT2FA], undefined, 'accepting a web-chat invitation'],
   ['guests: any session read may skip the factor, not only accepting web chat', 'src/api/publicAccess.ts', "const becomesGuest = !!o.acceptingWebChat && ", "const becomesGuest = ", [DEFAULT2FA], undefined, 'with the switch on'],
@@ -284,7 +287,11 @@ const MUTANTS = [
   ['crash: the note is written after Funnel is on', 'src/api/machine/reachRoutes.ts', "      const fun = await funnelOn(cfg.port, cfg.funnelPort, mainPort(), proxyPort());", "      clearPublicIntent(envPath());\n      const fun = await funnelOn(cfg.port, cfg.funnelPort, mainPort(), proxyPort());\n      writePublicIntent(cfg, envPath());", [CRASH], undefined, 'writes its note'],
   ['crash: the note is never removed', 'src/api/machine/reachRoutes.ts', "      funnelMayBeOn = false;\n      clearPublicIntent(envPath());", "      funnelMayBeOn = false;", [CRASH], undefined, 'writes its note'],
   ['crash: a failed "on" leaves its note', 'src/api/machine/reachRoutes.ts', "    if (!funnelError) { try { clearPublicIntent(envPath()); } catch { /* the next start clears it */ } }", "", [CRASH, REACH]],
-  ['crash: the start ignores the note', 'src/api/machine/reachRoutes.ts', "    if (intent) {\n      switching = true;", "    if (false) {\n      switching = true;", [CRASH], undefined, 'died'],
+  ['crash: the start ignores the note', 'src/api/machine/reachRoutes.ts', "    if (intent) {\n      const held = switching.enter();", "    if (false) {\n      const held = switching.enter();", [CRASH], undefined, 'died'],
+  ['crash: a look while a switch is under way takes its note back', 'src/api/machine/reachRoutes.ts', "    if (switching.has()) return {};", "    if (false) return {};", [CRASH], undefined, 'a look takes nothing back'],
+  ['switch: a second switch while one is under way is not refused', 'src/api/machine/reachRoutes.ts', "    const held = switching.tryEnter();\n    if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });\n    let funnelMayBeOn", "    const held = switching.enter();\n    if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });\n    let funnelMayBeOn", [CRASH], undefined, 'a look takes nothing back'],
+  ['switch: an "off" keeps the switch held after it', 'src/api/machine/reachRoutes.ts', "      };\n    } finally {\n      held();\n    }", "      };\n    } finally {\n    }", [CRASH], undefined, 'after an "off"'],
+  ['switch: a switch while a look takes back one that died is not refused', 'src/api/machine/reachRoutes.ts', "      const held = switching.enter();", "      const held = () => {};", [CRASH], undefined, 'recovery never undoes'],
   ['crash: the recovery leaves Funnel\'s entry', 'src/api/machine/reachRoutes.ts', "        const left = await undo(target, true);", "        const left = await undo(target, false);", [CRASH], undefined, 'died after Funnel'],
   ['crash: the recovery leaves the setting', 'src/api/machine/reachRoutes.ts', "    await unsetEnvVar(envPath(), 'HATCHABOT_PUBLIC_ACCESS').catch(() => undefined);", "", [CRASH, REACH], undefined, 'died after the setting|turns off'],
   ['crash: the recovery uses today\'s ports, not the note\'s', 'src/api/machine/reachRoutes.ts', "const target = { port: port(intent.port, cfg.port), funnelPort: port(intent.funnelPort, cfg.funnelPort) };", "const target = { port: 1, funnelPort: 10000 };", [CRASH], undefined, 'died after Funnel'],
@@ -293,8 +300,8 @@ const MUTANTS = [
   ['crash: a leftover Funnel entry is not removed', 'src/api/machine/reachRoutes.ts', "    if (!st.readable || !st.entries.some((e) => targetsPort(e, cfg.port))) return {};", "    if (true) return {};", [CRASH], undefined, 'pointing at the public port'],
   ['crash: the leftover check removes a live public address', 'src/api/machine/reachRoutes.ts', "    if (cfg.on || inTests) return {};", "    if (inTests) return {};", [CRASH], undefined, 'pointing at the public port'],
   ['crash: looking (reach status) does not check for leftovers', 'src/api/machine/reachRoutes.ts', "    const recovered = await recover('status').catch(() => ({} as PublicRecovery));", "    const recovered = {} as PublicRecovery;", [CRASH], undefined, 'pointing at the public port'],
-  ['crash: a leftover removed is not on the record', 'src/api/machine/reachRoutes.ts', "    try { store.recordSecurity('public.funnel_leftover', undefined, { when, port: cfg.port, removed: r.ok }); } catch { /* best effort */ }\n", "", [CRASH], undefined, 'pointing at the public port'],
-  ['crash: a recovery is not on the record', 'src/api/machine/reachRoutes.ts', "        try { store.recordSecurity('public.recovered', undefined,", "        try { void ({ when } &&", [CRASH], undefined, 'died after the note'],
+  ['crash: a leftover removed is not on the record', 'src/api/machine/reachRoutes.ts', "    try { security.record('public.funnel_leftover', undefined, { when, port: cfg.port, removed: r.ok }); } catch { /* best effort */ }\n", "", [CRASH], undefined, 'pointing at the public port'],
+  ['crash: a recovery is not on the record', 'src/api/machine/reachRoutes.ts', "        try { security.record('public.recovered', undefined,", "        try { void ({ when } &&", [CRASH], undefined, 'died after the note'],
   ['crash: the doctor never removes a leftover', 'src/doctor.ts', "  if (!cfg.on && funnel?.toPublicPort && (!pending || pending.stale)) {", "  if (false) {", [CRASH], undefined, 'doctor'],
   ['crash: the doctor removes during a switch under way', 'src/doctor.ts', "  if (!cfg.on && funnel?.toPublicPort && (!pending || pending.stale)) {", "  if (!cfg.on && funnel?.toPublicPort) {", [CRASH], undefined, 'doctor'],
   ['crash: the doctor removes a live public address', 'src/doctor.ts', "  if (!cfg.on && funnel?.toPublicPort && (!pending || pending.stale)) {", "  if (funnel?.toPublicPort && (!pending || pending.stale)) {", [CRASH], undefined, 'doctor'],
@@ -331,7 +338,19 @@ const MUTANTS = [
   ['safeguard c: invited-only off passes', 'src/api/safeguards.ts', "title: 'Only invited people', ok: f.invitedOnly,", "title: 'Only invited people', ok: true,", [GUARDS]],
   ['safeguard i: no automatic upgrades passes', 'src/api/safeguards.ts', "title: 'Automatic upgrades on the stable channel', ok: f.autoUpgrade.ok,", "title: 'Automatic upgrades on the stable channel', ok: true,", [GUARDS]],
   ['safeguard i: a pinned machine counts as upgrading', 'src/ops/autoUpgrade.ts', "if (pin && /^v[0-9]/.test(pin)) return", "if (false) return", [GUARDS]],
+  ['accounts: two first-run requests both become account #1', 'src/orchestrator/accounts/localAccounts.ts', "        if (store.countLocalAccounts() > 0) return undefined;\n", '', [ACCOUNTS], undefined, 'two first-run requests'],
+  ['accounts: a reset link used keeps the command-line tokens', 'src/orchestrator/accounts/localAccounts.ts', "      if (account.pwHash !== '') revokeCliTokensOf(account.id); // a reset, not a first claim\n", '', [NIGHT], undefined, 'claiming a reset link'],
+  ['accounts: recovering with the code keeps the command-line tokens', 'src/orchestrator/accounts/localAccounts.ts', "      if (!store.recoverLocalAccount(id, spentRecoveryHash, pw, recovery)) return false;\n      revokeCliTokensOf(id);\n", "      if (!store.recoverLocalAccount(id, spentRecoveryHash, pw, recovery)) return false;\n", [NIGHT], undefined, 'recovering with the code'],
+  ['accounts: a password set for someone keeps their command-line tokens', 'src/orchestrator/accounts/localAccounts.ts', "      if (!store.setLocalAccountPassword(id, pwHash, pwSalt, ifPwHash)) return false;\n      revokeCliTokensOf(id);\n", "      if (!store.setLocalAccountPassword(id, pwHash, pwSalt, ifPwHash)) return false;\n", [NIGHT], undefined, 'resetting someone'],
   ['doctor: a safeguard off is only a warning', 'src/doctor.ts', "out.push({ level: c.ok ? 'ok' : 'fail', text: `  ${c.letter}.", "out.push({ level: c.ok ? 'ok' : 'warn', text: `  ${c.letter}.", [GUARDS]],
+  // The by-id routes' checks (src/api/agentChecks.ts, HB-1619): who may change, see or own, and what holds an agent.
+  ['checks: another owner\'s agent is the caller\'s to change', 'src/api/agentChecks.ts', "    if (!agent || agent.ownerId !== ownerIdOf(req)) return undefined;", "    if (!agent) return undefined;", [CHECKS]],
+  ['checks: any agent is visible without a role on it', 'src/api/agentChecks.ts', "return store.accessRole(agent.id, ownerIdOf(req)) ? agent : undefined;", "return agent;", [CHECKS]],
+  ['checks: any account is the machine\'s owner', 'src/api/agentChecks.ts', "return !!local && local.ownerId === ownerId;", "return !!local;", [CHECKS]],
+  ['checks: a busy agent is not refused', 'src/api/agentChecks.ts', "    if (!isBusy(agent.id) && !isArchiving(agent.id)) return false;", "    return false;", [CHECKS]],
+  ['checks: an agent being archived is not refused', 'src/api/agentChecks.ts', "!isBusy(agent.id) && !isArchiving(agent.id)", "!isBusy(agent.id)", [CHECKS]],
+  ['checks: an operation on disk never refuses', 'src/api/agentChecks.ts', "    if (!onDisk) return false;\n", "    return false;\n", [CHECKS]],
+  ['checks: a busy check skips the operation on disk', 'src/api/agentChecks.ts', "    if (!(opts.deleting && holdDeleteEnds(store, agent.id)) && operationRefuses(agent, reply)) return true;\n", '', [CHECKS]],
 ];
 
 /**

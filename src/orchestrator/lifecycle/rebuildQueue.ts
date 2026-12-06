@@ -3,7 +3,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { semaphore } from '../../util/queues.js';
+import { coalescer, semaphore, underWay } from '../../util/queues.js';
 import { AgentBusyError, isBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
 import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OpHandle } from '../coordination/operations.js';
@@ -38,12 +38,20 @@ export interface RebuildQueue {
   /** Setup for an answered bot-token step: now, or once what holds the agent lets go. */
   provisionWhenFree(agentId: string, since?: number): void;
   /**
+   * At boot, once the operations are settled: a bot-token step answered
+   * before the restart has its setup run now, with the token held on disk
+   * (telegramManual.ts); one whose token was never held (the restart came in
+   * the middle of the paste) asks its owner again. The routes' boot ran it
+   * until HB-1619.
+   */
+  resumeAnsweredSteps(): Promise<void>;
+  /**
    * Queue a rebuild in the background. False, and nothing queued, when a
    * setup or rebuild is in flight for the agent, a long operation on it is
    * not over, this copy moved away, or it has no runtime. `recoverOn`: a
    * source switch chains a recovery after it, for that source; kept on the
    * operation, so a rebuild a restart puts back in the queue is followed by
-   * it too (routes.ts requeueRebuild, HB-0832).
+   * it too (operationsResume.ts requeueRebuild, HB-0832).
    */
   kickRebuild(agentId: string, opts?: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } }): boolean;
   /** A rebuild after a bot handover: now, or after the one in flight. */
@@ -113,8 +121,13 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
 
   // ---- background provisioning ------------------------------------------
   // POST /v1/agents returns in milliseconds; the slow steps (docker, health
-  // check) run here. One in-flight run per agent; the app polls GET /v1/agents.
-  const inflight = new Map<string, Promise<void>>();
+  // check) run here. One in-flight run per agent, which every waiter shares
+  // (a coalescer); the app polls GET /v1/agents. A second kick is refused or
+  // skipped by its caller (`has`), never joined. A rebuild's run is about
+  // whether a Delete or an Archive called it off while it waited its turn
+  // (`callOff`): it skips itself at its turn rather than rebuild an agent
+  // about to go.
+  const inflight = coalescer<void, { calledOff: boolean }>();
   /** `webOnlyIfNoBot`: a dry pool means web-only, not a parked token prompt (ProvisionDeps); kept on the agent for a Retry. */
   /** How long setup for an answered step waits for another holder of the agent to let go. */
   const SETUP_WAITS_FOR_BUSY_MS = 30 * 60_000;
@@ -124,7 +137,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     // On the record, not only for this run: a Retry after a failed setup makes
     // the same promise the first attempt did (HB-0415).
     if (opts.webOnlyIfNoBot) store.setAgentWebOnlyIfNoBot(agentId, true);
-    const task = (async () => {
+    void inflight.run(agentId, (current) => (async () => {
       const agent = store.getAgent(agentId);
       if (!agent) return;
       const provider = providerFor(agent.hostId);
@@ -188,13 +201,10 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
           },
         ).catch((err) => logError({ err, agentId }, 'owner claim failed'));
       }
-    })();
-    inflight.set(
-      agentId,
-      task
-        .catch((err) => logError({ err, agentId }, 'provision task failed'))
-        .finally(() => inflight.delete(agentId)),
-    );
+    })()
+      .catch((err) => logError({ err, agentId }, 'provision task failed'))
+      // Let go in the same step as its end, before those waiting on it wake.
+      .finally(() => { if (current()) inflight.forget(agentId); }));
   };
   /**
    * Setup for an answered bot-token step (a pasted token, or "go on without
@@ -250,9 +260,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   const rebuildGate = semaphore(REBUILD_CONCURRENCY);
   const checkpointGate = semaphore(CHECKPOINT_CONCURRENCY);
   /** Queued, not yet started: the app says "waiting its turn" rather than spinning silently. */
-  const rebuildQueued = new Set<string>();
-  /** Queued rebuilds Delete or Archive called off: they skip themselves at their turn instead of rebuilding an agent about to go. */
-  const rebuildCancelled = new Set<string>();
+  const rebuildQueued = underWay();
   /**
    * Why a queued rebuild must not run after all, judged at its turn: the
    * agent may have moved (another host, or another Hatchabot), been deleted,
@@ -263,8 +271,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
    * turn, not only when it was queued (audit, 2026-10-20).
    */
   const stoppedWhileQueued = (was: Agent, now: Agent | undefined): boolean => was.state === 'RUNNING' && now?.state === 'STOPPED' && !now.migratedTo && now.hostId === was.hostId;
-  const staleRebuild = (was: Agent, now: Agent | undefined, opId: string): string | undefined => {
-    if (rebuildCancelled.has(was.id)) return 'called off by delete or archive';
+  const staleRebuild = (was: Agent, now: Agent | undefined, opId: string, run: { calledOff: boolean }): string | undefined => {
+    if (run.calledOff) return 'called off by delete or archive';
     if (!now || now.state === 'DELETED' || now.state === 'ARCHIVED') return 'deleted or archived';
     { const onDisk = store.activeOperationFor(was.id); if (onDisk && onDisk.id !== opId) return `${KIND_LABEL[onDisk.kind] ?? onDisk.kind} is not over`; }
     if (now.migratedTo && !was.migratedTo) return 'moved to another Hatchabot';
@@ -304,8 +312,10 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         ...(opts.recoverOn ? { recoverOn: opts.recoverOn } : {}),
       }, { queued: true });
     }
+    // Its own place in the queue, let go of at its turn, or however it ends before.
+    const queued = rebuildQueued.enter(agentId);
+    const run = { calledOff: false };
     const task = (async () => {
-      rebuildQueued.add(agentId);
       // The checkpoint slot first, then the rebuild slot, and the checkpoint
       // slot goes back as soon as the checkpoint turn ends: holding both for
       // the whole rebuild left rebuild slots idle behind two checkpoints
@@ -314,10 +324,10 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       if (opts.checkpoint) { await checkpointGate.acquire(); checkpointHeld = true; }
       const releaseCheckpoint = () => { if (checkpointHeld) { checkpointHeld = false; checkpointGate.release(); } };
       await rebuildGate.acquire();
-      rebuildQueued.delete(agentId);
+      queued();
       try {
         const now = store.getAgent(agentId);
-        const stale = staleRebuild(agent, now, op.id);
+        const stale = staleRebuild(agent, now, op.id, run);
         if (stale) {
           trace(agentId)('rebuild.skipped', { why: stale });
           // Stopped or put to sleep while it waited: what it was to carry is
@@ -349,20 +359,18 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         rebuildGate.release();
       }
     })();
-    inflight.set(
-      agentId,
-      task
-        .then(() => checkContextAfterRebuild(agentId, startedAt))
-        // A rebuilt agent has a new network namespace: its browser follows it.
-        .then(() => { if (store.getAgent(agentId)?.browser) void browsersNow(agentId); })
-        .catch((err) => logError({ err, agentId }, 'rebuild task failed'))
-        .finally(() => {
-          inflight.delete(agentId); rebuildQueued.delete(agentId); rebuildCancelled.delete(agentId);
-          // However it ended (a throw before its turn), the record is not left queued.
-          const row = store.getOperation(op.id);
-          if (row && (row.status === 'queued' || row.status === 'running') && row.bootId === currentBootId()) op.fail('The rebuild did not run.');
-        }),
-    );
+    void inflight.run(agentId, (current) => task
+      .then(() => checkContextAfterRebuild(agentId, startedAt))
+      // A rebuilt agent has a new network namespace: its browser follows it.
+      .then(() => { if (store.getAgent(agentId)?.browser) void browsersNow(agentId); })
+      .catch((err) => logError({ err, agentId }, 'rebuild task failed'))
+      .finally(() => {
+        if (current()) inflight.forget(agentId);
+        queued();
+        // However it ended (a throw before its turn), the record is not left queued.
+        const row = store.getOperation(op.id);
+        if (row && (row.status === 'queued' || row.status === 'running') && row.bootId === currentBootId()) op.fail('The rebuild did not run.');
+      }), run);
     return true;
   };
 
@@ -436,12 +444,23 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     trace(agentId)('context.reset_after_rebuild', { resetAt: stats.lastReset, lost: stats.lostMessages });
   };
 
+  const resumeAnsweredSteps = async (): Promise<void> => {
+    for (const a of store.listAllActiveAgents()) {
+      if (a.state !== 'PROVISIONING' || !a.pendingAction?.received) continue;
+      // A token answer whose token was never held (the restart came in the
+      // middle of the paste): the owner is asked again.
+      const held = a.webOnly || !deps.channel.waitingFor || await deps.channel.waitingFor(a.id).catch(() => false);
+      if (!held) { store.setAgentPendingAction(a.id, { type: 'bot_token', instructions: a.pendingAction.instructions }); continue; }
+      provisionWhenFree(a.id);
+    }
+  };
+
   return {
-    kickProvision, provisionWhenFree, kickRebuild, rebuildAfterHandover, oweRebuild, rebuildOrOwe,
+    kickProvision, provisionWhenFree, resumeAnsweredSteps, kickRebuild, rebuildAfterHandover, oweRebuild, rebuildOrOwe,
     inFlight: (agentId) => inflight.get(agentId),
     isInFlight: (agentId) => inflight.has(agentId),
     isQueued: (agentId) => rebuildQueued.has(agentId),
-    callOff: (agentId) => { if (rebuildQueued.has(agentId)) rebuildCancelled.add(agentId); },
+    callOff: (agentId) => { const run = rebuildQueued.has(agentId) ? inflight.about(agentId) : undefined; if (run) run.calledOff = true; },
     atOnce: () => rebuildGate.limit,
     counts: () => ({ queued: rebuildQueued.size, running: inflight.size }),
     setAtOnce: (n) => { rebuildGate.setLimit(n); },

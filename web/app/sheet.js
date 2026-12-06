@@ -1,7 +1,10 @@
-// web/app/sheet.js: an agent's settings sheet: its tabs and panes (v2Pane), keeping it current while open (v2RefreshSheet), Apps in agents and running an app from a repo, usage, files, members, web chat, Telegram.
+// web/app/sheet.js: an agent's settings sheet: its tabs and panes (renderV2Pane), keeping it current while open (v2RefreshSheet), Apps in agents and running an app from a repo, usage, files, members, web chat, Telegram.
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: chanApplyNote, openV2Agent, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2CtlDrawn, v2KeepsChoice,
+   v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetNotes, v2SheetSaving, v2Tab, v2UsageCache, webChatForget,
+   webChatPutAway */
 
 // ---- the settings sheet ----------------------------------------------------------------
 let v2AgentId = null, v2Tab = 'overview';
@@ -27,7 +30,7 @@ let v2NotesFor = null;
 /** [block id, the pane it lives in when parked] */
 const V2_MOVED = [['tgMembersBlock', 'paneEditTg'], ['imagePinRow', 'paneEditEnv'], ['embedModeRow', 'paneEditEnv'], ['memoryCapRow', 'paneEditEnv']];
 function v2ParkPanes() {
-  sharingView++;
+  latest('sharingView');
   // Blocks that live in one editDlg pane but belong in a different place here:
   // members under Sharing (people, not plumbing), the image picker inside the
   // Runtime row (one place to say what an agent runs).
@@ -37,7 +40,7 @@ function v2ParkPanes() {
     // members under both Telegram and Sharing, 2026-09-20).
     if (el) { el.hidden = true; $(home).append(el); }
   }
-  for (const el of $('v2Pane').querySelectorAll('section[id^="pane"], #editErr')) editDlg.append(el);
+  for (const el of $('v2Pane').querySelectorAll('section[id^="pane"], #editErr')) $('editDlg').append(el);
   const cron = $('v2Pane').querySelector('#cronBody'); if (cron) $('cronDlg').append(cron);
   const hb = $('v2Pane').querySelector('#healthDlgBody'); if (hb) $('healthDlg').append(hb);
 }
@@ -118,11 +121,11 @@ function openV2Agent(id, tab) {
   if (!$('v2AgentDlg').open) $('v2AgentDlg').showModal();
 }
 /** Switch settings without losing the tab or silently discarding edits. */
-function v2SwitchAgent(id) {
+async function v2SwitchAgent(id) {
   if (id === v2AgentId) return;
   const next = v2Find(id);
   if (!next || next.state === 'DELETED' || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
-  if (v2SheetUnsaved() && !confirm('Discard unsaved changes and switch agents?')) {
+  if (v2SheetUnsaved() && !await askConfirm('Discard unsaved changes and switch agents?')) {
     $('v2AgentSwitch').value = v2AgentId;
     return;
   }
@@ -188,7 +191,7 @@ function v2RenderSheet() {
   if (tabs.length) { pane.setAttribute('role', 'tabpanel'); pane.setAttribute('aria-labelledby', `v2tab-${v2Tab}`); }
   else { pane.removeAttribute('role'); pane.removeAttribute('aria-labelledby'); }
   const texts = untrustedTexts('pane');
-  pane.innerHTML = html`${v2Mine(a) ? v2Pane(a, v2Tab, texts) : v2MemberPane(a)}`;
+  pane.innerHTML = html`${v2Mine(a) ? renderV2Pane(a, v2Tab, texts) : v2MemberPane(a)}`;
   texts.fill(pane);
   if (focusId && $(focusId) && document.activeElement !== $(focusId)) $(focusId).focus();
   if (v2Mine(a)) v2EmbedPanes(a, v2Tab);
@@ -379,14 +382,14 @@ async function v2AppUpdate(id, btn, values) {
   // Here: its sheet, with the App row on screen (its Overview), where a value it needs is asked for.
   const here = () => $('v2AgentDlg').open && v2AgentId === id && !!$('v2AppOut');
   const name = agents.find(x => x.id === id)?.name || 'The agent';
-  btn.disabled = true; btn.textContent = 'Updating… (tests first)';
-  toast('Updating its app: fetching the newest commit and running its tests…', 60000, 'progress');
   try {
-    const r = await api(`/v1/agents/${id}/app/update`, { method: 'POST', body: values ? { values } : {} });
-    // "Its tests passed" only when it has tests and they ran (a manifest without any answers test: null).
-    toast(agentPrefix(id) + (r.unchanged ? 'Already running the newest commit.' : r.refreshed?.length ? `Same commit; settings Hatchabot fills are up to date again: ${r.refreshed.join(', ')}.` : `Updated to ${String(r.app.sha).slice(0, 12)}${r.test?.ok ? ' — its tests passed.' : ' (it has no tests to run).'}`));
+    await withBusy(btn, async () => {
+      toast('Updating its app: fetching the newest commit and running its tests…', 60000, 'progress');
+      const r = await api(`/v1/agents/${id}/app/update`, { method: 'POST', body: values ? { values } : {} });
+      // "Its tests passed" only when it has tests and they ran (a manifest without any answers test: null).
+      toast(agentPrefix(id) + (r.unchanged ? 'Already running the newest commit.' : r.refreshed?.length ? `Same commit; settings Hatchabot fills are up to date again: ${r.refreshed.join(', ')}.` : `Updated to ${String(r.app.sha).slice(0, 12)}${r.test?.ok ? ' — its tests passed.' : ' (it has no tests to run).'}`));
+    }, { busy: 'Updating… (tests first)', done: '⬆ Update', on: 'failed' });
   } catch (e) {
-    btn.disabled = false; btn.textContent = '⬆ Update';
     // A value it needs and has not got (a field made required, or one an older
     // version left blank): asked for here, since Update sends none (final
     // audit, 2026-10-22). Nothing changed.
@@ -442,14 +445,14 @@ function v2AppUpdateWith(id, btn) {
   return v2AppUpdate(id, btn, values);
 }
 async function v2AppRollback(id, btn) {
-  if (!confirm('Go back to the release before the last install or update?')) return;
+  if (!await askConfirm('Go back to the release before the last install or update?')) return;
   btn.disabled = true;
   try { const r = await api(`/v1/agents/${id}/app/rollback`, { method: 'POST', body: {} }); toast(`Back on ${String(r.app.sha).slice(0, 12)}.`); }
   catch (e) { toast(e.message, 10000); }
   void v2LoadApp(id, true);
 }
 async function v2AppRemove(id, name, btn) {
-  if (!confirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`)) return;
+  if (!await askConfirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`)) return;
   btn.disabled = true;
   try { const r = await api(`/v1/agents/${id}/app`, { method: 'DELETE' }); toast(`${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
   catch (e) { toast(e.message, 10000); }
@@ -464,13 +467,12 @@ async function v2AppRetry(id, btn) {
 
 // ---- Run an app from a repo: a new agent, or into an existing one -----------------------------
 let appDlgMode = 'create', appDlgAgent = null, appInspected = null, appConns = [];
-// Each opening of the dialog, and each read of a repo in it: an answer for an
+// Each opening of the dialog, and each read of a repo in it, is a turn (latest): an answer for an
 // earlier one lands nowhere (HB-0351), and an Install press finishes for the
-// agent and repo it was pressed for (HB-0283). A read of a repo is a turn (latest).
-let appDlgGen = 0;
+// agent and repo it was pressed for (HB-0283).
 function openAppDlg(mode, agentId) {
   appDlgMode = mode; appDlgAgent = agentId || null; appInspected = null;
-  appDlgGen++; latest('appRead');
+  latest('appDlg'); latest('appRead');
   const a = agentId ? v2Find(agentId) : null;
   $('appDlgTitle').textContent = mode === 'create' ? 'New agent from a repo' : `Run an app in ${a?.name || 'this agent'}`;
   $('appSource').value = ''; $('appInfo').innerHTML = ''; $('appForm').innerHTML = ''; $('appErr').textContent = '';
@@ -483,60 +485,62 @@ async function appRead() {
   const source = $('appSource').value.trim();
   if (!source) { $('appErr').textContent = 'Give a folder on this machine (~/myapp) or a git address.'; return; }
   const gen = latest('appRead');
-  $('appErr').textContent = ''; $('appReadBtn').disabled = true; $('appInfo').innerHTML = '<div class="sub">Reading it…</div>';
-  // The repo read before is forgotten first: a read that fails left Install
-  // pointing at it, with its form still shown (#96).
-  appInspected = null; $('appGoBtn').disabled = true; $('appForm').innerHTML = ''; $('appOut').hidden = true;
-  try {
-    const r = await api('/v1/apps/inspect', { method: 'POST', body: { source } });
-    const needGoogle = (r.connections || []).find(c => c.kind === 'google');
-    let conns = [];
-    if (needGoogle) { try { conns = ((await api('/v1/connections')).connections || []).filter(c => c.kind === 'google'); } catch { conns = []; } }
-    if (!gen.ok()) return; // the dialog was opened again, or another repo read, while this one was read
-    appInspected = { ...r, source };
-    appConns = conns;
-    const m = r.manifest;
-    // The app author's description and task names go in as text once the markup is placed (HB-1623).
-    const texts = untrustedTexts('appInfo');
-    $('appInfo').innerHTML = html`<div style="margin-top:10px"><b>${m.name}</b> <code>${String(r.sha).slice(0, 12)}</code>
-      ${m.description ? html`<div class="sub" ${texts.slot(m.description)}></div>` : ''}
-      <div class="sub">Runs on a schedule: <span ${texts.slot((m.tasks || []).map(t => `${t.name} (every ${t.every || t.cron})`).join(', ') || 'nothing')}></span>${m.test ? ' · its tests run in the agent before it goes live' : ''}${m.model ? ` · chat model ${m.model}` : ''}</div>
-      ${(r.connections || []).filter(c => c.kind !== 'google').map(c => html`<div class="sub" style="color:var(--warn)">Needs a ${c.kind} connection for ${c.purpose}: attach it in the agent's settings (Knowledge → Connections).</div>`)}</div>`;
-    texts.fill($('appInfo'));
-    const field = (f) => {
-      const id = 'appF_' + f.key; // a manifest's key is the app author's text (review, 2026-10-09)
-      const label = html`<label for="${id}">${f.key}${f.required ? html` <span style="color:var(--warn)">*</span>` : ''}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
-      // On as the server reads the default (mergeConfig): "false", "off", "no" and "0" are off, not truthy strings (HB-0352).
-      const on = f.default === true || (typeof f.default === 'string' && /^(1|true|yes|on)$/i.test(f.default.trim()));
-      if (f.type === 'bool') return html`<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${id}" style="width:auto" ${on ? 'checked' : ''}> ${f.key}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
-      // A secret (an app password, a key) is typed into a hidden box, never
-      // filled in and never offered by the browser's autofill; left blank, the
-      // app keeps the one it has (or its default). It was a plain text box.
-      if (f.secret) return html`${label}<input type="password" id="${id}" autocomplete="new-password" spellcheck="false" value=""${f.default !== undefined ? html` placeholder="leave blank to keep the default"` : ''}>`;
-      const v = Array.isArray(f.default) ? f.default.join(', ') : f.default ?? '';
-      return html`${label}<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${id}" value="${String(v)}">`;
-    };
-    const local = hosts.find(h => h.kind === 'local') || hosts[0];
-    const connPicker = needGoogle ? html`<label for="appConn">Google account <span class="sub">— ${needGoogle.purpose}</span></label>
-      <select id="appConn" ${onAction('change', 'appConnPicked')}><option value="">None yet (attach one later in its settings)</option>
-        ${appConns.map(c => html`<option value="${c.id}">${c.email}</option>`)}</select>
-      ${appConns.length ? '' : html`<div class="sub">No Google account is connected yet: add one in ⚙ Settings → Connections, then come back.</div>`}
-      <div id="appConnWarn" class="sub" hidden></div>` : '';
-    $('appForm').innerHTML = html`${connPicker}${appDlgMode === 'create' ? html`<label for="appName">Name</label><input type="text" id="appName" maxlength="64" value="${m.name}">
-      ${profiles.length > 1 ? html`<label for="appProfile">AI source</label><select id="appProfile">${profiles.map(p => html`<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}</select>` : ''}
-      <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="appTelegram" style="width:auto"> Use Telegram — reach it from your phone too, not only here in Hatchabot</label>
-      ${local ? '' : html`<div class="err">No host is configured.</div>`}` : ''}${(r.ask || []).map(field)}`;
-    $('appGoBtn').disabled = false;
-    // A field that names the account (e.g. the mailbox) picks it, and the other way round.
-    const linked = needGoogle?.field && $('appF_' + needGoogle.field);
-    if (linked) {
-      const hit = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase());
-      if (hit) $('appConn').value = hit.id;
-      linked.addEventListener('change', () => { const h = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase()); if (h) { $('appConn').value = h.id; appConnPicked(); } });
-    }
-    if (needGoogle) appConnPicked();
-  } catch (e) { if (gen.ok()) { $('appInfo').innerHTML = ''; $('appErr').textContent = e.message; } }
-  finally { if (gen.ok()) $('appReadBtn').disabled = false; }
+  // On again only while this read is the newest: a newer read's button is that read's.
+  await withBusy($('appReadBtn'), async () => {
+    $('appErr').textContent = ''; $('appInfo').innerHTML = '<div class="sub">Reading it…</div>';
+    // The repo read before is forgotten first: a read that fails left Install
+    // pointing at it, with its form still shown (#96).
+    appInspected = null; $('appGoBtn').disabled = true; $('appForm').innerHTML = ''; $('appOut').hidden = true;
+    try {
+      const r = await api('/v1/apps/inspect', { method: 'POST', body: { source } });
+      const needGoogle = (r.connections || []).find(c => c.kind === 'google');
+      let conns = [];
+      if (needGoogle) { try { conns = ((await api('/v1/connections')).connections || []).filter(c => c.kind === 'google'); } catch { conns = []; } }
+      if (!gen.ok()) return; // the dialog was opened again, or another repo read, while this one was read
+      appInspected = { ...r, source };
+      appConns = conns;
+      const m = r.manifest;
+      // The app author's description and task names go in as text once the markup is placed (HB-1623).
+      const texts = untrustedTexts('appInfo');
+      $('appInfo').innerHTML = html`<div style="margin-top:10px"><b>${m.name}</b> <code>${String(r.sha).slice(0, 12)}</code>
+        ${m.description ? html`<div class="sub" ${texts.slot(m.description)}></div>` : ''}
+        <div class="sub">Runs on a schedule: <span ${texts.slot((m.tasks || []).map(t => `${t.name} (every ${t.every || t.cron})`).join(', ') || 'nothing')}></span>${m.test ? ' · its tests run in the agent before it goes live' : ''}${m.model ? ` · chat model ${m.model}` : ''}</div>
+        ${(r.connections || []).filter(c => c.kind !== 'google').map(c => html`<div class="sub" style="color:var(--warn)">Needs a ${c.kind} connection for ${c.purpose}: attach it in the agent's settings (Knowledge → Connections).</div>`)}</div>`;
+      texts.fill($('appInfo'));
+      const field = (f) => {
+        const id = 'appF_' + f.key; // a manifest's key is the app author's text (review, 2026-10-09)
+        const label = html`<label for="${id}">${f.key}${f.required ? html` <span style="color:var(--warn)">*</span>` : ''}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
+        // On as the server reads the default (mergeConfig): "false", "off", "no" and "0" are off, not truthy strings (HB-0352).
+        const on = f.default === true || (typeof f.default === 'string' && /^(1|true|yes|on)$/i.test(f.default.trim()));
+        if (f.type === 'bool') return html`<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="${id}" style="width:auto" ${on ? 'checked' : ''}> ${f.key}${f.label ? html` <span class="sub">— ${f.label}</span>` : ''}</label>`;
+        // A secret (an app password, a key) is typed into a hidden box, never
+        // filled in and never offered by the browser's autofill; left blank, the
+        // app keeps the one it has (or its default). It was a plain text box.
+        if (f.secret) return html`${label}<input type="password" id="${id}" autocomplete="new-password" spellcheck="false" value=""${f.default !== undefined ? html` placeholder="leave blank to keep the default"` : ''}>`;
+        const v = Array.isArray(f.default) ? f.default.join(', ') : f.default ?? '';
+        return html`${label}<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${id}" value="${String(v)}">`;
+      };
+      const local = hosts.find(h => h.kind === 'local') || hosts[0];
+      const connPicker = needGoogle ? html`<label for="appConn">Google account <span class="sub">— ${needGoogle.purpose}</span></label>
+        <select id="appConn" ${onAction('change', 'appConnPicked')}><option value="">None yet (attach one later in its settings)</option>
+          ${appConns.map(c => html`<option value="${c.id}">${c.email}</option>`)}</select>
+        ${appConns.length ? '' : html`<div class="sub">No Google account is connected yet: add one in ⚙ Settings → Connections, then come back.</div>`}
+        <div id="appConnWarn" class="sub" hidden></div>` : '';
+      $('appForm').innerHTML = html`${connPicker}${appDlgMode === 'create' ? html`<label for="appName">Name</label><input type="text" id="appName" maxlength="64" value="${m.name}">
+        ${profiles.length > 1 ? html`<label for="appProfile">AI source</label><select id="appProfile">${profiles.map(p => html`<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}</select>` : ''}
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="appTelegram" style="width:auto"> Use Telegram — reach it from your phone too, not only here in Hatchabot</label>
+        ${local ? '' : html`<div class="err">No host is configured.</div>`}` : ''}${(r.ask || []).map(field)}`;
+      $('appGoBtn').disabled = false;
+      // A field that names the account (e.g. the mailbox) picks it, and the other way round.
+      const linked = needGoogle?.field && $('appF_' + needGoogle.field);
+      if (linked) {
+        const hit = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase());
+        if (hit) $('appConn').value = hit.id;
+        linked.addEventListener('change', () => { const h = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase()); if (h) { $('appConn').value = h.id; appConnPicked(); } });
+      }
+      if (needGoogle) appConnPicked();
+    } catch (e) { if (gen.ok()) { $('appInfo').innerHTML = ''; $('appErr').textContent = e.message; } }
+  }, { current: () => gen.ok() });
 }
 /** The account picked: fill the field that names it, and say who else runs this app on it. */
 function appConnPicked() {
@@ -565,11 +569,11 @@ function appConnMismatch() {
   return `${g.field} says ${f.value.trim() || 'nothing'}, but the Google account picked is ${c.email}: pick the account that matches, or change ${g.field}.`;
 }
 /** Two copies of this app on the account picked? Asked once, before anything is made. */
-function appSharedOk() {
+async function appSharedOk() {
   const c = appConns.find(x => x.id === $('appConn')?.value);
   const same = c ? (c.attachedTo || []).filter(x => x.id !== appDlgAgent && x.state !== 'ARCHIVED' && x.state !== 'DELETED' && x.app === appInspected?.manifest?.app) : [];
   if (!same.length) return { ok: true, allowShared: false };
-  return { ok: confirm(`${same.map(x => x.name).join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on ${c.email}. Both would answer every email. Install it here anyway?`), allowShared: true };
+  return { ok: await askConfirm(`${same.map(x => x.name).join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on ${c.email}. Both would answer every email. Install it here anyway?`), allowShared: true };
 }
 /**
  * The Google account attach answered: did it go on (and, for an agent that
@@ -598,8 +602,8 @@ async function appGo() {
   // opened on another agent, or another repo read, while the account attaches
   // or the app installs; the rest went to them (HB-0283). Closed, or opened
   // again, it is not this press's dialog: a failure is said in the toast.
-  const insp = appInspected, mode = appDlgMode, agentId = appDlgAgent, gen = appDlgGen;
-  const here = () => gen === appDlgGen && $('appDlg').open;
+  const insp = appInspected, mode = appDlgMode, agentId = appDlgAgent, gen = latest.now('appDlg');
+  const here = () => gen.ok() && $('appDlg').open;
   const values = appValues();
   // A blank secret keeps the default, or in an agent that has the app the one
   // it has (the box is never filled in): the server says if there is none.
@@ -608,48 +612,52 @@ async function appGo() {
   const mismatch = appConnMismatch();
   if (mismatch) { $('appErr').textContent = mismatch; return; }
   const m = insp.manifest;
-  const shared = appSharedOk(); if (!shared.ok) return;
   const connId = $('appConn')?.value || '';
   const connEmail = appConns.find(c => c.id === connId)?.email;
   const form = mode === 'create' ? { name: $('appName').value.trim() || m.name, profile: ($('appProfile') && $('appProfile').value) || profiles[0]?.id, telegram: $('appTelegram').checked } : null;
-  $('appGoBtn').disabled = true; $('appErr').textContent = ''; $('appOut').hidden = true;
-  let created = null;
-  try {
-    if (mode === 'create') {
-      const { name } = form;
-      const local = hosts.find(h => h.kind === 'local') || hosts[0];
-      // Its chat with {app_dir}, {agent}… filled in for this agent, as its tasks are: they reached SOUL.md as written (HB-0259).
-      let chat = m.chat;
-      if (chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, name } })).chat ?? chat;
-      const a = created = await api('/v1/agents', { method: 'POST', body: { name, persona: chat || m.description || undefined,
-        aiProfileId: form.profile, hostId: local?.id,
-        telegram: form.telegram } });
-      if (m.model) { try { await api(`/v1/agents/${a.id}/model`, { method: 'POST', body: { model: m.model } }); } catch { /* the source's default stays */ } }
-      // Its account goes on before it first runs (it is materialized as the agent comes up).
-      if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${a.id}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), false, connEmail); if (problem) throw new Error(problem); }
-      await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
-      created = null; // made whole: nothing below undoes it
-      if (here()) $('appDlg').close();
-      toast(`Creating "${name}" — ${m.name} installs as soon as it is running (its tests run first).`, 12000);
-      await refresh(false);
-    } else {
-      toast(`Installing ${m.name}: copying it in, running its tests, scheduling it…`, 120000, 'progress');
-      if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${agentId}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), true, connEmail); if (problem) throw new Error(problem); }
-      await api(`/v1/agents/${agentId}/app`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
-      if (here()) $('appDlg').close();
-      toast(`${m.name} is installed and running.`);
-      if (v2AgentId === agentId) void v2LoadApp(agentId, true);
+  // The account, the name and the rest are the press's, read above; the button is held from the press, through the
+  // question that an account another agent runs this app on asks (the page's own dialog, HB-1626), and given back on a No.
+  await withBusy($('appGoBtn'), async () => {
+    const shared = await appSharedOk(); if (!shared.ok) return;
+    if (here()) { $('appErr').textContent = ''; $('appOut').hidden = true; }
+    let created = null;
+    try {
+      if (mode === 'create') {
+        const { name } = form;
+        const local = hosts.find(h => h.kind === 'local') || hosts[0];
+        // Its chat with {app_dir}, {agent}… filled in for this agent, as its tasks are: they reached SOUL.md as written (HB-0259).
+        let chat = m.chat;
+        if (chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, name } })).chat ?? chat;
+        const a = created = await api('/v1/agents', { method: 'POST', body: { name, persona: chat || m.description || undefined,
+          aiProfileId: form.profile, hostId: local?.id,
+          telegram: form.telegram } });
+        if (m.model) { try { await api(`/v1/agents/${a.id}/model`, { method: 'POST', body: { model: m.model } }); } catch { /* the source's default stays */ } }
+        // Its account goes on before it first runs (it is materialized as the agent comes up).
+        if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${a.id}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), false, connEmail); if (problem) throw new Error(problem); }
+        await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
+        created = null; // made whole: nothing below undoes it
+        if (here()) $('appDlg').close();
+        toast(`Creating "${name}" — ${m.name} installs as soon as it is running (its tests run first).`, 12000);
+        await refresh(false);
+      } else {
+        toast(`Installing ${m.name}: copying it in, running its tests, scheduling it…`, 120000, 'progress');
+        if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${agentId}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), true, connEmail); if (problem) throw new Error(problem); }
+        await api(`/v1/agents/${agentId}/app`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
+        if (here()) $('appDlg').close();
+        toast(`${m.name} is installed and running.`);
+        if (v2AgentId === agentId) void v2LoadApp(agentId, true);
+      }
+    } catch (e) {
+      // A half-made agent holds the name, so Create again said "name taken":
+      // remove it, as doAdopt does (review, 2026-10-09).
+      if (created) { try { await api(`/v1/agents/${created.id}`, { method: 'DELETE' }); } catch {} void refresh(false); }
+      toast(here() ? 'Not installed.' : `${m.name} was not installed: ${e.message.split('\n')[0]}`, here() ? 6000 : 12000);
+      if (!here()) return;
+      $('appErr').textContent = e.message.split('\n')[0];
+      if (e.data?.test?.output) { $('appOut').hidden = false; $('appOut').textContent = e.data.test.output; }
+      else if (e.message.includes('\n')) { $('appOut').hidden = false; $('appOut').textContent = e.message; }
     }
-  } catch (e) {
-    // A half-made agent holds the name, so Create again said "name taken":
-    // remove it, as doAdopt does (review, 2026-10-09).
-    if (created) { try { await api(`/v1/agents/${created.id}`, { method: 'DELETE' }); } catch {} void refresh(false); }
-    toast(here() ? 'Not installed.' : `${m.name} was not installed: ${e.message.split('\n')[0]}`, here() ? 6000 : 12000);
-    if (!here()) return;
-    $('appErr').textContent = e.message.split('\n')[0];
-    if (e.data?.test?.output) { $('appOut').hidden = false; $('appOut').textContent = e.data.test.output; }
-    else if (e.message.includes('\n')) { $('appOut').hidden = false; $('appOut').textContent = e.message; }
-  } finally { if (here()) $('appGoBtn').disabled = false; }
+  }, { current: here });
 }
 /** The Usage tab: the same page as ⋯ → Usage, inline. A read runs node in the
  *  container, so a sheet re-render within a minute reuses the last one. */
@@ -846,7 +854,7 @@ async function v2UploadFiles(id, path, files) {
     try {
       let res = await put(false);
       if (res.status === 409) {
-        if (!confirm(`${f.name} is already in this folder. Replace it?`)) continue;
+        if (!await askConfirm(`${f.name} is already in this folder. Replace it?`)) continue;
         res = await put(true);
       }
       if (!res.ok) { const e = await res.json().catch(() => ({})); failed.push(`${f.name}: ${e.error || res.statusText}`); continue; }
@@ -938,10 +946,10 @@ async function openWebChat(id) {
   // while this one's access is read supersedes it. A slow answer for the
   // first opened its chat over the one chosen since, a message away from
   // going to the wrong agent (HB-0991).
-  const ticket = ++consoleTicket, person = pagePerson;
+  const ticket = latest('console'), person = pagePerson;
   let acc = null;
   try { acc = await api(`/v1/agents/${id}/console/access`); } catch { acc = null; }
-  if (ticket !== consoleTicket || person !== pagePerson || pagePersonAway || pageSignedOut) return;
+  if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
   if (acc?.console === 'identity' && acc.session) return openGuestConsole(a, acc.session);
   return openWebChatPanel(id, acc?.console === 'needs-rebuild' ? acc.reason : '');
 }
@@ -997,10 +1005,10 @@ let webChatBoxFor = null;
  * words keeps how many there were (`before`), from their bubbles in the log.
  */
 let webChatUnsure = new Map();
-/** Each open of a chat, numbered: a send counts against the read that came before it. */
-let webChatOpens = 0;
+// Each open of a chat is a turn (latest('webChat')): a send keeps the open it was sent in (its `open`), and counts against
+// the read that came before it; one sent in an earlier open is not ok() any more.
 /** The open whose conversation has been read (or could not be): a send before then follows no read (`sentAt`). */
-let webChatReadOpen = 0;
+let webChatReadOpen = latest.now('webChat');
 /** That open's read failed, or said the conversation could not be read: what is sent then follows no read (`sentAt`). */
 let webChatUnread = false;
 /** One message at a time to an agent: the next waits for its answer. Not for the log to be read. */
@@ -1060,7 +1068,7 @@ function webChatAnswered(id, record, unsure = webChatUnsure) {
   const list = unsure.get(id) ?? [], k = webChatKey(record);
   const group = list.filter(s => webChatKey(s) === k);
   // Sent with no read: counted by time from the first of them, so they stay together.
-  if (record.sentAt || record.open !== webChatOpens || group.some(s => s.unsure || (s.waiting && s !== record) || s.open !== record.open)) return;
+  if (record.sentAt || !record.open.ok() || group.some(s => s.unsure || (s.waiting && s !== record) || s.open !== record.open)) return;
   const left = list.filter(s => webChatKey(s) !== k);
   if (left.length) unsure.set(id, left); else unsure.delete(id);
 }
@@ -1077,7 +1085,7 @@ function webChatOfferUnsure(id, r) {
   const key = webChatKey;
   if (r.note) {
     const doubt = new Set(sent.filter(s => s.unsure || s.waiting).map(key));
-    const left = sent.filter(s => s.open >= webChatOpens || doubt.has(key(s)));
+    const left = sent.filter(s => s.open.ok() || doubt.has(key(s)));
     if (left.length) webChatUnsure.set(id, left); else webChatUnsure.delete(id);
     return;
   }
@@ -1085,8 +1093,8 @@ function webChatOfferUnsure(id, r) {
   // Sent before this open: counted now. Sent in this open, before this read came: counted at the next.
   // Not one still waiting for its answer, with those sent after the same read: it may yet
   // fail with a 504, and then it is counted with them (dropped now, it was never offered back).
-  const due = sent.filter(s => s.open < webChatOpens), waiting = new Set(due.filter(s => s.waiting).map(key));
-  const kept = sent.filter(s => s.open >= webChatOpens || waiting.has(key(s)));
+  const due = sent.filter(s => !s.open.ok()), waiting = new Set(due.filter(s => s.waiting).map(key));
+  const kept = sent.filter(s => s.open.ok() || waiting.has(key(s)));
   const groups = new Map();
   for (const s of due.filter(s => !waiting.has(key(s)))) groups.set(key(s), [...(groups.get(key(s)) ?? []), s]);
   const lost = [];
@@ -1134,7 +1142,7 @@ async function openWebChatPanel(id, note = '') {
   $('wchatNote').textContent = note;
   $('wchatNote').hidden = !note;
   webChatAgentId = id;
-  const open = ++webChatOpens;
+  const open = latest('webChat');
   webChatShowDraft(id);
   // Send does not wait for the conversation: one sent before it is read follows no read, as one
   // after a read that failed, and is counted by its time (webChatSend's `sentAt`).
@@ -1148,7 +1156,7 @@ async function openWebChatPanel(id, note = '') {
     const pending = (webChatUnsure.get(id) || []).filter(s => s.messageId && (s.unsure || s.waiting)).slice(0, 100).map(s => s.messageId);
     const r = await api(`/v1/agents/${id}/chat`, pending.length ? { headers: { 'x-hatchabot-message-ids': pending.join(',') } } : {});
     // Opened again meanwhile: that open's read draws the log.
-    if (webChatAgentId !== id || webChatDrafts !== drafts || webChatOpens !== open) return;
+    if (webChatAgentId !== id || webChatDrafts !== drafts || !open.ok()) return;
     webChatUnread = !!r.note;
     // Sent in this open before the read came: their bubbles, answers and "…thinking" stay, after the log;
     // not those the read holds already (HB-1041).
@@ -1162,12 +1170,12 @@ async function openWebChatPanel(id, note = '') {
     webChatScroll();
     if (!r.note) webChatSeen(id); // read, and on the screen
   } catch (e) {
-    if (webChatAgentId !== id || webChatDrafts !== drafts || webChatOpens !== open) return;
+    if (webChatAgentId !== id || webChatDrafts !== drafts || !open.ok()) return;
     webChatUnread = true;
     $('wchatEmpty')?.remove();
     $('wchatErr').textContent = e.message;
   } finally {
-    if (webChatAgentId === id && webChatDrafts === drafts && webChatOpens === open) {
+    if (webChatAgentId === id && webChatDrafts === drafts && open.ok()) {
       webChatReadOpen = open;
       $('wchatSend').disabled = !webChatCanSend(id);
     }
@@ -1194,18 +1202,18 @@ async function webChatSend() {
   const after = [...log.querySelectorAll('.wchat-msg[data-at]')].map(el => el.dataset.at).filter(at => Date.parse(at)).sort((x, y) => Date.parse(x) - Date.parse(y)).pop();
   const read = [...log.querySelectorAll('.wchat-msg.me[data-log]')].filter(el => webChatSameWords(el.textContent, text));
   // No read before it: this open's has not come yet, or it failed or could not be done.
-  const unread = webChatUnread || webChatReadOpen !== webChatOpens;
+  const unread = webChatUnread || !webChatReadOpen.ok();
   // The same words sent in this open before its read came (sentAt): counted with them, by time from
   // the first, whether the read holds their copies or not. Counted against the read, one of them
   // answered was counted twice, in the read (`after`) and again by its bubble (`before`), and a
   // later one that arrived came back.
-  const early = !unread && (unsure.get(id) ?? []).find(s => s.sentAt && s.open === webChatOpens && webChatSameWords(s.text, text));
+  const early = !unread && (unsure.get(id) ?? []).find(s => s.sentAt && s.open.ok() && webChatSameWords(s.text, text));
   // The same words sent since the read and answered: their records went (webChatAnswered), their bubbles stay.
   // With no read, none went: they are all still counted with it.
   const before = unread || early ? 0 : [...log.querySelectorAll('.wchat-msg.me[data-answered]')].filter(el => webChatSameWords(el.textContent, text)).length;
   const record = early
-    ? { text, after: early.after, logged: early.logged, untimed: early.untimed, before, open: webChatOpens, unsure: false, waiting: true, sentAt: new Date().toISOString() }
-    : { text, after, logged: read.length, untimed: read.filter(el => !Date.parse(el.dataset.at)).length, before, open: webChatOpens, unsure: false, waiting: true,
+    ? { text, after: early.after, logged: early.logged, untimed: early.untimed, before, open: latest.now('webChat'), unsure: false, waiting: true, sentAt: new Date().toISOString() }
+    : { text, after, logged: read.length, untimed: read.filter(el => !Date.parse(el.dataset.at)).length, before, open: latest.now('webChat'), unsure: false, waiting: true,
       // No read before it: the moment it was sent, by this browser's clock (webChatOfferUnsure puts it in the server's).
       ...(unread ? { sentAt: new Date().toISOString() } : {}) };
   record.messageId = webChatMessageId();
@@ -1253,7 +1261,7 @@ $('wchatText').addEventListener('keydown', (ev) => {
 // Closed after a read that worked: what it showed until then was read (HB-1139).
 $('webChatDlg').addEventListener('close', () => {
   if ($('webChatDlg').open) return;
-  if (webChatAgentId && !webChatUnread && webChatReadOpen === webChatOpens) webChatSeen(webChatAgentId);
+  if (webChatAgentId && !webChatUnread && webChatReadOpen.ok()) webChatSeen(webChatAgentId);
   webChatAgentId = null;
 });
 
@@ -1273,7 +1281,7 @@ function v2NotRunning(a, what) {
 const v2PillCls = (st) => st.cls === 'ok' ? 'ok' : st.cls === 'blocked' ? 'bad' : st.cls === 'waiting' ? 'info' : 'warn';
 
 /** `texts`: untrustedTexts for what others wrote in it, filled once it is placed (HB-1623). */
-function v2Pane(a, tab, texts) {
+function renderV2Pane(a, tab, texts) {
   const run = a.state === 'RUNNING', built = !!a.runtimeRef;
   // A button: its label text, its action (onAction) and other attributes, each html`…`.
   const B = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
@@ -1425,7 +1433,7 @@ async function v2AddTelegram(id, withToken) {
     body.token = $('v2TgTokenIn').value.trim();
     if (!body.token) return toast('Paste the token from @BotFather first.');
   }
-  if (!confirmRebuild(id, 'Connecting Telegram')) return;
+  if (!await confirmRebuild(id, 'Connecting Telegram')) return;
   try {
     const r = await api(`/v1/agents/${id}/telegram`, { method: 'POST', body });
     // The token is used: out of the box, which then holds nothing unsaved, so the tab is
@@ -1441,7 +1449,7 @@ async function v2AddTelegram(id, withToken) {
   }
 }
 async function v2RemoveTelegram(id, name, bot) {
-  if (!confirm(`Detach @${bot} from "${name}"?\n\nIt keeps everything it knows, and you keep talking to it here. People who reach it on Telegram lose access and get a goodbye message. The bot goes back to your pool for another agent. ${chanApplyNote(id)}`)) return;
+  if (!await askConfirm(`Detach @${bot} from "${name}"?\n\nIt keeps everything it knows, and you keep talking to it here. People who reach it on Telegram lose access and get a goodbye message. The bot goes back to your pool for another agent. ${chanApplyNote(id)}`)) return;
   try {
     const r = await api(`/v1/agents/${id}/telegram`, { method: 'DELETE' });
     toast(`@${bot} is back in your pool.${r?.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);

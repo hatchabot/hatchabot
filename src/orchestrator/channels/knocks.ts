@@ -8,7 +8,7 @@ import { doorAsItIs, listPairingRequests } from '../members/claim.js';
 import { AdmitError, ChannelConfigBusyError, denyPairing, REQUESTS_UNREAD, setDmPolicy, writeDmPolicy } from '../members/members.js';
 import { busyDone } from '../coordination/busy.js';
 import { containerUp, type UpWait } from '../coordination/afterRestart.js';
-import { coalescer } from '../../util/queues.js';
+import { coalescer, underWay } from '../../util/queues.js';
 
 /**
  * Knocks (HB-0808): the people asking
@@ -28,7 +28,7 @@ import { coalescer } from '../../util/queues.js';
  *    to, and dropped with a deleted agent. Gone after a restart: a knock
  *    still waiting is told once more. Nothing is left wrong; the owner gets
  *    a second push.
- *  - `pairingSweeping`: an in-process lock (one sweep at a time).
+ *  - `pairingSweeping`: the sweep under way, one at a time (an `underWay`).
  *  - the sweep's two timers (the first a minute after start, then every
  *    `sweepEveryMs`). `stop()` ends them.
  *  - the waits of doors to open once their agent is free (`openDoorWhenFree`),
@@ -255,11 +255,11 @@ export function createKnocks(deps: KnocksDeps): Knocks {
   const announcedPairings = new Set<string>();
   // One sweep at a time: a slow pass finishing after a newer one forgot knocks
   // the newer had told, and the next pass pushed them again (night review).
-  let pairingSweeping = false;
+  const pairingSweeping = underWay();
   const sweepPendingPairings = async (): Promise<void> => {
-    if (pairingSweeping) return;
-    pairingSweeping = true;
-    try { await sweepPendingPairingsOnce(); } finally { pairingSweeping = false; }
+    const pass = pairingSweeping.tryEnter();
+    if (!pass) return;
+    try { await sweepPendingPairingsOnce(); } finally { pass(); }
   };
   const sweepPendingPairingsOnce = async (): Promise<void> => {
     const live = store

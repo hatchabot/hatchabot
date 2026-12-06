@@ -4,7 +4,7 @@
  * agentclaw-vol-<short>, while the nightly backup and agentArchiveName each
  * derived <short>-vol — the real volume was an "orphan", every set was
  * incomplete, and no restore found its archive. The backup script carries a
- * copy of the rule; this holds it to src/providers/dockerNames.ts. The script
+ * copy of the rule; this holds it to src/domain/dockerNames.ts. The script
  * runs in a sandbox: a temp HOME and install, a PATH whose docker is a shim,
  * git hooks off.
  */
@@ -15,9 +15,14 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import { dockerNames } from '../src/providers/dockerNames.js';
+import { dockerNames } from '../src/domain/dockerNames.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { agentArchiveName } from '../src/orchestrator/backups/backupFiles.js';
+import { Store } from '../src/store/store.js';
+import { MockProvider } from '../src/providers/mockProvider.js';
+import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import type { SecretStore } from '../src/secrets/secretStore.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -60,7 +65,7 @@ function backupRun(refs: string[], volumes: string[], prefix = 'hatchabot') {
   const root = mkdtempSync(join(tmpdir(), 'hb-dnames-bk-')); dirs.push(root);
   const install = join(root, 'install'); const bin = join(root, 'bin'); const home = join(root, 'home'); const backups = join(root, 'backups');
   for (const d of [join(install, 'scripts'), join(install, 'data'), bin, home]) mkdirSync(d, { recursive: true });
-  for (const f of ['backup-volumes.sh', 'backup-owner.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['backup-volumes.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(install, '.env'), 'HATCHABOT_SECRET_KEY=not-a-real-key\n');
   const db = new Database(join(install, 'data', 'hatchabot.sqlite'));
   db.exec('CREATE TABLE agents (id TEXT, state TEXT, runtime_ref TEXT)');
@@ -108,7 +113,7 @@ function uninstallLookups(refs: string[], prefix = 'hatchabot') {
   const root = mkdtempSync(join(tmpdir(), 'hb-dnames-un-')); dirs.push(root);
   const install = join(root, 'install'); const bin = join(root, 'bin'); const home = join(root, 'home');
   for (const d of [join(install, 'scripts'), join(install, 'data'), bin, home]) mkdirSync(d, { recursive: true });
-  for (const f of ['uninstall.sh', 'backup-owner.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['uninstall.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(install, '.env'), `HATCHABOT_SECRET_KEY=not-a-real-key\nHATCHABOT_PREFIX=${prefix}\n`);
   const db = new Database(join(install, 'data', 'hatchabot.sqlite'));
   db.exec('CREATE TABLE agents (id TEXT, state TEXT, runtime_ref TEXT, image TEXT)');
@@ -138,4 +143,32 @@ describe('scripts/uninstall.sh names containers and volumes by the same rule (HB
       expect(calls).not.toContain('name=^/123456abcdef$');
     });
   }
+});
+
+class MemSecrets implements SecretStore {
+  map = new Map<string, string>();
+  async put(r: string, v: string) { this.map.set(r, v); }
+  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
+  async delete(r: string) { this.map.delete(r); }
+}
+
+describe('the container hostname fits Linux\'s 64 bytes (runtime #3)', () => {
+  it('a long agent name on a long host name is cut, the agent\'s part first', async () => {
+    const store = new Store(new Database(':memory:'));
+    const secrets = new MemSecrets();
+    const provider = new MockProvider();
+    const longHost = 'a-very-long-runner-name-that-goes-on-and-on-for-a-while-indeed-yes';
+    store.insertHost({ id: 'h1', ownerId: 'o', kind: 'cloud', provider: 'mock', name: longHost, settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+    await secrets.put('ai/p1', 'sk-test');
+    const channel = { kind: 'telegram' } as unknown as ChannelProvisioner;
+    const deps = { store, secrets, provider, channel, sleep: async () => {} } as never;
+    const slug = 'an-agent-with-a-very-long-name-indeed-for-the-household-of-many';
+    store.insertAgent({ id: 'long', ownerId: 'o', name: 'An Agent With A Very Long Name', slug, state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const agent = store.getAgent('long')!;
+    const spec = await buildRuntimeSpec(deps, agent.id);
+    expect(spec.hostname!.length).toBeLessThanOrEqual(63);
+    expect(spec.hostname!.startsWith(agent.slug.slice(0, 40))).toBe(true);
+    expect(spec.hostname).not.toMatch(/[.-]$/);
+  });
 });

@@ -2,6 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: archiveAgent, choiceStart, inboxNext, inboxShares, inboxTotal, markArchiving, paramYes, refreshInboxBadge,
+   restoreAgent, saveFromServer, sendAgentId, sendOpening, updateInboxBadge */
 
 // ---- setup-value form (template parameters) — importer side ----------------
 // One dialog, reused by file import and inbox accept. Returns a promise:
@@ -187,7 +189,7 @@ async function importAgentFile(file) {
     };
     let [res, data] = await send('');
     if (res.status === 409 && data.code === 'image_decision') {
-      const choice = imageDecision(data);
+      const choice = await imageDecision(data);
       if (!choice) return;
       if (choice === 'build') toast(`Building ${data.image}… this takes a few minutes`, 20000);
       [res, data] = await send(`image=${choice}`);
@@ -213,11 +215,11 @@ async function importAgentFile(file) {
 
 // A file pinned to an image this machine lacks: show what building it would
 // run, BEFORE anyone agrees to it. 'build' | 'drop' | null (cancelled).
-function imageDecision(d) {
+async function imageDecision(d) {
   const r = d.recipe;
   const what = r ? `\n\nFROM ${r.base}${r.packages?.length ? `\napt packages: ${r.packages.join(' ')}` : ''}${r.lines ? `\n${r.lines}` : ''}` : '';
-  if (d.mayBuild && confirm(`${d.error}${what}\n\nBuild this image here? These lines run as root while it builds (a few minutes).`)) return 'build';
-  return confirm(`Run it on the default image instead? Whatever the pinned image adds will be missing.${d.mayBuild ? '' : what}`) ? 'drop' : null;
+  if (d.mayBuild && await askConfirm(`${d.error}${what}\n\nBuild this image here? These lines run as root while it builds (a few minutes).`)) return 'build';
+  return await askConfirm(`Run it on the default image instead? Whatever the pinned image adds will be missing.${d.mayBuild ? '' : what}`) ? 'drop' : null;
 }
 
 // Share = a trained copy for someone else. It downloads a file (you send it);
@@ -225,12 +227,12 @@ function imageDecision(d) {
 let sendAgentId = null, sendOpening = null;
 /** A copy is checked and sent for this opening and signed-in person only. */
 function sendCurrent(opening) {
-  return !!opening && opening === sendOpening && $('sendAgentDlg').open && opening.epoch === sharingEpoch && opening.person === pagePerson
+  return !!opening && opening === sendOpening && $('sendAgentDlg').open && opening.epoch.ok() && opening.person === pagePerson
     && !pagePersonAway && !pageSignedOut && !!v2Find(opening.id) && v2Mine(v2Find(opening.id));
 }
 function openSendAgent(id, name) {
   sendAgentId = id;
-  const opening = sendOpening = { id, epoch: sharingEpoch, person: pagePerson };
+  const opening = sendOpening = { id, epoch: latest.now('sharing'), person: pagePerson };
   $('sendBtn').disabled = false;
   $('sendAgentName').textContent = name;
   $('sendToEmail').value = ''; $('sendMessage').value = ''; $('sendErr').textContent = '';
@@ -261,29 +263,28 @@ async function doSendAgent() {
   if (!sendCurrent(opening) || $('sendBtn').disabled) return;
   const toEmail = $('sendToEmail').value.trim();
   if (!toEmail) { $('sendErr').textContent = 'Enter a recipient email.'; return; }
-  $('sendBtn').disabled = true;
-  try {
-    await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined } });
-    if (!sendCurrent(opening)) return;
-    $('sendAgentDlg').close();
-    toast(`Sent to ${toEmail} — it's in their inbox.`);
-  } catch (e) { if (sendCurrent(opening)) $('sendErr').textContent = e.message; }
-  finally { if (sendCurrent(opening)) $('sendBtn').disabled = false; }
+  await withBusy($('sendBtn'), async () => {
+    try {
+      await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined } });
+      if (!sendCurrent(opening)) return;
+      $('sendAgentDlg').close();
+      toast(`Sent to ${toEmail} — it's in their inbox.`);
+    } catch (e) { if (sendCurrent(opening)) $('sendErr').textContent = e.message; }
+  }, { current: () => sendCurrent(opening) });
 }
 $('sendAgentDlg').addEventListener('close', () => { if (!$('sendAgentDlg').open) sendOpening = null; });
 
 // ---- inbox: agents others sent me ------------------------------------------
 async function openInbox() { $('inboxDlg').showModal(); loadInbox(); }
 let inboxShares = []; // last-loaded shares — acceptShare needs their .parameters
-let inboxRead = 0;
 /**
  * The inbox is read a page at a time (HB-1167): where the next page starts (the last page's `next`; null, none after
  * it), and how many wait in all, as the last page read said.
  */
 let inboxNext = null, inboxTotal = 0;
 function inboxSession() {
-  const epoch = sharingEpoch, person = pagePerson;
-  return () => epoch === sharingEpoch && person === pagePerson && !pagePersonAway && !pageSignedOut;
+  const epoch = latest.now('sharing'), person = pagePerson;
+  return () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
 }
 /**
  * The inbox read again from its newest page; with `upTo`, page after page until as many shares as that are shown, so
@@ -291,20 +292,21 @@ function inboxSession() {
  */
 async function loadInbox(upTo = 0) {
   const el = $('inboxBody');
-  const current = inboxSession(), read = ++inboxRead;
+  // Each read of it from its newest page is a turn (latest): a page asked for before it draws nothing.
+  const current = inboxSession(), read = latest('inbox');
   try {
     let page = await api('/v1/inbox');
-    if (!current() || read !== inboxRead) return;
+    if (!current() || !read.ok()) return;
     const shares = [...page.shares];
     while (page.next && shares.length < upTo) {
       page = await api(`/v1/inbox?after=${encodeURIComponent(page.next)}`);
-      if (!current() || read !== inboxRead) return;
+      if (!current() || !read.ok()) return;
       shares.push(...page.shares);
     }
     inboxShares = shares; inboxNext = page.next || null; inboxTotal = page.total ?? shares.length;
     updateInboxBadge(inboxTotal);
     renderInbox();
-  } catch (e) { if (current() && read === inboxRead) el.innerHTML = html`<div class="sub">${e.message}</div>`; }
+  } catch (e) { if (current() && read.ok()) el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 /** The inbox's shares read so far, and Show more while more wait after them (HB-1167). */
 function renderInbox() {
@@ -330,26 +332,23 @@ function renderInbox() {
  * as far as all of them, so "N more waiting" and the badge are what Show more comes to (HB-1167 review).
  */
 async function showMoreInbox(btn) {
-  const current = inboxSession(), read = inboxRead, after = inboxNext;
+  const current = inboxSession(), read = latest.now('inbox'), after = inboxNext;
   if (!after || !current()) return;
-  if (btn) btn.disabled = true;
   try {
-    const page = await api(`/v1/inbox?after=${encodeURIComponent(after)}`);
-    if (!current() || read !== inboxRead || inboxNext !== after) return;
-    inboxShares = [...inboxShares, ...page.shares]; inboxNext = page.next || null; inboxTotal = page.total ?? inboxTotal;
-    if (!inboxNext && inboxTotal > inboxShares.length) { await loadInbox(inboxTotal); return; }
-    updateInboxBadge(inboxTotal);
-    renderInbox();
-  } catch (e) {
-    if (!current() || read !== inboxRead) return;
-    toast(e.message, 8000);
-    if (btn?.isConnected) btn.disabled = false;
-  }
+    await withBusy(btn, async () => {
+      const page = await api(`/v1/inbox?after=${encodeURIComponent(after)}`);
+      if (!current() || !read.ok() || inboxNext !== after) return;
+      inboxShares = [...inboxShares, ...page.shares]; inboxNext = page.next || null; inboxTotal = page.total ?? inboxTotal;
+      if (!inboxNext && inboxTotal > inboxShares.length) { await loadInbox(inboxTotal); return; }
+      updateInboxBadge(inboxTotal);
+      renderInbox();
+    }, { on: 'failed', current: () => current() && read.ok() && !!btn?.isConnected });
+  } catch (e) { if (current() && read.ok()) toast(e.message, 8000); }
 }
 async function acceptShare(id, name) {
   const current = inboxSession();
   if (!current()) return;
-  const cn = prompt(`Import "${name}" as — name it (it becomes a fresh agent you own, with a spare bot from your pool if there is one):`, name);
+  const cn = await askText(`Import "${name}" as — name it (it becomes a fresh agent you own, with a spare bot from your pool if there is one):`, { value: name });
   if (cn === null) return;
   const body = { name: cn };
   // Templates with setup fields ask for their values before the accept.
@@ -420,12 +419,12 @@ function editedNote(p) {
     'putting {{field}} back wherever a copy should give its own answer.';
 }
 /** Ask before saving a copy that mentions people, or leaves out edits. False = don't save. */
-function personalCheck(res) {
+async function personalCheck(res) {
   let p = null;
   try { p = JSON.parse(decodeURIComponent(res.headers.get('x-hatchabot-personal') || '')); } catch { p = null; }
   const what = personalSummary(p), edits = editedNote(p);
   if (!what && !edits) return true;
-  return confirm([
+  return await askConfirm([
     what ? `This copy mentions ${what} — read it before you send it.\n\n` +
       `Where (fix them in its Personality or Files, then share again):\n• ${personalWhere(p).join('\n• ')}` : '',
     edits,
@@ -441,7 +440,7 @@ async function saveFromServer(url, fallbackName, check) {
   try {
     const res = await sfFetch(url);
     if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || `The download failed (${res.status}).`, 10000); return; }
-    if (check && !check(res)) { toast('Not saved.'); return; }
+    if (check && !await check(res)) { toast('Not saved.'); return; }
     const blob = await res.blob();
     const file = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || fallbackName;
     const href = URL.createObjectURL(blob);
@@ -453,7 +452,7 @@ async function saveFromServer(url, fallbackName, check) {
 }
 
 async function downloadAgent(id, name) {
-  if (!confirm(`Download "${name}"?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt's a complete private copy — it includes the agent's bot token and members, so treat the file like a password (don't share it). The agent is STOPPED here afterwards, so the copy you Restore elsewhere is the only one talking to Telegram.`)) return;
+  if (!await askConfirm(`Download "${name}"?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt's a complete private copy — it includes the agent's bot token and members, so treat the file like a password (don't share it). The agent is STOPPED here afterwards, so the copy you Restore elsewhere is the only one talking to Telegram.`)) return;
   // Fetched, not navigated to: a refusal (busy, not exportable) is a message,
   // not a page of raw JSON in place of the app.
   toast('Preparing the copy…', 20000);
@@ -503,7 +502,7 @@ function renderGallery() {
 }
 
 async function cloneAgent(id, name) {
-  const cn = prompt(`Name for the clone of "${name}":`, `${name} (copy)`);
+  const cn = await askText(`Name for the clone of "${name}":`, { value: `${name} (copy)` });
   if (cn === null) return;
   try {
     const res = await api(`/v1/agents/${id}/clone`, { method: 'POST', body: { name: cn, telegram: false } });
@@ -596,7 +595,8 @@ async function confirmArchive() {
 
 // ---- archived-agent inspector (read-only, from the volume) -----------------
 
-let inspectId = null, inspectGen = 0;
+/** The agent the inspector shows; each opening of it is a turn (latest('inspect')): a late answer for another lands nowhere. */
+let inspectId = null;
 function showInspTab(which) {
   const chat = which === 'chat';
   $('inspPaneFiles').hidden = chat;
@@ -608,8 +608,8 @@ function showInspTab(which) {
 
 async function openInspect(id, name) {
   inspectId = id;
-  const gen = ++inspectGen;
-  const current = () => gen === inspectGen && inspectId === id && $('inspectDlg').open;
+  const gen = latest('inspect');
+  const current = () => gen.ok() && inspectId === id && $('inspectDlg').open;
   $('inspectAgent').textContent = name;
   $('inspFileBody').style.minHeight = '';
   $('inspFileBody').textContent = 'Pick a file.';
@@ -652,8 +652,8 @@ async function loadInspectFile(name, picked = true) {
   body.textContent = 'Loading…';
   if (bring) body.scrollIntoView({ block: 'nearest' });
   // A repeated tap on the same file is a newer request too.
-  const id = inspectId, gen = inspectGen, fileTurn = latest('inspectFile');
-  const late = () => gen !== inspectGen || !$('inspectDlg').open || inspectId !== id || !fileTurn.ok();
+  const id = inspectId, gen = latest.now('inspect'), fileTurn = latest('inspectFile');
+  const late = () => !gen.ok() || !$('inspectDlg').open || inspectId !== id || !fileTurn.ok();
   try {
     const f = await api(`/v1/agents/${id}/inspect/file/${encodeURIComponent(name)}`);
     if (late()) return;
@@ -670,8 +670,8 @@ async function loadInspectFile(name, picked = true) {
 
 async function loadInspectChat() {
   $('inspChatBody').innerHTML = '<span class="sub">Reading the transcript…</span>';
-  const id = inspectId, gen = inspectGen;
-  const current = () => gen === inspectGen && inspectId === id && $('inspectDlg').open;
+  const id = inspectId, gen = latest.now('inspect');
+  const current = () => gen.ok() && inspectId === id && $('inspectDlg').open;
   try {
     const t = await api(`/v1/agents/${id}/inspect/transcript?maxTurns=400`);
     if (!current()) return;
@@ -695,7 +695,7 @@ async function restoreAgent(id, name) {
   // the agent's skills changed since you last talked to it (true of Rebuild
   // too). Promising "memory intact" and then losing the conversation is worse
   // than saying which is which.
-  if (!confirm(`Restore "${name}"?\n\nIt keeps everything it has learned, and comes back on a NEW Telegram bot — send members the new link from Invite once it's running. If no pool bot is free it comes back without Telegram — you talk to it here, and attach a bot later from its settings (Messaging).\n\nThe chat thread itself may start fresh if the agent gained or lost a skill while it was away.`)) return;
+  if (!await askConfirm(`Restore "${name}"?\n\nIt keeps everything it has learned, and comes back on a NEW Telegram bot — send members the new link from Invite once it's running. If no pool bot is free it comes back without Telegram — you talk to it here, and attach a bot later from its settings (Messaging).\n\nThe chat thread itself may start fresh if the agent gained or lost a skill while it was away.`)) return;
   try {
     await api(`/v1/agents/${id}/restore`, { method: 'POST' });
     toast(`Restoring "${name}"…`);
@@ -715,7 +715,7 @@ async function restoreAgent(id, name) {
 
 async function deriveChild(id, masterName) {
   const a = agents.find(x => x.id === id);
-  const name = prompt(`Name the new child of "${masterName}":`, '');
+  const name = await askText(`Name the new child of "${masterName}":`, { value: '' });
   if (!name?.trim()) return;
   // The master's setup fields become the child's own answers — env-target
   // fields included (each child brings its OWN credentials; that's the point).
@@ -734,7 +734,7 @@ async function deriveChild(id, masterName) {
 }
 
 async function distillToMaster(id, name) {
-  const topic = prompt(`Ask ${name} to distill a lesson for its master. Optional focus topic (blank = its best general lesson):`, '');
+  const topic = await askText(`Ask ${name} to distill a lesson for its master. Optional focus topic (blank = its best general lesson):`, { value: '' });
   if (topic === null) return;
   toast('Distilling — the agent is writing (~20-60s)…');
   try {
@@ -779,7 +779,7 @@ async function resolveProposal(pid, action, push) {
   if (push) {
     // The same confirmation as Push: this rewrites every child's definition in one go.
     const kids = agents.filter(k => k.parentAgentId === forId).map(k => k.name);
-    if (!confirm(`Merge this into the master's AGENTS.md and push it to ${kids.length} child agent${kids.length === 1 ? '' : 's'}?\n\n${kids.join(', ')}\n\nEach child's definition is replaced; there is no undo.`)) return;
+    if (!await askConfirm(`Merge this into the master's AGENTS.md and push it to ${kids.length} child agent${kids.length === 1 ? '' : 's'}?\n\n${kids.join(', ')}\n\nEach child's definition is replaced; there is no undo.`)) return;
   }
   try {
     const r = await api(`/v1/agents/${forId}/proposals/${encodeURIComponent(pid)}/resolve`, { method: 'POST', body: { action, push } });
@@ -790,7 +790,7 @@ async function resolveProposal(pid, action, push) {
 
 async function pushDefinition(id, masterName) {
   const kids = agents.filter(k => k.parentAgentId === id).map(k => k.name);
-  if (!confirm(
+  if (!await askConfirm(
     `Push "${masterName}"'s current SOUL.md/AGENTS.md to ${kids.length} child agent${kids.length === 1 ? '' : 's'}?\n\n` +
     `${kids.join(', ')}\n\n` +
     `Each child keeps its own setup values (they re-render into the new files) and its own MEMORY.md. ` +

@@ -1,7 +1,9 @@
 import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { CONSOLE_SCOPES_HEADER, CONSOLE_USER_HEADER, GUEST_SCOPES } from '../../openclaw/consoleIdentity.js';
+import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import { controlUiScriptInsertionPoint } from './controlUiHtml.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * The console proxy's half of the console with identities
@@ -269,7 +271,7 @@ export const GUEST_VIEW_SCRIPT = `// Hatchabot: a web-chat guest's view of this 
 
 /** A guest's copy of the app's document: the script above runs first (same origin, so the page's CSP allows it). */
 export function withGuestView(html: string, prefix: string): string {
-  const src = `${prefix.replace(/\/+$/, '')}${GUEST_VIEW_SCRIPT_PATH}`
+  const src = `${withoutTrailingSlashes(prefix)}${GUEST_VIEW_SCRIPT_PATH}`
     .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   const tag = `<script src="${src}"></script>`;
   const { at } = controlUiScriptInsertionPoint(html);
@@ -953,7 +955,8 @@ class Outbox {
   #at = 0; // how much of the first message has been handed to the socket
   #waiting = 0; // bytes not yet taken, the piece being written among them
   #answers = 0; // bytes of answers made here not yet wholly taken
-  #writing = false;
+  /** The piece being written: one at a time, the next once the socket has taken it (an `underWay`, one key). */
+  readonly #writing = underWay();
   #inFlight = 0; // bytes of the piece being written
   #inFlightAnswers = 0; // bytes of answers it finishes
   #shut = false;
@@ -1005,7 +1008,7 @@ class Outbox {
     this.#answers = this.#inFlightAnswers + (first?.kind === 'answer' ? first.bytes.length : 0);
   }
   #pump(): void {
-    if (this.#writing || this.#shut) return;
+    if (this.#writing.has() || this.#shut) return;
     if (!this.#queue.length) { clearTimeout(this.#timer); this.#timer = undefined; return; }
     // Small messages together, a large one in pieces.
     const parts: Buffer[] = [];
@@ -1025,7 +1028,7 @@ class Outbox {
         this.#at = 0;
       }
     }
-    this.#writing = true;
+    const written = this.#writing.enter();
     this.#inFlight = size;
     this.#inFlightAnswers = answers;
     // Each piece has stallMs to be taken.
@@ -1035,7 +1038,7 @@ class Outbox {
       this.#timer.unref?.();
     }
     this.to.write(parts.length === 1 ? parts[0]! : Buffer.concat(parts, size), (err) => {
-      this.#writing = false;
+      written();
       this.#inFlight = this.#inFlightAnswers = 0;
       if (err || this.#shut) { clearTimeout(this.#timer); this.#timer = undefined; return; }
       this.#waiting -= size;
@@ -1253,12 +1256,13 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
   };
   /**
    * Send on what was kept, in order, once the browser takes what it is sent
-   * and the gateway what it is.
+   * and the gateway what it is. One pass at a time (`releasing`, an
+   * `underWay` with one key): a call from inside a pass returns at once.
    */
-  let releasing = false;
+  const releasing = underWay();
   const release = () => {
-    if (releasing) return;
-    releasing = true;
+    const pass = releasing.tryEnter();
+    if (!pass) return;
     try {
       while (kept.length && !closed && toBrowser.waiting <= BEHIND && toGateway.waiting <= BEHIND) {
         const a = kept.shift()!;
@@ -1266,7 +1270,7 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
         forward(a);
       }
     } finally {
-      releasing = false;
+      pass();
     }
   };
   /**

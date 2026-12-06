@@ -9,6 +9,7 @@ import { registerRoutes } from '../src/api/routes.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { WS_SAMPLE_KEY } from './support/fixtures.js';
+import { routesWorld } from './helpers/routesWorld.js';
 
 /**
  * The Control UI is reverse-proxied so the agent's gateway port can stay bound
@@ -456,5 +457,18 @@ describe("the console's service worker is Hatchabot's stand-in", () => {
     const { port } = await world({ ownerId: 'someone-else', via: 'identity' });
     const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/sw.js`, { headers: { 'x-hatchabot-owner': 'someone-else' } }));
     expect(res.status).toBe(404);
+  });
+});
+
+const H = { 'x-hatchabot-owner': OWNER };
+
+describe('the console proxy takes any body type; other routes keep their 415 (access #1)', () => {
+  it('a multipart POST to the proxy is not refused by the body parser', async () => {
+    const w = await routesWorld();
+    w.agent('con');
+    const r = await w.f.inject({ method: 'POST', url: '/v1/agents/con/ui/api/chat/media/outgoing', headers: { ...H, 'content-type': 'multipart/form-data; boundary=xyz' }, payload: '--xyz\r\nContent-Disposition: form-data; name="f"\r\n\r\nhi\r\n--xyz--\r\n' });
+    expect(r.statusCode).not.toBe(415);
+    const other = await w.f.inject({ method: 'POST', url: '/v1/agents', headers: { ...H, 'content-type': 'multipart/form-data; boundary=xyz' }, payload: '--xyz--\r\n' });
+    expect(other.statusCode).toBe(415);
   });
 });

@@ -4,7 +4,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { AgentApp, Store } from '../../store/store.js';
 import { appChoices, putTasksBack, TASKS_BACK, type AppOpParams } from './appOperations.js';
-import { dropAppPending, onePendingChange, pendingSecretRefs, resolvePendingValues, stashPendingSecrets } from './appPending.js';
+import { dropAppPending, onePendingChange, pendingSecretRefs, resolvePendingValues, stashOldPendingSecrets, stashPendingSecrets } from './appPending.js';
 import {
   appChat,
   AppError,
@@ -36,7 +36,7 @@ import { isBusy, whileBusy } from '../coordination/busy.js';
 import { beginOperation, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { slugify } from '../../domain/slug.js';
 import { agentTimeZone } from '../schedules/timezone.js';
-import { keyedLock } from '../../util/queues.js';
+import { cachedReads, keyedLock, rounds } from '../../util/queues.js';
 
 /**
  * The apps installed in agents (HB-0808; docs/apps-in-agents.md): a codebase
@@ -53,7 +53,7 @@ import { keyedLock } from '../../util/queues.js';
  *  - `appAccountLocks`: installs and updates of one app on one account, one
  *    at a time (`oneAppAtATime`);
  *  - `pendingRuns`: one run of a waiting install per agent, and one more
- *    wanted (`runPendingApp`). The request itself waits in the store
+ *    wanted (`runPendingApp`, a `rounds`). The request itself waits in the store
  *    (agent_app_pending), and the start runs it.
  * No timer.
  *
@@ -91,6 +91,15 @@ export interface AgentApps {
   runPendingApp(agentId: string): Promise<void>;
   /** A waiting install's manifest where it is on this machine (the folder, or the git address's mirror), never fetched. */
   manifestHere(source: string, ref: string): Promise<AppManifest | undefined>;
+  /**
+   * At boot, before anything is served (index.ts, once): waiting app
+   * installs from before v2.160.0 move their secret values out of the row.
+   * Their manifest is read where it is on this machine (`manifestHere`),
+   * never fetched; a row whose manifest can't be read is retried next boot.
+   * Done once (a store migration's record). The routes' handle ran it until
+   * HB-1619.
+   */
+  stashOldPendingSecrets(): Promise<void>;
 }
 
 /** GET /v1/agents/:id/app's `app`. */
@@ -185,6 +194,8 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       return new Set(keys.map((k) => String(cfg?.[k] ?? '').trim().toLowerCase()).filter(Boolean));
     } catch { return undefined; }
   };
+  /** A check's memo of other agents' accounts (appAccountsOf), each read once and kept for the check. */
+  const accountsRead = () => cachedReads<Set<string> | undefined>({ keepMs: Infinity });
   /**
    * Other live agents already running this app on the account the values name
    * (e.g. the same mailbox): the account their copy is configured with, not
@@ -193,7 +204,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    * that agent and that account (`key`); its name is only for saying so.
    */
   const sharedAppConflicts = async (a: Agent, m: AppManifest, values: Record<string, unknown>,
-    seen = new Map<string, Promise<Set<string> | undefined>>()): Promise<Array<{ key: string; name: string }>> => {
+    seen = accountsRead()): Promise<Array<{ key: string; name: string }>> => {
     const out: Array<{ key: string; name: string }> = [];
     for (const c of m.connections ?? []) {
       const email = c.field ? String(values[c.field] ?? '').trim().toLowerCase() : '';
@@ -206,8 +217,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         const theirs = store.getAgentApp(other.id);
         if (theirs?.app !== m.app) continue;
         const key = `${other.id}\n${c.kind}`;
-        if (!seen.has(key)) seen.set(key, appAccountsOf(other, theirs, c.kind));
-        const used = await seen.get(key);
+        const used = await seen.get(key, () => appAccountsOf(other, theirs, c.kind));
         if (!used || used.has(email)) out.push({ key: `${other.id}\n${c.kind}\n${email}`, name: other.name });
       }
     }
@@ -229,7 +239,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    * of that name on another account passed as the one accepted (HB-0961).
    */
   const sharedConfigCheck = (a: Agent, m: AppManifest, allowShared: boolean, kept: boolean) => {
-    const seen = new Map<string, Promise<Set<string> | undefined>>();
+    const seen = accountsRead();
     return async (config: Record<string, unknown>, existing: Record<string, unknown>) => {
       if (allowShared) return;
       const before = new Set((kept ? await sharedAppConflicts(a, m, existing, seen) : []).map((c) => c.key));
@@ -363,7 +373,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    * (HB-0255, HB-0256). `retry`: a request that already failed is left for
    * Try again.
    */
-  const pendingRuns = new Map<string, { again: boolean }>();
+  const pendingRuns = rounds();
   const runPendingOnce = async (agentId: string, retry: boolean) => {
     const p = store.getAppPending(agentId);
     const a = store.getAgent(agentId);
@@ -392,18 +402,32 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     }
   };
   const runPendingApp = async (agentId: string) => {
-    const running = pendingRuns.get(agentId);
-    if (running) { running.again = true; return; }
-    const run = { again: false };
-    pendingRuns.set(agentId, run);
-    try {
-      await runPendingOnce(agentId, true);
-      while (run.again) { run.again = false; await runPendingOnce(agentId, false); }
-    } catch (err) {
-      // The database itself failed (a full disk): recording the failure, or
-      // reading the request, threw. Run from `void`: it must not end the process.
-      deps.warn({ agentId, err: String(err) }, 'app.pending_run_failed');
-    } finally { pendingRuns.delete(agentId); }
+    // Asked while a run is under way: that run goes round once more, and
+    // this returns at once, as it always did.
+    const joining = pendingRuns.has(agentId);
+    let first = true;
+    const run = pendingRuns.run(agentId, async (asked) => {
+      // Only the first round retries a request that already failed.
+      const retry = first;
+      first = false;
+      try { await runPendingOnce(agentId, retry); }
+      catch (err) {
+        // The database itself failed (a full disk): recording the failure, or
+        // reading the request, threw. Run from `void`: it must not end the process.
+        asked.again = false;
+        deps.warn({ agentId, err: String(err) }, 'app.pending_run_failed');
+      }
+    });
+    if (!joining) await run;
+  };
+
+  /** A waiting install's manifest where it is on this machine: its git folder, as repoFor finds it; a mirror as it is, never fetched. */
+  const manifestHere = async (source: string, ref: string): Promise<AppManifest | undefined> => {
+    const src = parseSource(source);
+    // Read from its git folder, as repoFor finds it; a mirror as it is, never fetched.
+    if (src.kind === 'dir') return existsSync(src.path) ? (await manifestAt(appGit, await repoFor(appGit, src, appCacheDir), ref)).manifest : undefined;
+    const mirror = mirrorDir(appCacheDir, src.url);
+    return existsSync(mirror) ? (await manifestAt(appGit, mirror, ref)).manifest : undefined;
   };
 
   return {
@@ -547,12 +571,15 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
 
     runPendingApp,
 
-    manifestHere: async (source, ref) => {
-      const src = parseSource(source);
-      // Read from its git folder, as repoFor finds it; a mirror as it is, never fetched.
-      if (src.kind === 'dir') return existsSync(src.path) ? (await manifestAt(appGit, await repoFor(appGit, src, appCacheDir), ref)).manifest : undefined;
-      const mirror = mirrorDir(appCacheDir, src.url);
-      return existsSync(mirror) ? (await manifestAt(appGit, mirror, ref)).manifest : undefined;
+    manifestHere,
+
+    stashOldPendingSecrets: async () => {
+      const name = '2026-10-11-app-pending-secrets';
+      if (store.storeMigrationDone(name)) return;
+      const r = await stashOldPendingSecrets(store, secrets, (source, ref) => manifestHere(source, ref));
+      if (r.moved.length) deps.warn({ agents: r.moved }, 'moved waiting app secrets into the secret store');
+      if (r.unknown.length) deps.warn({ agents: r.unknown }, 'waiting app installs whose manifest could not be read: their values stay in the row until it goes in');
+      else store.recordStoreMigration(name);
     },
   };
 }

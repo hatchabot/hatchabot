@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, registryVolumes, releaseBehind, serviceBackupMark, type DoctorFacts } from '../src/doctor.js';
 import { ownerMark } from '../src/orchestrator/backups/backupFiles.js';
+import { cpuMs } from './helpers/cpuTime.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
 import Database from 'better-sqlite3';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -278,12 +279,12 @@ describe('another program answering where the control plane should is not taken 
   });
 
   it('a hostile page is read in time: the meta tag looked for tag by tag, in its head (review of HB-1111)', async () => {
-    const timed = <T,>(f: () => T) => { const t0 = performance.now(); const v = f(); return { v, ms: performance.now() - t0 }; };
     // A page of tags that never end until its last character: each looked to the end for its ">".
+    // In CPU time, the best of three (cpuMs): a quadratic read takes seconds of it however idle the machine (HB-1631).
     const hostile = '<meta '.repeat(40_000) + '>';
-    expect(timed(() => metaVersion(hostile))).toEqual({ v: undefined, ms: expect.any(Number) });
-    expect(timed(() => metaVersion(hostile)).ms).toBeLessThan(250);
-    expect(timed(() => metaVersion(`<head>${'<meta name="x" '.repeat(20_000)}>`)).ms).toBeLessThan(250);
+    expect(metaVersion(hostile)).toBeUndefined();
+    expect(cpuMs(() => metaVersion(hostile), 250)).toBeLessThan(250);
+    expect(cpuMs(() => metaVersion(`<head>${'<meta name="x" '.repeat(20_000)}>`), 250)).toBeLessThan(250);
     // A tag longer than any of Hatchabot's is passed over; one after the head is not the page's.
     expect(metaVersion(`<meta name="hatchabot-version" ${' '.repeat(3000)} content="9.9.9">`)).toBeUndefined();
     expect(metaVersion('<head></head><body><meta name="hatchabot-version" content="9.9.9">')).toBeUndefined();
@@ -291,19 +292,21 @@ describe('another program answering where the control plane should is not taken 
   });
 
   it('the plain probe reads a megabyte of a body at most, as the HTTPS one keeps (review of HB-1111)', async () => {
-    // A body far past a megabyte, of tags that never end.
+    // A body that never ends, of tags that never end: a probe that read it all would never have its
+    // answer, and its 5 s deadline would make it "not answering", not another program's page. That it
+    // answers at all is that it stopped reading, whatever the machine's speed (HB-1631); how fast it
+    // reads a hostile page is the test above, in CPU time.
     const big = createHttpServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' });
       const chunk = '<meta '.repeat(10_000);
-      for (let i = 0; i < 80; i++) res.write(chunk); // 4.8 MB
-      res.end('>');
+      const more = () => { while (!res.destroyed && res.write(chunk)); };
+      res.on('drain', more);
+      more();
     });
     await new Promise<void>((r) => big.listen(0, '127.0.0.1', r));
     const url = `http://127.0.0.1:${(big.address() as { port: number }).port}`;
     try {
-      const t0 = performance.now();
       expect(await probeControlPlane(url)).toEqual({ url, ok: false, other: true });
-      expect(performance.now() - t0).toBeLessThan(3000);
     } finally { big.closeAllConnections(); big.close(); }
   });
 

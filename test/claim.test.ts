@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { parsePairingList, claimFirstContact } from '../src/orchestrator/members/claim.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -845,10 +845,13 @@ describe('claimFirstContact', () => {
   it("renewed during the older watcher's last sleep: its timeout leaves the window; the later watcher's own timeout closes it", async () => {
     const { store, provider, runtimeRef } = await guestSeat();
     const events: string[] = [];
+    // A faked Date that stands still but where the sleep moves it: the deadline is Date.now() + timeoutMs at the
+    // start, and the first round (opening the window and the door) must land before it, however slow the machine.
+    // On the real clock 5 ms did not on a busy CI runner (the loop never ran, nothing was renewed, the window
+    // closed; 2026-10-24), nor at last 400 (HB-1631).
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const renewedUntil = new Date(Date.now() + 60 * 60_000).toISOString();
-    // Real time: the deadline is Date.now() + timeoutMs at the start, and the first round
-    // (opening the window and the door) must land before it. 5 ms did not on a busy CI runner
-    // (the loop never ran, nothing was renewed, the window closed; 2026-10-24): generous now.
     let polls = 0;
     const claimed = await claimFirstContact(
       {
@@ -856,7 +859,7 @@ describe('claimFirstContact', () => {
         sleep: async () => {
           polls++;
           store.openPairingWindow('a4', renewedUntil, 'guest', { kind: 'telegram' });
-          await new Promise((r) => setTimeout(r, 700)); // past this watcher's deadline
+          vi.setSystemTime(Date.now() + 700); // past this watcher's deadline
         },
       },
       { agentId: 'a4', runtimeRef, accountId: 'bot', forUserId: 'guest', timeoutMs: 400, pollIntervalMs: 1 },
@@ -867,7 +870,8 @@ describe('claimFirstContact', () => {
     expect(events).not.toContain('claim.window_closed');
     expect(guestWindow(store)?.until).toBe(renewedUntil);
     expect(allowlisted(provider)).toBe(false);
-    // The later watcher, run to its own end: the window closes and the door shuts.
+    // The later watcher, run to its own end on the real clock: the window closes and the door shuts.
+    vi.useRealTimers();
     const later = await claimFirstContact(
       { store, provider, sleep: async () => {}, log: (e) => { events.push(e); } },
       { agentId: 'a4', runtimeRef, accountId: 'bot', forUserId: 'guest', timeoutMs: 1, pollIntervalMs: 1 },

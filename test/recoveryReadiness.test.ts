@@ -7,7 +7,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listBackups } from '../src/orchestrator/backups/backupFiles.js';
@@ -15,6 +15,8 @@ import { drillDue, drillEvery, drillRunState, listDrills, resetDrillStateForTest
 import { computeReadiness, usableFor, type ReadinessAgentIn } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { newBootForTests, beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
+import { heldStep, loopTurns } from './helpers/heldStep.js';
+import { until } from './helpers/until.js';
 
 const dirs: string[] = [];
 const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
@@ -400,62 +402,99 @@ echo "made-up drill passed"
   it('the time limit stops the step the drill is in, not only the script (HB-0368 review)', async () => {
     // Like the real script: a TERM trap, and a long step it waits for. bash runs
     // the trap only when that step ends, so the signal must reach the step too.
-    const script = join(tmp('hb-drill-slow-'), 'drill.sh');
-    writeFileSync(script, "#!/bin/bash\ntrap 'exit 143' TERM\nx=$(sleep 30; echo done)\necho \"$x\"\n");
+    // The step is 60 s, past the test's own 40. The time limit's timers are
+    // faked: its TERM is sent once the drill is in the step, and its KILL (the
+    // default three minutes on) never comes, so a drill that ends at all had
+    // its TERM reach the step, however slow the machine (HB-1631).
+    const dir = tmp('hb-drill-slow-'), script = join(dir, 'drill.sh'), began = join(dir, 'began');
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\nx=$(: > "${began}"; sleep 60; echo done)\necho "$x"\n`);
     chmodSync(script, 0o700);
     process.env.HATCHABOT_DRILL_SCRIPT = script;
     let done: DrillRunState | undefined;
-    const t0 = Date.now();
-    expect(startDrill(t0, 'app', (s) => { done = s; }, 300).status).toBe('running');
-    await vi.waitFor(() => expect(done).toBeTruthy(), { timeout: 10_000, interval: 50 });
-    expect(Date.now() - t0).toBeLessThan(8_000);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      expect(startDrill(Date.now(), 'app', (s) => { done = s; }, 300).status).toBe('running');
+      await until('the drill to reach its long step', () => existsSync(began));
+      await vi.advanceTimersByTimeAsync(300); // the time limit: the TERM
+      await until('the drill to end', () => done, { ms: 30_000 });
+    } finally { vi.useRealTimers(); }
     expect(done).toMatchObject({ status: 'error' });
     expect(done!.summary).toContain('was stopped');
-  }, 20_000);
+  }, 40_000);
   it('a clean-up the drill\'s trap begins after the time limit, stuck on Docker, is killed and the drill settled (HB-0924)', async () => {
     // Like the real script: its EXIT trap starts new docker calls once the TERM has come.
     const dir = tmp('hb-drill-stuck-');
     const pids = join(dir, 'pids');
     const script = join(dir, 'drill.sh');
-    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 30 & echo $! >> "${pids}"; wait $!' EXIT\nx=$(sleep 30; echo done)\necho "$x"\n`);
+    // Each stuck call is 60 s, past the test's own 40. The time limit's timers
+    // are faked: its TERM is sent once the drill is in its step, its KILL once
+    // the clean-up's call has begun, in that order however slow the machine;
+    // the drill was settled by the KILL, as nothing else ends it (HB-1631).
+    const began = join(dir, 'began');
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 60 & echo $! >> "${pids}"; wait $!' EXIT\nx=$(: > "${began}"; sleep 60; echo done)\necho "$x"\n`);
     chmodSync(script, 0o700);
     process.env.HATCHABOT_DRILL_SCRIPT = script;
     let done: DrillRunState | undefined;
-    const t0 = Date.now();
-    expect(startDrill(t0, 'app', (s) => { done = s; }, 200, 500).status).toBe('running');
-    await vi.waitFor(() => expect(done).toBeTruthy(), { timeout: 10_000, interval: 50 });
-    expect(Date.now() - t0).toBeLessThan(8_000);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      expect(startDrill(Date.now(), 'app', (s) => { done = s; }, 200, 500).status).toBe('running');
+      await until('the drill to reach its long step', () => existsSync(began));
+      await vi.advanceTimersByTimeAsync(200); // the time limit: the TERM
+      await until("the clean-up's docker call to begin", () => existsSync(pids));
+      expect(done).toBeUndefined(); // the clean-up's call holds it
+      await vi.advanceTimersByTimeAsync(500); // the KILL
+    } finally { vi.useRealTimers(); }
     expect(done).toMatchObject({ status: 'error' });
     expect(done!.summary).toMatch(/was stopped[\s\S]*clean-up did not finish either/);
     const left = readFileSync(pids, 'utf8').trim().split('\n').map(Number);
     const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
-    await vi.waitFor(() => expect(left.every(gone)).toBe(true), { timeout: 5_000, interval: 50 });
-  }, 20_000);
+    await until("the clean-up's stuck call to be killed", () => left.every(gone));
+  }, 40_000);
 
   const realTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' }).stdout.trim();
   it.skipIf(!realTimeout)('a step that outlives the time limit (GNU timeout leaves the group) never settles the next drill: each ends once, as itself', async () => {
     const dir = tmp('hb-drill-late-');
     // Drill one: its restore step under a plain `timeout`, a process group of its
-    // own, which the time limit's TERM and KILL never reach: it holds the output open.
+    // own, which the time limit's TERM and KILL never reach: it holds the output
+    // open until the test lets it go. Drill two holds until it is let go too.
+    const step = heldStep(dir, realTimeout), goTwo = join(dir, 'two-go');
     const one = join(dir, 'one.sh');
-    writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\nx="$("${realTimeout}" 2 sleep 2)"\n`);
+    writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\nx="$(${step.line})"\n`);
     const two = join(dir, 'two.sh');
-    writeFileSync(two, '#!/bin/bash\nsleep 3\necho "drill two passed"\n');
+    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e "${goTwo}" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "drill two passed"\n`);
     chmodSync(one, 0o700); chmodSync(two, 0o700);
     const first: DrillRunState[] = [], second: DrillRunState[] = [];
     process.env.HATCHABOT_DRILL_SCRIPT = one;
-    startDrill(Date.now(), 'app', (s) => { first.push(s); }, 100, 200);
-    await vi.waitFor(() => expect(first).toHaveLength(1), { timeout: 5_000, interval: 20 });
-    expect(first[0]).toMatchObject({ status: 'error' });
-    process.env.HATCHABOT_DRILL_SCRIPT = two;
-    expect(startDrill(Date.now(), 'app', (s) => { second.push(s); }).status).toBe('running');
-    await new Promise((r) => setTimeout(r, 2_300));
-    expect(drillRunState().status).toBe('running');
-    expect(second).toEqual([]);
-    await vi.waitFor(() => expect(second).toHaveLength(1), { timeout: 5_000, interval: 20 });
-    expect(second[0]).toMatchObject({ status: 'ok', summary: 'drill two passed' });
-    expect(first).toHaveLength(1);
-  }, 20_000);
+    try {
+      // Its time limit's timers faked, so its TERM and KILL come once the step has begun.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        startDrill(Date.now(), 'app', (s) => { first.push(s); }, 100, 200);
+        await step.begun();
+        await vi.advanceTimersByTimeAsync(300); // the TERM, then the KILL: drill one is settled
+      } finally { vi.useRealTimers(); }
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ status: 'error' });
+      process.env.HATCHABOT_DRILL_SCRIPT = two;
+      expect(startDrill(Date.now(), 'app', (s) => { second.push(s); }).status).toBe('running');
+      // Drill one's step ends, its output with it, and the app reads that end: drill two is still running.
+      step.release();
+      await step.ended();
+      await loopTurns();
+      expect(drillRunState().status).toBe('running');
+      expect(second).toEqual([]);
+      writeFileSync(goTwo, '');
+      await until('drill two to end', () => second.length === 1);
+      expect(second[0]).toMatchObject({ status: 'ok', summary: 'drill two passed' });
+      expect(first).toHaveLength(1);
+    } finally {
+      // Failed part-way, the test lets its held step and drill two go, and waits for the drill under way to end:
+      // either, held on, would end inside a later test and change the drill state that test reads (HB-1631 review).
+      step.release();
+      writeFileSync(goTwo, '');
+      await until('the drill this test started to end', () => drillRunState().status !== 'running');
+    }
+  }, 30_000);
 
   it('a drill cut off by a restart is recorded as failed, with what to do', async () => {
     const w = await world();

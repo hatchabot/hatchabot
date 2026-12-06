@@ -12,8 +12,9 @@ import { createImageInstalls } from '../src/orchestrator/machines/imageInstalls.
 import { registerMachineRoutes } from '../src/api/machine/machineRoutes.js';
 import { blockedMessage, cleanPackages } from '../src/orchestrator/machines/runtimeImages.js';
 import { sameEndpoint } from '../src/orchestrator/machines/hosts.js';
-import { dockerNames } from '../src/providers/dockerNames.js';
+import { dockerNames } from '../src/domain/dockerNames.js';
 import type { Agent, Host } from '../src/domain/types.js';
+import { until } from './helpers/until.js';
 
 // Install image's copy, held by the test: nothing is saved or loaded.
 const copies = vi.hoisted(() => ({ calls: [] as string[], opts: [] as Array<Record<string, unknown>>, release: undefined as undefined | ((r: { ok: boolean; error?: string; pulled?: string; differs?: string }) => void) }));
@@ -47,6 +48,21 @@ vi.mock('../src/providers/resolveProvider.js', async (importOriginal) => ({
     return { ok: false, error: 'not reached in this test' };
   },
 }));
+
+// The line a base build's end puts on its log is the real one, written as it is (not waited on by the
+// service): each call is kept with its write, so a test waits for the writes, not for a time (HB-1631).
+const logLines = vi.hoisted(() => ({ calls: [] as Array<{ line: string; done: Promise<void> }> }));
+vi.mock('../src/orchestrator/machines/derivedImage.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/orchestrator/machines/derivedImage.js')>();
+  return {
+    ...real,
+    appendBuildLogLine: (path: string, line: string) => {
+      const done = real.appendBuildLogLine(path, line);
+      logLines.calls.push({ line, done });
+      return done;
+    },
+  };
+});
 
 // No release manifest is fetched: Install image asks for one only to pull on a runner of another CPU.
 vi.mock('../src/providers/releaseManifest.js', async (importOriginal) => ({
@@ -133,18 +149,20 @@ function world(o: { defaultBase?: string } = {}): World {
     if (!m) throw new Error(`no host ${hostId}`);
     return {
       key: hostId,
-      reachable: async () => (m.reachableAnswer ? m.reachableAnswer() : m.reachable ?? true),
+      runner: { reachable: async () => (m.reachableAnswer ? m.reachableAnswer() : m.reachable ?? true), dispose: () => {}, pushEmbedKeys: async () => {} },
       daemonId: async () => m.daemon,
-      listBrowsers: async () => m.browsers ?? [],
-      stopBrowser: async (c: string) => { m.stopped.push(`browser:${c}`); },
-      sweepOneShots: async () => {},
+      agentBrowsers: {
+        listBrowsers: async () => m.browsers ?? [],
+        stopBrowser: async (c: string) => { m.stopped.push(`browser:${c}`); },
+      },
+      oneShots: { sweepOneShots: async () => {}, stopVolumeWriters: async () => undefined, forgetVolumeWriters: () => {} },
       stop: async (ref: string) => { m.stopped.push(ref); if (m.stopAnswer) await m.stopAnswer(ref); },
       imagesInUse: async () => m.inUse ?? { containers: [], tags: [] },
-      containerName: (ref: string) => m.names?.[ref] ?? ref.replace(/^mock:\/\//, ''),
+      containers: { containerName: (ref: string) => m.names?.[ref] ?? ref.replace(/^mock:\/\//, '') },
       listImageTags: async () => { if (m.listFails) throw new Error('docker images: context deadline exceeded'); return m.tags ?? []; },
       currentImageInfo: async () => ({ ...(m.defaultRuns ? { openclawVersion: m.defaultRuns } : {}), ...(m.imageEngine ? { embedEngine: m.imageEngine } : {}) }),
       info: async (ref: string) => (m.runs?.[ref] ? { openclawVersion: m.runs[ref] } : {}),
-      stats: async () => { m.statsCalls++; return m.statsAnswer ? m.statsAnswer() : []; },
+      resources: { stats: async () => { m.statsCalls++; return m.statsAnswer ? m.statsAnswer() : []; }, compressedSwap: async () => undefined },
       tagImage: async (from: string, to: string) => { if (m.tagFails) throw new Error('No such image'); (m.tagged ??= []).push([from, to]); },
     } as never;
   };
@@ -154,8 +172,7 @@ function world(o: { defaultBase?: string } = {}): World {
     store, providerFor,
     trace: () => (event) => { w.traced.push(event); },
     disownPauseOnStop: (id) => { w.disowned.push(id); },
-    beginRemoval: (id) => { if (w.removing.has(id)) return false; w.removing.add(id); return true; },
-    endRemoval: (id) => { w.removing.delete(id); },
+    beginRemoval: (id) => { if (w.removing.has(id)) return undefined; w.removing.add(id); return () => { w.removing.delete(id); }; },
     embedderOf: (hostId) => ({ remove: async (onMachine) => { w.embedRemoved.push({ hostId, onMachine }); return {}; } }),
     forgetEmbedder: (id) => { w.forgotten.push(`embedder:${id}`); },
     forgetProviders: (id) => { w.forgotten.push(`providers:${id}`); },
@@ -686,7 +703,7 @@ describe('the images', () => {
     expect(store.getDerivedImage('tools')!.status).toBe('BUILDING');
     createMachines({
       store, providerFor: () => { throw new Error('unused'); }, trace: () => () => {}, disownPauseOnStop: () => {},
-      beginRemoval: () => true, endRemoval: () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
+      beginRemoval: () => () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
       defaultBase: BASE, dataDir: tmpdir(), notify: async () => {}, log: { info: () => {}, error: () => {} },
     });
     expect(store.getDerivedImage('tools')!.status).toBe('FAILED');
@@ -769,7 +786,7 @@ describe('the images', () => {
     agent(w, 'u1', { hostId: 'h1' });              // unpinned: runs the pin too
     w.machines.h1!.runs = { 'mock://p1': '2026.9.6', 'mock://u1': '2026.9.6' };
     const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.7.1-2', latest: BASE, version: '2026.7.1-2' };
-    const finish = async () => { w.base.at(-1)!.finish({ ok: true }); for (let i = 0; i < 20 && w.svc.images.baseBuildNow().running; i++) await settle(); };
+    const finish = async () => { w.base.at(-1)!.finish({ ok: true }); await until('the base build to end', () => !w.svc.images.baseBuildNow().running); };
     w.svc.images.startBaseBuild({ version: '2026.7.1-2', candidate: false, forOwner: OWNER, makeDefault });
     await finish();
     expect(w.machines.h1!.tagged).toEqual([['hatchabot-runtime:2026.7.1-2', BASE]]);
@@ -809,43 +826,45 @@ describe('the images', () => {
     // The script builds it as a candidate and says so as it ends; the fake writes that line, as the script would.
     const said = (tag: string) => `Built ${tag} (candidate — :latest untouched)\n`;
     const logOf = (w: World) => (w.base.at(-1)!.opts as { logPath: string }).logPath;
+    // The build's end and the line it puts on the log are one step (runtimeImages.ts, startBaseBuild): once
+    // the build is no longer running, every line it will put there has been asked for, and `written` waits
+    // for those writes themselves (logLines, above), so a line that should not be there is seen however
+    // slowly the disk takes it (HB-1631).
     const ended = async (w: World, ok = true) => {
       writeFileSync(logOf(w), said('hatchabot-runtime:2026.9.8'));
       w.base.at(-1)!.finish(ok ? { ok: true } : { ok: false, error: 'made-up failure' });
-      for (let i = 0; i < 20 && w.svc.images.baseBuildNow().running; i++) await settle();
+      await until('the base build to end', () => !w.svc.images.baseBuildNow().running);
     };
-    const lastLine = async (w: World, want: string) => {
-      for (const end = Date.now() + 5000; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) {
-        if (readFileSync(logOf(w), 'utf8').endsWith(`${want}\n`)) break;
-      }
-      return readFileSync(logOf(w), 'utf8');
-    };
+    const written = async () => { await Promise.all(logLines.calls.map((c) => c.done)); };
+    const lastLine = async (w: World) => { await written(); return readFileSync(logOf(w), 'utf8'); };
     const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.9.8', latest: BASE, version: '2026.9.8' };
     const w = world();
     w.svc.images.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: OWNER, makeDefault });
     await ended(w);
     const made = `Then Hatchabot made it the fleet default: ${BASE} names hatchabot-runtime:2026.9.8 now.`;
-    expect(await lastLine(w, made)).toBe(said('hatchabot-runtime:2026.9.8') + `${made}\n`);
+    expect(await lastLine(w)).toBe(said('hatchabot-runtime:2026.9.8') + `${made}\n`);
     // Not made the default: why, after the script's line.
     w.machines.h1!.tagFails = true;
     w.svc.images.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: OWNER, makeDefault });
     await ended(w);
     const notMade = `Then Hatchabot did not make it the fleet default: docker could not tag it as ${BASE} (No such image). It is kept as hatchabot-runtime:2026.9.8.`;
-    expect(await lastLine(w, notMade)).toBe(said('hatchabot-runtime:2026.9.8') + `${notMade}\n`);
+    expect(await lastLine(w)).toBe(said('hatchabot-runtime:2026.9.8') + `${notMade}\n`);
     w.machines.h1!.tagFails = false;
     // A candidate, and a build that failed: the script's own last line is the log's.
+    const before = logLines.calls.length;
     w.svc.images.startBaseBuild({ version: '2026.9.8', candidate: true, forOwner: OWNER, makeDefault });
     await ended(w);
     w.svc.images.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: OWNER, makeDefault });
     await ended(w, false);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(readFileSync(logOf(w), 'utf8')).toBe(said('hatchabot-runtime:2026.9.8'));
+    expect(logLines.calls.slice(before), 'a candidate, and a failed build, put no line of their own on the log').toEqual([]);
+    expect(await lastLine(w)).toBe(said('hatchabot-runtime:2026.9.8'));
     // A log that is gone is not made again.
     w.svc.images.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: OWNER, makeDefault });
     rmSync(logOf(w));
     w.base.at(-1)!.finish({ ok: true });
-    for (let i = 0; i < 20 && w.svc.images.baseBuildNow().running; i++) await settle();
-    await new Promise((r) => setTimeout(r, 100));
+    await until('the base build to end', () => !w.svc.images.baseBuildNow().running);
+    expect(logLines.calls.at(-1)!.line).toBe(made);  // it was said, to a log that is gone
+    await written();
     expect(existsSync(logOf(w))).toBe(false);
     w.svc.stop();
     // Under a HATCHABOT_IMAGE pinned to a version tag: :latest moved, and the fleet default stays the pin.
@@ -854,7 +873,7 @@ describe('the images', () => {
     p.svc.images.startBaseBuild({ version: '2026.9.8', candidate: false, forOwner: OWNER, makeDefault });
     await ended(p);
     const moved = `Then Hatchabot moved ${BASE} to it: ${BASE} names hatchabot-runtime:2026.9.8 now. The fleet default stays ${pin}, as HATCHABOT_IMAGE pins it.`;
-    expect(await lastLine(p, moved)).toBe(said('hatchabot-runtime:2026.9.8') + `${moved}\n`);
+    expect(await lastLine(p)).toBe(said('hatchabot-runtime:2026.9.8') + `${moved}\n`);
     p.svc.stop();
   });
 
@@ -868,8 +887,8 @@ describe('the images', () => {
       newBootForTests();
       const inspectImage = async (ref: string) => { if (!ids[ref]) throw new Error('No such image'); return { id: ids[ref], user: 'node', layers: [], labels: {} }; };
       return createMachines({
-        store: w.store, providerFor: () => ({ inspectImage }) as never, trace: () => () => {}, disownPauseOnStop: () => {},
-        beginRemoval: () => true, endRemoval: () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
+        store: w.store, providerFor: () => ({ images: { inspectImage } }) as never, trace: () => () => {}, disownPauseOnStop: () => {},
+        beginRemoval: () => () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
         defaultBase: BASE, dataDir: tmpdir(), notify: async () => {}, log: { info: () => {}, error: () => {} },
       });
     };

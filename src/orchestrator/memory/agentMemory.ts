@@ -1,3 +1,4 @@
+import { envNumber } from '../../config/envNumber.js';
 import { createContextRecovery, type ContextRecovery, type ContextRecoveryDeps } from './contextRecovery.js';
 import { createMemoryTurns, type MemoryTurns, type MemoryTurnsDeps } from './memoryTurns.js';
 import { createProposals, type Proposals, type ProposalsDeps } from './proposals.js';
@@ -36,6 +37,16 @@ export interface AgentMemory {
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export type AgentMemoryDeps = MemoryTurnsDeps & ContextRecoveryDeps & TokenStewardDeps & ProposalsDeps;
+
+/**
+ * An owner's `ask` time limit (HATCHABOT_ASK_TIMEOUT_MS), for the memory
+ * service's ask and web chat's turn alike. An ask can be real work
+ * (research, a report): longer than a consult, and under the 300 s a
+ * client's fetch waits for response headers. At least ten seconds.
+ */
+export function askTimeoutFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.max(10_000, envNumber('HATCHABOT_ASK_TIMEOUT_MS', 280_000, env));
+}
 
 export function createAgentMemory(deps: AgentMemoryDeps): AgentMemory {
   const turns = createMemoryTurns(deps);

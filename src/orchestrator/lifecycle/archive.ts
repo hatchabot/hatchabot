@@ -36,8 +36,8 @@ export interface ArchiveDeps {
   /** Who asked, for the operation's record. */
   requestedBy?: string;
   /**
-   * Its Discord and Slack bots: parked and their people told (the routes'
-   * parkArchivedChannels). Part of the archive's finish, so a restart that
+   * Its Discord and Slack bots: parked and their people told (the channels
+   * service's parkArchivedChannels, botChanges.ts). Part of the archive's finish, so a restart that
    * cut it off parks them too — done by the route alone, they stayed on the
    * agent for good (audit #093). Safe to run twice.
    */
@@ -181,9 +181,9 @@ async function finishArchive(deps: ArchiveDeps, op: OpHandle, agentId: string): 
   // Any outstanding invite points at a bot this agent no longer has. Let them
   // go rather than mint a membership with nowhere to talk.
   // An archived management agent keeps nothing running: its doorman goes too.
-  if (agent.ops) await provider.removeOpsJail?.(agentId).catch(() => {});
+  if (agent.ops) await provider.opsJails?.removeOpsJail(agentId).catch(() => {});
   // What this process kept about its volume's writers: not kept for an archive (seventh review).
-  if (agent.runtimeRef) provider.forgetVolumeWriters?.(agent.runtimeRef);
+  if (agent.runtimeRef) provider.oneShots?.forgetVolumeWriters(agent.runtimeRef);
   store.expireInvitesFor(agentId, 'agent-archived');
   // A parked human step ("paste a bot token") is meaningless now and would
   // otherwise follow the agent into the archive — the card would sit there

@@ -1,0 +1,133 @@
+  // The public address (made-up data): the setup guide moving tailscale serve, and what a failed turn-on left.
+  Object.assign(T, {
+    // HB-1239: an install whose tailscale serve still lands on the app's own port is told so in the setup guide,
+    // why it matters and the command, with a button that moves it (no question: nothing new is reachable); then done.
+    setupGuideMovesServe: async () => {
+      const DNS = 'box.example-tailnet.ts.net';
+      const seen = { installed: true, up: true, dns: DNS, serving: true, reachable: true, url: 'https://' + DNS };
+      window.__override['/v1/tailscale'] = { ...seen, oldPort: true, port: 8080, proxyPort: 8094, serveCommand: 'tailscale serve --bg http://127.0.0.1:8094' };
+      window.__answer = { 'POST /v1/tailscale/serve': [{ body: { ...seen, turnedOn: true, moved: [DNS + ':443'] } }] };
+      const setup = () => document.getElementById('setup').textContent.replace(/\s+/g, ' ');
+      try {
+        tailnet = null;
+        openSetupGuide();
+        await until(() => setup().includes('Point Tailscale serve at its own port'));
+        ok('says why: ' + setup().slice(0, 600), setup().includes('Tailscale serves this machine at https://' + DNS + ", but to port 8080, not to port 8094, the one for it. Until it is moved, every device on your tailnet shares one sign-in limit: one person's wrong passwords lock the others out."));
+        ok('and the command', setup().includes('Or run it yourself: tailscale serve --bg http://127.0.0.1:8094'));
+        // On a Mac moving it does not yet give each device its own sign-in limit: the guide does not promise it (the review of HB-1239).
+        const seenHere = tailnet;
+        tailnet = { ...seenHere, mac: true }; setupRedraw();
+        await until(() => setup().includes('On a Mac'));
+        ok('on a Mac, what is true there: ' + setup().slice(0, 600), setup().includes('Tailscale serves this machine at https://' + DNS + ', but to port 8080, not to port 8094, the one for it. On a Mac every device on your tailnet shares one sign-in limit at either port for now, unless Tailscale runs as your own user and your uid is in HATCHABOT_PROXY_TRUST_UIDS (docs/tailscale.md).'));
+        ok('no promise there', !setup().includes('Until it is moved'));
+        tailnet = seenHere; setupRedraw();
+        await until(() => setup().includes('Until it is moved'));
+        const btn = document.getElementById('tsServeBtn');
+        eq('the button', btn.textContent, 'Move it to port 8094');
+        const asked = window.__confirms.length, posted = calls('POST', /^\/v1\/tailscale\/serve$/).length;
+        btn.click();
+        await until(() => !setup().includes('Point Tailscale serve at its own port'));
+        eq('no question asked', window.__confirms.length, asked);
+        eq('moved once', calls('POST', /^\/v1\/tailscale\/serve$/).length, posted + 1);
+        ok('done: reachable at its address: ' + setup().slice(0, 300), setup().includes('Reachable at ' + DNS));
+        ok('said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('Moved: your tailnet reaches Hatchabot on port 8094 now.'));
+      } finally {
+        delete window.__override['/v1/tailscale'];
+        window.__answer = {};
+        tailnet = null; setupOpen = false; renderSetup();
+      }
+    },
+    // HB-1239, the owner's call (2026-11-24): serve is never moved or turned on onto a listener that did not open.
+    // The guide says so, with why and what to do, and offers neither the button nor the command; a refusal for
+    // that reason (the listener closed since the guide looked) offers no command either.
+    setupGuideServeWaitsForItsListener: async () => {
+      const DNS = 'box.example-tailnet.ts.net';
+      const why = 'The listener for tailscale serve could not open 127.0.0.1:8094: listen EADDRINUSE: address already in use 127.0.0.1:8094';
+      const seen = { installed: true, up: true, dns: DNS, serving: true, reachable: true, url: 'https://' + DNS, oldPort: true, port: 8080, proxyPort: 8094, serveCommand: 'tailscale serve --bg http://127.0.0.1:8094' };
+      const setup = () => document.getElementById('setup').textContent.replace(/\s+/g, ' ');
+      try {
+        // A reason with its own full stop gets one, not two.
+        window.__override['/v1/tailscale'] = { ...seen, proxyListening: false, proxyError: "HATCHABOT_PROXY_PORT=8080 is the app's own port (PORT=8080): choose another port for it." };
+        tailnet = null;
+        openSetupGuide();
+        await until(() => setup().includes('Not yet.'));
+        ok('one full stop: ' + setup().slice(0, 400), setup().includes("is not open — HATCHABOT_PROXY_PORT=8080 is the app's own port (PORT=8080): choose another port for it. Until it opens,"));
+        tailnet = null; setupOpen = false; renderSetup();
+        window.__override['/v1/tailscale'] = { ...seen, proxyListening: false, proxyError: why };
+        tailnet = null;
+        openSetupGuide();
+        await until(() => setup().includes('Not yet.'));
+        ok('says why: ' + setup().slice(0, 700), setup().includes("Not yet. Hatchabot's listener for Tailscale serve, 127.0.0.1:8094, is not open — " + why + '. Until it opens, Hatchabot leaves Tailscale serve as it is, still on port 8080.'));
+        ok('and what to do', setup().includes('If another program has port 8094, set HATCHABOT_PROXY_PORT to a free port in .env, then restart Hatchabot. hatchabot doctor checks it.'));
+        ok('no button to move it, and no command', !document.getElementById('tsServeBtn') && !setup().includes('Or run it yourself'));
+        // Open when the guide looked, closed by the time the button is pressed.
+        window.__override['/v1/tailscale'] = { ...seen, proxyListening: true };
+        const said = "Tailscale serve was left as it is: Hatchabot's listener for it, 127.0.0.1:8094, is not open. " + why;
+        window.__answer = { 'POST /v1/tailscale/serve': [{ status: 409, body: { error: said, noListener: true } }] };
+        tailnet = null; setupOpen = false; renderSetup();
+        openSetupGuide();
+        await until(() => document.getElementById('tsServeBtn'));
+        document.getElementById('tsServeBtn').click();
+        await until(() => document.getElementById('tsServeErr').textContent.includes('could not move it'));
+        const err = document.getElementById('tsServeErr').textContent.replace(/\s+/g, ' ');
+        eq('the refusal, and no command offered', err, 'Hatchabot could not move it: ' + said);
+        eq('the guide now knows it is closed', tailnet.proxyListening, false);
+      } finally {
+        delete window.__override['/v1/tailscale'];
+        window.__answer = {};
+        tailnet = null; setupOpen = false; renderSetup();
+      }
+    },
+    // HB-1239 (review L1): "Moved" only when something moved; a refusal shows its own command (each entry's, its
+    // path kept), and an answer that still lands on the app's own port is said as that.
+    setupGuideMoveSaysWhatWasLeft: async () => {
+      const DNS = 'box.example-tailnet.ts.net';
+      const seen = { installed: true, up: true, dns: DNS, serving: true, reachable: true, url: 'https://' + DNS, oldPort: true, port: 8080, proxyPort: 8094, serveCommand: 'tailscale serve --bg http://127.0.0.1:8094', proxyListening: true };
+      const left = 'tailscale serve --bg --https=443 --set-path=/app http://127.0.0.1:8094';
+      const press = async () => {
+        tailnet = null; setupOpen = false; renderSetup();
+        openSetupGuide();
+        await until(() => document.getElementById('tsServeBtn'));
+        document.getElementById('toastBox').textContent = '';
+        document.getElementById('tsServeBtn').click();
+        await until(() => document.getElementById('tsServeErr').textContent.includes('could not move it'));
+        // A line break as the reader sees it: a space between the reason and the command.
+        const el = document.getElementById('tsServeErr').cloneNode(true);
+        el.querySelectorAll('br').forEach((b) => b.replaceWith(' '));
+        return el.textContent.replace(/\s+/g, ' ');
+      };
+      try {
+        window.__override['/v1/tailscale'] = seen;
+        window.__answer = { 'POST /v1/tailscale/serve': [{ status: 409, body: { error: 'Access denied: serve config denied', command: left } }] };
+        eq('the refusal, with its own command', await press(), 'Hatchabot could not move it: Access denied: serve config denied Run this in a terminal instead: ' + left);
+        window.__answer = { 'POST /v1/tailscale/serve': [{ status: 409, body: { error: "Tailscale's serve configuration could not be read." } }] };
+        eq('no command, no hint to run one', await press(), "Hatchabot could not move it: Tailscale's serve configuration could not be read.");
+        window.__answer = { 'POST /v1/tailscale/serve': [{ body: { ...seen, turnedOn: true, moved: [] } }] };
+        eq('answered, but nothing moved', await press(), 'Hatchabot could not move it: Tailscale still sends your tailnet to port 8080.');
+        ok('and no "Moved": ' + document.getElementById('toastBox').textContent, !document.getElementById('toastBox').textContent.includes('Moved'));
+      } finally {
+        delete window.__override['/v1/tailscale'];
+        window.__answer = {};
+        tailnet = null; setupOpen = false; renderSetup();
+      }
+    },
+    publicAccessLeftoverIsSaid: async () => {
+      // HB-0449: Tailscale kept its entry after a failed turn-on: the warning and the command are shown.
+      const off = { on: false, serving: false, safeguards: [], failing: [], invitedOnly: false };
+      window.__override['/v1/public-access'] = off;
+      const warning = "Tailscale's Funnel entry could not be removed (made up). Hatchabot is not serving it. Run: tailscale funnel --https=443 off";
+      try {
+        window.__answer = { 'POST /v1/public-access/on': [{ status: 409, body: { error: 'Turned back off: a made-up safeguard.', warning, command: 'tailscale funnel --https=443 off' } }] };
+        await reachTurnOn(document.createElement('button'));
+        const err = $('reachErr').textContent;
+        ok('the reason stays: ' + err, err.includes('Turned back off'));
+        ok('with the warning and the command', err.includes('could not be removed') && err.includes('tailscale funnel --https=443 off'));
+        // Found on looking: the status carries it.
+        reachRender({ ...off, recovered: { funnelError: 'made up', command: 'tailscale funnel --https=443 off' } });
+        const found = $('reachErr').textContent;
+        ok('a leftover found on looking is said: ' + found, found.includes('could not be removed') && found.includes('Run: tailscale funnel --https=443 off'));
+        reachRender(off);
+        eq('and is gone when it is', $('reachErr').textContent, '');
+      } finally { window.__answer = {}; delete window.__override['/v1/public-access']; $('reachErr').textContent = ''; }
+    },
+  });

@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync }
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import { controlUiScriptInsertionPoint } from './controlUiHtml.js';
 
 /** All URLs stay under the authenticated console that owns the document. */
@@ -75,7 +76,7 @@ export function readControlUiMathAsset(path: string): ControlUiMathAsset | undef
 export function withControlUiMath(html: string, prefix: string): string {
   const insertion = controlUiScriptInsertionPoint(html, 'data-hatchabot-math');
   if (insertion.installed) return html;
-  const p = prefix.replace(/\/+$/, '');
+  const p = withoutTrailingSlashes(prefix);
   const url = (path: string) => `${p}${path}`.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const tags = `<link rel="stylesheet" href="${url(KATEX_STYLES_PATH)}">\n`
     + `<link rel="stylesheet" href="${url(CONTROL_UI_MATH_STYLES_PATH)}">\n`

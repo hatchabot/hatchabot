@@ -244,23 +244,26 @@ exec "${real}" "$@" </dev/null
     symlinkSync(dir, other);
     writeFileSync(join(dir, 'agentclaw_runner.lock'), '');
     utimesSync(join(dir, 'agentclaw_runner.lock'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
-    // Both find it stale before either acts; the second acts a moment later, while the first holds the lock it made.
+    // Both find it stale before either acts; the second acts once the first holds the lock it made and is putting
+    // its key in place, and the first goes on once the second has acted: it looks at the lock again (it backed
+    // off), or puts a key in place too. Each step waits for the one before it, not for a time (HB-1631).
+    const signal = () => { let go!: () => void; const p = new Promise<void>((r) => { go = r; }); return { p, go }; };
+    const [bothLooked, firstPlacing, secondActed] = [signal(), signal(), signal()];
     let looks = 0;
-    let bothLooked!: () => void;
-    const both = new Promise<void>((r) => { bothLooked = r; });
     fsHooks.onStat = async (p) => {
       if (!p.endsWith('agentclaw_runner.lock')) return;
       const n = ++looks;
+      if (n === 3) secondActed.go(); // the second, looking again: the first holds it
       if (n > 2) return;
-      if (n === 2) bothLooked();
-      await both;
-      if (n === 2) await new Promise((r) => setTimeout(r, 30));
+      if (n === 2) bothLooked.go();
+      await bothLooked.p;
+      if (n === 2) await firstPlacing.p;
     };
     let placed = 0;
     fsHooks.onRename = async (_from, to) => {
       if (!to.endsWith('/agentclaw_runner')) return;
       placed++;
-      await new Promise((r) => setTimeout(r, 100));
+      if (placed === 1) { firstPlacing.go(); await secondActed.p; } else secondActed.go(); // a second key: counted below
     };
     fsHooks.linkFails = 'EXDEV';
     try {
@@ -285,12 +288,17 @@ exec "${real}" "$@" </dev/null
     writeFileSync(join(dir, 'agentclaw_runner.lock'), '');
     utimesSync(join(dir, 'agentclaw_runner.lock'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
     const signal = () => { let go!: () => void; const p = new Promise<void>((r) => { go = r; }); return { p, go }; };
-    const [bothLooked, aHolds, bTook, cHolds] = [signal(), signal(), signal(), signal()];
+    const [bothLooked, aHolds, bTook, cHolds, cPlacing, bLooked, aDecided] = [signal(), signal(), signal(), signal(), signal(), signal(), signal()];
     let looks = 0, claims = 0, placed = 0;
-    // A and B both find the lock stale. A takes it over and makes its own; B, a moment late, renames A's away.
+    // A and B both find the lock stale. A takes it over and makes its own; B, after that, renames A's away.
+    // Each step below waits for the one before it, not for a time (HB-1631).
     fsHooks.onStat = async (p, r) => {
       if (p.endsWith('agentclaw_runner.lock')) {
         const n = ++looks;
+        // A waits in its claim (below) until B's third look, so the third is B's, after its try to put A's lock
+        // back, and the fourth A's, starting over once it found C's lock where its own was.
+        if (n === 3) bLooked.go();
+        if (n === 4) aDecided.go();
         if (n > 2) return;
         if (n === 2) bothLooked.go();
         await bothLooked.p;
@@ -303,13 +311,16 @@ exec "${real}" "$@" </dev/null
     };
     fsHooks.onClaim = async () => {
       const n = ++claims;
-      if (n === 1) { aHolds.go(); await cHolds.p; await new Promise((r) => setTimeout(r, 50)); }
+      // A, its lock taken from under it, goes on to its look for its token only once C is putting its key in
+      // place and B has tried to put A's lock back.
+      if (n === 1) { aHolds.go(); await cHolds.p; await cPlacing.p; await bLooked.p; }
       else if (n === 2) cHolds.go();
     };
     fsHooks.onRename = async (_from, to) => {
       if (!to.endsWith('/agentclaw_runner')) return;
       placed++;
-      await new Promise((r) => setTimeout(r, 150));
+      // C holds its rename until A has decided: started over (its next look), or put a key in place too.
+      if (placed === 1) { cPlacing.go(); await aDecided.p; } else aDecided.go();
     };
     fsHooks.linkFails = 'EXDEV';
     try {
@@ -881,18 +892,25 @@ cat > /dev/null; exit 0
   it('a receiver that has loaded it before the sender closes is a good copy, not a failed one (HB-0319)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'acl-imgorder-'));
     const docker = join(dir, 'docker');
-    // The sender closes its output, then takes a moment to exit 0; the receiver exits 0 at the end of its input.
+    const loadPid = join(dir, 'load.pid');
+    // The sender closes its output, then exits only once the receiver is gone (its pid no longer there: exited, and
+    // reaped by the copy, which has seen it close); the receiver exits 0 at the end of its input. Was: the sender
+    // exited 700 or 300 ms after closing, and a receiver whose Node took longer than that to start on a busy machine
+    // was killed by the sender's exit instead, "exit 5/null" (HB-1160).
     writeFileSync(docker, `#!${process.execPath}
 const fs = require('fs'); const a = process.argv.slice(2);
+const gone = () => { const pid = Number((() => { try { return fs.readFileSync(${JSON.stringify(loadPid)}, 'utf8'); } catch { return ''; } })());
+  if (!pid) return false; try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
 if (a.includes('info')) console.log('x86_64');
 else if (a.includes('inspect')) console.log('amd64');
-else if (a.includes('save')) { fs.writeSync(1, 'image-bytes'); fs.closeSync(1); setTimeout(() => process.exit(0), 700); }
-else if (a.includes('load')) { process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); }
+else if (a.includes('save')) { fs.writeSync(1, 'image-bytes'); fs.closeSync(1); const exit = () => (gone() ? process.exit(0) : setTimeout(exit, 10)); exit(); }
+else if (a.includes('load')) { fs.writeFileSync(${JSON.stringify(loadPid)}, String(process.pid)); process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); }
 else process.exit(2);
 `, { mode: 0o755 });
     expect(await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 })).toEqual({ ok: true });
     // The sender failing after the receiver loaded is still a failure, with its exit code.
-    writeFileSync(docker, readFileSync(docker, 'utf8').replace('process.exit(0), 700', 'process.exit(5), 300'));
+    rmSync(loadPid);
+    writeFileSync(docker, readFileSync(docker, 'utf8').replace('process.exit(0) : setTimeout', 'process.exit(5) : setTimeout'));
     expect(await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 })).toEqual({ ok: false, error: 'exit 5/0' });
   });
 
@@ -1110,6 +1128,37 @@ cat > /dev/null; exit 0
       // Either side from before the label: nothing to compare, as before.
       expect(await installRuntimeImage('ssh://r@x', { docker: at('<no value>'), published, buildInputs: lite })).toEqual({ ok: true, pulled: published.ref });
       expect(await installRuntimeImage('ssh://r@x', { docker: at(label()), published })).toEqual({ ok: true, pulled: published.ref });
+    });
+    it('runs exactly these docker calls, in this order, on each path (pinned before they moved into src/providers/, HB-1629)', async () => {
+      const lines = (dir: string) => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
+      // The two CPU questions are asked at once: either may be logged first.
+      const cpuQuestions = ['-H ssh://r@x info --format {{.Architecture}}', 'image inspect --format {{.Architecture}} hatchabot-runtime:latest'];
+      const labels = '-H ssh://r@x image inspect --format {{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }} registry.example.org/runtime:2026.9.8';
+      const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
+      // Another CPU: pull, its labels, then the tag.
+      const tagged = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      expect(await installRuntimeImage('ssh://r@x', { docker: archStub(tagged, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published })).toEqual({ ok: true, pulled: published.ref });
+      expect(lines(tagged).slice(0, 2).sort()).toEqual(cpuQuestions);
+      expect(lines(tagged).slice(2)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels, '-H ssh://r@x tag registry.example.org/runtime:2026.9.8 hatchabot-runtime:latest']);
+      // With extra packages: pull, its labels, then the build under the image's name.
+      const built = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      expect(await installRuntimeImage('ssh://r@x', { docker: archStub(built, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then exit 0; fi'), published, extraPackages: ['jq'] })).toEqual({ ok: true, pulled: published.ref });
+      expect(lines(built).slice(0, 2).sort()).toEqual(cpuQuestions);
+      expect(lines(built).slice(2, 4)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels]);
+      expect(lines(built)[4]).toMatch(/^-H ssh:\/\/r@x build -t hatchabot-runtime:latest --label org\.hatchabot\.extra-packages=jq --label org\.hatchabot\.rebuilt-from-recipe=1 \/\S+\/hatchabot-install-\w+$/);
+      expect(lines(built)).toHaveLength(5);
+      // The same CPU: the save here and the load there, started together.
+      const copied = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const same = stub(`
+echo "$*" >> ${JSON.stringify(join(copied, 'calls'))}
+if [ "$1" = image ] && [ "$2" = inspect ]; then echo amd64; exit 0; fi
+if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
+if [ "$1" = save ]; then echo image-bytes; exit 0; fi
+cat > /dev/null; exit 0
+`, false);
+      expect(await installRuntimeImage('ssh://r@x', { docker: same })).toEqual({ ok: true });
+      expect(lines(copied).slice(0, 2).sort()).toEqual(cpuQuestions);
+      expect(lines(copied).slice(2).sort()).toEqual(['-H ssh://r@x load', 'save hatchabot-runtime:latest']);
     });
     it('pulls nothing when this machine\'s extra packages could not be read: the stock image would lack them (HB-1062)', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));

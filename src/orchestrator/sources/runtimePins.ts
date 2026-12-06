@@ -15,6 +15,7 @@
  * and locked sessions are left alone.
  */
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { Store } from '../../store/store.js';
 
 export interface RuntimePin { key: string; runtime: string; locked: boolean }
 type Log = (event: string, detail: Record<string, unknown>) => void;
@@ -125,4 +126,53 @@ export async function clearStaleRuntimePinsWhenUp(provider: RuntimeProvider, run
     log('runtime.pin_failed', { error: String(err).slice(0, 200) });
   }
   return [];
+}
+
+/**
+ * Once per boot, the running fleet on this machine: sessions pinned to a
+ * runtime the config no longer names (the agents that switched from a
+ * machine login to a setup token kept asking for the CLI). Each agent is
+ * waited for (a host reboot brings 45 gateways up slowly), three at a time,
+ * and a failure is on its trail rather than swallowed (HB-0374). It runs
+ * `delayMs` after the start, its timer `unref()`'d; with no `delayMs` there
+ * is no sweep (registerRoutes leaves it out under test). registerRoutes
+ * passes HATCHABOT_PINS_BOOT_MS: unset, 0 or not a number is a minute; a
+ * negative number is at once (the timer's shortest wait). `stop()` clears
+ * it at shutdown, as every other service's timers are: it was a bare timer
+ * of registerRoutes, never cleared, until HB-1619.
+ */
+export interface BootPinSweep {
+  /** Clear the timer, if the sweep has not begun. */
+  stop(): void;
+}
+
+export interface BootPinSweepDeps {
+  store: Pick<Store, 'localHostId' | 'listAllActiveAgents'>;
+  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
+  providerFor: (hostId: string) => RuntimeProvider;
+  /** A line to the log AND to the agent's timeline. */
+  trace: (agentId?: string) => Log;
+  /** The server's log. */
+  warn: (detail: Record<string, unknown>, msg: string) => void;
+  /** How long after the start, in ms, as setTimeout takes it (below 1: at once); undefined: no sweep. */
+  delayMs: number | undefined;
+}
+
+export function createBootPinSweep(deps: BootPinSweepDeps): BootPinSweep {
+  const { store, providerFor, trace, warn } = deps;
+  const timer = deps.delayMs !== undefined ? setTimeout(() => {
+    void (async () => {
+      const local = store.localHostId();
+      const queue = store.listAllActiveAgents().filter((a) => a.state === 'RUNNING' && !!a.runtimeRef && a.hostId === local);
+      const worker = async () => {
+        for (let a = queue.shift(); a; a = queue.shift()) {
+          const cleared = await clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef!, a.slug, (e, d) => trace(a.id)(e, d));
+          if (cleared.length) warn({ agent: a.slug, sessions: cleared }, 'stale runtime pins cleared');
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    })().catch((err) => warn({ err: String(err) }, 'runtime.pin_sweep_failed')); // HB-0374
+  }, deps.delayMs) : undefined;
+  timer?.unref();
+  return { stop: () => { if (timer) clearTimeout(timer); } };
 }

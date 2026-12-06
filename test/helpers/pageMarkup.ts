@@ -24,14 +24,19 @@ export function pageMarkup(esc?: (v: unknown) => string): {
   const src = [piece(/^class Html extends String \{\}$/m, 'class Html'), esc ? '' : fn('esc'), fn('raw'), fn('htmlPart'), fn('html'), fn('untrustedTexts'), fn('setTextAsParsed')].join('\n');
   return vm.runInNewContext(`${src}\n({ Html, esc, raw, html, untrustedTexts, setTextAsParsed })`, esc ? { esc } : {});
 }
+/** A turn of latest(key) (web/app/core.js, HB-1624). */
+export type PageTurn = { ok: () => boolean; draw: <T>(fn: () => T) => T | undefined; answered: () => boolean };
+/** latest(key, owner?), with latest.now(key, owner?): the turn under way. */
+export type PageLatest = ((key: string, owner?: object) => PageTurn) & { now: (key: string, owner?: object) => PageTurn };
 /**
  * The page's latest(key) (web/app/core.js, HB-1624): the newest turn of a key is the one whose answer
  * draws. Each call gives one with turns of its own, for a sandbox of its own.
  */
-export function pageLatest(): (key: string) => { ok: () => boolean; draw: <T>(fn: () => T) => T | undefined } {
+export function pageLatest(): PageLatest {
   const core = readFileSync(new URL('../../web/app/core.js', import.meta.url), 'utf8');
-  const turns = /^const latestTurns = new Map\(\);$/m.exec(core)?.[0];
+  const turns = /^const latestTurns = new Map\(\), latestOwned = new WeakMap\(\);$/m.exec(core)?.[0];
   const fn = /^function latest\([^\n]*\) \{\n[\s\S]*?^\}/m.exec(core)?.[0];
-  if (!turns || !fn) throw new Error('no latestTurns or function latest in web/app/core.js');
-  return vm.runInNewContext(`${turns}\n${fn}\nlatest`, { Map });
+  const now = /^latest\.now = [^\n]*$/m.exec(core)?.[0];
+  if (!turns || !fn || !now) throw new Error('no latestTurns, function latest or latest.now in web/app/core.js');
+  return vm.runInNewContext(`${turns}\n${fn}\n${now}\nlatest`, { Map });
 }

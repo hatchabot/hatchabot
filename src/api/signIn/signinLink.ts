@@ -1,7 +1,7 @@
 import { createPublicKey, verify as verifySig, type KeyObject } from 'node:crypto';
 import { statSync, readFileSync } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { Store } from '../../store/store.js';
+import type { Security } from '../../orchestrator/accounts/security.js';
 
 /**
  * One-time sign-in links (Hatchabot Cloud S5; docs/signin-links.md).
@@ -136,7 +136,8 @@ export type LinkSignIn =
   | { kind: 'refused'; why: 'no-account' | 'disabled' | 'not-allowed' };
 
 export interface SigninLinkDeps {
-  store: Store;
+  /** Where a link's nonce is spent, once (the accounts service's `security`). */
+  links: Pick<Security, 'spendSigninLink'>;
   /** The mode's own sign-in: set the session cookie on `reply` (or arm a claim). */
   signIn: (req: FastifyRequest, reply: FastifyReply, who: { owner: true } | { user: string }) => LinkSignIn;
   guard: { throttled: (req: FastifyRequest, who?: string) => boolean; noteFailure: (req: FastifyRequest, who?: string) => void };
@@ -241,7 +242,7 @@ export function registerSigninLink(app: FastifyInstance, deps: SigninLinkDeps): 
       // Spent before anything else happens, in one INSERT: the same link
       // opened twice at once signs in once.
       const keepUntil = Math.max(now() + KEEP_SPENT_MS, (claims.exp + SIGNIN_LINK_SKEW_S) * 1000);
-      if (!deps.store.spendSigninNonce(claims.nonce, claims.sub, keepUntil, now())) return refuse('replayed');
+      if (!deps.links.spendSigninLink(claims.nonce, claims.sub, keepUntil, now())) return refuse('replayed');
 
       const who = claims.sub === 'owner' ? { owner: true as const } : { user: claims.sub.slice('user:'.length) };
       const r = deps.signIn(req, reply, who);

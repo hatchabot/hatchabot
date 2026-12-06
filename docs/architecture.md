@@ -41,7 +41,7 @@ one file into many).
 | `src/orchestrator/` | 64k lines, 213 files in 30 folders | Use cases, a service per feature: lifecycle (create, edits, start, stop, sleep), provisioning (setup, rebuild, the runtime spec), the shared primitives (coordination: the reservation, operations), sources, usage and budgets, schedules, backups, transfer, apps, members, channels, console, machines, memory, Google and the rest |
 | `src/api/` | 21k lines, 69 files in 8 folders | HTTP: a route file per feature, in the folder of its area (sign-in, console, agents, chat, data, usage, machine, ops), with auth and the console proxy; at the top `routes.ts`, which builds the services and registers the route files, its context, and what every folder shares: public access, trust, the request log |
 | `src/store/` | 7k lines, 2 files | One `Store` class: 89 tables and about 500 methods; the schema's numbered steps (`schemaVersion.ts`) |
-| `src/providers/` | 5.1k lines | The `RuntimeProvider` interface; local Docker, mock, runner resolution |
+| `src/providers/` | 6.3k lines | The `RuntimeProvider` interface and its capabilities; local Docker, mock, runner resolution; every docker CLI call the service makes itself (a runner's image install, a derived build, the image probe, since HB-1629; the runtime image build runs `scripts/build-runtime-image.sh`) |
 | `src/mgmt/` | 3.2k lines | Management chat broker, its tools, and the coverage ledger |
 | `src/openclaw/` | 2.4k lines | OpenClaw config commands, workspace files, skills |
 | `src/ops/`, `src/channels/`, `src/domain/`, `src/config/`, `src/embedder/`, `src/secrets/` | 6k lines | Tailnet and upgrades, Telegram pool, types and state machine, settings catalog, embedding service, encrypted secrets |
@@ -50,15 +50,17 @@ one file into many).
 ## Other parts
 
 - **Web client:** `web/index.html`, 3k lines of markup and styles, and
-  since HB-0811 its code in 24 classic scripts in `web/app/` (about
+  since HB-0811 its code in 32 classic scripts in `web/app/` (about
   850 global functions and about 320 `innerHTML` writes). No framework, no
   modules, no build. Elements name their event actions in data attributes
   (`data-on-click`, through `onAction()`); there are no inline handlers
-  since HB-0810.
+  since HB-0810. Each file names what the others may use of it
+  (`/* offers: … */`, about 320 names), and check-web fails any other
+  use of another file's top-level name (HB-1625).
 - **Lifecycle scripts:** about 80 files in `scripts/` for install, upgrade
   with rollback, deploy, backup, release and the privacy checks.
 - **Tests:** 428 test files in `test/`, plus a browser click-through
-  (`scripts/ui-clickthrough.mjs`).
+  (`scripts/ui-clickthrough.mjs`, its scenarios in `scripts/ui/`).
 
 ## Intended dependency direction
 
@@ -108,7 +110,14 @@ outward. Routes contain no SQL: all data access goes through `Store`.
   - each schema change is a numbered step that is never edited
     (`test/schemaVersion.test.ts`);
   - a path a file finds from its own place names a file that exists
-    (`test/locationPaths.test.ts`).
+    (`test/locationPaths.test.ts`);
+  - a provider is its required members and ten named capabilities it has
+    whole or not, which a caller asks for once (`provider.images?.…`), and
+    the service starts the docker CLI itself only in `src/providers/` (the
+    CLI and the doctor aside; the runtime image build runs
+    `scripts/build-runtime-image.sh`, which runs docker): `RuntimeProvider`'s optional members and the docker spawns
+    outside `src/providers/` are ceilings that only fall, 10 and 0 now
+    (`test/sizeRatchets.test.ts`, HB-1629).
 
 ## Architecture follow-ups from the 2026-11-28 audit
 
@@ -199,9 +208,12 @@ files; a clean result does not mean complete syntax coverage.
 Every Map and Set that outlives a request, in the routes' closure, the
 services and the modules (a fixed list of words, such as `RESERVED_ENV_EXACT`,
 is not state and is not here), and every keyed lock (`keyedLock`, a Map of
-turns of its own), coalescer (`coalescer`, a Map of the runs under way) and
-"newest wins" check (`revisions`, a Map of each key's newest request): each
-is a row under the name it is kept as. Each is one of three kinds:
+turns of its own), coalescer (`coalescer`, a Map of the runs under way),
+"newest wins" check (`revisions`, a Map of each key's newest request),
+guard of the work under way (`underWay`, a Map of the holds on each key),
+run that goes round again (`rounds`, a Map of the runs and whether each was
+asked again) and cache of reads (`cachedReads`, a Map of the reads kept):
+each is a row under the name it is kept as. Each is one of three kinds:
 
 - **Lock**: it orders, guards or carries work inside this process (a queue,
   a flag, a count of what is under way, a live connection, a value one step
@@ -309,15 +321,15 @@ release that was rolled back is taken up when it is installed again
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `modelApplies` | `modelRuntime.ts` | lock | Nothing: a write it still owed is asked for in the store (above). |
-| `modelWaits` | `modelRuntime.ts` | lock | The background waiters for busy agents; pending work stays in `agent_holds` as `model-apply`. Shutdown cancels the waits, and `applyOwed` reads the current requests after restart. |
-| `limitApplies` | `memoryLimits.ts` | lock | Nothing: the limits are in the store, and the limits check puts them back on a container at the start and every ten minutes. |
-| `budgetSyncs` | `memoryLimits.ts` | lock | Nothing: a run it still owed is made up for by `tellRunning` (above). |
+| `modelWaits` | `modelRuntime.ts` | lock | The background waiters for busy agents (a `coalescer`: a newer ask joins the waiter and replaces the ask it serves); pending work stays in `agent_holds` as `model-apply`. Shutdown cancels the waits, and `applyOwed` reads the current requests after restart. |
+| `limitApplies` | `memoryLimits.ts` | lock | Nothing: the limits are in the store, and the limits check puts them back on a container at the start and every ten minutes. Not re-entrant: a nested ask is refused (`LimitsTurnNested`). |
+| `budgetSyncs` | `memoryLimits.ts` | lock | Nothing: a run it still owed is made up for by `tellRunning` (above). Its runs are `rounds`: an ask made while one runs is one more round of it. |
 | `budgetWaits` | `memoryLimits.ts` | lock | Nothing: the timers of the waits for a busy agent, which `stop()` ends. |
 | `classQueues` | `classChanges.ts` | lock | Nothing. An edit's records are written whole or not at all. |
 | `classEditsUnderWay` | `classChanges.ts` | lock | Nothing: the detach it holds back is in the store (above). |
-| `detachWaits` | `classChanges.ts` | lock | Nothing: how many such decisions an agent still waits for; its stored mark goes with the last. |
+| `detachWaits` | `classChanges.ts` | lock | Nothing: how many such decisions an agent still waits for (an `underWay`, counted; each wait lets go of its own as its decision is made); its stored mark goes with the last. |
 | `classWrote` | `classChanges.ts` | cache | Nothing: read only by a join retrying inside one request. |
-| `sourceHolds` | `sourceHolds.ts` | lock | Nothing: the switch that held the source ends with the process. |
+| `sourceHolds` | `sourceHolds.ts` | lock | Nothing: the switch that held the source ends with the process (an `underWay`, counted per source). |
 
 The AI sources service (`src/orchestrator/sources/aiSources.ts`, HB-0808)
 has no Map or Set of its own: it reads `sourceHolds` through
@@ -330,11 +342,11 @@ its place in `recovering`, the memory service's (below), through
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `botNameCache` | `chatBots.ts` | cache | Nothing: a Telegram bot's display name is asked of Telegram again. |
-| `channelRechecks` | `chatBots.ts` | lock | Nothing: the re-check it held ends with the process. |
+| `channelRechecks` | `chatBots.ts` | lock | Nothing: one re-check of an agent's channels at a time (an `underWay`); the re-check it held ends with the process. |
 | `knockCache` | `knocks.ts` | cache | Nothing: the knocks are read from the container again. |
 | `knockReads` | `knocks.ts` | lock | Nothing: the read of an agent's knocks under way (a `coalescer`), shared by the callers that miss `knockCache` meanwhile; a read that a forget disowned does not fill the cache; it ends with the process. |
 | `announcedPairings` | `knocks.ts` | cache | A knock still waiting is pushed to the owner's phone once more by the next sweep. Kept for an agent the sweep did not read (down, or its app unread), or whose owner's manager could not be pushed to, until it is deleted, so only a restart tells a knock twice. |
-| `pairingSweeping` | `knocks.ts` | lock | Nothing: one sweep at a time; the next starts a minute after the start. |
+| `pairingSweeping` | `knocks.ts` | lock | Nothing: the sweep under way, one at a time (an `underWay`); the next starts a minute after the start. |
 | `knockChanges` | `pairingChanges.ts` | lock | Latest in-flight knock-setting request owns rollback; removed on completion. A restart ends the requests, while the setting stays in the Store (HB-1584). |
 
 A Slack or Discord bot name still owed is kept in its channel's settings
@@ -381,10 +393,10 @@ disk, finished, undone or held at the start (`resumeBackupRestore`,
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `appAccountLocks` | `agentApps.ts` | lock | Nothing: installs and updates of one app on one account, one at a time. Each is an operation on disk (`app-install`, `app-update`), settled or held at the start (`appOperations.ts`). |
-| `pendingRuns` | `agentApps.ts` | lock | Nothing: one run of a waiting install per agent, and one more wanted. The request waits in the store (`agent_app_pending`), and the start runs it (`resumeOperations`). |
+| `pendingRuns` | `agentApps.ts` | lock | Nothing: one run of a waiting install per agent, and one more wanted (a `rounds`). The request waits in the store (`agent_app_pending`), and the start runs it (`resumeOperations`). |
 | `mirrorTurns` | `apps.ts` | lock | Nothing: one clone or fetch of a git address's mirror at a time. A clone goes to a folder of its own and is moved into place whole, so one cut off leaves no mirror, and the next read clones again; a folder an earlier release left half cloned fails its fetch and is cloned again in the same turn. |
-| `addingSources` | `dataSources.ts` | lock | Nothing: a name held from the clash check to its row. A private repo's key saved with no row after it is a secret no source names. |
-| `dataSourceChecks` | `dataSources.ts` | lock | Nothing: one Test of a repo at a time; a check changes nothing. |
+| `addingSources` | `dataSources.ts` | lock | Nothing: a name held from the clash check to its row (an `underWay`, held under the agent and under the name). A private repo's key saved with no row after it is a secret no source names. |
+| `dataSourceChecks` | `dataSources.ts` | lock | Nothing: one Test of a repo at a time (an `underWay`); a check changes nothing. |
 
 It has no timer, so no `stop()`. A public repo cloned at once, and the
 AGENTS.md sync after a removal, run under the busy flag in the background, as
@@ -399,7 +411,7 @@ start, wake or rebuild.
 | `pendingConsoleSessions` | `consoleGate.ts` | lock | Nothing: the console requests and handshakes under way, each with the browser session a sign-out ends; they end with the process. |
 | `open` | `consoleSockets.ts` | lock | The open console sockets, which close with the process; a browser opens its console again. |
 | `panelAccess`, `pendingPanelOpens` | `signInPanels.ts` | lock | The open sign-in panels and the opens under way, with what let each in; they close with the process. |
-| `#pending`, `#byId`, `#byAgent`, `#stepTurns` | `browserPanel.ts` | lock | The open panels, and each one's Back or Forward under way (`#stepTurns`, a `revisions()`: a reply to an older step does nothing). |
+| `#pending`, `#byId`, `#byAgent`, `#stepTurns`, `#stepping`, `#pumping` | `browserPanel.ts` | lock | The open panels, each one's Back or Forward under way (`#stepTurns`, a `revisions()`: a reply to an older step does nothing; `#stepping`, an `underWay`: one at a time), and the frame each is sending, one at a time (`#pumping`, an `underWay`). |
 
 Its three timers end with `stop()`: the open sockets' sweep and the panels'
 sweep (every 30 seconds, also under the tests, as before) and the browsers'
@@ -416,25 +428,25 @@ sweep of guests' consoles ends by itself once none is open.
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `imageCopies` | `imageInstalls.ts` | cache | The bytes copied so far, and the stop of the copy under way (its `AbortController`, which Remove anyway aborts: `stop`, HB-1254). The copy is an operation on disk: "interrupted: Install again"; a restart ends its docker with it. |
-| `statsCache` | `resources.ts` | cache | Nothing: read again. |
-| `buildingImages` | `runtimeImages.ts` | lock | Nothing: one build of a derived image at a time. A build cut off is marked failed as the service is built (`failInterruptedImageBuilds`, the same boot step as before, now in `createRuntimeImages`). |
+| `statsCache` | `resources.ts` | cache | Nothing: read again (a `cachedReads`, three seconds from each sample's answer). |
+| `buildingImages` | `runtimeImages.ts` | lock | Nothing: one build of a derived image at a time (an `underWay`). A build cut off is marked failed as the service is built (`failInterruptedImageBuilds`, the same boot step as before, now in `createRuntimeImages`). |
+| `distTagsRead` | `runtimeImages.ts` | lock | Nothing: the npm dist-tags read under way, which everyone asking meanwhile shares (a `coalescer` with one key, HB-0905). |
 | `recipeBuilds` | `imageRecipe.ts` | lock | Nothing: one build of a recipe's tag at a time on each machine (a move's, an import's), as each builds to the tag's one check name in that machine's docker (HB-1322). A restart has none running. |
 | `recipeMachines` | `imageRecipe.ts` | cache | Nothing: each machine's number for `recipeBuilds`, by its provider, given again as each is first asked. |
-| `derivedHalts` | `runtimeImages.ts` | lock | Nothing: each derived build under way, for `stop()` to end with its process group. After a stop the restart has none running; after a crash or a SIGKILL, docker's own group can outlive the service (under launchd at least), and is not ended. Either way the start marks one cut off failed (`failInterruptedImageBuilds`), unless its image had taken its tag: it is READY as soon as that is done, not once its log has closed (HB-1292). |
+| `derivedHalt` | `runtimeImages.ts` | lock | Nothing: the stop of every derived build under way (one `AbortController` for the builds started since the last `stop()`, which aborts it and makes the next), for `stop()` to end each with its process group. After a stop the restart has none running; after a crash or a SIGKILL, docker's own group can outlive the service (under launchd at least), and is not ended. Either way the start marks one cut off failed (`failInterruptedImageBuilds`), unless its image had taken its tag: it is READY as soon as that is done, not once its log has closed (HB-1292). |
 
-Not Maps: the base build's state (`baseBuild`), the npm dist-tags read
-within the hour (`distTagsCache`) and the read under way that everyone
-asking meanwhile shares (`distTagsRead`, HB-0905) are plain variables in
-`runtimeImages.ts`;
+Not Maps: the base build's state (`baseBuild`) and the npm dist-tags read
+within the hour (`distTagsCache`; the read under way, `distTagsRead`, is in
+the table above) are plain variables in `runtimeImages.ts`;
 a base build cut off by a restart is not resumed, as before, and its log
 stays on disk. A default one is on disk while it runs (a `base-build`
 operation), so one cut off is said at the next start: on the Activity list
 and as the last base build, with where its candidate is, or that it is the
 default, when docker says the default's tag names it already (HB-1255). The base build's ceiling (`HATCHABOT_BASE_BUILD_TIMEOUT_MS`,
 90 minutes, `unref()`'d, started with each build as before) ends with the
-build or with `stop()`. A runner's removal holds `removingHosts` (the
-registry's, below) through `beginRemoval` and `endRemoval`, and forgets the
-registry's `remoteProviderCache` entries and the memory search service's
+build or with `stop()`. A runner's removal holds `removingHosts` (the host
+providers', `machines/hostProviders.ts`, below; an `underWay` by host) through `beginRemoval`,
+which hands back what lets it go, and forgets their `remoteProviderCache` entries and the memory search service's
 `runnerEmbedders` entry for it (`forget`).
 
 **The members, invites and web chat service** (`src/orchestrator/members/`,
@@ -455,13 +467,14 @@ kept in the store while it runs and watched again at the next start
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `capRetryAt` | `usageSampler.ts` | cache | A context cap whose write was refused (a hand edit, a busy gateway) is tried once more, sooner than its six hours. The cap is in the store. |
+| `usageSampling` | `usageSampler.ts` | lock | Nothing: the usage pass under way, which a pass asked for meanwhile shares (a `coalescer` with one key); the next interval samples again. |
 | `costCache` | `usageReadings.ts` | cache | Nothing: the cost badges are worked out again from the stored profiles. |
+| `budgetPassing` | `monthlyBudgets.ts` | lock | Nothing: the budget passes, one at a time in the order asked, each its own (a `keyedLock` with one key); the next usage pass asks again. |
+| `replySweeping` | `monthlyBudgets.ts` | lock | Nothing: the paused replies' sweep under way, one at a time (an `underWay`); the next minute sweeps again. |
 
-Not Maps: the usage pass under way and when the last ended
-(`usageSampling`, `usageSampledAt`), the budget pass under way
-(`budgetPassing`) and the paused replies' sweep under way (`replySweeping`)
-are plain variables, one of each at a time; after a restart the Usage page
-shows no last pass until the first, as before. What a budget pass decided is
+Not a Map: when the last usage pass ended (`usageSampledAt`, a plain
+variable; the passes under way are in the table above); after a restart the
+Usage page shows no last pass until the first, as before. What a budget pass decided is
 in the store (`budget_pauses`); the cheaper model it switches to, and the
 agent's own model it puts back, are asked for with the write (`apply`,
 above), and at the start `AgentSettings.resume()` tells every running agent
@@ -477,13 +490,13 @@ before.
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `quickTried` | `sweeps.ts` | cache | A task the quick pass could not re-point is tried once more at its first pass after the start. |
+| `quickRunning` | `sweeps.ts` | lock | Nothing: the quick pass under way, one at a time (an `underWay`); the next interval passes again. |
 | `triggerApplies` | `triggers.ts` | lock | Nothing: one write of the permission at a time. A permission not written leaves a rebuild owed on the record, made before the write. |
 
 The tasks themselves are in each agent's gateway, on its volume; which are
 told on the owner's phone, and the run last told, are in the store
 (`cron_notes`), and the tasks made quiet until the owner can be reached are
-too (`cron_quieted`). Not a Map: whether a quick pass is under way
-(`quickRunning`, a plain variable). Its three timers end with `stop()`, and
+too (`cron_quieted`). Its three timers end with `stop()`, and
 start as they did, off under the tests: the full pass three minutes after the
 start and then every 24 hours, the quick one every `CRON_QUICK_CHECK_MS`
 (five minutes), each `unref()`'d. A full pass a restart cut off is run again
@@ -496,14 +509,16 @@ import are the store's (`getPendingSchedules`), added by schedules/templateTasks
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `connectionsDeleting` | `connectionVault.ts` | lock | Nothing: the connections whose delete is under way, which an attach refuses. The removal is recorded on every agent that holds it before anything is deleted, and a start, wake or rebuild finishes it. |
-| `accessVerifies` | `accessChecks.ts` | lock | Nothing: one Verify now per agent at a time. |
+| `connectionsDeleting` | `connectionVault.ts` | lock | Nothing: the connections whose delete is under way, which an attach refuses (an `underWay`, a hold per removal). The removal is recorded on every agent that holds it before anything is deleted, and a start, wake or rebuild finishes it. |
+| `accessVerifies` | `accessChecks.ts` | lock | Nothing: one Verify now per agent at a time (an `underWay`). |
 | `secretRetries` | `clientSecretDelivery.ts` | cache | The back-off of an agent whose import of a new client secret keeps failing: tried once more, sooner. What is owed is in the store (`connectionsOwedClientSecret`). |
+| `secretPassRunning` | `clientSecretDelivery.ts` | lock | Nothing: the client-secret pass under way, one at a time (an `underWay`); what is owed is in the store, and the next pass takes it up. |
+| `cleanupPassRunning` | `connectionVault.ts` | lock | Nothing: the vault's pass under way, one at a time (an `underWay`); the cleanups owed are in the store (`connectionCleanups`), and the next pass tries them. |
 | `grantChain` | `googleConnections.ts` | lock | Nothing: the installation's Google grant turn (`withGoogleGrantTurn`), a `keyedLock` with one key: a link's code exchange and save, and a revoke with the judging before it, one at a time across every account, so a revoke never ends another account's consent made while it was on its way. A link cut off is begun again with Connect, and a revoke cut off is the vault's pass's to try again. |
 
-Not Maps: the client-secret pass under way (`secretPassRunning`) and the
-vault's pass under way (`cleanupPassRunning`, `connectionVault.ts`) are
-plain flags, one pass at a time. The consent round-trip's states are one
+The client-secret pass under way (`secretPassRunning`) and the vault's
+pass under way (`cleanupPassRunning`, `connectionVault.ts`) are one pass
+at a time each (an `underWay`, in the table above). The consent round-trip's states are one
 `OAuthStateJar` (`#jar`, `googleConnections.ts`, below), made as the
 service is built: a consent under way when the process ends is begun again
 with Connect. The pass's timer (every ten minutes, `unref()`'d, off under
@@ -530,14 +545,14 @@ meanwhile (`REMOVED_OWNER`) goes instead, with nobody told.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `inflight` | `rebuildQueue.ts` | lock | Nothing: the setup or rebuild task of each agent. The work is an operation on disk, settled at the start (`operationsResume.ts`). A rebuild chained behind another in memory (`rebuildAfterHandover`) is owed on the agent's record first. |
-| `rebuildQueued` | `rebuildQueue.ts` | cache | Nothing: which rebuilds wait for a slot, for the page. The queue is the operations table (`queued`), put back at the start. |
-| `rebuildCancelled` | `rebuildQueue.ts` | lock | Nothing: queued rebuilds a Delete or an Archive called off. Either had written nothing yet (both wait for the rebuild's turn first), so it ends with the process and the rebuild runs as asked. |
+| `inflight` | `rebuildQueue.ts` | lock | Nothing: the setup or rebuild task of each agent (a `coalescer`: every waiter shares it, and a second kick is refused or skipped, never joined). The work is an operation on disk, settled at the start (`operationsResume.ts`). A rebuild chained behind another in memory (`rebuildAfterHandover`) is owed on the agent's record first. A rebuild's run is about whether a Delete or an Archive called it off while it waited (`callOff`): either had written nothing yet (both wait for the rebuild's turn first), so the mark ends with the process and the rebuild runs as asked. |
+| `rebuildQueued` | `rebuildQueue.ts` | cache | Nothing: which rebuilds wait for a slot, for the page (an `underWay`). The queue is the operations table (`queued`), put back at the start. |
 | `setupWaits` | `rebuildQueue.ts` | lock | Nothing: the two-second waits of a setup for an answered bot-token step while another holder has the agent, which `stop()` ends. The step stays answered on the record (`pendingAction.received`), and the start takes it up (`resumeOperations`). |
-| `imageInfoCache` | `autoRebuilds.ts` | cache | Nothing: each machine's default image is read again (ten seconds at most). |
+| `imageInfoCache` | `autoRebuilds.ts` | cache | Nothing: each machine's default image is read again (ten seconds at most; a `cachedReads`). |
+| `sweeping` | `autoRebuilds.ts` | lock | Nothing: the machine's own rebuild sweep under way, one pass at a time (an `underWay`); the next interval sweeps again. |
 | `archiving` | `agentRecords.ts` | lock | Nothing: archives from the click to the state flip. Before its operation began nothing was changed; after, the operation is on disk (archive.ts), and the start finishes or undoes it (`resumeArchive`). |
-| `deletesRunning` | `agentRecords.ts` | lock | Nothing of its own: a second Delete while one tears down is turned away. A delete cut off leaves the agent DELETING in the store (written before anything is torn down), and its page offers Delete again, which finishes it (HB-0265); nothing at the start needs to make up for it. |
-| `capHeld`, `capHolds` | `capacity.ts` | lock | Nothing: the places requests hold while they make an agent, let go when each answers, however long its work takes (HB-0630). The requests end with the process, and a row that was made counts itself, so the start needs nothing. |
+| `deletesRunning` | `agentRecords.ts` | lock | Nothing of its own: a second Delete while one tears down is turned away (an `underWay`). A delete cut off leaves the agent DELETING in the store (written before anything is torn down), and its page offers Delete again, which finishes it (HB-0265); nothing at the start needs to make up for it. |
+| `capHeld`, `capHolds` | `capacity.ts` | lock | Nothing: the places requests hold while they make an agent (an `underWay` by owner, and each request's release), let go when each answers, however long its work takes (HB-0630). The requests end with the process, and a row that was made counts itself, so the start needs nothing. |
 | `slowHostUntil` | `agentList.ts` | cache | A minute's skip of a machine that did not answer: it is asked once more, sooner. |
 
 Beside these: the two rebuild gates (`rebuildGate`, `checkpointGate`, `semaphore` in `src/util/queues.ts`: who waits for a slot; the operations table), locks. The sweep of the machine's own rebuilds (every `HATCHABOT_REBUILD_SWEEP_MS`, five minutes; `unref()`'d, off under VITEST or NODE_ENV=test as before) starts as the service is built and ends with `stop()`; it was never cleared at shutdown before. A sweep a restart cut off runs again five minutes after the start. The queue reads the deletes under way, and Start the archive marker, through the records part, as functions.
@@ -548,9 +563,10 @@ Beside these: the two rebuild gates (`rebuildGate`, `checkpointGate`, `semaphore
 | --- | --- | --- | --- |
 | `operatorFanout` | `hatchabotAgent.ts` | lock | The order of an owner's pushes; unfinished syncs are in `agent_holds` as `docs-sync`, stored with the profile for every running target, including busy agents (HB-0834, HB-1408). The next process syncs those still owed. |
 | `doormen` | `hatchabotAgent.ts` | cache | Nothing: the doormen's addresses are read again on the first miss. |
+| `doormenRefreshing` | `hatchabotAgent.ts` | lock | Nothing: the doormen's read under way, which a look asked for meanwhile shares (a `coalescer` with one key). |
 
-Not Maps: the doormen's read under way and its last look (`doormenRefreshing`,
-`doormenLastLook`) are plain variables. The notes posted into the manager's
+Not a Map: the doormen's last look (`doormenLastLook`) is a plain
+variable. The notes posted into the manager's
 conversation queue in `src/ops/notify.ts` (`chains`, `queued`, built once by
 the service, as before). Its one timer, the lockdown check every ten minutes
 (`HATCHABOT_OPS_DRIFT_MS`, `unref()`'d, off under NODE_ENV=test only, as
@@ -564,8 +580,11 @@ report and dropped. The source search's slots (`runningFor`, above) are
 `problemReport.ts`'s, moved in beside it, and so is the copy of the playbook
 that the known-problem check and a draft's known problems both read
 (`playbookCache`, its indexes `middles` and `tokens`, sorted arrays of
-numbers): a cache, read and indexed again whenever docs/troubleshooting.md's
-time or size changes, and after a restart on the first check (HB-1099).
+numbers): a cache, read and indexed again whenever the time or size of
+docs/troubleshooting.md or an area file it names changes, and after a restart
+on the first check (HB-1099). The area files the index names
+(`playbook.ts`'s `areasCache`, HB-1632) are kept the same way, for the
+index's time and size, and so are the section files the map's index names.
 
 **The health, logs and events service** (`src/orchestrator/health/`, HB-0808)
 
@@ -610,7 +629,7 @@ their own.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `skillStatusReads` | `skills.ts` | lock | Nothing: the status reads under way, one per agent and context. |
+| `skillStatusReads` | `skills.ts` | lock | Nothing: the status reads under way, one per agent and context (a `coalescer` about the context and machine). |
 | `skillTrialNext` | `skills.ts` | cache | The practice cooldown: after a restart an agent may practise once more, sooner. `stop()` clears it. |
 
 The voice service (`src/orchestrator/voice/agentVoice.ts`, HB-0808 step 13)
@@ -619,8 +638,8 @@ grants are the store's (`voiceNetwork.ts`).
 
 **The machine settings service** (`src/orchestrator/settings/`, HB-0808
 step 15 part A) has no Map or Set of its own. The one search watch it builds
-(`createSearchWatch`, webSearch.ts) keeps `settled` (below, with the
-modules) and plain variables for the check and the pass under way; a
+(`createSearchWatch`, webSearch.ts) keeps `settled` and the check and
+the pass under way, `running` and `passing` (below, with the modules); a
 check or a pass cut off by a restart is made again by the tick. A key is
 the secret store's, and reaches an agent at its provision (provisioning/runtimeSpec.ts),
 as before; which provider an agent searches with is put right by the
@@ -647,7 +666,7 @@ before.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `iconRuns`, `iconIdeaRuns` | `homeIcons.ts` | lock | Nothing: one of each at a time per owner (picking icons, ideas for one). |
+| `iconRuns`, `iconIdeaRuns` | `homeIcons.ts` | lock | Nothing: one of each at a time per owner (picking icons, ideas for one; each an `underWay`). |
 
 They were in the route registry's closure, one of each per `registerRoutes`;
 they are one of each per service now, built once per `registerRoutes`, so
@@ -688,9 +707,9 @@ read, as before), so no `stop()`.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `a2aInFlight` | `consults.ts` | lock | Nothing: the one turn per agent (`turns`: a consult answered, an ask, a checkpoint, a distillation; a consult waited on is `a2aCallerHolds`'s, each role letting go of its own hold only; a Recover context turn running counts too, read from `recovering`). A turn cut off by a restart ends with the process: its caller had no answer, and asks again. |
-| `a2aCallerHolds`, `a2aOwnerLive` | `consults.ts` | lock | Nothing: how many consults each caller waits on, and each owner's consults in flight. A consult cut off is gone with them. The hourly count per caller is in the store (`rate_hits`). |
-| `a2aRateWaiting` | `consults.ts` | lock | Nothing: hourly slots reserved for admitted consults that have not reached exec. Refusals release them; dispatch records the hit in the store before releasing the slot. No model turn has begun for a reservation lost on restart. |
+| `a2aInFlight` | `consults.ts` | lock | Nothing: the one turn per agent (an `underWay`, whose release `turns.take` gives; `turns`: a consult answered, an ask, a checkpoint, a distillation; a consult waited on is `a2aCallerHolds`'s, each role letting go of its own hold only; a Recover context turn running counts too, read from `recovering`). A turn cut off by a restart ends with the process: its caller had no answer, and asks again. |
+| `a2aCallerHolds`, `a2aOwnerLive` | `consults.ts` | lock | Nothing: how many consults each caller waits on, and each owner's consults in flight (each an `underWay`, counted). A consult cut off is gone with them. The hourly count per caller is in the store (`rate_hits`). |
+| `a2aRateWaiting` | `consults.ts` | lock | Nothing: hourly slots reserved for admitted consults that have not reached exec (an `underWay`, counted per caller). Refusals release them; dispatch records the hit in the store before releasing the slot. No model turn has begun for a reservation lost on restart. |
 | `callTokenMints` | `peers.ts` | lock | Nothing: a call token is minted again when its two halves disagree. |
 
 It was the route registry's closure (one copy per `registerRoutes`, as
@@ -703,7 +722,7 @@ them in, as before.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
-| `recovering` | `contextRecovery.ts` | lock | One recovery turn per agent (Recover context's slots, a click's or one the AI sources service chains behind a bulk switch's rebuild, `afterRebuild`; each held by its own attempt, and the idle sweep counts an agent with one as busy). The turn itself runs on in the agent's container (`nohup`) and confirms in its chat; its slot is held while its process runs (the PID and start time its launch prints, looked at every half minute and before a sleep by hand; a zombie is ended), and from the check that lets it in (its history staged, then launched) until it ends, the agent's one turn is taken; one after a switch's rebuild is not run when a turn is answering then (HB-0887); one chained behind a switch's rebuild is kept on that rebuild's operation too (`recoverOn`), so the rebuild a restart puts back in the queue is followed by it (`requeueRebuild` in `routes.ts`); one whose rebuild the next start finished instead (it had begun on the container) is not run, and the page offers Recover context (HB-0832). |
+| `recovering` | `contextRecovery.ts` | lock | One recovery turn per agent (Recover context's slots, a click's or one the AI sources service chains behind a bulk switch's rebuild, `afterRebuild`; each held by its own attempt, and the idle sweep counts an agent with one as busy). The turn itself runs on in the agent's container (`nohup`) and confirms in its chat; its slot is held while its process runs (the PID and start time its launch prints, looked at every half minute and before a sleep by hand; a zombie is ended), and from the check that lets it in (its history staged, then launched) until it ends, the agent's one turn is taken; one after a switch's rebuild is not run when a turn is answering then (HB-0887); one chained behind a switch's rebuild is kept on that rebuild's operation too (`recoverOn`), so the rebuild a restart puts back in the queue is followed by it (`requeueRebuild` in `operationsResume.ts`); one whose rebuild the next start finished instead (it had begun on the container) is not run, and the page offers Recover context (HB-0832). |
 | `recoveryExpiries` | `contextRecovery.ts` | lock | Nothing: each slot's timers (`unref()`'d), which `stop()` ends: the next look at its turn's process, and fifteen minutes as the ceiling (all a turn whose process is not known has). |
 
 `recovering` was a module-level Set of src/api/routes.ts, shared by every
@@ -726,8 +745,10 @@ knows no 'merging', lists it after a rollback (HB-1171).
 | --- | --- | --- | --- |
 | `recoverySentAt`, `publicRecovery` | `telegramRecovery.ts` | cache | The counts of recovery asks: they start again, so one more message per name can be asked for in the window after a restart. A link that is still good is never replaced, from the store (HB-0836). |
 | `threadCache` | `people.ts` | cache | Nothing: each agent's sessions are read again for the roster. A reading is reused for a minute, and each roster drops those older than that, so one for an agent deleted or stopped since is kept only until the first roster after its minute (HB-1132). |
+| `challenges` | `secondFactors.ts` | lock | A passkey ceremony under way is begun again: each is its person's and kind's (`issue`, `take`), voided by a reset or a removed factor (HB-1621: it was the second-factor routes'). |
+| `familySwitchRunning` | `familyAccounts.ts` | lock | The switch to accounts under way (an `underWay`, one key; see below). |
 
-The switch to accounts keeps one at a time with a plain flag
+The switch to accounts keeps one at a time with an `underWay` of one key
 (`familySwitchRunning`, a lock): a switch cut off by a restart left its
 account with nothing to finish it, and the next try replaces it (HB-0423),
 as before; the .env is written after the account and before the adoption,
@@ -751,22 +772,19 @@ NODE_ENV=test, as before) start as the service is built, earlier in the same
 synchronous part of `registerRoutes` than before, and end with `stop()`;
 they were never cleared at shutdown before.
 
-**The route registry's closure** (`src/api/routes.ts`)
-
-| State | Kind | What a restart loses |
-| --- | --- | --- |
-| `removingHosts` | lock | Nothing of its own. A removal cut off leaves the host's row, and Remove is pressed again. |
-| `webChatInFlight` | lock | Nothing: web chat turns in flight. |
-| `remoteProviderCache` | cache | Nothing: made again on first use. |
-
-Beside these: the flags that keep one pass of a sweep at a time. All locks.
+**The route registry's closure** (`src/api/routes.ts`) holds no Map or Set
+of its own: the last three (`removingHosts`, `remoteProviderCache`,
+`webChatInFlight`) moved to the services that own them (HB-1619), in the
+tables below.
 
 **Modules of `src/orchestrator/`**
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `reservations`, `freed` | `coordination/reservations.ts` (its facade `coordination/busy.ts`: the busy flag) | lock | Each agent's one reservation, with its holder (only that holder's release lets it go, HB-1385) and what it was taken for (its purpose, named at every take, HB-1465), and who waits for one to be let go. The work it guarded ends with the process, and what that work left is made up for at the start by what its purpose is: a long change is an operation on disk, settled by `resumeOperations` and left alone by reconcile meanwhile; a start, stop, sleep, wake or pause leaves the record for reconcile to judge by the container; downloads and manager tool refreshes additionally keep their owed restart in the store (`download-stop` and `ops-tools-restart`); what is owed after one is in the store (an AGENTS.md sync and a budget's pause in `agent_holds`, a bot handover's rebuild on the agent's record, template tasks still to add, an adopt's re-point); a write to its files, tasks, apps, settings or people is one change that ends where it stood, with its own snapshot or record. Cut off, some leave an agent that ran stopped until its owner starts it (see the backlog): a bot handover (Telegram's detach or swap, a Discord or Slack bot's swap or detach, `stopForBotHandover`), with only its rebuild owed at that Start (HB-0830). Downloads and manager tool refreshes now keep their owed restart in the store. The reservations themselves are never kept in the database: `test/reservations.test.ts` restarts in the middle of one of each (a Stop, an Archive, an AGENTS.md sync, a file save before its rename). |
-| `aliasCache` | `lifecycle/defaultAliases.ts` | cache | Nothing: read again (HB-1619 moved it out of the routes' closure). |
+| `removingHosts` | `machines/hostProviders.ts` | lock | Nothing of its own: one removal of a runner at a time (an `underWay` by host). A removal cut off leaves the host's row, and Remove is pressed again (HB-1619 moved it out of the routes' closure). |
+| `remoteProviderCache` | `machines/hostProviders.ts` | cache | Nothing: made again on first use (HB-1619 moved it out of the routes' closure). |
+| `aliasCache` | `lifecycle/defaultAliases.ts` | cache | Nothing: read again (HB-1619 moved it out of the routes' closure; a `cachedReads`, ten seconds). |
 | `restartsSeen` | `lifecycle/selfRestarts.ts` | cache | A container's restart while Hatchabot was down is not noticed (HB-1619 moved it out of the routes' closure). |
 | `filesReplacing`, `watchers` | `coordination/operations.ts` | lock | Nothing: a snapshot compares the count before and after one read; a wait for an operation's row. |
 | `embedDecision`, `renderedFrom` | `provisioning/runtimeSpec.ts` | lock | Nothing: what one build hands its own next step, until its container is accepted. A build cut off before that is run again and decides again. |
@@ -774,9 +792,9 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 | `renderRefused` | `coordination/renderRefusals.ts` | cache | A rebuild refused at render is tried once more by the sweep, sooner. |
 | `sessionsGapAfterForce` | `provisioning/memoryIndex.ts` | cache | One forced index more at the next rebuild, at most. |
 | `unsureSaid`, `budgetUnsureSaid` | `files/agentsMd.ts` | cache | A section its code fences leave unsure is said once more, at the next sync and at each start's `tellRunning`. |
-| `markPending`, `waking` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. |
+| `markPending`, `waking`, `idleSweeping`, `sweeping` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `markPending` is the bedtime mark being read per agent (an `underWay`, a hold per read: two sleeps of one agent can read at once, after each one's reservation is let go). `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. `idleSweeping` and `sweeping` are the idle sweep and the wake sweep under way, one pass of each at a time (each an `underWay`); the next interval sweeps again. |
 | `wakeFailures`, `refusedTokens` | `lifecycle/hibernate.ts` | cache | Three more tries at a wake that fails; a refused token is said once more. |
-| `compactingNow`, `capSyncs` | `coordination/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |
+| `compactingNow`, `capSyncs` | `coordination/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: `compactingNow` is the compactions under way, by agent (an `underWay`). a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |
 | `sampling`, `lastStarted` | `usage/sourceUsage.ts` | lock, cache | Nothing: list order once. |
 | `refusals`, `retried` | `usage/budgets.ts`, `usage/usageAlerts.ts` | cache | A refusal's daily line, or a warning that did not arrive, once more. |
 | `setOwners`, `copiesUnderWay` | `backups/backupFiles.ts` | cache, lock | Nothing: a move's leftover copies are swept at the start. |
@@ -785,51 +803,60 @@ Beside these: the flags that keep one pass of a sweep at a time. All locks.
 | `cache`, `hits` | `machines/runtimeCaps.ts`, `usage/agentCosts.ts` | cache | Nothing. |
 | `probing` | `machines/runtimeCaps.ts` | lock | Nothing: the probe under way per image (a `coalescer`), which everyone asking meanwhile waits for (HB-1020). |
 | `settled` | `settings/webSearch.ts` | cache | Nothing: each agent's search setting is looked at once more. |
-| `warmCache` | `sources/warmModels.ts` | cache | Nothing: each model server is asked again (one question at a time per server, HB-1102). |
-| `sweeping`, `buildFailed`, `sizes` | `console/browser.ts` | lock, cache, cache | A failed browser image build is tried once more, sooner. |
+| `running` | `settings/webSearch.ts` | lock | Nothing: the check of the quota under way, which a check asked for meanwhile shares (a `coalescer` with one key); a recheck waits for it and checks again. |
+| `passing` | `settings/webSearch.ts` | lock | Nothing: the pass over the agents under way, and one more round for what was asked meanwhile (a `rounds` with one key); the next tick passes again. |
+| `warmCache` | `sources/warmModels.ts` | cache | Nothing: each model server is asked again (a `cachedReads`, 15 seconds from each answer: one question at a time per server, HB-1102). |
+| `sweeping`, `buildFailed`, `sizes` | `console/browser.ts` | lock, cache, cache | A failed browser image build is tried once more, sooner. The sweep under way on each machine (`sweeping`, a `coalescer`) ends with the process. |
 | `#state`, `#ready`, `#named`, `#roomMade` | `console/consoleAccess.ts` | cache | Nothing: each gateway is asked again. |
-| `#inflight`, `#sockets`, `#held` | `console/consoleAccess.ts` | lock | The open guest consoles. |
-| `#inFlight` | `conversation/recent.ts` | lock | Nothing. |
+| `#inflight`, `#sockets`, `#held` | `console/consoleAccess.ts` | lock | The open guest consoles. `#inflight` is a `coalescer` about the list of names each run is for. |
+| `#inFlight` | `conversation/recent.ts` | lock | Nothing: the Recent reads under way, by agent (an `underWay`). |
 | `#jar`, `connectionChains` | `google/googleConnections.ts` | lock | A consent under way: Connect is pressed again. |
 | `vaultChains` | `google/googleConnections.ts` | lock | Nothing: one link or delete of an owner's Google connections at a time, and the vault's pass's try at each of their deleted tokens. A delete cut off has its removal recorded on every agent, and is pressed again; one cut off once its row has gone left a `connection_cleanups` row, which the pass takes up. |
-| `keyMaking`, `rowLocks`, `runningFor` | `machines/runnerSetup.ts`, `apps/appPending.ts`, `diagnostics/problemReport.ts` | lock | Nothing. |
-| `playbookCache` (`middles`, `tokens`) | `diagnostics/problemReport.ts` | cache | Nothing: the playbook is read and indexed again on the first known-problem check, as it is whenever the file's time or size changes (HB-1099). |
+| `keyMaking`, `rowLocks`, `runningFor` | `machines/runnerSetup.ts`, `apps/appPending.ts`, `diagnostics/problemReport.ts` | lock | Nothing. `runningFor` is the source searches under way, by caller (an `underWay`, counted). |
+| `playbookCache` (`middles`, `tokens`), `areasCache` | `diagnostics/problemReport.ts`, `diagnostics/playbook.ts` | cache | Nothing: the playbook is read and indexed again on the first known-problem check, as it is whenever the time or size of its index or an area file changes (HB-1099, HB-1632); the map's index is read again when its time or size changes. |
 
 **The rest of `src/`**
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `onceHeld` | `api/requestHolds.ts` | lock | Nothing: one request at a time for a key (HB-1619 moved it out of the routes' closure). |
+| `webChatInFlight` | `api/chat/webChat.ts` | lock | Nothing: web chat turns in flight, one per person at a time (HB-1619 moved it out of the routes' closure, unchanged). |
 | `keyedLock` | `util/queues.ts` | lock | Nothing of its own: each lock it makes is a row in these tables under the name it is kept as (`agentsMdTurns`, `rowLocks`, `envLocks` and the rest), holding each key's turns (forgotten once idle) and the deadlines of the waiters with a wait limit (brought forward by its `stop()`). What waits in one ends with the process. |
 | `coalescer`, `revisions` | `util/queues.ts` | lock | Nothing of their own: each one made is a row in these tables under the name it is kept as. A coalescer holds each key's run under way (`waking`, `probing`, `keyMaking`, `knockReads`), forgotten as it settles; a `revisions()` holds each key's newest request while it is current and not ended (`#stepTurns`, `#keyChanges`, `#changes`), and nothing for an idle key. What either holds ends with the process. |
 | `#modelGens` | `store/store.ts` | lock | Nothing: write counts that two steps of one request compare. |
 | `#pending`, `#changes` | `channels/telegramManual.ts` | cache, lock | Nothing: a pasted token is held on disk and read back at the start. `#changes` (a `revisions()`) is each change of an agent's held token, which the boot read checks before it takes what it read; it keeps an agent only while that read runs. |
 | `#nameTurns` | `channels/telegramPool.ts` | lock | Nothing: one name write per pool bot at a time; a name still owed is in the pool's table (`desired_name`) and the sweep writes it. |
-| `#sayingGoodbye` | `channels/telegramPool.ts` | lock | Nothing: a freed pool bot is not leased while a farewell goes out (a count per bot, one for each release saying goodbye), and a lease that finds only such bots waits for the first to be out, or for any spare freed meanwhile (`#spareFreed`), 70 s at most, then looks once more. A farewell a restart cut off stops there; whom it told is in the pool's table (`farewell_told`), so the same release run again tells only the rest. |
+| `#sayingGoodbye` | `channels/telegramPool.ts` | lock | Nothing: a freed pool bot is not leased while a farewell goes out (an `underWay`, a hold per bot for each release saying goodbye), and a lease that finds only such bots waits for the first to be out, or for any spare freed meanwhile (`#spareFreed`, which the last farewell of a bot tells), 70 s at most, then looks once more. A farewell a restart cut off stops there; whom it told is in the pool's table (`farewell_told`), so the same release run again tells only the rest. |
 | `#releasedFrom` | `channels/telegramPool.ts` | lock | Nothing: which agent this process let each pool bot go from, and when, so that a lease waits for that agent's channel row to go rather than call the bot connected, for 70 s from the let-go (or its farewell's end) at most; a row still there after that is a live agent's, as after a restart. After a restart, a row a detach or delete left keeps its bot out of the pool (never offered, nor removed) until that Detach or Delete is run again. |
-| `IN_FLIGHT`, `VOLUME_LOCKS` | `providers/localDockerProvider.ts` | lock | Nothing: one-shots a process left are swept, and each volume is looked at once after a start. |
-| `COPYING` | `providers/localDockerProvider.ts` | lock | Nothing: a model copy ends with its process, and the next process's sweep takes the container it read from. |
-| `GIVEN_UP`, `LOOKED`, `UNLISTED`, `#infoCache` | `providers/localDockerProvider.ts` | cache | Nothing: one look per volume. |
+| `IN_FLIGHT`, `VOLUME_LOCKS` | `providers/localDockerProvider.ts` | lock | Nothing (`IN_FLIGHT` is an `underWay`): one-shots a process left are swept, and each volume is looked at once after a start. |
+| `COPYING` | `providers/localDockerProvider.ts` | lock | Nothing (an `underWay`): a model copy ends with its process, and the next process's sweep takes the container it read from. |
+| `GIVEN_UP`, `LOOKED`, `UNLISTED`, `#infoCache`, `#listing` | `providers/localDockerProvider.ts` | cache | Nothing: one look per volume. `#infoCache` and `#listing` are each a `cachedReads` (a container's inspect, and the machine's running containers with their OpenClaw labels, kept twenty seconds when they answered). |
 | `#tunnels`, `#tunnelOpening` | `providers/localDockerProvider.ts` | lock | The open tunnels to runners, opened again on use. |
+| `#networkRemake` | `providers/localDockerProvider.ts` | lock | Nothing: the agents network being made again, which every use that finds it gone meanwhile shares (a `coalescer` with one key, HB-1029). |
+| `#reachPending` | `providers/localDockerProvider.ts` | lock | Nothing: a runner's reach probe under way, which every ask meanwhile shares (a `coalescer` with one key); the answer it remembers is lost too, and the next ask probes again. |
 | `providers`, `remoteProviders` | `index.ts` | cache | Nothing. |
 | `modelTurns`, `envLocks` | `embedder/embedder.ts`, `config/envFile.ts` | lock | Nothing: a half-made model copy is cleared at the next fetch. |
+| `#removing` | `embedder/embedder.ts` | lock | Nothing: the removal of a runner's service under way (an `underWay`, held in its `#serial` turn); a key change meanwhile queues no copy. |
 | `#keyChanges` | `embedder/embedder.ts` | lock | Nothing: whether the keys file changed while a start copied it to a runner (a `revisions()`, one key); the next start copies it again. |
 | `buckets`, `byteBuckets`, `inflightBy` | `embedder/door.ts` (the embedding door's own process, in its container) | cache, cache, lock | Nothing at a restart of Hatchabot: the door runs on. Its own restart gives each key a full minute's calls and bytes again, and ends the calls in flight. A key's buckets are dropped once they are full again, looked at once a minute, and its count of calls in flight at zero, so a deleted agent or guest leaves nothing behind (HB-1022). |
 | `failures`, `strikes` | `api/signIn/auth.ts` | cache | A count below its limit starts again (the rest of one window's tries). A count that refuses (a lockout) and its strikes are in the store as well (`rate_hits`) and read back at the start, under the same bound (HB-0836). The bound is 10,000 counts: past it, this machine's own side's address counts below their limit and names typed there that are nobody's account go first, then that side's address lockouts (a peer on the machine can forge forwarded-for addresses); every count at the public address (all held to the public ceiling), the ceiling itself, accounts' counts and the shared ones go last. So no flood from the machine's side lets an account's lockout, a public address's lockout or the public ceiling go (HB-1389). Only a count at the public address gets a strike (a forwarded-for address that reads like one is an address on this side), and the strikes are held to the same bound (HB-1389 review). |
-| `pending` | `api/signIn/auth.ts` | lock | Nothing: guesses being checked. |
+| `pending` | `api/signIn/auth.ts` | lock | Nothing: guesses being checked, a hold per guess in each of its buckets (an `underWay`, counted). |
+| `switching` | `api/machine/reachRoutes.ts` | lock | Nothing of its own: the switch of public access under way, on, off or a recovery, one at a time (an `underWay`, one key). A switch cut off leaves its note beside .env, and the next start takes it back (docs/public-access.md, "A crash while switching"). |
 | `revoked`, `unsaved` | `api/publicAccess.ts` | cache, lock | Nothing: the signed-out passes are in the store and read back at the start. A sign-out whose record could not be written was refused (503) and is written again until saved (HB-0957); one still not saved at a restart is lost, and its copies work again. |
 | `noticePairs`, `noticeDay`, `announced`, `perAddress` | `api/publicAccess.ts` | cache | The limits on new-device notices and the per-minute ceiling start again; a sign-in is announced once more (HB-0836). |
 | `sockets`, `upgraded`, `publicSockets`, `proxySockets`, `decided`, `#waiting`, `unanswered`, `running` | `api/publicAccess.ts`, `api/trust.ts`, `api/proxyListener.ts`, `api/console/consoleProxy.ts` | lock | The open connections, and what each console socket still waits for; for each connection to the listener for a proxy, whether its peer's user is believed, and whether a "cannot tell" is being asked again (HB-1239). |
-| `challenges` | `api/signIn/secondFactor.ts` | lock | A passkey ceremony under way is begun again. |
+| `#writing`, `releasing` | `api/console/consoleProxy.ts` | lock | Nothing: the piece of a guest console's outbox being written to its socket, one at a time (an `underWay` per outbox, one key), and the pass that sends on what a guest's connection kept back, one at a time (an `underWay` per connection); the connection ends with the process. |
+| `asking` | `api/proxyListener.ts` | lock | Nothing: the look under way at who sent a forwarded request to the app's own port (the warning that a proxy points there), one at a time (an `underWay`, one key); the next such request looks again. |
 | `#certs`, `cache`, `files` | `api/signIn/identity.ts`, `api/console/controlUiMath.ts`, `api/machine/pageRoutes.ts` | cache | Nothing. |
+| `#certFetch` | `api/signIn/identity.ts` | lock | Nothing: Google's certificate fetch under way, which every sign-in that needs it meanwhile waits for (a `coalescer` with one key); the next is no sooner than a minute after it began. |
 | `confirmers`, `opsBrokers`, `confirming` | `api/ops/mgmtChat.ts` | cache, cache, lock | Nothing: a card is in the store. |
 | `#map` | `mgmt/pendingStore.ts` | cache | Nothing where it is backed by the store (the web's cards); a chat confirmation of two minutes is asked again. |
 | `refused`, `allowed` | `api/signIn/firstAccount.ts` | cache | Nothing: asked of the store again. |
 | `#last`, `#names` | `api/console/guestConsoleLog.ts` | cache | A guest's console visit is written to the timeline once more. |
 | `drifted` | `ops/opsDrift.ts` | cache | Why the manager's key is suspended, found again at the next check within ten minutes. The suspension is in the store. |
-| `tunnelsBy` | `ops/opsServer.ts` | lock | The manager's open tunnels. |
+| `tunnelsBy` | `ops/opsServer.ts` | lock | The manager's open tunnels, counted per key (an `underWay`). |
 | `results`, `hits`, `#sent` | `ops/opsWeb.ts`, `ops/push.ts` | cache | Search results kept for a follow-up, and the hourly counts of searches and pushes, which start again. |
-| `chains`, `queued` | `ops/notify.ts` | lock | A note still waiting for the manager's turn is not given. The outcome it was about is on the home screen. |
+| `chains`, `queued` | `ops/notify.ts` | lock | A note still waiting for the manager's turn is not given. The outcome it was about is on the home screen. `queued` counts each owner's notes queued or in their turn (an `underWay`). |
 
 Two turns stay plain promise chains, not keyed locks: the rewrite of the
 ssh config (`configWrites`, `machines/runnerSetup.ts`) and the memory search
@@ -855,7 +882,12 @@ do not wait the same way:
 - **A coalescer** (`coalescer`) never waits for another run of its key: an
   ask joins the run under way. But a caller that awaits a run waits for
   whatever that run takes: a wake (`waking`) takes the agent's reservation,
-  then its limits turn.
+  then its limits turn. The same holds for a run that goes round again
+  (`rounds`: an ask while it runs is one more round of it) and a read kept
+  (`cachedReads`).
+- **A guard of the work under way** (`underWay`) never waits: a take while
+  it is held is refused or skipped by its caller (`tryEnter`), or held beside
+  the others (`enter`, `whileHeld`), as the reservation is for an agent.
 
 What nests in what, outer first:
 
@@ -923,7 +955,9 @@ The rule for new code:
   `inClassQueue` does.
 - A keyed lock is not re-entrant: a holder that asks for its own key's
   turn waits for itself. `channelConfigTurns` refuses such an ask
-  (`turnsHeld`, `ChannelConfigTurnNested`); `limitApplies` has no guard,
-  and is safe because a class detach started inside an edit's limits turn
-  (`agentEdits.ts`) asks for the same agent's limits turn but is awaited
+  (`turnsHeld`, `ChannelConfigTurnNested`), and so does `limitApplies`
+  (`limitsHeld`, `LimitsTurnNested`, HB-1622). The one ask for the same
+  agent's limits turn made inside it on purpose is a class detach started
+  by an edit's write (`agentEdits.ts`): `limitsAfterDetach` asks outside
+  the turn held now, so it is queued behind it, and the edit awaits it
   only once that turn has ended.

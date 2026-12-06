@@ -1,8 +1,9 @@
 import { totalmem } from 'node:os';
 import type { Agent } from '../../domain/types.js';
 import { describeCompressedSwap } from '../../domain/swap.js';
-import { ProviderError, type ContainerStats, type RuntimeProvider } from '../../providers/provider.js';
+import { ProviderError, type ContainerResources, type ContainerStats, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
+import { cachedReads } from '../../util/queues.js';
 
 /**
  * Live CPU and memory (HB-0808): per
@@ -50,18 +51,9 @@ export function createResources(deps: ResourcesDeps): Resources {
   // seconds count from its answer: counted from its start, a slow Docker had
   // every viewer start another sample each poll (HB-0880). A failed one is
   // forgotten only while it is still the one kept.
-  const statsCache = new Map<string, { answeredAt?: number; value: Promise<ContainerStats[]> }>();
-  const statsFor = (hostId: string, provider: RuntimeProvider): Promise<ContainerStats[]> => {
-    const hit = statsCache.get(hostId);
-    if (hit && (hit.answeredAt === undefined || Date.now() - hit.answeredAt < 3_000)) return hit.value;
-    const entry: { answeredAt?: number; value: Promise<ContainerStats[]> } = { value: provider.stats!() };
-    statsCache.set(hostId, entry);
-    entry.value.then(
-      () => { entry.answeredAt = Date.now(); },
-      () => { if (statsCache.get(hostId) === entry) statsCache.delete(hostId); },
-    );
-    return entry.value;
-  };
+  const statsCache = cachedReads<ContainerStats[]>({ keepMs: 3_000, from: 'answer' });
+  const statsFor = (hostId: string, resources: ContainerResources): Promise<ContainerStats[]> =>
+    statsCache.get(hostId, () => resources.stats());
   /** The peak to show: the kernel's since the container started, or the app's high-water mark since the owner cleared it. */
   const peakSinceClear = (a: Agent, kernelPeak: number | undefined, current: number | undefined): number | undefined => {
     if (!a.memoryPeakClearedAt) return kernelPeak;
@@ -86,7 +78,7 @@ export function createResources(deps: ResourcesDeps): Resources {
   };
   /**
    * The container an agent's ref names on its machine, by its provider's rule
-   * (containerName): a legacy `docker://<uuid>` ref's is not its bare
+   * (containers.containerName): a legacy `docker://<uuid>` ref's is not its bare
    * fragment. Read as the fragment, such an agent was left out of its
    * machine's totals, and Clear kept its cap hits (HB-1117).
    */
@@ -95,7 +87,7 @@ export function createResources(deps: ResourcesDeps): Resources {
     if (!ref) return '';
     let provider: RuntimeProvider | undefined;
     try { provider = providerFor(a.hostId); } catch { /* a machine no longer known: the name as written */ }
-    return provider?.containerName?.(ref) ?? ref.replace(/^docker:\/\//, '');
+    return provider?.containers?.containerName(ref) ?? ref.replace(/^docker:\/\//, '');
   };
   /** Forget the peaks and cap hits of these agents: they count from now. */
   const clearPeaksOf = async (agentsToClear: Agent[]): Promise<number> => {
@@ -103,9 +95,9 @@ export function createResources(deps: ResourcesDeps): Resources {
     const byHost = new Map<string, Agent[]>();
     for (const a of agentsToClear) byHost.set(a.hostId, [...(byHost.get(a.hostId) ?? []), a]);
     for (const [hostId, list] of byHost) {
-      const provider = providerFor(hostId);
+      const res = providerFor(hostId).resources;
       let rows: ContainerStats[] = [];
-      try { rows = provider.stats ? await statsFor(hostId, provider) : []; } catch { rows = []; }
+      try { rows = res ? await statsFor(hostId, res) : []; } catch { rows = []; }
       const byName = new Map(rows.map((r) => [r.name, r]));
       for (const a of list) {
         const r = byName.get(containerOf(a));
@@ -132,11 +124,12 @@ export function createResources(deps: ResourcesDeps): Resources {
     const everyone = owner ? new Map(store.listAllActiveAgents().map((a) => [at(a.hostId, containerOf(a)), a])) : visible;
     const hosts = await Promise.all(store.listHosts(ownerId).map(async (h) => {
       const provider = providerFor(h.id);
-      if (!provider.stats) return { id: h.id, name: h.name, kind: h.kind, containers: [], error: 'not measurable' };
+      const res = provider.resources;
+      if (!res) return { id: h.id, name: h.name, kind: h.kind, containers: [], error: 'not measurable' };
       // A machine that is asleep or offline answers at once, not after ssh's connect timeout (2026-10-05).
-      if (provider.reachable && !(await provider.reachable())) return { id: h.id, name: h.name, kind: h.kind, containers: [], unreachable: true, error: "Its machine isn't answering — it may be asleep or offline." };
+      if (provider.runner && !(await provider.runner.reachable())) return { id: h.id, name: h.name, kind: h.kind, containers: [], unreachable: true, error: "Its machine isn't answering — it may be asleep or offline." };
       try {
-        const rows = await statsFor(h.id, provider);
+        const rows = await statsFor(h.id, res);
         type Row = ContainerStats & { agentId?: string; agentName?: string; role: 'agent' | 'hatchabot' | 'embedder' | 'embed-door' | 'doorman'; mine?: boolean; shared?: boolean };
         const containers = rows.flatMap((r): Row[] => {
           const key = at(h.id, r.name);
@@ -163,7 +156,7 @@ export function createResources(deps: ResourcesDeps): Resources {
           ...(h.kind === 'local' ? { machineMemBytes: totalmem() } : {}),
         },
         // Whether this host compresses swap, for the machine's owner (swap.ts).
-        ...(owner ? await (async () => { const sw = await provider.compressedSwap?.(); return sw ? { swap: { kind: sw.kind, compressed: sw.compressed, summary: sw.compressed ? describeCompressedSwap(sw) : sw.why } } : {}; })().catch(() => ({})) : {}),
+        ...(owner ? await (async () => { const sw = await res.compressedSwap(); return sw ? { swap: { kind: sw.kind, compressed: sw.compressed, summary: sw.compressed ? describeCompressedSwap(sw) : sw.why } } : {}; })().catch(() => ({})) : {}),
         };
       } catch (err) {
         return { id: h.id, name: h.name, kind: h.kind, containers: [], error: err instanceof ProviderError ? err.userMessage : 'unreachable' };

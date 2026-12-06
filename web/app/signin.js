@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: appConfig, askSecondFactor, claudePlanOffered, loadAccounts, loadConfig, loadMyAccount, loadReach,
+   loadSecondFactor, loadSecurityNotices, myAccount, pageHold, pagePerson, pagePersonAway, pageSecondFactorBusy,
+   pageSignedOut, sfFetch, sfShowBlock, showLogin */
 
 // ---- second factor (docs/public-access.md) ----------------------------------
 // Passkeys speak ArrayBuffers; the server speaks base64url.
@@ -62,10 +65,10 @@ async function sfDone() {
   // have signed in as someone else meanwhile, and the factor just given was theirs. Read who the session is first;
   // anyone else, or no answer, and the request is answered "not given", not sent (review of HB-0491).
   if (was.for) {
-    $('sfCodeBtn').disabled = true;
     let who = '';
-    try { who = (await api('/v1/account', { _afterSecondFactor: true }))?.ownerId || ''; } catch { /* not known: not sent */ }
-    finally { $('sfCodeBtn').disabled = false; }
+    await withBusy($('sfCodeBtn'), async () => {
+      try { who = (await api('/v1/account', { _afterSecondFactor: true }))?.ownerId || ''; } catch { /* not known: not sent */ }
+    });
     if (sfPending !== was) return; // answered meanwhile (the session ended)
     if (who !== was.for) {
       sfDrop();
@@ -134,26 +137,28 @@ async function sfCancel() {
 async function sfSubmitCode() {
   const code = $('sfCode').value.trim();
   if (!code) return;
-  $('sfCodeBtn').disabled = true; $('sfErr').textContent = '';
-  try { await api('/v1/second-factor/verify', { method: 'POST', body: { code } }); await sfDone(); }
-  catch (e) { $('sfErr').textContent = e.message; $('sfCode').select(); }
-  finally { $('sfCodeBtn').disabled = false; }
+  $('sfErr').textContent = '';
+  await withBusy($('sfCodeBtn'), async () => {
+    try { await api('/v1/second-factor/verify', { method: 'POST', body: { code } }); await sfDone(); }
+    catch (e) { $('sfErr').textContent = e.message; $('sfCode').select(); }
+  });
 }
 async function sfUsePasskey() {
-  $('sfPasskeyBtn').disabled = true; $('sfErr').textContent = '';
-  try {
-    const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {} });
-    const cred = await navigator.credentials.get({ publicKey: {
-      challenge: b64uToBuf(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
-      allowCredentials: o.allowCredentials.map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
-    } });
-    await api('/v1/second-factor/verify', { method: 'POST', body: { passkey: {
-      id: bufToB64u(cred.rawId), clientDataJSON: bufToB64u(cred.response.clientDataJSON),
-      authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature),
-    } } });
-    await sfDone();
-  } catch (e) { $('sfErr').textContent = e.name === 'NotAllowedError' ? 'The passkey was not used. Try again, or type a code.' : e.message; }
-  finally { $('sfPasskeyBtn').disabled = false; }
+  $('sfErr').textContent = '';
+  await withBusy($('sfPasskeyBtn'), async () => {
+    try {
+      const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {} });
+      const cred = await navigator.credentials.get({ publicKey: {
+        challenge: b64uToBuf(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
+        allowCredentials: o.allowCredentials.map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
+      } });
+      await api('/v1/second-factor/verify', { method: 'POST', body: { passkey: {
+        id: bufToB64u(cred.rawId), clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+        authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature),
+      } } });
+      await sfDone();
+    } catch (e) { $('sfErr').textContent = e.name === 'NotAllowedError' ? 'The passkey was not used. Try again, or type a code.' : e.message; }
+  });
 }
 
 /**
@@ -234,17 +239,18 @@ async function sfAfterChange(r) {
   if (!$('reachBox').hidden) void loadReach();
 }
 async function sfStartTotp(btn) {
-  btn.disabled = true; $('sfBoxErr').textContent = '';
-  try {
-    const r = await pageHold(() => api('/v1/second-factor/totp', { method: 'POST', body: sfProof() }));
-    $('sfTotpBox').hidden = false;
-    $('sfTotpBox').dataset.id = r.id;
-    // The server's own SVG (the qrcode library's output): an image, never markup from a person.
-    $('sfTotpQr').innerHTML = html`<img alt="QR code for your authenticator app" width="138" height="138" src="data:image/svg+xml;base64,${btoa(r.qr)}">`;
-    $('sfTotpSecret').textContent = r.secret.match(/.{1,4}/g).join(' ');
-    $('sfTotpCode').value = ''; $('sfTotpCode').focus();
-  } catch (e) { sfFail(e); }
-  finally { btn.disabled = false; }
+  $('sfBoxErr').textContent = '';
+  await withBusy(btn, async () => {
+    try {
+      const r = await pageHold(() => api('/v1/second-factor/totp', { method: 'POST', body: sfProof() }));
+      $('sfTotpBox').hidden = false;
+      $('sfTotpBox').dataset.id = r.id;
+      // The server's own SVG (the qrcode library's output): an image, never markup from a person.
+      $('sfTotpQr').innerHTML = html`<img alt="QR code for your authenticator app" width="138" height="138" src="data:image/svg+xml;base64,${btoa(r.qr)}">`;
+      $('sfTotpSecret').textContent = r.secret.match(/.{1,4}/g).join(' ');
+      $('sfTotpCode').value = ''; $('sfTotpCode').focus();
+    } catch (e) { sfFail(e); }
+  });
 }
 /** The "Add an authenticator app" box, shut, with its secret gone from the page. */
 function sfCloseTotp() {
@@ -253,19 +259,19 @@ function sfCloseTotp() {
   pageReloadWhenQuiet(); // one waiting for this setup (HB-0491)
 }
 async function sfConfirmTotp() {
-  $('sfTotpConfirmBtn').disabled = true;
-  try {
-    const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { method: 'POST', body: { id: $('sfTotpBox').dataset.id, code: $('sfTotpCode').value.trim() } }));
-    sfCloseTotp();
-    toast('Authenticator app added');
-    await sfAfterChange(r);
-  } catch (e) {
-    // 409: this setup is gone on the server (a factor removed or reset, or
-    // another app started, in another tab). No code can finish it now (HB-0375).
-    if (e.status === 409) sfCloseTotp();
-    sfFail(e);
-  }
-  finally { $('sfTotpConfirmBtn').disabled = false; }
+  await withBusy($('sfTotpConfirmBtn'), async () => {
+    try {
+      const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { method: 'POST', body: { id: $('sfTotpBox').dataset.id, code: $('sfTotpCode').value.trim() } }));
+      sfCloseTotp();
+      toast('Authenticator app added');
+      await sfAfterChange(r);
+    } catch (e) {
+      // 409: this setup is gone on the server (a factor removed or reset, or
+      // another app started, in another tab). No code can finish it now (HB-0375).
+      if (e.status === 409) sfCloseTotp();
+      sfFail(e);
+    }
+  });
 }
 async function sfAddPasskey(btn) {
   btn.disabled = true; $('sfBoxErr').textContent = '';
@@ -291,24 +297,25 @@ async function sfAddPasskey(btn) {
   finally { btn.disabled = !sfState?.passkeyHere; }
 }
 async function sfNewBackupCodes(btn) {
-  if (!confirm('Make new backup codes? The old ones stop working.')) return;
-  btn.disabled = true;
-  try { await sfAfterChange(await pageHold(() => api('/v1/second-factor/backup-codes', { method: 'POST', body: sfProof() }))); }
-  catch (e) { sfFail(e); }
-  finally { btn.disabled = false; }
+  if (!await askConfirm('Make new backup codes? The old ones stop working.')) return;
+  await withBusy(btn, async () => {
+    try { await sfAfterChange(await pageHold(() => api('/v1/second-factor/backup-codes', { method: 'POST', body: sfProof() }))); }
+    catch (e) { sfFail(e); }
+  });
 }
 async function sfRemove(btn) {
-  if (!confirm('Remove this second factor?')) return;
-  btn.disabled = true;
+  if (!await askConfirm('Remove this second factor?')) return;
   try {
-    await api('/v1/second-factor/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE', body: sfProof() });
-    // Removing a factor cancels an app still being added: its box goes too, and
-    // says so, or a code typed there could only be refused (HB-0375).
-    const adding = !$('sfTotpBox').hidden;
-    if (adding) sfCloseTotp();
-    toast(adding ? 'Removed. That cancelled the authenticator app you were adding: add it again.' : 'Removed', adding ? 8000 : undefined);
-    await sfAfterChange();
-  } catch (e) { sfFail(e); btn.disabled = false; }
+    await withBusy(btn, async () => {
+      await api('/v1/second-factor/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE', body: sfProof() });
+      // Removing a factor cancels an app still being added: its box goes too, and
+      // says so, or a code typed there could only be refused (HB-0375).
+      const adding = !$('sfTotpBox').hidden;
+      if (adding) sfCloseTotp();
+      toast(adding ? 'Removed. That cancelled the authenticator app you were adding: add it again.' : 'Removed', adding ? 8000 : undefined);
+      await sfAfterChange();
+    }, { on: 'failed' });
+  } catch (e) { sfFail(e); }
 }
 
 /** Settings → You → Reach it from anywhere (the machine's owner, at the private address). */
@@ -361,48 +368,49 @@ async function reachSetInvitedOnly(cb) {
   catch (e) { cb.checked = !cb.checked; $('reachErr').textContent = e.message; }
 }
 async function reachSetGuests(cb) {
-  if (cb.checked && !confirm(`${cb.dataset.confirm || 'This lets chat-only guests use the public address with their password alone.'}\n\nEveryone else who signs in with a password still needs a second factor there.\n\nLet chat-only guests in without one?`)) { cb.checked = false; return; }
+  if (cb.checked && !await askConfirm(`${cb.dataset.confirm || 'This lets chat-only guests use the public address with their password alone.'}\n\nEveryone else who signs in with a password still needs a second factor there.\n\nLet chat-only guests in without one?`)) { cb.checked = false; return; }
   try { reachRender(await api('/v1/public-access/guests', { method: 'POST', body: { on: cb.checked, confirm: true } })); toast(cb.checked ? 'Chat-only guests no longer need a second factor' : 'Everyone with a password needs a second factor'); }
   catch (e) { cb.checked = !cb.checked; $('reachErr').textContent = e.message; }
 }
 async function reachTurnOn(btn) {
-  if (!confirm(`${btn.dataset.confirm}\n\nAnyone on the internet will be able to open it and try to sign in. Your accounts, the second factor and the limits listed here are what keeps them out.\n\nTurn on public access?`)) return;
-  btn.disabled = true; $('reachErr').textContent = '';
-  try {
-    const res = await fetch('/v1/public-access/on', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      // Say exactly what is missing, with Tailscale's own link when it gave one.
-      const parts = [data.error || 'Could not turn it on.'];
-      for (const m of data.missing || []) parts.push(`${m.what} ${m.fix}`);
-      // It took itself back, but Tailscale kept its entry: with the command to remove it (HB-0449).
-      if (data.warning) parts.push(data.warning);
-      const why = html`${parts.map((part, i) => html`${i ? html`<br>` : ''}${part}`)}${/^https:\/\//.test(data.link || '') ? html`<br><a href="${data.link}" target="_blank" rel="noopener">Open Tailscale to allow Funnel</a>` : ''}`;
-      $('reachErr').innerHTML = html`${why}`;
-      // Check again (something may have changed), and keep the reason on screen: the re-render clears it.
-      await loadReach(true).catch(() => {});
-      $('reachErr').innerHTML = html`${why}`;
-      return;
-    }
-    reachRender(data);
-    toast('Public access is on');
-    void loadConfig(); // invitation links are made for the public address from now on
-  } catch (e) { $('reachErr').textContent = e.message; }
-  finally { btn.disabled = false; }
+  if (!await askConfirm(`${btn.dataset.confirm}\n\nAnyone on the internet will be able to open it and try to sign in. Your accounts, the second factor and the limits listed here are what keeps them out.\n\nTurn on public access?`)) return;
+  $('reachErr').textContent = '';
+  await withBusy(btn, async () => {
+    try {
+      const res = await fetch('/v1/public-access/on', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        // Say exactly what is missing, with Tailscale's own link when it gave one.
+        const parts = [data.error || 'Could not turn it on.'];
+        for (const m of data.missing || []) parts.push(`${m.what} ${m.fix}`);
+        // It took itself back, but Tailscale kept its entry: with the command to remove it (HB-0449).
+        if (data.warning) parts.push(data.warning);
+        const why = html`${parts.map((part, i) => html`${i ? html`<br>` : ''}${part}`)}${/^https:\/\//.test(data.link || '') ? html`<br><a href="${data.link}" target="_blank" rel="noopener">Open Tailscale to allow Funnel</a>` : ''}`;
+        $('reachErr').innerHTML = html`${why}`;
+        // Check again (something may have changed), and keep the reason on screen: the re-render clears it.
+        await loadReach(true).catch(() => {});
+        $('reachErr').innerHTML = html`${why}`;
+        return;
+      }
+      reachRender(data);
+      toast('Public access is on');
+      void loadConfig(); // invitation links are made for the public address from now on
+    } catch (e) { $('reachErr').textContent = e.message; }
+  });
 }
 async function reachTurnOff(btn) {
-  if (!confirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.')) return;
-  btn.disabled = true;
-  try {
-    const r = await api('/v1/public-access/off', { method: 'POST', body: {} });
-    if (r.warning) $('reachErr').textContent = r.warning;
-    toast('Public access is off');
-    void loadConfig(); // …and for the private one again
-    const keep = $('reachErr').textContent;
-    await loadReach();
-    if (keep) $('reachErr').textContent = keep;
-  } catch (e) { $('reachErr').textContent = e.message; }
-  finally { btn.disabled = false; }
+  if (!await askConfirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.')) return;
+  await withBusy(btn, async () => {
+    try {
+      const r = await api('/v1/public-access/off', { method: 'POST', body: {} });
+      if (r.warning) $('reachErr').textContent = r.warning;
+      toast('Public access is off');
+      void loadConfig(); // …and for the private one again
+      const keep = $('reachErr').textContent;
+      await loadReach();
+      if (keep) $('reachErr').textContent = keep;
+    } catch (e) { $('reachErr').textContent = e.message; }
+  });
 }
 const REACH_KINDS = {
   'public.signin': 'Signed in', 'public.second_factor': 'Second factor given', 'public.failure_burst': 'Too many failed sign-ins',
@@ -425,10 +433,9 @@ async function reachToggleLog() {
   } catch (e) { el.textContent = e.message; }
 }
 async function reachSignOut(btn) {
-  if (!confirm(`Sign ${btn.dataset.who || 'this person'} out on every device? Their browsers and command-line sign-ins all end; they sign in again with their password.`)) return;
-  btn.disabled = true;
-  try { await api('/v1/security/sign-out/' + encodeURIComponent(btn.dataset.owner), { method: 'POST', body: {} }); toast('Signed out everywhere'); }
-  catch (e) { toast(e.message); btn.disabled = false; }
+  if (!await askConfirm(`Sign ${btn.dataset.who || 'this person'} out on every device? Their browsers and command-line sign-ins all end; they sign in again with their password.`)) return;
+  try { await withBusy(btn, async () => { await api('/v1/security/sign-out/' + encodeURIComponent(btn.dataset.owner), { method: 'POST', body: {} }); toast('Signed out everywhere'); }, { on: 'failed' }); }
+  catch (e) { toast(e.message); }
 }
 
 /** A sign-in from a new device, told in the app: to the person, and to the machine's owner. */
@@ -600,7 +607,7 @@ async function signOut() {
 async function signOutEverywhere() {
   // Command-line tokens end too (2026-09-30): they never read the sign-in
   // generation, so "every device" left them working for up to 90 days.
-  if (!confirm('Sign out on every device? Every browser signed in as you, this one included, will need to sign in again. Command-line sign-ins are ended too; a Google-signed-in hatchabot CLI needs `hatchabot logout` on that computer.')) return;
+  if (!await askConfirm('Sign out on every device? Every browser signed in as you, this one included, will need to sign in again. Command-line sign-ins are ended too; a Google-signed-in hatchabot CLI needs `hatchabot logout` on that computer.')) return;
   try { await api('/v1/logout/everywhere', { method: 'POST' }); }
   catch (e) { if (e.message !== 'auth required') toast(e.message); return; }
   try { localStorage.removeItem('hatchabot_email'); } catch {}
@@ -698,7 +705,7 @@ function showLogin() {
  * be used to find out who has one; it says what to do in every case instead.
  */
 async function forgotPassword() {
-  const username = ($('loginUser').value || '').trim() || (prompt('Your username:') || '').trim();
+  const username = ($('loginUser').value || '').trim() || (await askText('Your username:') || '').trim();
   if (!username) return;
   const out = $('forgotOut');
   out.textContent = 'Sending…';
@@ -741,18 +748,18 @@ async function loadClaim(code) {
 
 async function acctClaimSubmit() {
   const code = new URLSearchParams(location.search).get('claim');
-  $('claimBtn').disabled = true;
-  pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
-  // What was sent is what is saved: the field is still open while the answer comes (HB-1133).
-  const password = $('claimPw').value;
-  try {
-    const r = await api('/v1/local-accounts/claim', { method: 'POST', body: { code, password } });
-    await rememberPassword(r.username, password);
-    history.replaceState(null, '', location.pathname);   // the code is spent
-    $('loginDlg').close(); $('claimPw').value = '';
-    await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined); // the owner, arriving from a command-line setup
-  } catch (e) { $('loginErr').textContent = e.message; }
-  finally { $('claimBtn').disabled = false; pageSignInEnded(); }
+  // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
+  await pageSigningIn(() => withBusy($('claimBtn'), async () => {
+    // What was sent is what is saved: the field is still open while the answer comes (HB-1133).
+    const password = $('claimPw').value;
+    try {
+      const r = await api('/v1/local-accounts/claim', { method: 'POST', body: { code, password } });
+      await rememberPassword(r.username, password);
+      history.replaceState(null, '', location.pathname);   // the code is spent
+      $('loginDlg').close(); $('claimPw').value = '';
+      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined); // the owner, arriving from a command-line setup
+    } catch (e) { $('loginErr').textContent = e.message; }
+  }));
 }
 
 /** Offer the browser's password manager the credential explicitly: a dialog
@@ -767,34 +774,34 @@ async function rememberPassword(id, password) {
 
 /** Accounts mode: username + password against this installation's own list. */
 async function acctSignIn() {
-  $('acctLoginBtn').disabled = true;
-  pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
-  // The pair that signed in is the pair offered to the password manager: read
-  // again after the answer, it was whatever the fields held by then (HB-1133).
-  const username = $('loginUser').value.trim(), password = $('loginAcctPw').value;
-  try {
-    await api('/v1/login', { method: 'POST', body: { username, password } });
-    await rememberPassword(username, password);
-    $('loginDlg').close(); $('loginAcctPw').value = '';
-    await loadConfig(); await pageSignedIn();
-  } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong username or password' : e.message; }
-  finally { $('acctLoginBtn').disabled = false; pageSignInEnded(); }
+  // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
+  await pageSigningIn(() => withBusy($('acctLoginBtn'), async () => {
+    // The pair that signed in is the pair offered to the password manager: read
+    // again after the answer, it was whatever the fields held by then (HB-1133).
+    const username = $('loginUser').value.trim(), password = $('loginAcctPw').value;
+    try {
+      await api('/v1/login', { method: 'POST', body: { username, password } });
+      await rememberPassword(username, password);
+      $('loginDlg').close(); $('loginAcctPw').value = '';
+      await loadConfig(); await pageSignedIn();
+    } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong username or password' : e.message; }
+  }));
 }
 
 /** First run: create account #1, which adopts anything a password-mode
  *  installation already owned. */
 async function acctBootstrap() {
-  $('setupBtn').disabled = true;
-  pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
-  const username = $('setupUser').value.trim(), password = $('setupPw').value; // as sent, also saved (HB-1133)
-  try {
-    const r = await api('/v1/local-accounts/bootstrap', { method: 'POST', body: { username, password, setupCode: $('setupCode').value.trim() || undefined } });
-    await rememberPassword(username, password);
-    $('loginDlg').close(); $('setupPw').value = '';
-    if (r.adopted) toast(`Account created — it adopted ${r.adopted} existing record${r.adopted === 1 ? '' : 's'}.`);
-    await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined);
-  } catch (e) { $('loginErr').textContent = e.message; }
-  finally { $('setupBtn').disabled = false; pageSignInEnded(); }
+  // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
+  await pageSigningIn(() => withBusy($('setupBtn'), async () => {
+    const username = $('setupUser').value.trim(), password = $('setupPw').value; // as sent, also saved (HB-1133)
+    try {
+      const r = await api('/v1/local-accounts/bootstrap', { method: 'POST', body: { username, password, setupCode: $('setupCode').value.trim() || undefined } });
+      await rememberPassword(username, password);
+      $('loginDlg').close(); $('setupPw').value = '';
+      if (r.adopted) toast(`Account created — it adopted ${r.adopted} existing record${r.adopted === 1 ? '' : 's'}.`);
+      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined);
+    } catch (e) { $('loginErr').textContent = e.message; }
+  }));
 }
 
 /** Accounts mode only: the roster (host owner) and your own password. */
@@ -847,49 +854,47 @@ async function loadAccounts() {
 async function turnOnFamilyAccounts(btn) {
   const username = $('famUser').value.trim(), password = $('famPw').value;
   $('famErr').textContent = '';
-  if (!confirm(`Turn on family accounts, with you as "${username}"?\n\nEverything on this machine becomes yours. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`)) return;
-  btn.disabled = true; btn.textContent = 'Switching…';
+  if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nEverything on this machine becomes yours. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`)) return;
   try {
-    const r = await api('/v1/auth/family-accounts', { method: 'POST', body: { username, password } });
-    // The recovery code first, shown once — the restart below reloads the page.
-    if (r.recoveryCode) {
-      await showRecoveryCode(r.recoveryCode, 'Your recovery code. You own this machine, so nobody can send you a reset link: this code is how you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.ownerId, { here: true });
-    }
-    if (!r.restarting) {
-      $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>.`;
-      return;
-    }
-    toast('Switching to family accounts — back in a few seconds.', 10000);
-    // Wait for the restart, then land on the sign-in screen.
-    for (let i = 0; i < 40; i++) {
-      await sleep(1000);
-      try { const c = await fetch('/v1/config').then(x => x.json()); if (c.authMode === 'accounts') { location.reload(); return; } } catch {}
-    }
-    location.reload();
-  } catch (e) {
-    $('famErr').textContent = e.message;
-    btn.disabled = false; btn.textContent = 'Turn on family accounts';
-  }
+    await withBusy(btn, async () => {
+      const r = await api('/v1/auth/family-accounts', { method: 'POST', body: { username, password } });
+      // The recovery code first, shown once — the restart below reloads the page.
+      if (r.recoveryCode) {
+        await showRecoveryCode(r.recoveryCode, 'Your recovery code. You own this machine, so nobody can send you a reset link: this code is how you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.ownerId, { here: true });
+      }
+      if (!r.restarting) {
+        $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>.`;
+        return;
+      }
+      toast('Switching to family accounts — back in a few seconds.', 10000);
+      // Wait for the restart, then land on the sign-in screen.
+      for (let i = 0; i < 40; i++) {
+        await sleep(1000);
+        try { const c = await fetch('/v1/config').then(x => x.json()); if (c.authMode === 'accounts') { location.reload(); return; } } catch {}
+      }
+      location.reload();
+    }, { busy: 'Switching…', done: 'Turn on family accounts', on: 'failed' });
+  } catch (e) { $('famErr').textContent = e.message; }
 }
 
 async function addAccount(btn) {
-  btn.disabled = true;
-  try {
-    const r = await api('/v1/local-accounts', { method: 'POST', body: { username: $('acctNewUser').value.trim() } });
-    // The step everyone forgets: an account with no source can't do anything.
-    const sourceNote = $('acctShareSource').checked ? await shareSourceForInvite() : '';
-    $('acctNewUser').value = '';
-    const url = (appConfig?.linkUrl || appConfig?.appUrl || location.origin).replace(/\/$/, '') + r.claimPath;
-    $('acctInviteOut').style.display = '';
-    $('acctInviteOut').textContent = url;
-    $('acctInviteNote').textContent = sourceNote; // stays: the toast is gone in seconds
-    let said;
-    try { await navigator.clipboard.writeText(url); said = 'Invitation copied — send it to them. It expires in 48 hours.'; }
-    catch { said = 'Invitation ready — copy the link below.'; }
-    toast(sourceNote ? `${said} ${sourceNote}` : said, sourceNote ? 12000 : 7000);
-    await loadAccounts();
-  } catch (e) { toast(e.message); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await api('/v1/local-accounts', { method: 'POST', body: { username: $('acctNewUser').value.trim() } });
+      // The step everyone forgets: an account with no source can't do anything.
+      const sourceNote = $('acctShareSource').checked ? await shareSourceForInvite() : '';
+      $('acctNewUser').value = '';
+      const url = (appConfig?.linkUrl || appConfig?.appUrl || location.origin).replace(/\/$/, '') + r.claimPath;
+      $('acctInviteOut').style.display = '';
+      $('acctInviteOut').textContent = url;
+      $('acctInviteNote').textContent = sourceNote; // stays: the toast is gone in seconds
+      let said;
+      try { await navigator.clipboard.writeText(url); said = 'Invitation copied — send it to them. It expires in 48 hours.'; }
+      catch { said = 'Invitation ready — copy the link below.'; }
+      toast(sourceNote ? `${said} ${sourceNote}` : said, sourceNote ? 12000 : 7000);
+      await loadAccounts();
+    } catch (e) { toast(e.message); }
+  });
 }
 
 /**
@@ -940,7 +945,7 @@ async function sendResetLink(id, username, invitation = false) {
 }
 
 async function removeAccount(id, username) {
-  if (!confirm(`Remove the account ${username}? Their agents must be gone first.`)) return;
+  if (!await askConfirm(`Remove the account ${username}? Their agents must be gone first.`)) return;
   try { await api(`/v1/local-accounts/${id}`, { method: 'DELETE' }); toast('Account removed'); await loadAccounts(); }
   catch (e) { toast(e.message); }
 }
@@ -978,17 +983,20 @@ function recoveryCodeClosed() {
   pageReloadWhenQuiet(); // one waiting for it (HB-0491)
 }
 /**
- * Shows the code once; resolves when it is closed. `lede`: the words over it, as text or html`…` (none: the words there stay).
+ * Shows the code once; resolves when it is closed. `lede`: the words over it, as text or html`…` (none: the dialog's own
+ * words, RECOVERY_LEDE; an earlier code's stayed, such as "You are back in", HB-1636).
  * `ownerId`: whose it is, when the server said (pageSecretShown).
  * `here`: for whoever is at this page now, whatever the page last read or could not read: what their own sign-in brought,
  * or the shared password's owner becoming an account.
  */
 let recoveryResolve = null;
+/** The recovery dialog's own words (web/index.html, #recoveryLede): plain text, put back for a code shown with none of its own. */
+const RECOVERY_LEDE = $('recoveryLede').textContent;
 function showRecoveryCode(code, lede, ownerId, { here = false } = {}) {
   if (!here && pageSignedOut) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId));
   if (!here && pageSecretNotHere(ownerId)) return Promise.resolve();
   $('recoveryCode').textContent = code;
-  if (lede) $('recoveryLede').innerHTML = html`${lede}`;
+  $('recoveryLede').innerHTML = html`${lede || RECOVERY_LEDE}`;
   $('recoverySaved').checked = false;
   $('recoveryDone').disabled = true;
   $('recoveryDlg').showModal();
@@ -1006,14 +1014,14 @@ function downloadRecoveryCode() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 async function newRecoveryCode(btn) {
-  btn.disabled = true;
-  try {
-    const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { method: 'POST', body: { current: $('recCurPw').value } }));
-    $('recCurPw').value = '';
-    showRecoveryCode(r.recoveryCode, '', r.ownerId);
-    renderRecoveryStatus(new Date().toISOString());
-  } catch (e) { toast(e.message); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { method: 'POST', body: { current: $('recCurPw').value } }));
+      $('recCurPw').value = '';
+      showRecoveryCode(r.recoveryCode, '', r.ownerId);
+      renderRecoveryStatus(new Date().toISOString());
+    } catch (e) { toast(e.message); }
+  });
 }
 function renderRecoveryStatus(createdAt) {
   const el = $('recoveryStatus');
@@ -1035,38 +1043,38 @@ function hideRecoverForm() {
   $('loginErr').textContent = '';
 }
 async function acctRecoverSubmit() {
-  $('recBtn').disabled = true;
-  pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
-  const password = $('recPw').value; // as sent, also saved (HB-1133)
-  try {
-    const r = await api('/v1/local-accounts/recover-with-code', { method: 'POST', body: { username: $('recUser').value.trim(), code: $('recCode').value, password } });
-    await rememberPassword(r.username, password);
-    $('loginDlg').close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
-    await loadConfig();
-    await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: true }));
-  } catch (e) { $('loginErr').textContent = e.message; }
-  finally { $('recBtn').disabled = false; pageSignInEnded(); }
+  // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
+  await pageSigningIn(() => withBusy($('recBtn'), async () => {
+    const password = $('recPw').value; // as sent, also saved (HB-1133)
+    try {
+      const r = await api('/v1/local-accounts/recover-with-code', { method: 'POST', body: { username: $('recUser').value.trim(), code: $('recCode').value, password } });
+      await rememberPassword(r.username, password);
+      $('loginDlg').close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
+      await loadConfig();
+      await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: true }));
+    } catch (e) { $('loginErr').textContent = e.message; }
+  }));
 }
 
 async function changeMyPassword(btn) {
-  btn.disabled = true;
-  try {
-    await api('/v1/local-accounts/me/password', { method: 'POST', body: { current: $('acctCurPw').value, password: $('acctNewSelfPw').value } });
-    $('acctCurPw').value = ''; $('acctNewSelfPw').value = '';
-    toast('Password changed');
-  } catch (e) { toast(e.message); }
-  finally { btn.disabled = false; }
+  await withBusy(btn, async () => {
+    try {
+      await api('/v1/local-accounts/me/password', { method: 'POST', body: { current: $('acctCurPw').value, password: $('acctNewSelfPw').value } });
+      $('acctCurPw').value = ''; $('acctNewSelfPw').value = '';
+      toast('Password changed');
+    } catch (e) { toast(e.message); }
+  });
 }
 
 async function doLogin() {
-  $('loginBtn').disabled = true;
-  pageSignIns++; // through to the end of pageSignedIn, a reload for another account waits (HB-0491)
-  try {
-    await api('/v1/login', { method: 'POST', body: { password: $('loginPw').value } });
-    $('loginDlg').close(); $('loginPw').value = '';
-    await pageSignedIn();
-  } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong password' : e.message; }
-  finally { $('loginBtn').disabled = false; pageSignInEnded(); }
+  // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
+  await pageSigningIn(() => withBusy($('loginBtn'), async () => {
+    try {
+      await api('/v1/login', { method: 'POST', body: { password: $('loginPw').value } });
+      $('loginDlg').close(); $('loginPw').value = '';
+      await pageSignedIn();
+    } catch (e) { $('loginErr').textContent = e.message === 'auth required' ? 'Wrong password' : e.message; }
+  }));
 }
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || !$('loginDlg').open) return;
@@ -1225,7 +1233,7 @@ function pageClearLast(next = '') {
   document.querySelectorAll(`dialog[open]:not(#loginDlg):not(#sfDlg)${keep}`).forEach((d) => d.close());
   recoveryCodeClosed(); // its code off the page, and what waits on it goes on, now (unless it is theirs, and open)
   aiRowsDrawn = {}; moveSourceState = null; applyModelState = null; migrateState = null;
-  reportCur = null; reportGen++; reportLoading = null; // a draft still loading does not paint
+  reportCur = null; latest('report'); reportLoading = null; // a draft still loading does not paint
   $('reportDrafts').replaceChildren();
   for (const id of ['reportTitle', 'reportWhat', 'reportRTitle', 'reportBody']) $(id).value = '';
   // What the last person typed and did not save: every password box (keys, tokens, client secrets, current passwords),
@@ -1284,7 +1292,7 @@ async function loadMyAccount() {
 }
 
 async function unlinkDiscord() {
-  if (!confirm('Unlink your Discord from this login?\n\nYour agents forget your Discord identity: each asks again ("That\'s me") the next time you message it, and stops admitting it at its next rebuild.')) return;
+  if (!await askConfirm('Unlink your Discord from this login?\n\nYour agents forget your Discord identity: each asks again ("That\'s me") the next time you message it, and stops admitting it at its next rebuild.')) return;
   try {
     await api('/v1/account/discord', { method: 'DELETE' });
     toast('Unlinked.');
@@ -1293,7 +1301,7 @@ async function unlinkDiscord() {
 }
 
 async function unlinkTelegram() {
-  if (!confirm('Unlink your Telegram from this login?\n\nExisting agents keep working — only agents created afterwards stop admitting this Telegram automatically.')) return;
+  if (!await askConfirm('Unlink your Telegram from this login?\n\nExisting agents keep working — only agents created afterwards stop admitting this Telegram automatically.')) return;
   try {
     await api('/v1/account/telegram', { method: 'DELETE' });
     toast('Unlinked.');

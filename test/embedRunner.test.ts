@@ -9,6 +9,7 @@ import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { Store } from '../src/store/store.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { EmbedderService, embedKeyHash, sha256File, EMBED_MODEL_FILE, EMBEDDER_KEY_REF } from '../src/embedder/embedder.js';
+import { until } from './helpers/until.js';
 
 /**
  * Each runner runs its own memory search service (2.147). Before, the one
@@ -128,7 +129,9 @@ describe('a runner\'s own memory search service', () => {
 });
 
 describe('what a build on a runner is handed', () => {
-  afterEach(() => { delete process.env.HATCHABOT_DB; });
+  // Put back, not deleted: without it a later test's routes would keep their files in the checkout's data/ (HB-1550).
+  const db = process.env.HATCHABOT_DB;
+  afterEach(() => { process.env.HATCHABOT_DB = db; });
   async function app() {
     process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-embed-runner-app-')), 'hatchabot.sqlite');
     const store = new Store(new Database(':memory:'));
@@ -262,7 +265,9 @@ exit 0
 });
 
 describe('removing a runner (2026-10-09)', () => {
-  afterEach(() => { delete process.env.HATCHABOT_DB; });
+  // Put back, not deleted: without it a later test's routes would keep their files in the checkout's data/ (HB-1550).
+  const db = process.env.HATCHABOT_DB;
+  afterEach(() => { process.env.HATCHABOT_DB = db; });
   async function app() {
     const dbDir = mkdtempSync(join(tmpdir(), 'hb-embed-runner-rm-'));
     process.env.HATCHABOT_DB = join(dbDir, 'hatchabot.sqlite');
@@ -430,8 +435,8 @@ ${cut ? `head -c ${cut} | sh -c "$script"` : 'sh -c "$script"'}
     try {
       writeFileSync(join(dir, 'FAIL'), '');
       for (let i = 0; i < 3; i++) await expect(provider.pushEmbedKeys(files)).rejects.toThrow(/Could not copy|copy model\.gguf/);
-      await new Promise((r) => setTimeout(r, 50));
-      expect(open()).toBe(0);
+      // Its close may come a turn after the copy's failure: waited for, and a file left open fails here (HB-1631).
+      await until('the big file closed after the failed copies', () => open() === 0);
       rmSync(join(dir, 'FAIL'));
       await provider.pushEmbedKeys(files);
       expect(open()).toBe(0);

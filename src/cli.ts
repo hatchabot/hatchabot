@@ -652,7 +652,7 @@ export const HANDOVER_SAYS = 2;
  * not a refusal, which that server does not tell apart (StepNotSaid). Only
  * for a server without HANDOVER_SAYS.
  */
-const STEP_GRACE_MS = 30_000;
+export const STEP_GRACE_MS = 30_000;
 
 /**
  * How long the server may take over one hand-over post before the step

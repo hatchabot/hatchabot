@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -12,6 +12,7 @@ import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/bu
 import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { HANDOVER_SAYS } from '../src/cli.js';
+import { until } from './helpers/until.js';
 
 /**
  * Fifth review of fix/r3-cli: the channel-token route answered 202 while the
@@ -166,9 +167,11 @@ describe('a bot token taken: setup owns the step', () => {
 });
 
 /** Telegram's getMe, made up: the bot's name follows the token. */
+/** The real timer, which a test that fakes the clock still answers getMe on. */
+const realSetTimeout = globalThis.setTimeout;
 function fakeGetMe() {
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (u) => {
-    await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => realSetTimeout(r, 5));
     const name = String(u).includes('made-up-other') ? 'made_up_other_bot' : 'made_up_bot';
     return new Response(JSON.stringify({ ok: true, result: { username: name } }));
   });
@@ -265,6 +268,10 @@ describe('the held-token flow (ninth review)', () => {
     installErrorHandler(f);
     await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, (req) => { calls++; return manual.provision(req as never); }) } as never);
     fakeGetMe();
+    // The queued setup looks again on a timer (two seconds): a faked clock is moved past it, so the look has
+    // been made when the test checks, however slow the machine (HB-1631).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     markBusy('gone');
     try {
       expect((await f.inject({ method: 'POST', url: '/v1/agents/gone/channel-token', headers: H, payload: { token: TOKEN } })).statusCode).toBe(202);
@@ -273,7 +280,8 @@ describe('the held-token flow (ninth review)', () => {
     const r = await f.inject({ method: 'DELETE', url: '/v1/agents/gone', headers: H });
     expect(r.statusCode, r.body).toBeLessThan(300);
     expect(store.getAgent('gone')?.state ?? 'DELETED').toBe('DELETED');
-    await new Promise((r) => setTimeout(r, 2_500)); // past the queued setup's next look
+    await vi.advanceTimersByTimeAsync(2_500); // past the queued setup's next look
+    expect(store.listOperations(['gone']).filter((o) => o.kind === 'provision')).toEqual([]); // no setup begun
     expect(calls).toBe(0);
     expect(store.getChannelForAgent('gone')).toBeUndefined();
     expect(secrets.map.has(TelegramManualProvisioner.pendingRef('gone'))).toBe(false);
@@ -288,14 +296,24 @@ describe('the held-token flow (ninth review)', () => {
     installErrorHandler(f);
     await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, (req) => manual.provision(req as never)) } as never);
     fakeGetMe();
+    // Setup looks again every two seconds on a timer: a faked clock, moved by the test, so neither a slow
+    // machine nor a fast one decides what has happened by each check (HB-1631).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     markBusy('held'); // another holder: an import, a move, a change
     try {
       expect((await f.inject({ method: 'POST', url: '/v1/agents/held/channel-token', headers: H, payload: { token: TOKEN } })).statusCode).toBe(202);
-      await new Promise((r) => setTimeout(r, 300));
+      await vi.advanceTimersByTimeAsync(1_900); // up to its next look, the agent still held
+      expect(store.listOperations(['held']).filter((o) => o.kind === 'provision')).toEqual([]); // no setup begun
       expect(store.getAgent('held')!.state).toBe('PROVISIONING');
       expect(store.getAgent('held')!.pendingAction).toMatchObject({ received: true });
+      await vi.advanceTimersByTimeAsync(4_000); // two looks while it is still held: it waits again each time
+      expect(store.getAgent('held')!.state).toBe('PROVISIONING');
     } finally { clearBusy('held'); }
-    await vi.waitFor(() => expect(store.getChannelForAgent('held')?.accountId).toBe('made_up_bot'), { timeout: 6_000 });
+    await until('setup to take the token once the agent is let go', async () => {
+      await vi.advanceTimersByTimeAsync(200);
+      return store.getChannelForAgent('held')?.accountId === 'made_up_bot';
+    });
     expect(store.getAgent('held')!.stateReason ?? '').not.toMatch(/could not start/);
   });
 });

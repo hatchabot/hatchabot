@@ -17,6 +17,7 @@ import type { AgentSettings } from '../orchestrator/lifecycle/agentSettings.js';
 import type { Machines } from '../orchestrator/machines/machines.js';
 import type { ChangeMeta } from '../orchestrator/usage/modelLedger.js';
 import type { AiSources } from '../orchestrator/sources/aiSources.js';
+import type { SourceChanges } from '../orchestrator/sources/sourceChanges.js';
 import type { MachineSettings } from '../orchestrator/settings/machineSettings.js';
 import type { Reach } from '../orchestrator/reach/reach.js';
 import type { Accounts } from '../orchestrator/accounts/accounts.js';
@@ -237,9 +238,10 @@ export interface RouteContext {
   /**
    * AI sources: agents moved onto a source in bulk, a new default model
    * applied to the agents on one, and the models a source can switch between
-   * (HB-0808). It keeps no state: the holds on a source are `settings`'.
+   * (HB-0808), and (`changes`) a source added, edited, moved or deleted
+   * (HB-1621). It keeps no state: the holds on a source are `settings`'.
    */
-  sources: AiSources;
+  sources: AiSources & { changes: SourceChanges };
   /**
    * Telegram, Discord and Slack: an agent's bots (`bots`), the people
    * knocking on them (`knocks`) (HB-0808), and what changes an agent's bots

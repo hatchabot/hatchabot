@@ -5,6 +5,11 @@ import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { looksLikeCode, maskKeyMaterial, OTHER_QUOTED, maskKnownValues, quotedFieldMasker, redactSecrets } from '../../domain/redact.js';
 import { regexpEscape } from '../../domain/regexpEscape.js';
+import { underWay } from '../../util/queues.js';
+import { ARCHITECTURE_MAP, PLAYBOOK, mapAreas, playbookAreas, playbookParts, playbookStamp } from './playbook.js';
+import { entryChunks, headingLevels } from './headings.mjs';
+
+export { PLAYBOOK };
 
 /**
  * "Report a problem" (docs/field-reports.md): the manager agent — or the
@@ -176,7 +181,8 @@ function looksPersonal(p: string, code = false): boolean {
   if (/[^\x21-\x7e]|'/.test(p)) return true;
   const own = code ? p.split(/(?:^|\/)node_modules\//)[0]! : p;
   if ((code ? LIFE_WORD_IN_CODE : LIFE_WORD).test(own) || PERSONAL_FILE.test(p)) return true;
-  return /[A-Z]/.test(own.replace(WELL_KNOWN_FILE, '').replace(code ? CODE_FILE : /$^/, ''));
+  const named = own.replace(WELL_KNOWN_FILE, '');
+  return /[A-Z]/.test(code ? named.replace(CODE_FILE, '') : named);
 }
 
 /**
@@ -1094,9 +1100,26 @@ export function readSource(appDir: string, path: string, from = 1, to?: number):
   return { path, from: a, to: b, lines: all.length, text: all.slice(a - 1, b).map((l, i) => `${a + i}\t${l}`).join('\n') };
 }
 
-/** The knowledge pack: searched before anything else (AGENTS.md). */
-export const PLAYBOOK = 'docs/troubleshooting.md';
-const PACK = [PLAYBOOK, 'docs/architecture-map.md'];
+/**
+ * The knowledge pack: searched before anything else (AGENTS.md), each of its
+ * two parts with its own room. The playbook is its index's head and then its
+ * area files in the index's order (playbook.ts), one part sharing one room;
+ * the index's list of areas below its head is not searched, nor an area
+ * file's preamble. The architecture map the same way: its index's head, then
+ * its section files (HB-1632), the lines it had as one file, in their order,
+ * at their new places.
+ */
+interface PackFile { rel: string; group: string; playbook?: boolean; head?: boolean; body?: boolean }
+function packFiles(appDir: string): PackFile[] {
+  const areas = playbookAreas(appDir);
+  const sections = mapAreas(appDir);
+  return [
+    { rel: PLAYBOOK, group: PLAYBOOK, playbook: true, ...(areas.length ? { head: true } : {}) },
+    ...areas.map((rel) => ({ rel, group: PLAYBOOK, playbook: true, body: true })),
+    { rel: ARCHITECTURE_MAP, group: ARCHITECTURE_MAP, ...(sections.length ? { head: true } : {}) },
+    ...sections.map((rel) => ({ rel, group: ARCHITECTURE_MAP, body: true })),
+  ];
+}
 
 /**
  * The bounds of one search (security audit, 2026-10-09): a pattern that
@@ -1106,36 +1129,96 @@ const PACK = [PLAYBOOK, 'docs/architecture-map.md'];
  * only so many searches run at once, per caller and in all.
  */
 export const SEARCH_LIMITS = { query: 300, files: 5000, bytes: 48 * 1024 * 1024, line: 4000, ms: 3000, perCaller: 2, total: 6 };
-let running = 0;
-const runningFor = new Map<string, number>();
+/** The searches under way, each held under its caller's key until it gives its slot back. */
+const runningFor = underWay();
 /** Searches running now (their workers alive): for tests. */
-export const searchesRunning = (): number => running;
+export const searchesRunning = (): number => runningFor.total;
 
-// The scan itself, run in the worker: plain JavaScript, no imports from the app.
+// The scan itself, run in the worker: plain JavaScript, no imports from the app. It cuts a file at its
+// headings with headingLevels' own source (headings.mjs), as every other reader does: a heading quoted
+// in a code fence starts no entry.
 const SEARCH_WORKER = `
 const { parentPort, workerData } = require('node:worker_threads');
+const headingLevels = ${headingLevels.toString()};
 const { readFileSync } = require('node:fs');
-const { files, query, regex, limit, packLimit, line: maxLine, playbook, truncated } = workerData;
+const { files, query, regex, limit, packLimit, line: maxLine, truncated } = workerData;
 const re = regex ? new RegExp(query, 'i') : null;
 const lower = query.toLowerCase();
 const hit = re ? (l) => re.test(l.length > maxLine ? l.slice(0, maxLine) : l) : (l) => l.toLowerCase().includes(lower);
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '\\u2026' : s);
+// The playbook's lines go by their entries, in an order of their own (not check_known_problem's scores):
+// an entry whose title has what is looked for first, then the newest "Fixed in", an entry with none (a
+// setting, the machine) as new as the newest, then by title (as playbookOrder orders equal scores). The
+// room is shared out a line at a time: each entry's first matching line, best entry first, then each
+// one's second, and so on, so a broad word ("swap", "ssh") shows as many entries as fit, not a few
+// entries' every line; each entry's lines stay together, in their order. The lines in no entry (the
+// index's head, an area's heading) come after every entry's, so a word in an area's name ("and",
+// "Telegram") never takes the room from the entries that have it. Where an entry is, in which file,
+// never decides whether its lines fit in the room (HB-1632). An entry runs from its "### " line to the
+// next "### " or "## " line, neither in a code fence.
+const version = (v) => { const m = /(\\d+)\\.(\\d+)\\.(\\d+)/.exec(v || ''); return m ? [+m[1], +m[2], +m[3]] : null; };
+// Negative when release x is newer than y.
+const byVersion = (x, y) => { for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return y[k] - x[k]; return 0; };
+const byEntry = (newest) => (a, b) => {
+  if (a.titled !== b.titled) return a.titled ? -1 : 1;
+  const x = version(a.fixedIn) || newest, y = version(b.fixedIn) || newest;
+  const v = x && y ? byVersion(x, y) : 0;
+  if (v) return v;
+  return a.title < b.title ? -1 : a.title > b.title ? 1 : a.at - b.at;
+};
+const FIXED_IN = /^- \\*\\*Fixed in:\\*\\*\\s*\`?(v[\\d.]+)\`?/;
 const matches = [];
-let more = false, fromPack = 0;
+let more = false, fromPack = 0, book;
+const used = Object.create(null);
+const flush = () => {
+  if (!book) return;
+  let newest = null;
+  for (const e of book.entries) { const v = version(e.fixedIn); if (v && (!newest || byVersion(v, newest) < 0)) newest = v; }
+  const found = book.entries.filter((e) => e.hits.length).sort(byEntry(newest));
+  const take = found.map(() => 0);
+  let left = packLimit;
+  for (let round = 0, any = true; left > 0 && any; round++) {
+    any = false;
+    for (let k = 0; k < found.length && left > 0; k++) if (found[k].hits.length > round) { take[k]++; left--; any = true; }
+  }
+  found.forEach((e, k) => matches.push(...e.hits.slice(0, take[k])));
+  matches.push(...book.loose.slice(0, left));
+  fromPack = matches.length;
+  book = undefined;
+};
 for (const f of files) {
+  if (!f.playbook) flush();
   if (!f.pack && more) break;
   let text;
   try { text = readFileSync(f.real, 'utf8'); } catch { continue; }
   const lines = text.split('\\n');
-  let entry, n = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].startsWith('### ')) entry = lines[i].slice(4).trim();
+  const level = f.playbook || f.head || f.body ? headingLevels(lines) : [];
+  let i = 0;
+  if (f.body) while (i < lines.length && !level[i]) i++;
+  if (f.playbook) {
+    book = book || { loose: [], entries: [] };
+    let cur;
+    for (; i < lines.length; i++) {
+      const l = lines[i];
+      if (f.head && level[i] === 2) break;
+      if (level[i] === 3) { cur = { title: l.slice(4).trim(), titled: hit(l), fixedIn: undefined, at: book.entries.length, hits: [] }; book.entries.push(cur); }
+      else if (level[i] === 2) cur = undefined;
+      else if (cur && cur.fixedIn === undefined) { const m = FIXED_IN.exec(l); if (m) cur.fixedIn = m[1]; }
+      if (!hit(l)) continue;
+      const m = { path: f.rel, line: i + 1, text: clip(l.trim(), 200) };
+      if (cur) { m.entry = clip(cur.title, 160); cur.hits.push(m); } else book.loose.push(m);
+    }
+    continue;
+  }
+  for (; i < lines.length; i++) {
+    if (f.head && level[i] === 2) break;
     if (!hit(lines[i])) continue;
-    if (f.pack ? n++ >= packLimit : matches.length - fromPack >= limit) { if (!f.pack) more = true; break; }
-    matches.push(Object.assign({ path: f.rel, line: i + 1, text: clip(lines[i].trim(), 200) }, entry && f.rel === playbook ? { entry: clip(entry, 160) } : {}));
+    if (f.pack ? (used[f.group] = (used[f.group] || 0) + 1) > packLimit : matches.length - fromPack >= limit) { if (!f.pack) more = true; break; }
+    matches.push({ path: f.rel, line: i + 1, text: clip(lines[i].trim(), 200) });
   }
   if (f.pack) fromPack = matches.length;
 }
+flush();
 parentPort.postMessage({ matches, more: more || truncated });
 `;
 
@@ -1161,28 +1244,19 @@ export async function searchSource(appDir: string, query: string, under?: string
   if (regex) { try { new RegExp(q, 'i'); } catch { regex = false; } } // not a valid expression: looked for as written
   const files = sourceFiles(appDir, under);
   const caller = opts.caller ?? '';
-  if (running >= SEARCH_LIMITS.total || (runningFor.get(caller) ?? 0) >= SEARCH_LIMITS.perCaller) {
+  if (runningFor.total >= SEARCH_LIMITS.total || runningFor.count(caller) >= SEARCH_LIMITS.perCaller) {
     throw new Error('Other searches are running: try again in a few seconds.');
   }
-  running++;
-  runningFor.set(caller, (runningFor.get(caller) ?? 0) + 1);
-  // The slot is given back once: when the worker answers, its work is done (it exits a little
-  // later, after terminate()); one that never answers keeps it until its thread has exited, since a
-  // runaway match runs until then. Freed only at the exit, a caller's next searches straight after
-  // an answer were turned away (HB-0851).
-  let freed = false;
-  const done = () => {
-    if (freed) return;
-    freed = true;
-    running--;
-    const n = (runningFor.get(caller) ?? 1) - 1;
-    if (n > 0) runningFor.set(caller, n); else runningFor.delete(caller);
-  };
+  // The slot is given back once (a second call does nothing): when the worker answers, its work
+  // is done (it exits a little later, after terminate()); one that never answers keeps it until its
+  // thread has exited, since a runaway match runs until then. Freed only at the exit, a caller's
+  // next searches straight after an answer were turned away (HB-0851).
+  const done = runningFor.enter(caller);
   let worker: Worker;
   try {
     worker = new Worker(SEARCH_WORKER, {
       eval: true,
-      workerData: { files: files.list, query: q, regex, limit, packLimit, line: SEARCH_LIMITS.line, playbook: PLAYBOOK, truncated: files.truncated },
+      workerData: { files: files.list, query: q, regex, limit, packLimit, line: SEARCH_LIMITS.line, truncated: files.truncated },
       resourceLimits: { maxOldGenerationSizeMb: 256 },
     });
   } catch (e) { done(); throw e; }
@@ -1211,15 +1285,19 @@ export async function searchSource(appDir: string, query: string, under?: string
  * reached twice (a link loop, or a link to a folder already searched) is
  * searched once (2026-10-09). Bounded in files and bytes.
  */
-function sourceFiles(appDir: string, under?: string): { list: Array<{ real: string; rel: string; pack: boolean }>; truncated: boolean } {
+type SearchFile = { real: string; rel: string; pack: boolean } & Partial<Omit<PackFile, 'rel'>>;
+function sourceFiles(appDir: string, under?: string): { list: SearchFile[]; truncated: boolean } {
   const realRoot = realRootOf(appDir);
   const rest = under ? [lexicalPath(appDir, under)] : ['docs', 'README.md', ...SOURCE_ROOTS.filter((r) => r !== 'docs'), ...SOURCE_FILES.filter((f) => f !== 'README.md')].map((p) => join(appDir, p));
   if (under && statSync(rest[0]!, { throwIfNoEntry: false }) && !realInside(realRoot, rest[0]!)) throw new Error('Outside the source.');
-  const pack = PACK.map((p) => join(appDir, p)).filter((abs) => !under || abs === rest[0] || abs.startsWith(rest[0] + sep));
-  const list: Array<{ real: string; rel: string; pack: boolean }> = [];
+  // Under the playbook's index, or the map's: the whole of it, as when it was one file.
+  const whole = !under ? undefined : rest[0] === resolve(appDir, PLAYBOOK) ? PLAYBOOK : rest[0] === resolve(appDir, ARCHITECTURE_MAP) ? ARCHITECTURE_MAP : undefined;
+  const pack = packFiles(appDir).map((f) => ({ ...f, abs: join(appDir, f.rel) }))
+    .filter((f) => !under || f.abs === rest[0] || f.abs.startsWith(rest[0] + sep) || f.group === whole);
+  const list: SearchFile[] = [];
   const seen = new Set<string>();
   let bytes = 0, truncated = false;
-  const visit = (abs: string, isPack: boolean): void => {
+  const visit = (abs: string, packFile?: PackFile): void => {
     if (truncated) return;
     const real = realInside(realRoot, abs);
     if (!real || seen.has(real)) return;
@@ -1227,17 +1305,18 @@ function sourceFiles(appDir: string, under?: string): { list: Array<{ real: stri
     const st = statSync(real, { throwIfNoEntry: false });
     if (!st) return;
     if (st.isDirectory()) {
-      for (const d of readdirSync(real).sort()) { if (d !== 'node_modules' && !d.startsWith('.')) visit(join(abs, d), false); if (truncated) return; }
+      for (const d of readdirSync(real).sort()) { if (d !== 'node_modules' && !d.startsWith('.')) visit(join(abs, d)); if (truncated) return; }
       return;
     }
     // Only regular files: a pipe or a device would block the read.
     if (!st.isFile() || st.size > MAX_FILE || !/\.(ts|mjs|cjs|js|sh|md|html|json|yml|yaml|txt|example|service|timer|plist|conf)$|\/[A-Za-z]+file[^/]*$|\.runtime$/.test(abs) && !SOURCE_FILES.some((f) => abs.endsWith(f))) return;
     if (list.length >= SEARCH_LIMITS.files || bytes + st.size > SEARCH_LIMITS.bytes) { truncated = true; return; }
     bytes += st.size;
-    list.push({ real, rel: relative(appDir, abs), pack: isPack });
+    const { group, playbook, head, body } = packFile ?? {};
+    list.push({ real, rel: relative(appDir, abs), pack: !!packFile, ...(group ? { group } : {}), ...(playbook ? { playbook } : {}), ...(head ? { head } : {}), ...(body ? { body } : {}) });
   };
-  for (const abs of pack) visit(abs, true);
-  for (const s of rest) visit(s, false);
+  for (const f of pack) visit(f.abs, f);
+  for (const s of rest) visit(s);
   return { list, truncated };
 }
 
@@ -1247,22 +1326,30 @@ function sourceFiles(appDir: string, under?: string): { list: Array<{ real: stri
  * Hatchabot agent drafted a public bug report — with a wrong diagnosis — for a
  * problem the playbook already explained (2026-10-07); now the draft says so,
  * to the agent and in the review panel. From the playbook's cached index: it
- * was read and normalized again on each GET of a draft.
+ * was read and normalized again on each GET of a draft. The ones sharing the
+ * most quoted text first.
  */
-export function knownProblems(appDir: string, text: string, max = 3): Array<{ title: string; fixedIn?: string }> {
-  const index = playbookIndex(join(appDir, PLAYBOOK));
+export function knownProblems(appDir: string, text: string, max = 3): Array<{ title: string; fixedIn?: string; file: string }> {
+  const index = playbookIndex(appDir);
   if (!index) return [];
   // At most so many: a draft of nothing but quoted phrases compared each with every entry, on each GET of it.
   const mine = knownNorm(text), myPhrases = knownQuoted(text).slice(0, 100);
-  const hit = new Uint8Array(index.entries.length);
-  for (const q of myPhrases) for (const i of occurrences(index.known, index.knownStarts, q)) hit[i] = 1;
-  const out: Array<{ title: string; fixedIn?: string }> = [];
+  // Scored by the quoted text they share, each phrase once: a long message in common says more than a
+  // short one ("hatchabot doctor" is in hundreds of entries), and a message the entry's own title quotes
+  // counts again, as the title is the entry's word on what it is. Equal scores: the newest fix first, then
+  // by title (playbookOrder). The first entries in the playbook's order were listed, so the files' layout
+  // decided which, and moving an entry changed it (HB-1632).
+  const phrases = [...new Set(myPhrases)];
+  const shared = new Array<number>(index.entries.length).fill(0);
+  for (const q of phrases) for (const i of occurrences(index.known, index.knownStarts, q)) shared[i]! += q.length;
+  const found: Array<{ e: PlaybookEntry; score: number }> = [];
   for (const [i, e] of index.entries.entries()) {
-    if (!hit[i] && !e.knownTitleQuoted.some((q) => mine.includes(q))) continue;
-    out.push({ title: e.title, ...(e.fixedIn ? { fixedIn: e.fixedIn } : {}) });
-    if (out.length >= max) break;
+    let score = shared[i]!;
+    for (const q of e.knownTitleQuoted) if (mine.includes(q)) score += q.length;
+    if (score > 0) found.push({ e, score });
   }
-  return out;
+  found.sort((a, b) => b.score - a.score || playbookOrder(a.e, b.e, index.newest));
+  return found.slice(0, max).map(({ e }) => ({ title: e.title, ...(e.fixedIn ? { fixedIn: e.fixedIn } : {}), file: e.file }));
 }
 const knownNorm = (v: string) => v.toLowerCase().replace(/[“”‘’]/g, "'").replace(/\s+/g, ' ').replace(/^[\s.,;:]+|[\s.,;:]+$/g, '');
 const knownQuoted = (v: string) => [...v.matchAll(/"([^"\n]{10,240})"|'([^'\n]{10,240})'|`([^`\n]{10,240})`|“([^”\n]{10,240})”/g)]
@@ -1278,12 +1365,45 @@ export function newerRelease(a: string, b: string): boolean {
   return false;
 }
 
+/**
+ * The order of playbook entries the same in every other way (HB-1632, the
+ * owner's decision of 2026-12-04): the newest "Fixed in" first, then by title,
+ * then by text. An entry with no release ("Fixed in: —": a setting, the
+ * machine, often the answer) counts as current, as new as the playbook's
+ * newest (`newest`), not as older than every release. Never by where an entry
+ * is: which file holds it, and where in it, decided which known problems were
+ * listed when scores tied, so moving an entry changed the answer. Negative
+ * when `a` comes first. The search's worker (SEARCH_WORKER) orders its
+ * playbook lines the same way, in its own words, after the entries whose
+ * title has what is looked for.
+ */
+function playbookOrder(a: { fixedIn?: string; title: string; text?: string }, b: { fixedIn?: string; title: string; text?: string }, newest?: string): number {
+  const of = (v?: string) => { const p = v ? versionParts(v) : []; return p.length === 3 ? p : newest ? versionParts(newest) : []; };
+  const x = of(a.fixedIn), y = of(b.fixedIn);
+  if (x.length === 3 && y.length === 3) { for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i]! - x[i]!; }
+  const code = (s: string, t: string) => (s < t ? -1 : s > t ? 1 : 0);
+  return code(a.title, b.title) || code(a.text ?? '', b.text ?? '');
+}
+
+/**
+ * The playbook's entries as the checks read them: each from its `### ` line
+ * to the next `### ` or `## ` line, neither in a code fence. A `## ` line is an area's heading, and the
+ * text under it before the first entry is the area's: it was read as part of
+ * the entry before it, so an entry's words, and its score, changed with the
+ * one that happened to come next.
+ */
+function playbookEntries(doc: string): string[] {
+  // Each from its "### " line to the next heading outside a code fence (headings.mjs, the one splitter).
+  return entryChunks(doc).map((c) => c.slice(4));
+}
+
 const matchNorm = (v: string) => v.toLowerCase().replace(/[“”‘’]/g, "'").replace(/[^a-z0-9.'"`/:_ -]+/g, ' ').replace(/\s+/g, ' ').trim();
 const matchQuoted = (v: string) => [...v.matchAll(/"([^"\n]{8,240})"|'([^'\n]{8,240})'|`([^`\n]{8,240})`|“([^”\n]{8,240})”/g)]
   .map((m) => matchNorm(m[1] ?? m[2] ?? m[3] ?? m[4] ?? '')).filter((q) => q.length >= 8);
 const matchWords = (v: string) => matchNorm(v).replace(/['"`]/g, ' ').split(' ').filter(Boolean);
 
-interface PlaybookEntry { title: string; titleQuoted: string[]; titleKeys: Set<string>; knownTitleQuoted: string[]; body: string; fixedIn?: string; text: string }
+/** An entry of the playbook; `file` is the one it is in (repository-relative), where a reader is sent for it. */
+interface PlaybookEntry { title: string; titleQuoted: string[]; titleKeys: Set<string>; knownTitleQuoted: string[]; body: string; fixedIn?: string; text: string; file: string }
 /**
  * The playbook split, normalized and indexed once per version of the file
  * (its time and size): a query only looks up. Every symptom phrase was a
@@ -1316,6 +1436,8 @@ interface PlaybookIndex {
   /** knownProblems' own normalization of each block (knownNorm), joined the same way, and where each starts. */
   known: string;
   knownStarts: number[];
+  /** The newest "Fixed in" of any entry: what an entry with none counts as when scores tie (playbookOrder). */
+  newest?: string;
 }
 const PACK_AT = 2 ** 24;
 /** FNV-1a of s[from, to), to 28 bits; `pre` and `post` (char codes, or -1 for none) hashed before and after it with a space between. */
@@ -1356,14 +1478,18 @@ const joined = (parts: string[]) => {
   return { text: parts.join('\n'), starts };
 };
 
-let playbookCache: { path: string; mtimeMs: number; size: number; index: PlaybookIndex } | undefined;
-function playbookIndex(path: string): PlaybookIndex | undefined {
-  let st;
-  try { st = statSync(path); } catch { return undefined; }
-  if (playbookCache?.path === path && playbookCache.mtimeMs === st.mtimeMs && playbookCache.size === st.size) return playbookCache.index;
-  let doc: string;
-  try { doc = readFileSync(path, 'utf8'); } catch { return undefined; }
-  const blocks = doc.split(/^### /m).slice(1);
+let playbookCache: { stamp: string; index: PlaybookIndex } | undefined;
+/** The playbook of the release in appDir (playbook.ts: the index's area files, or the one file), indexed once per version of its files. */
+function playbookIndex(appDir: string): PlaybookIndex | undefined {
+  const stamp = playbookStamp(appDir);
+  if (!stamp) return undefined;
+  if (playbookCache?.stamp === stamp) return playbookCache.index;
+  const parts = playbookParts(appDir);
+  if (parts === undefined) return undefined;
+  // File by file, so each entry knows its file: the same entries as the files joined (an entry ends at the
+  // next heading either way), but for the blank lines at the end of a file's last, which no reader keeps.
+  const placed = parts.flatMap((p) => playbookEntries(p.text).map((block) => ({ block, file: p.file })));
+  const blocks = placed.map((x) => x.block);
   const bodies = blocks.map(matchNorm);
   const { text: all, starts } = joined(bodies);
   // The same as matchWords(block).join(' '), from the body already made.
@@ -1381,6 +1507,7 @@ function playbookIndex(path: string): PlaybookIndex | undefined {
       body: all.slice(starts[i]!, starts[i]! + bodies[i]!.length),
       ...(fixedIn ? { fixedIn } : {}),
       text: `### ${block.trim()}`,
+      file: placed[i]!.file,
     };
   });
   const words = (s: string, from: number, to: number) => {
@@ -1407,8 +1534,10 @@ function playbookIndex(path: string): PlaybookIndex | undefined {
   const sortedTokens = Float64Array.from(tokenPairs).sort();
   let n = 0;
   for (let k = 0; k < sortedTokens.length; k++) if (k === 0 || sortedTokens[k] !== sortedTokens[k - 1]) sortedTokens[n++] = sortedTokens[k]!;
-  const index: PlaybookIndex = { entries, all, starts, plain, plainStarts, ...(middles ? { middles } : {}), tokens: sortedTokens.slice(0, n), known, knownStarts };
-  playbookCache = { path, mtimeMs: st.mtimeMs, size: st.size, index };
+  let newest: string | undefined;
+  for (const e of entries) if (e.fixedIn && versionParts(e.fixedIn).length === 3 && (!newest || newerRelease(e.fixedIn, newest))) newest = e.fixedIn;
+  const index: PlaybookIndex = { entries, all, starts, plain, plainStarts, ...(middles ? { middles } : {}), tokens: sortedTokens.slice(0, n), known, knownStarts, ...(newest ? { newest } : {}) };
+  playbookCache = { stamp, index };
   return index;
 }
 
@@ -1442,13 +1571,14 @@ const MAX_SYMPTOM_QUOTES = 100;
  * Hatchabot agent's check_known_problem). Scored on what a person or a log
  * actually shows: a quoted message shared either way (strongest), runs of
  * three words in common, then the distinctive words of the entry's title. A
- * weak overlap is not returned: no entry is better than a wrong one.
+ * weak overlap is not returned: no entry is better than a wrong one. Equal
+ * scores go by playbookOrder: the newest fix first, then by title.
  */
 export function matchKnownProblems(appDir: string, symptom: string, installed: string, max = 3): {
   installed: string;
-  matches: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string }>;
+  matches: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string; file: string }>;
 } {
-  const index = playbookIndex(join(appDir, PLAYBOOK));
+  const index = playbookIndex(appDir);
   if (!index) return { installed, matches: [] };
   const { entries } = index;
   const sym = matchNorm(symptom), symWords = matchWords(symptom);
@@ -1473,15 +1603,21 @@ export function matchKnownProblems(appDir: string, symptom: string, installed: s
       if (i !== last) { scores[i]! += 2; last = i; }
     }
   }
-  const scored: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string }> = [];
+  const scored: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string; file: string }> = [];
   for (const [i, e] of entries.entries()) {
     let score = scores[i]!;
     for (const q of e.titleQuoted) if (sym.includes(q)) score += 12;
-    for (const w of e.titleKeys) if (symKeys.has(w)) score += 1;
+    // One more when every word of the title is in the symptom: of two titles that share those words, the
+    // one that is no more than them is the closer ("A removed member can still message the agent", and
+    // the same ", and Access says it still lets them in"), which only its place in the playbook decided.
+    let all = e.titleKeys.size > 0;
+    for (const w of e.titleKeys) { if (symKeys.has(w)) score += 1; else all = false; }
+    if (all) score += 1;
     if (score < 5) continue;
-    scored.push({ title: e.title, score, ...(e.fixedIn ? { fixedIn: e.fixedIn, fixedInNewerRelease: newerRelease(e.fixedIn, installed) } : {}), text: e.text });
+    scored.push({ title: e.title, score, ...(e.fixedIn ? { fixedIn: e.fixedIn, fixedInNewerRelease: newerRelease(e.fixedIn, installed) } : {}), text: e.text, file: e.file });
   }
-  scored.sort((a, b) => b.score - a.score);
+  // Equal scores: the newest fix first, then by title (playbookOrder), never by where the entry is.
+  scored.sort((a, b) => b.score - a.score || playbookOrder(a, b, index.newest));
   return { installed, matches: scored.slice(0, max) };
 }
 

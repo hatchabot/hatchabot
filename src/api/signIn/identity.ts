@@ -1,5 +1,6 @@
 import { createPublicKey, createVerify } from 'node:crypto';
 import type { Principal } from '../principal.js';
+import { coalescer } from '../../util/queues.js';
 
 /**
  * GCP Identity Platform ID-token verification, without the Firebase Admin SDK.
@@ -69,8 +70,8 @@ export class IdentityVerifier {
 
   /** Google rotates these daily; an hour of caching is well inside that. */
   #lastAttempt = -Infinity;
-  /** The fetch under way, if any; true when it brought new certs. */
-  #inflight: Promise<boolean> | undefined;
+  /** The fetch under way, if any, which every request meanwhile waits for; true when it brought new certs. */
+  readonly #certFetch = coalescer<boolean>();
   /** The last fetch failed: an unknown key may simply be one we could not get. */
   #lastFetchFailed = false;
 
@@ -113,16 +114,16 @@ export class IdentityVerifier {
     // Refetch when the key is unknown (rotation) or the cache aged out — but
     // never more than once a minute, so unauthenticated callers can't drive
     // outbound requests by spamming made-up kids.
-    if ((!cached || stale) && !this.#inflight && now - this.#lastAttempt > 60_000) {
+    let fetching = this.#certFetch.get('');
+    if (!fetching && (!cached || stale) && now - this.#lastAttempt > 60_000) {
       this.#lastAttempt = now;
-      this.#inflight = this.#fetchCerts()
-        .then((certs) => { this.#certs = certs; this.#fetchedAt = now; this.#lastFetchFailed = false; return true; }, () => { this.#lastFetchFailed = true; return false; })
-        .finally(() => { this.#inflight = undefined; });
+      fetching = this.#certFetch.run('', () => this.#fetchCerts()
+        .then((certs) => { this.#certs = certs; this.#fetchedAt = now; this.#lastFetchFailed = false; return true; }, () => { this.#lastFetchFailed = true; return false; }));
     }
     // A fetch under way, this request's or another's, is waited for: the
     // throttle used to send the second of two first sign-ins straight to
     // the empty cache, and it was refused while the first got in.
-    if (this.#inflight) await this.#inflight;
+    if (fetching) await fetching;
     // A Google outage must not log everyone out: keep serving the cached
     // keys and only fail if this particular kid was never seen. Between
     // fetches too: the once-a-minute limit made a retry look like a bad key.

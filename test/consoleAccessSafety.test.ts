@@ -34,3 +34,49 @@ describe('read-only console state probes', () => {
     expect(readFileSync(protectedFile, 'utf8')).toBe('Keep these agent notes.');
   });
 });
+
+describe('one run per agent at a time (HB-1622)', () => {
+  it('calls for the list a run was started for share it; one for a newer list waits for it, runs, and is shared in turn; then the next call runs afresh', async () => {
+    const agent = { id: 'a1', ownerId: 'owner-1', hostId: 'h1', state: 'RUNNING', runtimeRef: 'mock://a1', updatedAt: 'now', gatewayToken: 'made-up-gateway-secret' } as Agent;
+    const members: Array<{ userId: string; status: string; webChat: boolean; displayName?: string }> = [];
+    const store = { getAgent: () => agent, listMemberships: () => members };
+    let written: string[] = [];
+    const sets: string[][] = [];
+    const provider = {
+      execShell: async () => ({ code: 0, stdout: JSON.stringify({ mode: 'trusted-proxy', roles: true, allowUsers: written, trustedProxies: [] }), stderr: '' }),
+      exec: async (_ref: string, argv: string[]) => {
+        if (argv[0] === 'config' && argv[1] === 'set') {
+          const batch = JSON.parse(argv[3]!) as Array<{ path: string; value: unknown }>;
+          const names = batch.find((b) => b.path === 'gateway.auth.trustedProxy.allowUsers')?.value as string[] | undefined;
+          if (names) { written = names; sets.push(names); }
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    let runs = 0;
+    // Each run ends at the gateway's address: none, so nothing is kept as ready.
+    const access = new ConsoleAccess({ store: store as never, providerFor: () => provider as never, gatewayAddr: async () => { runs++; await gate; return undefined; } });
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+
+    const first = access.ensureReady(agent);
+    const same = access.ensureReady(agent);
+    await tick();
+    expect(runs).toBe(1);
+    members.push({ userId: 'guest-2', status: 'active', webChat: true, displayName: 'Bob' });
+    const newer = access.ensureReady(agent);
+    const newerToo = access.ensureReady(agent);
+    await tick();
+    expect(runs).toBe(1); // the newer list waits for the run under way
+    expect(sets).toHaveLength(1);
+    open();
+    const unreachable = { mode: 'unavailable', reason: 'its gateway is not reachable', identity: true };
+    expect(await Promise.all([first, same, newer, newerToo])).toEqual([unreachable, unreachable, unreachable, unreachable]);
+    expect(runs).toBe(2);
+    expect(sets.map((s) => s.length)).toEqual([1, 2]);
+    // Both over: the next call is a run of its own.
+    expect(await access.ensureReady(agent)).toEqual(unreachable);
+    expect(runs).toBe(3);
+  });
+});

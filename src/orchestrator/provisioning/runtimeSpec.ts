@@ -217,7 +217,7 @@ export async function buildRuntimeSpec(
   // owner's, behind the token), not an OpenClaw without named roles.
   const consoleSpec: OpenClawConfigPatch['console'] = !agent.ops && consoleIdentityEnabled() && supportsConsoleIdentity(openclawVersion)
     ? {
-      trustedProxies: [await deps.provider.agentProxySource?.().catch(() => undefined)].filter((x): x is string => !!x),
+      trustedProxies: [await deps.provider.hostAddresses?.agentProxySource().catch(() => undefined)].filter((x): x is string => !!x),
       ownerIdentity: consoleIdentity(gateway.token, 'owner', agent.ownerId),
       guestIdentities: consoleAllowUsers(store, agent, gateway.token).slice(1),
     }
@@ -240,7 +240,7 @@ export async function buildRuntimeSpec(
     // machine at, and the port this instance listens on (several instances
     // share a rootless host, each on its own port).
     perAgentEnv.HATCHABOT_INTERNAL_URL = process.env.HATCHABOT_INTERNAL_URL
-      ?? `http://${(await deps.provider.hostAddressForAgents?.()) ?? '172.17.0.1'}:${Number(process.env.PORT) || 8080}`;
+      ?? `http://${(await deps.provider.hostAddresses?.hostAddressForAgents()) ?? '172.17.0.1'}:${Number(process.env.PORT) || 8080}`;
   }
   // The management agent: a fresh propose-only key on every build, and the
   // address of the ops server — its tools and its only way to its AI provider.
@@ -262,18 +262,19 @@ export async function buildRuntimeSpec(
     // reaches it through its doorman — the one arrangement that works the same
     // on Linux and on Docker Desktop, where the host cannot listen on a Docker
     // address at all (docs/ops-agent-design.md).
-    const at = await ensureOpsServer([await deps.provider.hostGatewayAddress?.()]);
+    const at = await ensureOpsServer([await deps.provider.hostAddresses?.hostGatewayAddress()]);
     // The memory search door, when the manager uses the shared service: its
     // port rides on the doorman, and the agent is pointed at the doorman.
     const embedUrl = embed ? (() => { try { return new URL(embed.baseUrl); } catch { return undefined; } })() : undefined;
     const embedPort = embedUrl ? Number(embedUrl.port) || (embedUrl.protocol === 'https:' ? 443 : 80) : undefined;
-    const jail = deps.provider.ensureOpsJail
-      ? await deps.provider.ensureOpsJail({
+    const jails = deps.provider.opsJails;
+    const jail = jails
+      ? await jails.ensureOpsJail({
         agentId, slug: agent.slug, runtimeRef: agent.runtimeRef,
         opsPort: at.port, consolePort: gateway.port, embedPort, doormanKey,
       })
       : { doorHost: at.host, doorPort: at.port }; // providers without networks (mock)
-    if (embed && embedUrl && deps.provider.ensureOpsJail) embed = { ...embed, baseUrl: `http://${jail.doorHost}:${DOORMAN_EMBED_PORT}${embedUrl.pathname === '/' ? '' : embedUrl.pathname}` };
+    if (embed && embedUrl && jails) embed = { ...embed, baseUrl: `http://${jail.doorHost}:${DOORMAN_EMBED_PORT}${embedUrl.pathname === '/' ? '' : embedUrl.pathname}` };
     ops = {
       host: jail.doorHost,
       token,

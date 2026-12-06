@@ -65,6 +65,15 @@ export interface BotChanges {
   publicTelegramChannel(agent: Agent, c: Channel): Promise<Record<string, unknown>>;
   /** The people linked to an agent on one channel kind: who the agent answers there. */
   peopleOn(agent: Agent, kind: Channel['kind']): Array<{ userId: string; role: string; displayName?: string; you: boolean }>;
+  /**
+   * An archive's Discord and Slack bots, like Telegram's: the bot is parked
+   * (kept for this agent, so a restore takes it back unless somebody used it
+   * meanwhile) and the people on it are told. Slack's tokens are the owner's
+   * app: left as is. Part of the archive's finish (archive.ts), so the finish
+   * after a restart does it too (audit #093); a row already parked is gone.
+   * registerRoutes held it until HB-1619.
+   */
+  parkArchivedChannels(agent: Agent): Promise<void>;
 }
 
 /** What a change answers: the status and the body, sent as they are. */
@@ -140,11 +149,11 @@ export const TOKEN_CHECK_THROTTLED = 'Too many token checks — wait a few minut
 export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChanges {
   const { store, secrets, providerFor, trace, isArchiving, agentGone, rebuildOrOwe, kickRebuild } = deps;
   const { connectorFor, imageChannelsFor, renameChannelBot, dmChannelPeople, parkedBotToTake, stopForBotHandover, forgetBotName } = bots;
-  const { priorChatIdsOf, owedAfterHandover, noteHandoverStop, botDisplayNameFor, rememberBotName, startRecheck, endRecheck } = bots;
+  const { priorChatIdsOf, owedAfterHandover, noteHandoverStop, botDisplayNameFor, rememberBotName, startRecheck } = bots;
   /** The words of a change refused while the agent is held, or being archived (`isBusy`), as the routes word it. */
   const BUSY = 'It is busy with another change — try again in a moment.';
 
-  /** A long operation on disk (operations.ts) refuses with its own line, its id beside it (the routes' operationRefuses, src/api/routes.ts). */
+  /** A long operation on disk (operations.ts) refuses with its own line, its id beside it (the routes' operationRefuses, src/api/agentChecks.ts). */
   const refusedOnDisk = (agent: Agent): ChangeAnswer | undefined => {
     const onDisk = operationRefusal(store, agent.id);
     return onDisk ? answer(409, { error: onDisk, operation: store.activeOperationFor(agent.id)?.id }) : undefined;
@@ -717,7 +726,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
   const recheck = async (agent: Agent, kindAsked: string): Promise<ChangeAnswer> => {
     // One re-check per agent at a time: each is an outbound call to the platform with the stored token,
     // and nothing else bounded how often (CodeQL js/missing-rate-limiting #74, 2026-10-24).
-    if (!startRecheck(agent.id)) return refuse(409, 'This agent is being re-checked already — wait for it.');
+    const rechecking = startRecheck(agent.id);
+    if (!rechecking) return refuse(409, 'This agent is being re-checked already — wait for it.');
     try {
     if (kindAsked === 'telegram') {
       // Telegram's check is getMe: the bot answers, what it is called, and
@@ -789,7 +799,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     });
     trace(agent.id)('channel.rechecked', { kind: conn.kind, warnings: verified.warnings.length });
     return answer(200, { ...publicChannel(store.getChannelForAgent(agent.id, conn.kind)!), placesChanged });
-    } finally { endRecheck(agent.id); }
+    } finally { rechecking(); }
   };
 
   /**
@@ -1057,5 +1067,17 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     return answer(200, { swapped: true, from: old.accountId, to: verified.accountId, told, parked, rebuilding: applied === 'rebuilding', ...(applied === 'next-start' ? { atNextStart: true } : {}), channel: publicChannel(store.getChannelForAgent(agent.id, kind)!) });
   };
 
-  return { addTelegram, removeTelegram, swapTelegram, swapApp, connectApp, setAppRooms, removeApp, recheck, publicChannel, publicTelegramChannel, peopleOn };
+  const parkArchivedChannels = async (agent: Agent): Promise<void> => {
+    for (const kind of ['discord', 'slack'] as const) {
+      const dc = store.getChannelForAgent(agent.id, kind);
+      if (!dc) continue;
+      const told = await dmChannelPeople(agent, kind, dc.secretRef, `📥 ${agent.name} has been archived by its owner. This bot does not answer for it while it is archived.`);
+      try { await parkDiscordBot({ store, secrets }, agent.ownerId, dc, { archivedFor: agent.id }); }
+      catch (err) { trace(agent.id)('channel.park_failed', { kind, error: String(err).slice(0, 200) }); await secrets.delete(dc.secretRef).catch(() => {}); }
+      store.deleteChannelForAgent(agent.id, kind);
+      trace(agent.id)('channel.detached', { kind, accountId: dc.accountId, parked: true, told, archived: true });
+    }
+  };
+
+  return { addTelegram, removeTelegram, swapTelegram, swapApp, connectApp, setAppRooms, removeApp, recheck, publicChannel, publicTelegramChannel, peopleOn, parkArchivedChannels };
 }

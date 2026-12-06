@@ -10,7 +10,10 @@
 #   check     read-only: the tag names a commit on main, package.json and
 #             CHANGELOG there say X.Y.Z (scripts/release-check.sh --tagged);
 #             the notes are the CHANGELOG section, checked against the
-#             privacy fingerprints.
+#             privacy fingerprints. CI is not asked here yet: this
+#             repository's CI test job does not finish on GitHub's runners
+#             (HB-1640); --wait-ci turns the check on (docs/releasing.md,
+#             "How CI gates a release").
 #   bundles   read-only: the three bundles and their .sha256 (bundles.yml).
 #   image     read-only: the multi-arch runtime image as OCI archives and its
 #             index digest (runtime-image-build.yml) — pushed nowhere yet.

@@ -11,6 +11,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
 import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, dayKey, machineTz, monthKey, prevMonth } from '../src/orchestrator/usage/budgets.js';
+import { midMonthClock } from './helpers/clock.js';
 
 const OPUS55 = 'claude-opus-5-5', SONNET = 'claude-sonnet-5', HAIKU = 'claude-haiku-4-5';
 
@@ -34,6 +35,7 @@ async function onCheaper(own: string | null = OPUS55): Promise<{ w: World; id: s
 }
 /** The agent on "key", on `own` (null: its default), $25 spent this month; "far2" offers Sonnet (its default) and Opus 5.5, not Haiku. */
 async function agentOn(own: string | null): Promise<{ w: World; id: string }> {
+  midMonthClock();
   const w = await makeWorld();
   closers.push(() => w.f.close());
   w.store.insertAIProfile({ id: 'key', ownerId: w.owner, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: SONNET, models: [OPUS55, HAIKU], secretRef: 'ai/key', createdAt: 'now' });

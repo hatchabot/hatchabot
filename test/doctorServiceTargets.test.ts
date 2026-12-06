@@ -71,12 +71,23 @@ describe('a saved local URL does not hide a PORT or bind change in the .env', ()
     expect(await target(undefined, 'http://127.0.0.1:8090', {})).toBe('http://127.0.0.1:8090');
   });
   it('a name that does not resolve in time is judged as before, within the limit', async () => {
-    const started = Date.now();
-    const bounded = (h: string) => addressesOf(h, 50, resolve);
-    expect(await doctorTarget(undefined, 'https://slow.example.org', env, own, bounded)).toBe('https://slow.example.org');
-    expect(await doctorTarget(undefined, 'https://made-up-box.local', env, own, bounded)).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(5_000);
-    expect(await addressesOf('broken.example.org', 50, () => Promise.reject(new Error('made-up ENOTFOUND')))).toEqual([]);
+    // On faked timers: the lookup that never answers is given up at its limit, not before, whatever the
+    // machine's speed (HB-1631).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const bounded = (h: string) => addressesOf(h, 50, resolve);
+      let judged = false;
+      const slow = doctorTarget(undefined, 'https://slow.example.org', env, own, bounded).finally(() => { judged = true; });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(judged, 'judged before the lookup\'s limit').toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(judged, 'still waiting on the lookup at its limit').toBe(true);
+      expect(await slow).toBe('https://slow.example.org');
+      expect(await doctorTarget(undefined, 'https://made-up-box.local', env, own, bounded)).toBeUndefined();
+      expect(await addressesOf('broken.example.org', 50, () => Promise.reject(new Error('made-up ENOTFOUND')))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('--url still wins', async () => {
     expect(await target('http://127.0.0.1:8090', 'https://hatchabot.example.org')).toBe('http://127.0.0.1:8090');
@@ -114,7 +125,8 @@ describe('a saved local URL does not hide a PORT or bind change in the .env', ()
 // serviceUrl.
 describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
   const script = readFileSync('scripts/restart.sh', 'utf8');
-  const fn = (name: string) => { const at = script.indexOf(`\n${name}() {\n`); expect(at, name).toBeGreaterThan(0); return script.slice(at + 1, script.indexOf('\n}\n', at) + 3); };
+  // Its functions are scripts/service-env.sh's, which it reads (HB-1634).
+  const library = `. ${JSON.stringify(join(process.cwd(), 'scripts', 'service-env.sh'))}\n`;
   const from = script.indexOf('\nenv_named PORT HATCHABOT_TLS_CERT HATCHABOT_BIND\n') + 1;
   const to = script.indexOf('\n', script.indexOf('LISTENER="'));
   const cases: string[] = [
@@ -147,7 +159,7 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
   it.skipIf(process.platform === 'win32')('for each .env: old names, CRLF and a "# note" after a value too', () => {
     expect(from).toBeGreaterThan(0);
     expect(to).toBeGreaterThan(from);
-    const part = `unset SYSTEMD_MAJOR\n${fn('systemd_major')}${fn('env_named')}${fn('service_port')}${script.slice(from, to)}`;
+    const part = `${library}${script.slice(from, to)}`;
     const sandbox = mkdtempSync(join(tmpdir(), 'hb-restart-url-'));
     try {
       // Only what those lines run: grep, sed and uname by shims, and node (env_named reads .env with it on Linux).
@@ -183,17 +195,21 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
   });
 });
 
-describe('service_port reads PORT as the service and doctor do, the same in each script that asks the listener (HB-1529)', () => {
-  const SCRIPTS = ['restart.sh', 'upgrade-helpers.sh', 'setup-host.sh', 'first-run-link.sh'];
+describe('service_port reads PORT as the service and doctor do, in the one copy each script that asks the listener reads (HB-1529, HB-1634)', () => {
+  const SCRIPTS = ['restart.sh', 'setup-host.sh', 'first-run-link.sh', 'upgrade.sh', 'deploy-release.sh'];
   const fnOf = (script: string) => {
     const src = readFileSync(join('scripts', script), 'utf8');
     const at = src.indexOf('\nservice_port() {\n');
     expect(at, script).toBeGreaterThan(0);
-    // With what it says of itself above it: the comment is the copy's too.
     return src.slice(src.lastIndexOf('\n# service_port VALUE:', at) + 1, src.indexOf('\n}\n', at) + 3);
   };
-  it('one copy, word for word', () => {
-    for (const script of SCRIPTS) expect(fnOf(script), script).toBe(fnOf('restart.sh'));
+  it('one copy, scripts/service-env.sh\'s, and each script that asks the listener reads it', () => {
+    fnOf('service-env.sh');
+    for (const script of SCRIPTS) {
+      const src = readFileSync(join('scripts', script), 'utf8');
+      expect(src, script).not.toMatch(/^service_port\(\) \{/m);
+      expect(src, script).toMatch(/service-env\.sh/);
+    }
   });
   it.skipIf(process.platform === 'win32')('each value as servicePort reads it; with no node, digits alone, the white space Number drops taken off', () => {
     const values = ['', '9137', ' 9137 ', '09137', '9137 # moved', '9137\t# x', '0', 'not-a-port', '0x23C1', '-p', '--help', '9137\f', '\v9137\r\n'];
@@ -203,7 +219,7 @@ describe('service_port reads PORT as the service and doctor do, the same in each
       mkdirSync(withNode); mkdirSync(without);
       symlinkSync(process.execPath, join(withNode, 'node'));
       const bash = execFileSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
-      const port = (bin: string, v: string) => execFileSync(bash, ['-c', `set -euo pipefail\n${fnOf('restart.sh')}\nservice_port "$1"`, '_', v], { encoding: 'utf8', env: { HOME: sandbox, PATH: bin } });
+      const port = (bin: string, v: string) => execFileSync(bash, ['-c', `set -euo pipefail\n${fnOf('service-env.sh')}\nservice_port "$1"`, '_', v], { encoding: 'utf8', env: { HOME: sandbox, PATH: bin } });
       for (const v of values) expect(port(withNode, v), JSON.stringify(v)).toBe(String(servicePort({ PORT: v })));
       expect(values.map((v) => port(without, v).trim())).toEqual(['8080', '9137', '9137', '9137', '8080', '8080', '8080', '8080', '8080', '8080', '8080', '9137', '9137']);
     } finally { rmSync(sandbox, { recursive: true, force: true }); }

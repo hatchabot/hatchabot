@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: dismissSpike, fmtTokens, loadBudgets, loadModelPrices, loadSpendChart, loadSpendCharts, niceTop,
+   openBudgets, spendPickOpen, usageHTML, v2LoadActivity, v2LoadBudgetRow, v2LoadMachine, v2MachineAlerts,
+   v2PaintMachine */
 
 // ---- the home screen's foot: Activity and the machine line (Status retired, 2026-10-05) ----
 // Activity: the newest events, read with the list poll at most every 30 s;
@@ -556,15 +559,13 @@ function setSpendRange(r, btn) {
   if (box) void loadSpendChart(box);
 }
 async function loadSpendCharts(root) { for (const el of (root || document).querySelectorAll('.spendchart:not([data-lazy])')) void loadSpendChart(el); }
-// Each chart's reads numbered: a slow week's answer after the day's replaced
-// it, and a fleet-wide total came back under one picked agent's name (audit #065).
-let spendChartSeq = 0;
+// Each read of a chart is a turn of that chart's (latest, kept on its element): a slow week's answer after the
+// day's replaced it, and a fleet-wide total came back under one picked agent's name (audit #065).
 /** `reread`: the poll's; a chart already drawn stays when it fails, with a note (HB-0474). */
 async function loadSpendChart(el, reread = false) {
   const agent = el.dataset.agent, source = el.dataset.source;
-  const gen = String(++spendChartSeq);
-  el.dataset.gen = gen;
-  const current = () => el.isConnected && el.dataset.gen === gen;
+  const gen = latest('spendChart', el);
+  const current = () => el.isConnected && gen.ok();
   try {
     const sel = source ? `&source=${encodeURIComponent(source)}` : !agent && spendAgents.length ? `&agents=${encodeURIComponent(spendAgents.join(','))}` : '';
     // The page's zone: day bars start at its midnight, as their labels read (audit, 2026-10-20).
@@ -944,15 +945,16 @@ async function setContextCap(id, sel) {
   const ask = tokens === null
     ? `Take ${r.agent}'s context cap off? It then compacts near its model's full window${windowK ? ` (${kTok(windowK)})` : ''}, so each call can carry more.`
     : `Cap ${r.agent}'s conversations at ${kTok(tokens / 1000)}? OpenClaw compacts them at about ${kTok(atK)}: a summary replaces the older turns.${nowK > atK ? ` Its main conversation is ${kTok(nowK)} now, so its next turn starts with a compaction.` : ''}`;
-  if (!confirm(ask)) { sel.value = sel.dataset.was; return; }
-  sel.disabled = true;
-  try {
-    const out = await api(`/v1/agents/${id}/context-cap`, { method: 'PUT', body: { tokens } });
-    toast(out.message || 'Saved.', 7000);
-  } catch (e) {
-    toast(e.message, 8000);
-    sel.value = sel.dataset.was;
-  } finally { sel.disabled = false; }
+  if (!await askConfirm(ask)) { sel.value = sel.dataset.was; return; }
+  await withBusy(sel, async () => {
+    try {
+      const out = await api(`/v1/agents/${id}/context-cap`, { method: 'PUT', body: { tokens } });
+      toast(out.message || 'Saved.', 7000);
+    } catch (e) {
+      toast(e.message, 8000);
+      sel.value = sel.dataset.was;
+    }
+  });
   void loadContextNow();
   void loadRecommended('', true); // a cap settles a "large conversation" item
 }

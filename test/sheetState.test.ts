@@ -309,10 +309,10 @@ function addThing() {
   });
 });
 
-it("the edit forms are the edit dialog's elements", () => {
+it("the edit forms are the edit dialog's elements, not the dialog itself (HB-1625)", () => {
   expect(sheetFormIds(`<dialog id="otherDlg"><input id="before"></dialog>
 <dialog id="editDlg" class="x"><input id="a"><div data-id="not-an-id" id="b"></div></dialog>
-<dialog id="after"><input id="c"></dialog>`)).toEqual(['editDlg', 'a', 'b']);
+<dialog id="after"><input id="c"></dialog>`)).toEqual(['a', 'b']);
 });
 
 it('the page as shipped keeps to all of it', () => {

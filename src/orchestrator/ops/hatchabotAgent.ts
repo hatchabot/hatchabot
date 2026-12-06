@@ -10,7 +10,7 @@ import type { Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { createAgentRecord } from '../provisioning/setup.js';
 import { slugify } from '../../domain/slug.js';
-import { keyedLock } from '../../util/queues.js';
+import { coalescer, keyedLock } from '../../util/queues.js';
 
 /** The manager's jail reaches only internet AI services, so it cannot run on a local model. */
 export const OPS_NO_LOCAL = "The Hatchabot agent can't use a local model: its locked-down network reaches only the internet AI services. Pick a Claude, OpenAI or Gemini source.";
@@ -116,26 +116,27 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
    * so they are re-read on a miss, at most once every few seconds.
    */
   let doormen = { at: 0, ips: new Set<string>(), supported: false };
-  let doormenRefreshing: Promise<void> | undefined;
+  /** The doormen's read under way, which a look asked for meanwhile shares (key ''). */
+  const doormenRefreshing = coalescer<void>();
   let doormenLastLook = 0;
-  const refreshDoormen = (): Promise<void> => (doormenRefreshing ??= (async () => {
+  const refreshDoormen = (): Promise<void> => doormenRefreshing.run('', async () => {
     const ips = new Set<string>();
     let supported = false;
     for (const a of store.listOpsAgents()) {
-      // Call it ON the provider: detaching the method loses `this`, and the
+      // Call it ON its jails: detaching the method loses `this`, and the
       // lookup then throws into the catch below — every doorman looked
       // unknown and the agent lost its AI (2026-09-19).
-      const provider = providerFor(a.hostId);
-      if (!provider.doormanAddresses) continue;
+      const jails = providerFor(a.hostId).opsJails;
+      if (!jails) continue;
       supported = true;
-      const found = await provider.doormanAddresses(a.id).catch((err: unknown) => {
+      const found = await jails.doormanAddresses(a.id).catch((err: unknown) => {
         deps.log.warn({ agentId: a.id, err: String(err) }, 'ops.doorman_lookup_failed');
         return [] as string[];
       });
       for (const ip of found) ips.add(ip);
     }
     doormen = { at: Date.now(), ips, supported };
-  })().finally(() => { doormenRefreshing = undefined; }));
+  });
 
   const DOORMEN_FRESH_MS = 15_000;  // a known address is re-checked this often
   const DOORMEN_LOOK_MS = 1_000;    // an unknown one triggers at most one look per second
@@ -221,7 +222,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
     const host = store.listHosts(ownerId).find((h) => h.kind === 'local');
     if (!host) return { refusal: 'invalid', error: 'The Hatchabot agent runs on this machine, and no local host is set up.' };
     const provider = providerFor(host.id);
-    if (!provider.ensureOpsJail && !deps.unjailedOk()) {
+    if (!provider.opsJails && !deps.unjailedOk()) {
       return { refusal: 'invalid', error: 'This machine’s runtime cannot isolate the agent’s network, so it is not offered here.' };
     }
     // Open the door BEFORE minting an agent, so a machine that cannot run one

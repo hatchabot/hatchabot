@@ -3,6 +3,7 @@ import type { Store } from '../../store/store.js';
 import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
 import { isBusy } from '../coordination/busy.js';
+import { underWay } from '../../util/queues.js';
 
 /**
  * Boot-time truth sync: the registry's idea of each agent vs what the runtime
@@ -27,17 +28,17 @@ export function startReconcileLoop(
   /** A sweep already under way (the boot one, whose wait is time-boxed but not the sweep): counted as in flight until it settles (night review). */
   inFlight?: Promise<unknown>,
 ): NodeJS.Timeout {
-  let running = !!inFlight;
-  if (inFlight) void inFlight.catch(() => {}).finally(() => { running = false; });
+  const running = underWay();
+  if (inFlight) void inFlight.catch(() => {}).finally(running.enter());
   const tick = async () => {
-    if (running) return; // never overlap a slow sweep with the next one
-    running = true;
+    const sweep = running.tryEnter();
+    if (!sweep) return; // never overlap a slow sweep with the next one
     try {
       await reconcileAgents(store, providers, log);
     } catch (err) {
       log('reconcile.loop_error', { error: String(err) });
     } finally {
-      running = false;
+      sweep();
     }
   };
   const timer = setInterval(tick, intervalMs);

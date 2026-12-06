@@ -30,7 +30,7 @@ function world() {
   writeFileSync(join(home, '.config', 'hatchabot', 'env'), 'HATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n');
   writeFileSync(join(home, '.config', 'hatchabot', 'channel'), 'stable\n');
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
-  for (const f of ['uninstall.sh', 'backup-owner.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['uninstall.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
   writeFileSync(join(repo, 'data', 'hatchabot.sqlite'), 'not really a database');
   const bin = join(root, 'bin'); mkdirSync(bin);
@@ -446,17 +446,21 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
       expect(r.stdout).toContain(`kept what is left in ${backups}/drills`);
       expect(r.stdout).toContain(`kept ${backups} itself: it still holds 2026-10-02 drills`);
     });
-    it('a record that names another install\'s set, or a set that is gone, cannot be told: it stays, and that is said', () => {
-      for (const [rec, marks] of [[record({ set: '2026-10-01' }), [THEIRS]], [record({ set: '2026-09-01' }), ['']], [record({ set: '../../x' }), ['']], [record({ set: '2026-10-01' }), ['']]] as const) {
-        const w = purgeWorld();
-        dockerShim(w, VOLS);
-        const backups = backupsWith(w, [...marks], rec);
-        const r = purge(w);
-        expect(r.status, r.stderr).toBe(0);
-        expect(readFileSync(join(backups, 'drills', REC), 'utf8')).toBe(rec);
-        expect(r.stdout).toContain(`kept what is left in ${backups}/drills: this install cannot tell it is its own`);
-        expect(r.stdout).not.toContain('removed the restore drill records');
-      }
+    // A purge each: four in one test took 29.8 s of its 30 at load 84 (HB-1631 review).
+    it.each([
+      ['another install\'s set', record({ set: '2026-10-01' }), [THEIRS]],
+      ['a set that is gone', record({ set: '2026-09-01' }), ['']],
+      ['a set by a name that is no set\'s', record({ set: '../../x' }), ['']],
+      ['a set no install has marked', record({ set: '2026-10-01' }), ['']],
+    ] as const)('a record that names %s cannot be told: it stays, and that is said', (_what, rec, marks) => {
+      const w = purgeWorld();
+      dockerShim(w, VOLS);
+      const backups = backupsWith(w, [...marks], rec);
+      const r = purge(w);
+      expect(r.status, r.stderr).toBe(0);
+      expect(readFileSync(join(backups, 'drills', REC), 'utf8')).toBe(rec);
+      expect(r.stdout).toContain(`kept what is left in ${backups}/drills: this install cannot tell it is its own`);
+      expect(r.stdout).not.toContain('removed the restore drill records');
     });
     it('a drills folder that is not this script\'s to judge stays whole, whatever is in it', () => {
       const w = purgeWorld();
@@ -599,38 +603,37 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
     }
   });
 
-  it('--purge --backups goes by .env and its defaults alone: another install\'s database, backups and network exported in the shell are left alone (HB-1066 review)', () => {
-    for (const [p, mac] of [['HATCHABOT_', false], ['AGENTCLAW_', false], ['HATCHABOT_', true]] as const) {
-      const w = purgeWorld();
-      dockerShim(w, VOLS);
-      if (mac) writeFileSync(join(w.bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
-      // Another install beside this one: its registry names an agent of its own, and its backups are sets that say nothing.
-      const other = join(dirname(w.repo), 'other-install');
-      mkdirSync(join(other, 'data'), { recursive: true });
-      const otherDb = join(other, 'data', 'hatchabot.sqlite');
-      const db = new Database(otherDb);
-      db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, image TEXT)');
-      db.prepare('INSERT INTO agents VALUES (?, ?, NULL)').run('33333333-cccc', 'docker://hatchabot-garden-33333333');
-      db.close();
-      const otherBackups = join(other, 'backups');
-      for (const d of ['2026-10-01', '2026-10-02']) { mkdirSync(join(otherBackups, d), { recursive: true }); writeFileSync(join(otherBackups, d, 'backup-status.json'), '{}'); }
-      // This install's own backups, in the default folder: .env names none.
-      const mine = join(w.home, 'hatchabot-backups', '2026-10-05'); mkdirSync(mine, { recursive: true }); writeFileSync(join(mine, 'backup-status.json'), '{}');
-      writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
-      const label = `${p}${mac ? ' (Mac)' : ''}`;
-      const r = run(w, ['--purge', '--backups', '--yes'], { [`${p}DB`]: otherDb, [`${p}BACKUP_DIR`]: otherBackups, [`${p}AGENT_NETWORK`]: 'fixture-other-net' });
-      expect(existsSync(otherDb), label).toBe(true);
-      for (const d of ['2026-10-01', '2026-10-02']) expect(existsSync(join(otherBackups, d, 'backup-status.json')), `${label} ${d}`).toBe(true);
-      const calls = readFileSync(w.log, 'utf8');
-      expect(calls, label).not.toMatch(/garden-33333333|fixture-other-net/);
-      // What is this install's went: its database, its agent's volume, its backup set and network.
-      expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite')), label).toBe(false);
-      expect(calls, label).toContain('docker volume rm hatchabot-leaky-11111111-vol');
-      expect(calls, label).toContain('docker network rm hatchabot-agents');
-      expect(existsSync(mine), label).toBe(false);
-      expect(r.stdout, label).toContain(`Note: not using ${p}AGENT_NETWORK ${p}BACKUP_DIR ${p}DB from this shell — ${w.repo}/.env and its defaults decide, as they do for the service.`);
-      expect(r.status, label + r.stdout + r.stderr).toBe(0);
-    }
+  // A purge each: the three in one test took 24.7 s of its 30 at load 84 (HB-1631 review).
+  it.each([['HATCHABOT_', false], ['AGENTCLAW_', false], ['HATCHABOT_', true]] as const)('--purge --backups goes by .env and its defaults alone: another install\'s database, backups and network exported in the shell are left alone (HB-1066 review): %s, on a Mac %s', (p, mac) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    if (mac) writeFileSync(join(w.bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
+    // Another install beside this one: its registry names an agent of its own, and its backups are sets that say nothing.
+    const other = join(dirname(w.repo), 'other-install');
+    mkdirSync(join(other, 'data'), { recursive: true });
+    const otherDb = join(other, 'data', 'hatchabot.sqlite');
+    const db = new Database(otherDb);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, image TEXT)');
+    db.prepare('INSERT INTO agents VALUES (?, ?, NULL)').run('33333333-cccc', 'docker://hatchabot-garden-33333333');
+    db.close();
+    const otherBackups = join(other, 'backups');
+    for (const d of ['2026-10-01', '2026-10-02']) { mkdirSync(join(otherBackups, d), { recursive: true }); writeFileSync(join(otherBackups, d, 'backup-status.json'), '{}'); }
+    // This install's own backups, in the default folder: .env names none.
+    const mine = join(w.home, 'hatchabot-backups', '2026-10-05'); mkdirSync(mine, { recursive: true }); writeFileSync(join(mine, 'backup-status.json'), '{}');
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
+    const label = `${p}${mac ? ' (Mac)' : ''}`;
+    const r = run(w, ['--purge', '--backups', '--yes'], { [`${p}DB`]: otherDb, [`${p}BACKUP_DIR`]: otherBackups, [`${p}AGENT_NETWORK`]: 'fixture-other-net' });
+    expect(existsSync(otherDb), label).toBe(true);
+    for (const d of ['2026-10-01', '2026-10-02']) expect(existsSync(join(otherBackups, d, 'backup-status.json')), `${label} ${d}`).toBe(true);
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls, label).not.toMatch(/garden-33333333|fixture-other-net/);
+    // What is this install's went: its database, its agent's volume, its backup set and network.
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite')), label).toBe(false);
+    expect(calls, label).toContain('docker volume rm hatchabot-leaky-11111111-vol');
+    expect(calls, label).toContain('docker network rm hatchabot-agents');
+    expect(existsSync(mine), label).toBe(false);
+    expect(r.stdout, label).toContain(`Note: not using ${p}AGENT_NETWORK ${p}BACKUP_DIR ${p}DB from this shell — ${w.repo}/.env and its defaults decide, as they do for the service.`);
+    expect(r.status, label + r.stdout + r.stderr).toBe(0);
   });
 
   it('--purge of an install started with its database named only in the shell: refused while .env finds none, so its key is not deleted from under it (HB-1236)', () => {
@@ -723,28 +726,29 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
     expect(readFileSync(shared.log, 'utf8')).not.toMatch(/docker (rmi|network rm hatchabot-agents)/);
   });
 
-  it('--backups reads the key as the backup does, not as shell: a passphrase with a $ or a quote still knows its own sets, and .env runs nothing (HB-0376)', () => {
+  // A purge each: the four in one test took 25.1 s of its 30 at load 84 (HB-1631 review).
+  it.each([
+    ['made-up$key-phrase', 'made-up$key-phrase'],     // sourced: $key expanded to nothing
+    ['"made-up${HOME}phrase"', 'made-up${HOME}phrase'], // sourced: the temp HOME in it
+    ["it's-made-up", "it's-made-up"],                  // sourced: an unclosed quote, and the whole line unread
+  ] as const)('--backups reads the key as the backup does, not as shell: a passphrase with a $ or a quote still knows its own sets (HB-0376): %s', (line, key) => {
     const owner = (key: string) => createHash('sha256').update(`hatchabot-backup-owner\0${key}`).digest('hex').slice(0, 16);
-    for (const [line, key] of [
-      ['made-up$key-phrase', 'made-up$key-phrase'],     // sourced: $key expanded to nothing
-      ['"made-up${HOME}phrase"', 'made-up${HOME}phrase'], // sourced: the temp HOME in it
-      ["it's-made-up", "it's-made-up"],                  // sourced: an unclosed quote, and the whole line unread
-    ] as const) {
-      const w = purgeWorld();
-      dockerShim(w, VOLS);
-      const backups = join(dirname(w.repo), 'shared');
-      mkdirSync(join(backups, '2026-10-01'), { recursive: true });
-      writeFileSync(join(backups, '2026-10-01', 'backup-status.json'), '{}');
-      writeFileSync(join(backups, '2026-10-01', '.backup-owner'), `${owner(key)}\n`); // what backup-volumes.sh wrote
-      mkdirSync(join(backups, '2026-10-02'));
-      writeFileSync(join(backups, '2026-10-02', 'backup-status.json'), '{}');
-      writeFileSync(join(backups, '2026-10-02', '.backup-owner'), 'feedfacefeedface\n'); // the other install's
-      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=${line}\nHATCHABOT_BACKUP_DIR=${backups}\n`);
-      const r = run(w, ['--purge', '--backups', '--yes']);
-      expect(r.stdout, line + r.stdout + r.stderr).toContain('removed 1 backup sets');
-      expect(existsSync(join(backups, '2026-10-01')), line).toBe(false);
-      expect(existsSync(join(backups, '2026-10-02')), line).toBe(true);
-    }
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const backups = join(dirname(w.repo), 'shared');
+    mkdirSync(join(backups, '2026-10-01'), { recursive: true });
+    writeFileSync(join(backups, '2026-10-01', 'backup-status.json'), '{}');
+    writeFileSync(join(backups, '2026-10-01', '.backup-owner'), `${owner(key)}\n`); // what backup-volumes.sh wrote
+    mkdirSync(join(backups, '2026-10-02'));
+    writeFileSync(join(backups, '2026-10-02', 'backup-status.json'), '{}');
+    writeFileSync(join(backups, '2026-10-02', '.backup-owner'), 'feedfacefeedface\n'); // the other install's
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=${line}\nHATCHABOT_BACKUP_DIR=${backups}\n`);
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    expect(r.stdout, line + r.stdout + r.stderr).toContain('removed 1 backup sets');
+    expect(existsSync(join(backups, '2026-10-01')), line).toBe(false);
+    expect(existsSync(join(backups, '2026-10-02')), line).toBe(true);
+  });
+  it('--backups reads the key as the backup does, not as shell: .env runs nothing (HB-0376)', () => {
     const w = purgeWorld();
     dockerShim(w, VOLS);
     const ran = join(dirname(w.repo), 'ran');
@@ -1033,57 +1037,54 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     return { w, db };
   }
 
-  it('purging one of two databases in a shared hatchabot-data or agentclaw-data leaves the other, its -wal and the folder', () => {
-    for (const name of ['hatchabot-data', 'agentclaw-data']) {
-      const shared = folder(name);
-      const { w, db } = sharedWith(shared);
-      const two = join(shared, 'two.sqlite');
-      otherDb(two);
-      writeFileSync(`${two}-wal`, 'the other install\'s made-up wal'); writeFileSync(`${two}-shm`, 'made-up shm');
-      writeFileSync(`${two}.uses-this-folder`, `{"database":${JSON.stringify(two)}}\n`);
-      writeFileSync(`${two}.uses-this-folder.4343.tmp`, '{"database":');
-      writeFileSync(`${db}.uses-this-folder.notes.tmp`, 'not a temporary file of the mark');
-      const r = run(w, ['--purge', '--yes']);
-      expect(r.status, name + r.stdout + r.stderr).toBe(0);
-      for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`, `${db}.uses-this-folder`, `${db}.uses-this-folder.4242.tmp`]) expect(existsSync(f), f).toBe(false);
-      // The other install's mark is its own, and no database (HB-1151), and
-      // so are its temporary files, and a file named otherwise.
-      expect(existsSync(`${two}.uses-this-folder`)).toBe(true);
-      expect(existsSync(`${two}.uses-this-folder.4343.tmp`)).toBe(true);
-      expect(existsSync(`${db}.uses-this-folder.notes.tmp`)).toBe(true);
-      expect(r.stdout).not.toContain('uses-this-folder');
-      expect(rowOf(two), name).toEqual({ v: 'the other made-up one' });
-      expect(readFileSync(`${two}-wal`, 'utf8')).toBe('the other install\'s made-up wal');
-      expect(existsSync(`${two}-shm`)).toBe(true);
-      expect(r.stdout).toContain(`kept ${two}: another database`);
-      expect(r.stdout).not.toContain(`kept ${two}-`); // its -wal and -shm are not more databases
-      expect(r.stdout).toContain(`removed the database in ${shared} (another database shares the folder, so the folder stays)`);
-      expect(r.stdout).not.toContain(`removed ${shared}`);
-      // What the app keeps beside a database says nothing of whose it is: it stays, named, and its keys are said.
-      expect(readFileSync(join(shared, 'embed', 'server-key'), 'utf8')).toBe('made-up-embed-key');
-      expect(existsSync(join(shared, 'derived-builds', 'notes.log'))).toBe(true);
-      expect(r.stdout).toContain(`kept derived-builds/ embed/ in ${shared}:`);
-      expect(r.stdout).toContain('embed/ holds the memory search service\'s keys');
-    }
+  // One run of the script a test (about a second with the machine idle): a test that ran it for each of its cases
+  // in turn, four times, ran past its thirty seconds at load 60 to 130 (HB-1631).
+  it.each(['hatchabot-data', 'agentclaw-data'])('purging one of two databases in a shared %s leaves the other, its -wal and the folder', (name) => {
+    const shared = folder(name);
+    const { w, db } = sharedWith(shared);
+    const two = join(shared, 'two.sqlite');
+    otherDb(two);
+    writeFileSync(`${two}-wal`, 'the other install\'s made-up wal'); writeFileSync(`${two}-shm`, 'made-up shm');
+    writeFileSync(`${two}.uses-this-folder`, `{"database":${JSON.stringify(two)}}\n`);
+    writeFileSync(`${two}.uses-this-folder.4343.tmp`, '{"database":');
+    writeFileSync(`${db}.uses-this-folder.notes.tmp`, 'not a temporary file of the mark');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, name + r.stdout + r.stderr).toBe(0);
+    for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`, `${db}.uses-this-folder`, `${db}.uses-this-folder.4242.tmp`]) expect(existsSync(f), f).toBe(false);
+    // The other install's mark is its own, and no database (HB-1151), and
+    // so are its temporary files, and a file named otherwise.
+    expect(existsSync(`${two}.uses-this-folder`)).toBe(true);
+    expect(existsSync(`${two}.uses-this-folder.4343.tmp`)).toBe(true);
+    expect(existsSync(`${db}.uses-this-folder.notes.tmp`)).toBe(true);
+    expect(r.stdout).not.toContain('uses-this-folder');
+    expect(rowOf(two), name).toEqual({ v: 'the other made-up one' });
+    expect(readFileSync(`${two}-wal`, 'utf8')).toBe('the other install\'s made-up wal');
+    expect(existsSync(`${two}-shm`)).toBe(true);
+    expect(r.stdout).toContain(`kept ${two}: another database`);
+    expect(r.stdout).not.toContain(`kept ${two}-`); // its -wal and -shm are not more databases
+    expect(r.stdout).toContain(`removed the database in ${shared} (another database shares the folder, so the folder stays)`);
+    expect(r.stdout).not.toContain(`removed ${shared}`);
+    // What the app keeps beside a database says nothing of whose it is: it stays, named, and its keys are said.
+    expect(readFileSync(join(shared, 'embed', 'server-key'), 'utf8')).toBe('made-up-embed-key');
+    expect(existsSync(join(shared, 'derived-builds', 'notes.log'))).toBe(true);
+    expect(r.stdout).toContain(`kept derived-builds/ embed/ in ${shared}:`);
+    expect(r.stdout).toContain('embed/ holds the memory search service\'s keys');
   });
 
-  it('another database by any name, in a folder below, or only what SQLite keeps beside one, keeps the folder too', () => {
-    const cases: Array<[string, (dir: string) => string]> = [
-      ['an SQLite file with no extension', (d) => { const f = join(d, 'registry'); otherDb(f); return f; }],
-      ['an empty .db', (d) => { const f = join(d, 'household.db'); writeFileSync(f, ''); return f; }],
-      ['a database in a folder below', (d) => { const f = join(d, 'test-install', 'hatchabot.sqlite'); otherDb(f); return f; }],
-      ['only its -wal', (d) => { const f = join(d, 'three.sqlite-wal'); writeFileSync(f, 'made-up wal'); return f; }],
-    ];
-    for (const [what, make] of cases) {
-      const shared = folder('hatchabot-data');
-      const { w, db } = sharedWith(shared);
-      const other = make(shared);
-      const r = run(w, ['--purge', '--yes']);
-      expect(r.status, what + r.stdout + r.stderr).toBe(0);
-      expect(existsSync(db), what).toBe(false);
-      expect(existsSync(other), what).toBe(true);
-      expect(r.stdout, what).toContain(`kept ${other}: another database`);
-    }
+  it.each<[string, (dir: string) => string]>([
+    ['an SQLite file with no extension', (d) => { const f = join(d, 'registry'); otherDb(f); return f; }],
+    ['an empty .db', (d) => { const f = join(d, 'household.db'); writeFileSync(f, ''); return f; }],
+    ['a database in a folder below', (d) => { const f = join(d, 'test-install', 'hatchabot.sqlite'); otherDb(f); return f; }],
+    ['only its -wal', (d) => { const f = join(d, 'three.sqlite-wal'); writeFileSync(f, 'made-up wal'); return f; }],
+  ])('another database by any name, in a folder below, or only what SQLite keeps beside one, keeps the folder too: %s', (what, make) => {
+    const shared = folder('hatchabot-data');
+    const { w, db } = sharedWith(shared);
+    const other = make(shared);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, what + r.stdout + r.stderr).toBe(0);
+    expect(existsSync(db), what).toBe(false);
+    expect(existsSync(other), what).toBe(true);
+    expect(r.stdout, what).toContain(`kept ${other}: another database`);
   });
 
   it('a database\'s -wal and -shm are named with it, not as more databases; past six, the rest are counted', () => {
@@ -1114,26 +1115,24 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(r.stdout).not.toContain('another database, not this install\'s');
   });
 
-  it('a folder in it that cannot be read, at the top or below, keeps the folder and what the app keeps there, and says so', () => {
+  it.each(['locked', join('imports', 'locked')])('a folder in it that cannot be read, at the top or below (%s), keeps the folder and what the app keeps there, and says so', (where) => {
     if (process.getuid?.() === 0) return; // root reads everything
-    for (const where of ['locked', join('imports', 'locked')]) {
-      const shared = folder('hatchabot-data');
-      const { w, db } = sharedWith(shared);
-      const locked = join(shared, where);
-      otherDb(join(locked, 'two'));
-      chmodSync(locked, 0o000);
-      try {
-        const r = run(w, ['--purge', '--yes']);
-        expect(r.status, where + r.stdout + r.stderr).toBe(0);
-        expect(r.stderr, where).not.toContain('Permission denied');
-        expect(existsSync(db), where).toBe(false);
-        expect(r.stdout, where).toContain(`kept ${locked}: it cannot be read, so it may hold another database`);
-        expect(r.stdout, where).toContain(`removed the database in ${shared} (part of it cannot be read, and may be another install's, so the folder stays)`);
-        expect(readFileSync(join(shared, 'embed', 'server-key'), 'utf8'), where).toBe('made-up-embed-key');
-        expect(r.stdout, where).toContain('embed/ holds the memory search service\'s keys');
-      } finally { chmodSync(locked, 0o755); }
-      expect(rowOf(join(locked, 'two')), where).toEqual({ v: 'the other made-up one' });
-    }
+    const shared = folder('hatchabot-data');
+    const { w, db } = sharedWith(shared);
+    const locked = join(shared, where);
+    otherDb(join(locked, 'two'));
+    chmodSync(locked, 0o000);
+    try {
+      const r = run(w, ['--purge', '--yes']);
+      expect(r.status, where + r.stdout + r.stderr).toBe(0);
+      expect(r.stderr, where).not.toContain('Permission denied');
+      expect(existsSync(db), where).toBe(false);
+      expect(r.stdout, where).toContain(`kept ${locked}: it cannot be read, so it may hold another database`);
+      expect(r.stdout, where).toContain(`removed the database in ${shared} (part of it cannot be read, and may be another install's, so the folder stays)`);
+      expect(readFileSync(join(shared, 'embed', 'server-key'), 'utf8'), where).toBe('made-up-embed-key');
+      expect(r.stdout, where).toContain('embed/ holds the memory search service\'s keys');
+    } finally { chmodSync(locked, 0o755); }
+    expect(rowOf(join(locked, 'two')), where).toEqual({ v: 'the other made-up one' });
   });
 
   it('a binary file that is not a database is read without a warning, and the lone folder goes whole', () => {
@@ -1163,7 +1162,8 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(existsSync(own), r.stdout).toBe(false); // none of them a database: the folder goes whole, as before
     const read = existsSync(calls) ? readFileSync(calls, 'utf8').split('\n').filter((l) => /^head -c|^tr -d .?\\000/.test(l)) : [];
     expect(read, read.join('\n')).toEqual([]);
-    // A file under any name that begins as an SQLite file does is still found.
+  });
+  it('…and a file under any name in such a tree that begins as an SQLite file does is still found, and keeps the folder (HB-1153)', () => {
     const again = folder('hatchabot-data');
     const two = sharedWith(again, 'hatchabot.sqlite');
     mkdirSync(join(again, 'imports'), { recursive: true });
@@ -1172,6 +1172,31 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(r2.status, r2.stdout + r2.stderr).toBe(0);
     expect(r2.stdout).toContain(`kept ${join(again, 'imports', 'registry')}: another database`);
     expect(rowOf(join(again, 'imports', 'registry'))).toEqual({ v: 'the other made-up one' });
+  });
+
+  it('a purge takes the copies a start saved of this install\'s database and the marker of one cut off, and names none as another\'s (HB-1634)', () => {
+    const shared = folder('hatchabot-data');
+    const { w, db } = sharedWith(shared);
+    const copy = `${db}.from-v1.0.0.20261204T000000Z`;
+    otherDb(copy); writeFileSync(`${db}.from-v1.1.0.20261205T000000Z.part`, 'a copy cut off as it was written');
+    // And the marker of a start cut off as it copied, with its temporary file.
+    writeFileSync(`${db}.schema-work.4242`, 'pid 4242\nsince 2026-12-05T00:00:00.000Z\ndoing copying the database before schema step 9\n');
+    writeFileSync(`${db}.schema-work.4242.tmp`, 'pid 4242\n');
+    writeFileSync(`${db}.schema-work.notes`, 'not a marker');
+    const two = join(shared, 'two.sqlite'); otherDb(two);
+    writeFileSync(`${two}.schema-work.4343`, 'pid 4343\n');   // another install's
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(`${db}.from-v1.1.0.20261205T000000Z.part`)).toBe(false);
+    expect(existsSync(`${db}.schema-work.4242`)).toBe(false);
+    expect(existsSync(`${db}.schema-work.4242.tmp`)).toBe(false);
+    expect(existsSync(`${db}.schema-work.notes`)).toBe(true);   // no marker's name: not this install's to take
+    expect(existsSync(`${two}.schema-work.4343`)).toBe(true);
+    expect(r.stdout).not.toContain('schema-work');
+    expect(r.stdout).not.toContain(`kept ${copy}`);
+    expect(r.stdout).toContain(`removed the database in ${shared}`);
+    expect(rowOf(two)).toEqual({ v: 'the other made-up one' });   // another install's, still kept
   });
 
   it('with this install\'s database already gone, the other one is still not taken with the folder', () => {
@@ -1193,20 +1218,20 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(existsSync(`${db}.uses-this-folder.4242.tmp`)).toBe(false); // nor its temporary file a start left
   });
 
-  it('alone in its hatchabot-data, agentclaw-data or the install\'s data/, the folder still goes whole, with what the app keeps there', () => {
-    for (const name of ['hatchabot-data', 'agentclaw-data']) {
-      const own = folder(name);
-      const { w } = sharedWith(own, 'hatchabot.sqlite');
-      mkdirSync(join(own, 'models')); writeFileSync(join(own, 'models', 'made-up.gguf'), 'made-up model');
-      // The app's own folders are not searched for databases: what a CLI keeps in its scratch home is the app's.
-      mkdirSync(join(own, 'mgmt-cli-home', '.cache'), { recursive: true }); writeFileSync(join(own, 'mgmt-cli-home', '.cache', 'state.db'), 'made-up');
-      writeFileSync(join(own, 'limits-check.json'), '{}');
-      const r = run(w, ['--purge', '--yes']);
-      expect(r.status, name + r.stdout + r.stderr).toBe(0);
-      expect(existsSync(own), name + r.stdout).toBe(false);
-      expect(r.stdout).toContain(`removed ${own}`);
-      expect(r.stdout).not.toContain('another database');
-    }
+  it.each(['hatchabot-data', 'agentclaw-data'])('alone in its %s, the folder still goes whole, with what the app keeps there', (name) => {
+    const own = folder(name);
+    const { w } = sharedWith(own, 'hatchabot.sqlite');
+    mkdirSync(join(own, 'models')); writeFileSync(join(own, 'models', 'made-up.gguf'), 'made-up model');
+    // The app's own folders are not searched for databases: what a CLI keeps in its scratch home is the app's.
+    mkdirSync(join(own, 'mgmt-cli-home', '.cache'), { recursive: true }); writeFileSync(join(own, 'mgmt-cli-home', '.cache', 'state.db'), 'made-up');
+    writeFileSync(join(own, 'limits-check.json'), '{}');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, name + r.stdout + r.stderr).toBe(0);
+    expect(existsSync(own), name + r.stdout).toBe(false);
+    expect(r.stdout).toContain(`removed ${own}`);
+    expect(r.stdout).not.toContain('another database');
+  });
+  it('alone in the install\'s data/, the folder still goes whole, with what the app keeps there', () => {
     const w = purgeWorld();
     dockerShim(w, VOLS);
     const data = join(w.repo, 'data');
@@ -1236,8 +1261,8 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(existsSync(join(data, 'server.log'))).toBe(false);
     expect(r.stdout).toContain('except backups/');
     expect(r.stdout).not.toContain('another database');
-
-    // With another database there as well, the backups and that database both stay.
+  });
+  it('…and with another database there as well, the backups and that database both stay', () => {
     const w2 = purgeWorld();
     dockerShim(w2, VOLS);
     const data2 = join(w2.repo, 'data');
@@ -1580,5 +1605,31 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
       expect(r.stdout, what).not.toMatch(/and (the )?database are gone/);
       expect(readFileSync(w.log, 'utf8'), what).not.toMatch(/^(podman|ssh|openclaw) /m);
     }
+  });
+});
+
+describe('scripts/uninstall.sh refuses a database it cannot read', () => {
+  it('a module that is installed but fails to open the database is "unknown", not "no agents"', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-night-uninstall-')); dirs.push(root);
+    const home = join(root, 'home'); mkdirSync(join(home, '.config', 'hatchabot'), { recursive: true });
+    const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
+    mkdirSync(join(repo, 'node_modules', 'better-sqlite3'), { recursive: true });
+    for (const f of ['uninstall.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
+    writeFileSync(join(repo, 'data', 'hatchabot.sqlite'), 'x');
+    const bin = join(root, 'bin'); mkdirSync(bin);
+    const log = join(root, 'calls.log');
+    for (const tool of ['systemctl', 'docker', 'npm', 'launchctl']) {
+      writeFileSync(join(bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+    }
+    // node that cannot load the native module (a Node major upgrade).
+    writeFileSync(join(bin, 'node'), '#!/usr/bin/env bash\necho "NODE_MODULE_VERSION mismatch" >&2\nexit 1\n', { mode: 0o755 });
+    for (const args of [['--yes'], ['--purge', '--yes']]) {
+      const r = spawnSync('bash', [join(repo, 'scripts', 'uninstall.sh'), ...args], { encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+      expect(r.status, r.stdout + r.stderr).toBe(2);
+      expect(r.stdout).toMatch(/Cannot read the database/);
+    }
+    expect(existsSync(join(repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(log)).toBe(false); // nothing stopped, nothing removed
   });
 });

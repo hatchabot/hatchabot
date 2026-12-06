@@ -14,6 +14,7 @@ import { limitsCheckLine, swapLine } from '../src/doctor.js';
 import { parseCgroupMemory } from '../src/providers/provider.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { telegramRefuses } from './support/telegramStandIn.js';
+import { turnWatch } from './helpers/lockTurns.js';
 
 /**
  * Compressed swap for agents (swap.ts): an allowance on top of the memory
@@ -448,20 +449,24 @@ describe('every path that makes or starts a container carries the allowance', ()
     const deps = w.routes!.services.hibernation.deps;
     await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
     // The wake's docker update is held; it lands only once let go.
-    let release!: () => void;
+    let release!: () => void, reached!: () => void;
     const held = new Promise<void>((r) => { release = r; });
+    const holding = new Promise<void>((r) => { reached = r; });
     const real = w.provider.updateMemory.bind(w.provider);
     let first = true;
     w.provider.updateMemory = async (ref, cap, swap) => {
-      if (first) { first = false; await held; }
+      if (first) { first = false; reached(); await held; }
       return real(ref, cap, swap);
     };
     w.provider.memoryUpdates.length = 0;
     const waking = wakeAgent(deps, w.store.getAgent(id)!, 'test');
-    await new Promise((r) => setTimeout(r, 20));
-    // The owner saves 4g meanwhile.
-    const saving = patch(w, id, { memoryCap: '4g' });
-    await new Promise((r) => setTimeout(r, 50));
+    await holding;
+    // The owner saves 4g meanwhile. It waits for the wake's limits turn
+    // before the update is let go (HB-1631: was 50 ms for it to get there).
+    // Without the turn (HB-0881) it makes its own docker update and answers.
+    const turns = turnWatch();
+    const saving = Promise.resolve(patch(w, id, { memoryCap: '4g' }));
+    await turns.waitsOrEnds("the owner's save waiting for the wake's limits turn", saving);
     release();
     expect((await saving).statusCode).toBe(200);
     expect((await waking).state).toBe('RUNNING');

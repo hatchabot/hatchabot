@@ -30,6 +30,7 @@ import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { until } from './helpers/until.js';
 
 /**
  * What a restart may not lose (HB-0809; HB-0820, HB-0830).
@@ -133,7 +134,8 @@ function gate() {
   return { held, open };
 }
 const tick = () => new Promise((r) => setTimeout(r, 5));
-const settle = async (done: () => boolean, ms = 2000) => { for (let i = 0; i < ms / 10 && !done(); i++) await new Promise((r) => setTimeout(r, 10)); };
+/** Until `done`, failing with its code if it never comes (test/helpers/until.ts). */
+const settle = (done: () => boolean) => until(String(done).replace(/\s+/g, ' '), done);
 const modelsSet = (p: MockProvider) => p.execLog.filter((argv) => argv[0] === 'models' && argv[1] === 'set').map((argv) => argv[2]);
 describe('the store keeps what a restart may not lose (agent_holds)', () => {
   it('one value per agent and kind, let go by name or only while it is still the value given', () => {
@@ -572,6 +574,34 @@ describe('a class edit', () => {
     expect(most).toBe(1); // was: all three at once
   });
 
+  it('the limits of an agent a restart took out of its class go on before its model; another agent\'s model does not wait for them (HB-1622)', async () => {
+    const h = house();
+    const a = await h.agent('a1'), other = await h.agent('a2', 'Garden');
+    const { store, settings } = h.now;
+    fast(store, { model: OTHER, memoryCap: '4g' });
+    settings.classes.classEditBegun('c1');
+    store.setAgentClassIf(a.id, null, 'c1');
+    store.setAgentModel(a.id, OTHER);
+    store.setAgentApplied(a.id, 'p1', OTHER);
+    store.transact(() => { store.setAgentModel(a.id, null, { apply: true }); return settings.classes.detachClassIfDrifted(a.id); });
+    store.setAgentModel(other.id, OTHER, { apply: true });
+    const next = h.restart();
+    const order: string[] = [];
+    const update = h.provider.updateMemory.bind(h.provider);
+    let letLimitsGo!: () => void;
+    const limitsHeld = new Promise<void>((r) => { letLimitsGo = r; });
+    h.provider.updateMemory = async (ref, cap, swap) => { order.push(`limits ${ref}`); await limitsHeld; return update(ref, cap, swap); };
+    const exec = h.provider.exec.bind(h.provider);
+    h.provider.exec = async (ref, argv, opts) => { if (argv[0] === 'models') order.push(`model ${ref}`); return exec(ref, argv, opts); };
+    const resumed = next.settings.resume();
+    await new Promise((r) => setTimeout(r, 20));
+    // Its limits are on their way, held: its model waits for them, the other agent's does not.
+    expect([...order].sort()).toEqual([`limits ${a.ref}`, `model ${other.ref}`].sort());
+    letLimitsGo();
+    await resumed;
+    expect(order.slice(-1)).toEqual([`model ${a.ref}`]);
+  });
+
   it('a detach left to be decided for an agent that runs what its class sets again is let go, and it stays', async () => {
     const h = house(), a = await h.agent('a1'), { store, settings } = h.now;
     fast(store);
@@ -723,7 +753,7 @@ describe("a class's model waiting for the image that can run it", () => {
     // Rebuilt onto the image: nothing waits any more, in the list or in the store.
     w.provider.infoOverride.delete(ref);
     expect((await send(w, 'POST', `/v1/agents/${id}/rebuild`, {})).statusCode).toBe(202);
-    await settle(() => !w.store.activeOperationFor(id) && !isBusy(id) && w.store.getAgent(id)?.state === 'RUNNING', 10_000);
+    await settle(() => !w.store.activeOperationFor(id) && !isBusy(id) && w.store.getAgent(id)?.state === 'RUNNING');
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', appliedModel: OPUS55 });
     expect(w.store.agentHold(id, 'model-waits-image')).toBeUndefined();
     expect((await waits())?.pendingModel).toBeUndefined();
@@ -905,7 +935,7 @@ describe('through the routes, as src/index.ts starts them', () => {
         return status(ref);
       }) as never;
       await w.routes!.resumeOperations();
-      await settle(() => w.store.agentHold(id, 'knock-door') === undefined, 10_000);
+      await settle(() => w.store.agentHold(id, 'knock-door') === undefined);
       expect(looks, what).toBeGreaterThan(1);
       // Was: opened on what it read before the looks.
       expect(doors, what).toEqual([]);
@@ -1154,7 +1184,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded' });
     const recovered = () => w.provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
-    await settle(() => recovered() !== undefined, 10_000);
+    await settle(() => recovered() !== undefined);
     // Was: the rebuild was finished, and the recovery its switch asked for never came.
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
@@ -1198,7 +1228,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     // Telegram as the rebuild asks it, and the recovery's staging answer: nothing reaches the real one.
     vi.stubGlobal('fetch', async (url: string | URL | Request) => {
       const u = String(url instanceof Request ? url.url : url);
-      if (u.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'Kitchen', username: 'kitchenbot' } }), { status: 200 });
+      if (URL.canParse(u) && new URL(u).hostname === 'api.telegram.org') return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'Kitchen', username: 'kitchenbot' } }), { status: 200 });
       throw new Error(`no network in tests: ${u}`);
     });
     closers.push(async () => { vi.unstubAllGlobals(); });
@@ -1221,7 +1251,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     clearBusy(id);
     await w.routes!.resumeOperations();
     const recovered = () => w.provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
-    await settle(() => recovered() !== undefined, 10_000);
+    await settle(() => recovered() !== undefined);
     // Was: the rebuild ran again, and the recovery chained to it in the first process's memory never came.
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
@@ -1774,7 +1804,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const started = await send(w, 'POST', `/v1/agents/${id}/start`);
     expect(started.statusCode, started.body).toBe(202);
     expect(started.json()).toMatchObject({ rebuilding: true }); // not its old container, which still held the bot it gave back
-    await settle(() => !w.store.activeOperationFor(id) && !isBusy(id) && w.store.getAgent(id)?.state === 'RUNNING', 10_000);
+    await settle(() => !w.store.activeOperationFor(id) && !isBusy(id) && w.store.getAgent(id)?.state === 'RUNNING');
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING' });
     expect(w.store.getAgent(id)?.rebuildOnStart).toBeUndefined();
   });

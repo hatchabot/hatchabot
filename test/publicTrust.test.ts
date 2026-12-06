@@ -4,7 +4,7 @@ import { connect } from 'node:net';
 import { Jar, PUBLIC_HOST, publicApp, type PublicApp } from './helpers/publicApp.js';
 import { internalHeaders } from '../src/api/principal.js';
 import { setupCode } from '../src/api/signIn/accountsAuth.js';
-import { approximateSource, isPublic, publicClientAddress, publicReplayHeaders } from '../src/api/trust.js';
+import { approximateSource, isPublic, publicClientAddress, publicReplayHeaders, addressBucket } from '../src/api/trust.js';
 import { noteFailure, throttled, _loginThrottleKeys } from '../src/api/signIn/auth.js';
 import type { Store } from '../src/store/store.js';
 import { totp } from '../src/api/signIn/totp.js';
@@ -547,4 +547,37 @@ describe('sign-in lockouts for made-up names (HB-1240)', () => {
     expect(await after('made-up-599', 'x')).toBe(401); // past it: this process's only, so gone with the restart
     expect(await after('route-made-up', 'x')).toBe(401);
   }, 60_000);
+});
+
+describe('sign-in limits cannot be used to fill memory', () => {
+  it('a megabyte-long username is counted under a short key', async () => {
+    h = await publicApp();
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    // (Under the pre-sign-in body limit, so the request itself is read.)
+    const long = 'u'.repeat(200_000);
+    expect((await h.pub('/v1/login', { body: { username: long, password: 'nope' } })).status).toBe(401);
+    expect((await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: long, password: 'nope' } })).statusCode).toBe(401);
+    const keys = _loginThrottleKeys();
+    expect(keys.length).toBeGreaterThanOrEqual(4);
+    expect(Math.max(...keys.map((k) => k.length))).toBeLessThan(120);
+    // An ordinary name is still its own readable bucket.
+    await h.pub('/v1/login', { body: { username: 'Robin', password: 'nope' } });
+    expect(_loginThrottleKeys()).toContain('pub:user:robin');
+  }, 20_000);
+
+  it('IPv6 visitors are counted by their /64, not by an address they can change at will', async () => {
+    expect(addressBucket('203.0.113.7')).toBe('203.0.113.7');
+    expect(addressBucket('2001:db8:1:2:aaaa:bbbb:cccc:dddd')).toBe('2001:db8:1:2::/64');
+    expect(addressBucket('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+    expect(addressBucket('2001:0db8:0001:0002:0:0:0:9')).toBe('2001:db8:1:2::/64');
+    expect(addressBucket('2001:db8::1')).toBe('2001:db8:0:0::/64');
+    expect(addressBucket('::1')).toBe('0:0:0:0::/64');
+    h = await publicApp({ env: { HATCHABOT_LOGIN_FAILS_PER_WINDOW: '3' } });
+    await h.addAccount('owner', { owner: true });
+    await h.app.publicAccess!.evaluate();
+    for (let i = 0; i < 3; i++) expect((await h.pub('/v1/login', { body: { username: `n${i}`, password: 'x' }, from: `2001:db8:1:2::${i + 1}` })).status).toBe(401);
+    expect((await h.pub('/v1/login', { body: { username: 'n9', password: 'x' }, from: '2001:db8:1:2:ffff::9' })).status).toBe(429);
+    expect((await h.pub('/v1/login', { body: { username: 'n9', password: 'x' }, from: '2001:db8:1:3::1' })).status).toBe(401);
+  }, 20_000);
 });

@@ -667,3 +667,93 @@ describe('the routes: scoping, no secrets, Alerts', () => {
     expect(al.line).toMatch(/drive@example\.org: still there.*Sharing → Access/);
   });
 });
+
+describe('Verify now: disabled accounts in the pairing store, and an unreadable expected bot token (audits #102, #103)', () => {
+  const STATE = '/home/node/.openclaw';
+  const EXPECTED = 'fixture-expected-bot-value';
+  /** The real probe, run in a VM over a made-up container: files by path, and a real SQLite pairing table. */
+  function probe(script: string, cfg: object, pairing: Database.Database, files: Record<string, string>) {
+    const m = /^HB_ACCESS_PROBE=([A-Za-z0-9+/=]+) node -e '([^']*)'$/.exec(script)!;
+    const contents: Record<string, string> = { ...files, [`${STATE}/openclaw.json`]: JSON.stringify(cfg), [PAIRING_DB]: '' };
+    const absent = () => Object.assign(new Error('made-up missing path'), { code: 'ENOENT' });
+    const fs = {
+      readFileSync(p: string) { if (p in contents) return contents[p]; throw absent(); },
+      readdirSync(p: string) { if (p === `${STATE}/credentials`) return Object.keys(files).map((x) => nodePath.basename(x)); throw absent(); },
+      statSync(p: string) { if (p in contents) return { isFile: () => true }; throw absent(); },
+    };
+    const modules: Record<string, unknown> = { fs, path: nodePath, crypto: nodeCrypto, 'node:sqlite': { DatabaseSync: class { prepare(sql: string) { return pairing.prepare(sql); } close() {} } } };
+    let out = '';
+    vm.runInNewContext(m[2]!, {
+      require: (n: string) => { if (!(n in modules)) throw new Error(`module ${n} not in the made-up container`); return modules[n]; },
+      process: { env: { HB_ACCESS_PROBE: m[1] }, stdout: { write: (x: string) => { out += x; } } }, Buffer,
+    });
+    return out;
+  }
+  async function accessWorld() {
+    const db = new Database(':memory:');
+    const store = new Store(db);
+    const provider = new MockProvider();
+    const owner = 'owner-fixture';
+    store.insertHost({ id: 'host-fixture', ownerId: owner, kind: 'local', provider: 'mock', name: 'Fixture machine', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'profile-fixture', ownerId: owner, name: 'Fixture source', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-5', secretRef: 'fixture-profile-ref', createdAt: 'now' });
+    const { runtimeRef } = await provider.provision({ agentId: 'agent-fixture', slug: 'garden-notes', workspace: { files: {}, configPatch: { agentId: 'garden-notes', authMode: 'api-key' } }, env: {} } as never);
+    await provider.start(runtimeRef);
+    store.insertAgent({ id: 'agent-fixture', ownerId: owner, name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'profile-fixture', hostId: 'host-fixture', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    store.insertChannel({ id: 'channel-fixture', agentId: 'agent-fixture', kind: 'discord', accountId: 'fixture-discord-account', secretRef: 'fixture-bot-ref', deepLink: 'https://example.invalid/bot', createdAt: 'now' });
+    const secrets = { get: async (_ref: string): Promise<string> => EXPECTED, put: async () => {}, delete: async () => {} };
+    const pairing = new Database(':memory:');
+    pairing.exec('CREATE TABLE channel_pairing_allow_entries(channel_key TEXT, account_id TEXT, entry TEXT, sort_order INTEGER, updated_at INTEGER)');
+    const cfg = { channels: { discord: { accounts: { hatchabot: { enabled: true, botToken: EXPECTED }, Retired: { enabled: false, botToken: 'fixture-retired-bot-value' } } } } };
+    const files: Record<string, string> = {};
+    provider.execShell = async (_ref, script) => {
+      if (script.includes('gog auth list')) return { code: 0, stdout: '{"accounts":[]}', stderr: '' };
+      if (script.startsWith('HB_ACCESS_PROBE=')) return { code: 0, stdout: probe(script, cfg, pairing, files), stderr: '' };
+      throw new Error('a command the made-up container does not know');
+    };
+    const deps = { store, provider, secrets };
+    const rows = () => accessOverview(store, store.getAgent('agent-fixture')!).groups.flatMap((g) => g.rows);
+    const close = () => { pairing.close(); db.close(); };
+    return { store, pairing, cfg, deps, rows, secrets, close };
+  }
+
+  it('#102: an approval kept only under a turned-off account admits nobody; one under the live account still does', async () => {
+    const w = await accessWorld();
+    try {
+      w.store.insertMembership({ id: 'member-fixture', agentId: 'agent-fixture', userId: 'visitor-fixture', role: 'user', status: 'active' });
+      expect(w.store.bindMemberIdentity('agent-fixture', 'visitor-fixture', 'discord', 'fixture-chat-user')).toBe(true);
+      w.store.revokeMembership('agent-fixture', 'visitor-fixture');
+      // The turned-off account, named in another case than its config key.
+      w.pairing.prepare('INSERT INTO channel_pairing_allow_entries VALUES (?, ?, ?, 0, 1)').run('discord', 'retired', 'fixture-chat-user');
+      await verifyAgentAccess(w.deps, 'agent-fixture');
+      expect(w.store.listAccessChecks('agent-fixture').find((c) => c.kind === 'person')).toMatchObject({ present: false });
+      expect(w.rows().find((r) => r.subject === 'visitor-fixture')).toBeUndefined();
+      expect(accessOverview(w.store, w.store.getAgent('agent-fixture')!).summary.mismatches).toBe(0);
+      // Still allowed by the account that runs: that is real access, and said so.
+      w.pairing.prepare('INSERT INTO channel_pairing_allow_entries VALUES (?, ?, ?, 0, 1)').run('discord', 'hatchabot', 'fixture-chat-user');
+      await verifyAgentAccess(w.deps, 'agent-fixture');
+      expect(w.rows().find((r) => r.subject === 'visitor-fixture')).toMatchObject({ mismatch: 'extra' });
+    } finally { w.close(); }
+  });
+
+  it('#103: an expected token that cannot be read keeps the difference found before, and says what it skipped', async () => {
+    const w = await accessWorld();
+    try {
+      w.cfg.channels.discord.accounts.hatchabot.botToken = 'fixture-different-bot-value';
+      await verifyAgentAccess(w.deps, 'agent-fixture');
+      const before = w.rows().find((r) => r.kind === 'discord' && r.subject === 'hatchabot')!;
+      expect(before).toMatchObject({ mismatch: 'differs', verified: { detail: 'differs' } });
+      w.secrets.get = async () => { throw new Error('made-up temporary vault read failure'); };
+      const checked = await verifyAgentAccess(w.deps, 'agent-fixture');
+      expect(checked).toMatchObject({ status: 'checked' });
+      expect((checked as { skipped?: string[] }).skipped?.join(' ')).toMatch(/discord bot hatchabot .*could not be read/);
+      const after = w.rows().find((r) => r.kind === 'discord' && r.subject === 'hatchabot')!;
+      expect(after).toMatchObject({ mismatch: 'differs', verified: { detail: 'differs', at: before.verified.at } });
+      expect(accessOverview(w.store, w.store.getAgent('agent-fixture')!).summary.mismatches).toBe(1);
+      // Readable again and the right bot running: the alert clears as before.
+      w.secrets.get = async () => EXPECTED;
+      w.cfg.channels.discord.accounts.hatchabot.botToken = EXPECTED;
+      await verifyAgentAccess(w.deps, 'agent-fixture');
+      expect(w.rows().find((r) => r.kind === 'discord' && r.subject === 'hatchabot')!.mismatch).toBeUndefined();
+    } finally { w.close(); }
+  });
+});

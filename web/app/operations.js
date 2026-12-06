@@ -2,6 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
+/* offers: agentAttention, attentionCleared, attentionFingerprint, capBytes, capLabel, embedModeText,
+   fillMemoryCapRow, isRechecking, MEMORY_CAP_CHOICES, opNotice, opSpan, recheckNote, SWAP_CHOICES, v2FollowOp,
+   v2LintRead, v2OpGoing, v2OpLine, v2SetAgentPolicy, v2WatchOps */
 
 // ---- memory cap: a ceiling on the agent's container, its own or its class's or the fleet default ----
 const MEMORY_CAP_CHOICES = ['1g', '2g', '3g', '4g', '6g', '8g', '12g', '16g', '24g', '32g', '48g', '64g'];
@@ -137,7 +140,7 @@ async function saveImagePin() {
     const now = r?.state ? r : a;
     if (r.sameImage) f.say(v ? `Pinned to ${v} — it already runs that image, so no rebuild.` : 'Back on the fleet default — it already runs that image, so no rebuild.');
     else if (now?.state === 'RUNNING' && now.runtimeRef) {
-      if (!confirmRebuild(f.id, v ? `Moving onto ${v}` : 'Returning to the fleet default image', now)) { f.say('Pinned — it moves onto that image at its next rebuild.', 6000); await refresh(false); return; }
+      if (!await confirmRebuild(f.id, v ? `Moving onto ${v}` : 'Returning to the fleet default image', now)) { f.say('Pinned — it moves onto that image at its next rebuild.', 6000); await refresh(false); return; }
       // That read is the page's last poll, and the question above takes as long as it takes: stopped by now, it stays so.
       const r2 = await api(`/v1/agents/${f.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
       if (r2?.atNextStart) f.say(v ? `Pinned to ${v} — it moves onto it when it next starts.` : 'Back on the fleet default image — it moves onto it when it next starts.');
@@ -190,13 +193,14 @@ function opNotice(a) {
     ${acts.map((x) => html`<button class="${x.action === op.recovery?.recommended ? 'primary' : ''}" data-op-action="${x.action}" ${onAction('click', 'recoverOp', [`${op.id ?? ''}`, `${x.action ?? ''}`, { $: 'el' }])}>${x.label}</button>`)}</div>`;
 }
 async function recoverOp(opId, action, btn) {
-  if (btn) btn.disabled = true;
   try {
-    const r = await api(`/v1/operations/${encodeURIComponent(opId)}/recover`, { method: 'POST', body: { action } });
-    toast(r.operation?.outcome || 'Done.', 6000);
-    // A choice that starts the work again ("Try again") is followed like any other.
-    if (r.operation && V2_OP_GOING.has(r.operation.status)) v2FollowOp(r.operation);
-  } catch (e) { toast(e.message, 8000); if (btn) btn.disabled = false; }
+    await withBusy(btn, async () => {
+      const r = await api(`/v1/operations/${encodeURIComponent(opId)}/recover`, { method: 'POST', body: { action } });
+      toast(r.operation?.outcome || 'Done.', 6000);
+      // A choice that starts the work again ("Try again") is followed like any other.
+      if (r.operation && V2_OP_GOING.has(r.operation.status)) v2FollowOp(r.operation);
+    }, { on: 'failed' });
+  } catch (e) { toast(e.message, 8000); }
   await refresh(false);
 }
 
@@ -230,8 +234,18 @@ function v2OpLine(op) {
 const v2OpGoing = (a) => !!(a?.operation && V2_OP_GOING.has(a.operation.status) && v2Mine(a));
 const v2Ops = new Map(); // op id → agent id
 const v2OpEnds = new Map(); // op id → what the page that started it does when it ends
-let v2OpTimer = null;
-const v2OpSchedule = () => { if (v2Ops.size && !v2OpTimer && !window.__noAutoPoll) v2OpTimer = setTimeout(v2OpTick, 2000); };
+/**
+ * The poll that follows them (web/app/core.js): a round (v2OpTick) every 2 s after the last has ended, while any is
+ * followed; null when none is. One at a time: a list drawn while a round is out does not start another.
+ */
+let v2OpPoll = null;
+const v2OpSchedule = () => {
+  if (!v2Ops.size || v2OpPoll || window.__noAutoPoll) return;
+  const following = v2OpPoll = poll(v2OpTick, { every: 2000, now: false, until: () => !v2Ops.size || !!window.__noAutoPoll });
+  // Ended (none left, or a round that threw): the next one followed starts it again.
+  const over = () => { if (v2OpPoll === following) v2OpPoll = null; };
+  following.ended.then(over, over);
+};
 /** Follow an operation this page has just started (the 202's `operation`); `onEnd` runs once when it has ended, however it ended. */
 function v2FollowOp(op, onEnd) {
   if (!op?.id) return;
@@ -260,7 +274,6 @@ function v2OpEnded(id) {
 }
 /** One round: each followed operation read once; the ones that ended say so. */
 async function v2OpTick() {
-  clearTimeout(v2OpTimer); v2OpTimer = null;
   let ended = false;
   for (const [id, agentId] of [...v2Ops]) {
     let op;
@@ -279,7 +292,6 @@ async function v2OpTick() {
   }
   renderV2();
   if (ended) { void v2LoadActivity(true); await refresh(false); }
-  v2OpSchedule();
 }
 
 async function dismissContextReset(id) {

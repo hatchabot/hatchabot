@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pbkdf2 } from 'node:crypto';
 import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
@@ -16,6 +16,7 @@ import { baseProblem, buildDerivedImage, checkTag, removeDerivedImage, deriveTag
 import { derivedNameProblem } from '../src/domain/derivedImageName.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { buildRecipeOn } from '../src/orchestrator/machines/imageRecipe.js';
+import { until } from './helpers/until.js';
 
 /**
  * Derived images: an owner builds `FROM hatchabot-runtime:<base>` + their own
@@ -1146,6 +1147,34 @@ describe('deleting a derived image', () => {
 
 /** A program's full path: the docker shim runs on a PATH that has only itself. */
 const tool = (name: string) => ['/usr/bin', '/bin'].map((d) => join(d, name)).find((p) => existsSync(p)) ?? name;
+/**
+ * A made-up docker's processes still running, by the process table: each is `sh <its path> …`, and its path is in
+ * the test's own folder. Every docker a build runs is started before its answer (each step refuses once it has
+ * ended), so once none is left, all it ran has written what it was asked (HB-1631).
+ */
+const running = (bin: string) => execFileSync(tool('ps'), ['-A', '-o', 'args='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(bin));
+/**
+ * Shell that waits until `go` is there: a docker that hangs until the test lets it go. A minute at most, and no
+ * longer than `go`'s folder is there, so none outlives a failed test.
+ */
+const hangUntil = (go: string) => `i=0; while [ ! -e ${JSON.stringify(go)} ] && [ -d ${JSON.stringify(dirname(go))} ] && [ "$i" -lt 600 ]; do ${tool('sleep')} 0.1; i=$((i + 1)); done`;
+/** Whether a process is gone: not there, or a zombie (killed, not yet reaped by its new parent; read where /proc is). */
+const processGone = (pid: number) => {
+  try { process.kill(pid, 0); } catch { return true; }
+  if (!existsSync('/proc')) return false;
+  try { return /^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return true; }
+};
+/**
+ * A promise's outcome once it has one, for until(): a build that never answers then fails naming what was waited
+ * for, not at the test's timeout.
+ */
+const outcome = <T,>(p: Promise<T>) => {
+  let o: { value: T } | { error: unknown } | undefined;
+  void p.then((value) => { o = { value }; }, (error: unknown) => { o = { error }; });
+  return () => o;
+};
+/** A pid a made-up docker wrote, once it is all there. */
+const pidIn = (file: string) => (existsSync(file) && /^\d+\n$/.test(readFileSync(file, 'utf8')) ? Number(readFileSync(file, 'utf8')) : 0);
 /** What a made-up docker answers after the build: the image runs as node, and is named and its build's name removed. */
 const LAYER = (c: string) => `sha256:${c.repeat(64)}`;
 /** What a made-up docker says of an image: the base is one layer, what a build makes (its check name) runs as node on it. */
@@ -1218,8 +1247,13 @@ esac`);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     symlinkSync('/dev/full', join(dir, 'data', 'derived-builds', 'media.log'));
     const seen: string[] = [];
-    const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), onLog: (s) => seen.push(s) });
-    expect(res).toEqual({ ok: true });
+    // The build's timers faked and never moved, as in the next test: a build that waited out the log's 10 s grace
+    // for a log that had failed passed here too (HB-1631 review).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), onLog: (s) => seen.push(s) }));
+      expect(await until("the build's answer with no timer of its own moved", building)).toEqual({ value: { ok: true } });
+    } finally { vi.useRealTimers(); }
     expect(seen.join('')).toMatch(/pipe 5000\n$/);
   });
 
@@ -1232,16 +1266,19 @@ esac`);
     chmodSync(bin, 0o755);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     symlinkSync('/dev/full', join(dir, 'data', 'derived-builds', 'media.log'));
-    const t0 = Date.now();
-    const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 5000 });
-    expect(res).toEqual({ ok: true });
-    expect(Date.now() - t0).toBeLessThan(4000);
-  }, 10_000);
+    // Held up, docker never ends. The build's timers are faked and never moved, so neither its time limit nor the
+    // log's 10 s grace can answer it: the answer is docker's end and the failed log's close, or none. A real time
+    // limit of 20 s stood here, and a build that waited out the 10 s grace for a log that had failed passed it
+    // (HB-1631 review).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data') }));
+      expect(await until("the build's answer with no timer of its own moved", building)).toEqual({ value: { ok: true } });
+    } finally { vi.useRealTimers(); }
+  });
 
   /** The build contexts a build left in the temp directory. */
   const contexts = (tmp: string) => (existsSync(tmp) ? readdirSync(tmp).filter((n) => n.startsWith('hatchabot-derive-media-')) : []);
-  /** Until `ok`, or `ms` have gone by: a build context is removed after the build's outcome, not before. */
-  const until = async (ok: () => boolean, ms = 2000) => { for (const t0 = Date.now(); !ok() && Date.now() - t0 < ms;) await new Promise((r) => setTimeout(r, 20)); };
   const withTmp = async (fn: (tmp: string) => Promise<void>) => {
     const tmp = join(dir, 'tmp');
     mkdirSync(tmp);
@@ -1253,20 +1290,23 @@ esac`);
   it.runIf(existsSync(sleep) && existsSync(tool('mkfifo')))('a build whose log is not being written ends at its time limit all the same (review of HB-1026)', async () => {
     // The log is a pipe that is open and never read: once it is full, no
     // write to it finishes. The build waited for its log to close, for ever.
-    const bin = docker(`i=1; while [ $i -le 3000 ]; do echo "a line of build output for a pipe nobody reads $i"; i=$((i+1)); done; exec ${sleep} 5`);
+    // docker then hangs until the test lets it go: the answer must come from the time limit while docker and
+    // the log's write both still hang, whatever the machine's load, where a wall-clock budget of 3 s stood for
+    // "before docker ends" (HB-1631).
+    const go = join(dir, 'go');
+    const bin = docker(`i=1; while [ $i -le 3000 ]; do echo "a line of build output for a pipe nobody reads $i"; i=$((i+1)); done; ${hangUntil(go)}`);
     const logPath = join(dir, 'data', 'derived-builds', 'media.log');
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     execFileSync(tool('mkfifo'), [logPath]);
     const reader = openSync(logPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     try {
-      const t0 = Date.now();
-      const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 });
-      expect(res).toEqual({ ok: false, error: 'Build timed out.' });
-      expect(Date.now() - t0).toBeLessThan(3000);
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 }));
+      expect(await until("the build's answer while docker and its log's write still hang", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
     } finally {
       closeSync(reader); // the write still waiting on the pipe ends with it
+      writeFileSync(go, '');
     }
-  }, 10_000);
+  });
 
   // A log let go keeps its file open until the write in flight on it ends: test/buildLog.test.ts
   // (a pipe nobody reads no longer holds a write, HB-1289, so a write is held there by hand).
@@ -1293,14 +1333,16 @@ esac`);
       mkdirSync(join(dir, 'data'));
       writeFileSync(join(dir, 'data', 'derived-builds'), 'not a folder\n');
       await expect(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: docker('echo never'), dataDir: join(dir, 'data') })).rejects.toThrow();
-      await until(() => !contexts(tmp).length);
+      // A build context is removed after the build's outcome, not before.
+      await until('the build context to be removed', () => !contexts(tmp).length);
       expect(contexts(tmp)).toEqual([]);
       // docker cannot be run at all: spawn throws rather than emitting an error.
       rmSync(join(dir, 'data', 'derived-builds'));
       const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: `${join(dir, 'bin', 'docker')}\0`, dataDir: join(dir, 'data') });
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/^Could not run docker: /);
-      await until(() => !contexts(tmp).length);
+      // A build context is removed after the build's outcome, not before.
+      await until('the build context to be removed', () => !contexts(tmp).length);
       expect(contexts(tmp)).toEqual([]);
       expect(readFileSync(join(dir, 'data', 'derived-builds', 'media.log'), 'utf8')).toMatch(/^# building hatchabot-runtime:derived-media\n# FROM hatchabot-runtime:latest\n\n\n\[spawn error\] /);
     });
@@ -1310,8 +1352,11 @@ esac`);
     // docker leads a process group of its own: a stop of the service (launchd,
     // a Ctrl-C) no longer reached it, and a Rebuild after the restart ran
     // beside the build left over.
-    const mark = join(dir, 'still-running'), pidFile = join(dir, 'pid');
-    docker(`echo $$ > "${pidFile}"; ( ${sleep} 1; echo "built on" > "${mark}" ) & exec ${sleep} 5`);
+    // A part it started would build on after 5 s, and leave a mark when done: once that part is gone, it was
+    // ended if there is no mark, whatever the machine's load (HB-1631), where a wait of 1.5 s stood for "it
+    // would have built on by now". docker writes its own pid once the part's is written, and outlasts the waits.
+    const mark = join(dir, 'still-running'), pidFile = join(dir, 'pid'), partFile = join(dir, 'part-pid');
+    docker(`( ${sleep} 5; echo "built on" > "${mark}" ) & echo $! > "${partFile}"; echo $$ > "${pidFile}"; exec ${sleep} 30`);
     const store = new Store(new Database(':memory:'));
     const told: string[] = [];
     const images = createRuntimeImages({
@@ -1321,19 +1366,19 @@ esac`);
     store.upsertDerivedImage({ name: 'media', tag: deriveTag('media'), base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', createdBy: 'owner-a' });
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
     images.kickImageBuild('media');
-    await until(() => existsSync(pidFile) && /^\d+\n$/.test(readFileSync(pidFile, 'utf8')));
-    const pid = Number(readFileSync(pidFile, 'utf8'));
+    const pid = await until('docker to start, and the part it starts', () => pidIn(pidFile));
+    const part = pidIn(partFile);
     expect(alive(pid)).toBe(true);
     images.stop();
-    await until(() => !alive(pid));
+    await until('docker to be killed', () => !alive(pid));
     expect(alive(pid)).toBe(false);
-    await until(() => !images.isBuilding('media'));
-    await new Promise((r) => setTimeout(r, 1500));
+    await until('the build to end', () => !images.isBuilding('media'));
+    await until('the part docker started to be gone', () => processGone(part));
     expect(existsSync(mark)).toBe(false);
     // Nobody is told it failed, and the database is left alone: the start after marks it failed.
     expect(told).toEqual([]);
     expect(store.getDerivedImage('media')?.status).toBe('BUILDING');
-  }, 10_000);
+  });
 
   it('a stop that comes while the build is being set up ends it before docker starts (review of HB-1026)', async () => {
     // The stop's listener was added only after the build context and the log
@@ -1345,7 +1390,9 @@ esac`);
     const building = buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), signal: halt.signal });
     halt.abort(); // the build is making its context now
     expect(await building).toEqual({ ok: false, error: 'The build was stopped: the service stopped.' });
-    await new Promise((r) => setTimeout(r, 300));
+    // Any docker a build runs is started before its answer: none is running now, so none ran, rather than none
+    // having left its mark 300 ms after (HB-1631). One that ran would have written it before it ended.
+    await until('every docker the build started to have ended', () => !running(bin).length);
     expect(existsSync(mark)).toBe(false);
     expect(readFileSync(join(dir, 'data', 'derived-builds', 'media.log'), 'utf8')).toBe(`${head('hatchabot-runtime:derived-media')}\n[stopped: the service stopped]\n`);
   });
@@ -1357,30 +1404,47 @@ esac`);
     const bin = docker(`${tool('setsid')} ${sleep} 30 & echo $! > "${partPid}"; echo started; wait`);
     const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
     let part = 0;
+    // The time limit is a timer the test moves (setTimeout faked) once the step has started: 1.5 s of the wall
+    // clock could pass on a loaded machine before docker had started it (HB-1631).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const building = buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 1500 });
-      await until(() => existsSync(partPid) && /^\d+\n$/.test(readFileSync(partPid, 'utf8')), 5000);
-      part = Number(readFileSync(partPid, 'utf8'));
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 1500 }));
+      part = await until('the step in a session of its own to start', () => pidIn(partPid));
       expect(part).toBeGreaterThan(1);
-      expect(await building).toEqual({ ok: false, error: 'Build timed out.' });
-      await until(() => gone(part), 5000);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(await until("the build's answer once its time is up", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
+      await until('the step in a session of its own to be killed with the build', () => gone(part));
       expect(gone(part)).toBe(true);
     } finally {
+      vi.useRealTimers();
       // Left running (the old way): ended here, by its own pid only.
       if (part > 1 && !gone(part)) try { process.kill(part, 'SIGKILL'); } catch { /* gone */ }
     }
-  }, 15_000);
+  });
 
   it.runIf(existsSync(sleep))('a build that ran out of time is stopped with all it started (review of HB-1026)', async () => {
     // A part of the build carries on after docker itself is killed (as
     // docker's build plugin did), and would have built on unseen.
-    const mark = join(dir, 'still-running');
-    const bin = docker(`( ${sleep} 1; echo "built on" > "${mark}" ) & echo "started"; exec ${sleep} 5`);
-    const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 300 });
-    expect(res).toEqual({ ok: false, error: 'Build timed out.' });
-    await new Promise((r) => setTimeout(r, 1500));
-    expect(existsSync(mark)).toBe(false);
-  }, 10_000);
+    // Its time limit is a timer the test moves (setTimeout faked) once the part has started: at 300 ms of the wall
+    // clock a loaded machine could end the build before docker had started it, and a mark not there after 1.5 s
+    // then proved nothing (HB-1631). The part would build on after 5 s and leave a mark: once it is gone, it was
+    // ended if there is no mark.
+    const mark = join(dir, 'still-running'), partFile = join(dir, 'part-pid'), started = join(dir, 'started');
+    const bin = docker(`( ${sleep} 5; echo "built on" > "${mark}" ) & echo $! > "${partFile}"; echo "started"; : > "${started}"; exec ${sleep} 30`);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 300 }));
+      await until('docker to start its part', () => existsSync(started));
+      const part = pidIn(partFile);
+      expect(part).toBeGreaterThan(1);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await until("the build's answer once its time is up", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
+      await until('the part docker started to be gone', () => processGone(part));
+      expect(existsSync(mark)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a derived build's image is used only if it runs as node, on its base (HB-1032)", () => {
@@ -1424,8 +1488,14 @@ esac
     const read = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map((l) => l.replace(/ \S*hatchabot-derive-media-\S*$/, ' <context>')) : []);
     return {
       bin: p,
-      /** Every command, once the last (`rmi` of the build's name, run after the answer as best it can be) has come. */
-      calls: async () => { for (const t0 = Date.now(); !read().some((c) => c.startsWith('rmi ')) && Date.now() - t0 < 2000;) await new Promise((r) => setTimeout(r, 20)); return read(); },
+      /** The commands asked so far. */
+      now: read,
+      /**
+       * Every command, once each docker the build ran has ended (`rmi` of the build's name may end after the
+       * answer, as best it can be): each wrote its line first. Not 2 s waited for an rmi, which a build that
+       * never makes one sat through, and a loaded machine could outrun (HB-1631).
+       */
+      calls: async () => { await until("every docker the build ran to have ended", () => !running(p).length); return read(); },
     };
   };
   const build = (bin: string, more: { timeoutMs?: number; signal?: AbortSignal; nameGraceMs?: number } = {}) =>
@@ -1563,12 +1633,24 @@ esac
   });
 
   it.runIf(existsSync(tool('sleep')))("the check is under the build's time limit, and stopped with all it started", async () => {
-    const d = fake({ inspect: `exec ${tool('sleep')} 5` });
-    const t0 = Date.now();
-    expect(await build(d.bin, { timeoutMs: 500 })).toEqual({ ok: false, error: 'Build timed out.' });
-    expect(Date.now() - t0).toBeLessThan(3000);
+    // The check hangs until the test lets it go, and the time limit is a timer the test moves (setTimeout faked)
+    // once the check has begun: at 500 ms of the wall clock a loaded machine could end the build before the check
+    // began, and 3 s of it stood for "before the check ends" (HB-1631).
+    const go = join(dir, 'go');
+    const d = fake({ inspect: hangUntil(go) });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(build(d.bin, { timeoutMs: 500 }));
+      await until('the check of the built image to begin', () => d.now().includes(CHECK));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await until("the build's answer once its time is up, the check still hanging", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
+      await until('the check to be killed with the build', () => !running(d.bin).length);
+    } finally {
+      vi.useRealTimers();
+      writeFileSync(go, '');
+    }
     expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/^tag /m);
-  }, 10_000);
+  });
 
   it('a Rebuild whose image runs as root fails, and its owner is told why', async () => {
     const d = fake({ user: '""' });
@@ -1581,7 +1663,7 @@ esac
     store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
     store.setDerivedImageStatus('media', 'READY');
     images.kickImageBuild('media');
-    for (const t0 = Date.now(); images.isBuilding('media') && Date.now() - t0 < 3000;) await new Promise((r) => setTimeout(r, 20));
+    await until('the build to end', () => !images.isBuilding('media'));
     expect(store.getDerivedImage('media')).toMatchObject({ status: 'FAILED' });
     expect(JSON.stringify(store.getDerivedImage('media'))).toContain('would run as root, not node');
     // Said as the reason, not quoted as docker's output: docker built it without a word of complaint.
@@ -1590,51 +1672,92 @@ esac
   });
 
   /** Until the made-up docker has been asked to `what` (a command's first word). */
-  const asked = async (what: string) => { for (const t0 = Date.now(); !(existsSync(join(dir, 'calls')) && readFileSync(join(dir, 'calls'), 'utf8').split('\n').some((c) => c.startsWith(`${what} `))) && Date.now() - t0 < 5000;) await new Promise((r) => setTimeout(r, 10)); };
+  const asked = (what: string) => until(`docker to be asked to ${what}`, () => existsSync(join(dir, 'calls')) && readFileSync(join(dir, 'calls'), 'utf8').split('\n').some((c) => c.startsWith(`${what} `)));
   const sleep = tool('sleep');
 
   it.runIf(existsSync(sleep))('a stop while a checked image is being named lets that end, and the build is told as it is (review of e6a219f4)', async () => {
     // Killed while naming it, the tag might have moved or not, and the build
     // was told stopped with the checked image under the tag.
-    const d = fake({ tag: `${sleep} 0.5` });
+    // The naming hangs until the test lets it go, just after the stop: a stop that killed it would have done so
+    // by then, whatever the machine's load (HB-1631).
+    const go = join(dir, 'go');
+    const d = fake({ tag: hangUntil(go) });
     const stop = new AbortController();
     const building = build(d.bin, { signal: stop.signal });
     await asked('tag');
     stop.abort();
+    writeFileSync(go, '');
     expect(await building).toEqual({ ok: true });
     expect((await d.calls()).slice(-2)).toEqual([`tag ${ID} ${TAG}`, `rmi ${BUILT}`]);
-  }, 10_000);
+  });
 
   it.runIf(existsSync(sleep))('a time limit that comes while a checked image is being named lets that end too', async () => {
-    const d = fake({ tag: `${sleep} 2` });
-    expect(await build(d.bin, { timeoutMs: 1000 })).toEqual({ ok: true });
+    // The limit is a timer the test moves (setTimeout faked) once the naming has begun, and the naming ends when
+    // the test lets it go: 1 s of the wall clock could pass on a loaded machine before the naming began (HB-1631).
+    const go = join(dir, 'go');
+    const d = fake({ tag: hangUntil(go) });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(build(d.bin, { timeoutMs: 1000 }));
+      await asked('tag');
+      await vi.advanceTimersByTimeAsync(1000);
+      writeFileSync(go, '');
+      expect(await until("the build's answer once the naming has ended", building)).toEqual({ value: { ok: true } });
+    } finally {
+      vi.useRealTimers();
+      writeFileSync(go, '');
+    }
     expect(await d.calls()).toContain(`tag ${ID} ${TAG}`);
-  }, 10_000);
+  });
 
   it.runIf(existsSync(sleep))('a naming that does not end is ended after its grace, with all it started', async () => {
-    const d = fake({ tag: `exec ${sleep} 5` });
+    // It never ends unless the grace ends it (a minute at most, so none outlives a failed test): an answer that
+    // waited for it never comes, where 3 s of the wall clock stood for "before the naming ends" (HB-1631). The
+    // grace is a timer the test moves (setTimeout faked): nothing at 299 ms of its 300, the answer at 300. A wait on
+    // the wall clock alone also passed a grace of the default 10 s, the one asked for ignored (HB-1631 review).
+    const go = join(dir, 'go');
+    const d = fake({ tag: hangUntil(go) });
     const stop = new AbortController();
-    const t0 = Date.now();
-    const building = build(d.bin, { signal: stop.signal, nameGraceMs: 300 });
-    await asked('tag');
-    stop.abort();
-    expect(await building).toEqual({ ok: false, error: 'The build was stopped: the service stopped.' });
-    expect(Date.now() - t0).toBeLessThan(3000);
-  }, 10_000);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const building = outcome(build(d.bin, { signal: stop.signal, nameGraceMs: 300 }));
+      await asked('tag');
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(299);
+      expect(building(), 'the answer came before the naming\'s grace had ended').toBeUndefined();
+      expect(running(d.bin).length, 'the naming was ended before its grace had').toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await until('the answer once the grace has ended the naming', building)).toEqual({ value: { ok: false, error: 'The build was stopped: the service stopped.' } });
+      await until('the naming to be killed with the build', () => !running(d.bin).length);
+    } finally {
+      vi.useRealTimers();
+      writeFileSync(go, '');
+    }
+  });
 
   it.runIf(existsSync(sleep))("once named, the build is told done: its own name's removal is as best it can be", async () => {
-    for (const rmi of [`exec ${sleep} 3`, 'echo "Error: conflict" >&2; exit 1']) {
+    // A removal that hangs until the test lets it go, and one that fails: the answer comes while the first still
+    // hangs, with no time moved on the build's own timers (setTimeout faked), where 2 s of the wall clock stood for
+    // "not waited for" (HB-1631). Waited for, it would never come, or come at the time limit as "timed out".
+    const go = join(dir, 'go');
+    for (const rmi of [hangUntil(go), 'echo "Error: conflict" >&2; exit 1']) {
       rmSync(join(dir, 'calls'), { force: true });
       const d = fake({ rmi });
-      const t0 = Date.now();
-      expect(await build(d.bin, { timeoutMs: 1000 })).toEqual({ ok: true });
-      expect(Date.now() - t0).toBeLessThan(2000);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        expect(await until("the build's answer, its own name's removal not waited for", outcome(build(d.bin, { timeoutMs: 1000 })))).toEqual({ value: { ok: true } });
+      } finally {
+        vi.useRealTimers();
+        writeFileSync(go, '');
+      }
       expect((await d.calls()).at(-1)).toBe(`rmi ${BUILT}`);
     }
-  }, 15_000);
+  });
 
   it.runIf(existsSync(sleep))('the service stopping after the image took its tag leaves its record READY, not failed at the next start', async () => {
-    const d = fake({ tag: `${sleep} 0.5` });
+    // The naming ends when the test lets it go, just after the stop (HB-1631).
+    const go = join(dir, 'go');
+    const d = fake({ tag: hangUntil(go) });
     const store = new Store(new Database(':memory:'));
     const images = createRuntimeImages({
       store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
@@ -1644,10 +1767,29 @@ esac
     images.kickImageBuild('media');
     await asked('tag');
     images.stop();
-    for (const t0 = Date.now(); images.isBuilding('media') && Date.now() - t0 < 5000;) await new Promise((r) => setTimeout(r, 20));
+    writeFileSync(go, '');
+    await until('the build to end', () => !images.isBuilding('media'));
     expect(store.getDerivedImage('media')?.status).toBe('READY');
     expect(await d.calls()).toContain(`tag ${ID} ${TAG}`);
-  }, 10_000);
+  });
+
+  it('a build started after a stop is not stopped with the ones before it (HB-1622 review)', async () => {
+    const store = new Store(new Database(':memory:'));
+    const told: string[] = [];
+    const stoppedWhenAsked: boolean[] = [];
+    const images = createRuntimeImages({
+      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
+      notify: async (_owner, body) => { told.push(body); }, log: { info: () => {}, error: () => {} },
+      buildImage: async (opts) => { stoppedWhenAsked.push(!!opts.signal?.aborted); return { ok: true }; },
+    });
+    store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
+    images.stop();
+    images.kickImageBuild('media');
+    await until('the build to end', () => !images.isBuilding('media'));
+    expect(stoppedWhenAsked).toEqual([false]);
+    expect(store.getDerivedImage('media')?.status).toBe('READY');
+    expect(told).toEqual([expect.stringMatching(/^The derived image "media" \(.+\) finished building\./)]);
+  });
 
   it("a build docker fails is told with docker's last output, quoted as that", async () => {
     fake({ build: 'echo "E: Unable to locate package ffmpeg-full"; exit 100' });
@@ -1659,7 +1801,7 @@ esac
     });
     store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
     images.kickImageBuild('media');
-    for (const t0 = Date.now(); images.isBuilding('media') && Date.now() - t0 < 3000;) await new Promise((r) => setTimeout(r, 20));
+    await until('the build to end', () => !images.isBuilding('media'));
     expect(told).toEqual(['The derived image "media" FAILED to build. Its last output: "E: Unable to locate package ffmpeg-full"']);
     expect(await build(join(dir, 'bin', 'docker'))).toEqual({ ok: false, error: 'E: Unable to locate package ffmpeg-full', fromDocker: true });
   });
@@ -1843,5 +1985,28 @@ describe('a build log is read from its end (HB-0884)', () => {
       if (was === undefined) delete process.env.HATCHABOT_DB; else process.env.HATCHABOT_DB = was;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('dockerfileProblem', () => {
+  it('rejects escapes from the thin-layer contract', () => {
+    expect(dockerfileProblem('RUN apt-get install -y poppler-utils')).toBeNull();
+    expect(dockerfileProblem('RUN true\nFROM ubuntu')).toMatch(/FROM/);
+    expect(dockerfileProblem('RUN --mount=type=bind,from=other cat /x')).toMatch(/mount/);
+    expect(dockerfileProblem('RUN --network=host curl x')).toMatch(/network/);
+    expect(dockerfileProblem('USER root')).toMatch(/USER/);
+  });
+});
+
+describe('derived image lines (night review)', () => {
+  it('a keyword split across a line continuation is still refused, as BuildKit joins it', async () => {
+    const { dockerfileProblem } = await import('../src/orchestrator/machines/derivedImage.js');
+    expect(dockerfileProblem('RUN --net\\\nwork=host curl http://127.0.0.1:11434/')).toMatch(/--network/);
+    expect(dockerfileProblem('FR\\\nOM alpine')).toMatch(/FROM/);
+    expect(dockerfileProblem('RUN --mo\\\nunt=type=bind,source=/,target=/h cat /h/x')).toMatch(/--mount/);
+    expect(dockerfileProblem('US\\\nER root')).toMatch(/USER/);
+    expect(dockerfileProblem('RUN --net\\\n\nwork=host true')).toMatch(/--network/);
+    expect(dockerfileProblem('# escape=`\nRUN true')).toMatch(/directive/);
+    expect(dockerfileProblem('RUN apt-get update && \\\n    apt-get install -y ffmpeg')).toBeNull();
   });
 });

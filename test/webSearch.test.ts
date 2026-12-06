@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { registerRoutes } from '../src/api/routes.js';
@@ -517,6 +517,30 @@ describe('watching the quota', () => {
     const lastFor = (ref: string) => w.scripts.filter((x) => x.ref === ref).at(-1)!.script;
     expect(lastFor('docker://x')).not.toContain('want=""');
     expect(lastFor('docker://y')).not.toContain('want=""');
+  });
+
+  it('passes asked for while one runs are one more pass after it, not one each, and idle waits for that one (HB-1622)', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const w = world({ key: 'made-up', agents: [running('x')] });
+    let held = true;
+    w.provider.execShell = (async (ref: string, script: string) => {
+      w.scripts.push({ ref, script });
+      if (held) { held = false; await gate; }
+      return { code: 0, stdout: 'changed', stderr: '' };
+    }) as never;
+    let keys = 0;
+    const watch = createSearchWatch({ ...w.base, braveKey: async () => { keys++; return 'made-up'; }, fetchImpl: net([{ status: 200, headers: QUOTA(1500) }]).fetchImpl });
+    await watch.check();
+    await vi.waitFor(() => expect(w.scripts.length).toBe(1));
+    const before = keys;
+    const asks = [watch.tick(), watch.tick()];
+    expect(watch.moving()).toBe(true);
+    release();
+    await watch.idle();
+    await Promise.all(asks);
+    expect(keys - before).toBe(1);
+    expect(watch.moving()).toBe(false);
   });
 
   it('a first key, or a mode set back to auto, is not announced as a quota returning', async () => {

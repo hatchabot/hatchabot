@@ -17,6 +17,8 @@ They run **before a release reaches anyone else**:
 4. Promote. `scripts/promote.sh` refuses while any test is due for the tag
    (`HATCHABOT_PROMOTE_IGNORE_LIVE=1` overrides it, as
    `HATCHABOT_PROMOTE_IGNORE_CI=1` does for CI; a rollback is not held to it).
+   An override or a rollback needs `HATCHABOT_PROMOTE_REASON='<why>'`: it is
+   printed and kept in the promote commit's message (`git log -- channels.json`).
 
 A test is **due** for a release when it has never passed on that release or
 an earlier one, when a file in its area changed since the release it last
@@ -37,6 +39,14 @@ test. A run that stops before its last line is a fail, as any non-zero exit is.
 When a VM stops by itself or never gets ready, the run says it is the VM's or
 the machine's failure, not the install's, with the load average and LXD's log;
 it still fails, so run it again on a quieter machine.
+
+The clean installs are due again when anything an install or an upgrade
+runs changes: the installer and setup, the upgrade and its helpers, the
+restart, the timers that start an upgrade, the main machine's deploy, and
+the uninstall (they run `hbt upgrade`, as every user does).
+`test/liveTests.test.ts` fails when a script the install or an upgrade runs
+is in no test's area; a Mac's launchd jobs are the one named exception
+(below, "Not automated").
 
 A big file most releases touch (`src/api/routes.ts`, `src/cli.ts`,
 `src/store/store.ts`) is in an area as `{ path, near }`: a change there makes

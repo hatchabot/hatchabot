@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
+import { until } from './helpers/until.js';
 import { manifestRequired, parseReleaseManifest, publishedRuntimeImage, releaseManifest } from '../src/providers/releaseManifest.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { installRuntimeImage } from '../src/orchestrator/machines/runnerSetup.js';
@@ -91,7 +92,7 @@ function bundleTree(root: string, tag: string, platform: string, log: string): s
   for (const d of ['scripts', '.node/bin', 'node_modules']) mkdirSync(join(dir, d), { recursive: true });
   symlinkSync(process.execPath, join(dir, '.node', 'bin', 'node'));
   symlinkSync(driver, join(dir, 'node_modules', 'better-sqlite3'));
-  for (const s of ['upgrade.sh', 'upgrade-helpers.sh', 'release-target.sh', 'release-manifest.sh']) writeFileSync(join(dir, 'scripts', s), readFileSync(join('scripts', s)), { mode: 0o755 });
+  for (const s of ['upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh', 'release-target.sh', 'release-manifest.sh']) writeFileSync(join(dir, 'scripts', s), readFileSync(join('scripts', s)), { mode: 0o755 });
   writeFileSync(join(dir, 'scripts', 'restart.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
   shim(join(dir, 'scripts'), 'with-docker.sh', `echo "with-docker $*" >> ${JSON.stringify(log)}`);
   writeFileSync(join(dir, 'VERSION'), tag);
@@ -214,11 +215,7 @@ exec ${JSON.stringify(REAL_MV)} "$@"`);
       env: scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`, { HATCHABOT_DIR: w.dir, TMPDIR: w.root }),
     });
     const ended = new Promise<[number | null, NodeJS.Signals | null]>((r) => p.on('close', (code, signal) => r([code, signal])));
-    const until = Date.now() + 20_000;
-    while (!existsSync(started)) {
-      if (Date.now() > until) { process.kill(-p.pid!, 'SIGKILL'); throw new Error('the copy never started'); }
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await until('the copy beside the install to begin', () => existsSync(started)).catch((e: unknown) => { process.kill(-p.pid!, 'SIGKILL'); throw e; });
     expect(staged(w), 'the copy under way').toHaveLength(1);
     process.kill(-p.pid!, 'SIGTERM');
     const [code] = await ended;
