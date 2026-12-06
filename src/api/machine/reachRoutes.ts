@@ -83,7 +83,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps): void
   const telegram = async (ownerId: string, text: string): Promise<boolean> => {
     const tgId = store.accountTelegram(ownerId) ?? store.knownChannelUserId(ownerId);
     if (!tgId) return false;
-    const owners = new Set([store.localHostOwnerId(), ...store.listLocalAccounts().filter((x) => x.hostOwner).map((x) => x.id)]);
+    const owners = new Set(store.machineOwners());
     const mayCarry = (a: Agent) => a.ownerId === ownerId || owners.has(a.ownerId);
     const candidates = store.listAllActiveAgents()
       .filter((a) => a.state === 'RUNNING' && mayCarry(a) && store.listAllowedChannelUserIds(a.id).includes(tgId))

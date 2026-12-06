@@ -291,7 +291,7 @@ async function reportDiscard() {
   if (!r) return;
   const gen = latest.now('report'); // the view as it was at the press, as before the question was the page's own dialog (HB-1626)
   // Asked first, like every other delete: a draft (the agent's too) is gone for good (review, 2026-10-09).
-  if (!await askConfirm(`Discard the draft "${r.title || 'this report'}"? It is deleted, and cannot be brought back.`)) return;
+  if (!await askConfirm(`Discard the draft "${r.title || 'this report'}"? It is deleted, and cannot be brought back.`, { yes: 'Discard', danger: true })) return;
   // Only "gone already" (404) counts as discarded: any other failure left the
   // draft on the server while the page showed it gone (#145).
   try { await api(`/v1/problem-reports/${encodeURIComponent(r.id)}`, { method: 'DELETE' }); }

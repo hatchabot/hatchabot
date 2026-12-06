@@ -148,8 +148,8 @@ export function onThisMachine(req: FastifyRequest): boolean {
  * message away from handing a fresh box to a stranger.
  */
 const OWNER_CLAIM_PRIVATE_ONLY = 'The owner of this machine sets their first password at its private address, not this public one.';
-function ownerFirstClaimFromPublic(req: FastifyRequest, account: LocalAccount): boolean {
-  return isPublic(req) && account.hostOwner && account.pwHash === '';
+function ownerFirstClaimFromPublic(store: Pick<Store, 'isMachineOwner'>, req: FastifyRequest, account: LocalAccount): boolean {
+  return isPublic(req) && store.isMachineOwner(account.id) && account.pwHash === '';
 }
 
 /**
@@ -161,9 +161,9 @@ function ownerFirstClaimFromPublic(req: FastifyRequest, account: LocalAccount): 
  * recovery works at both.
  */
 export const OWNER_RECOVERY_PRIVATE_ONLY = 'An account with owner rights is recovered at the private address only. Open Hatchabot at its private address (on your network or your tailnet) and use the link or the recovery code there.';
-function ownerRecoveryFromPublic(req: FastifyRequest, account: LocalAccount): boolean {
+function ownerRecoveryFromPublic(store: Pick<Store, 'isMachineOwner'>, req: FastifyRequest, account: LocalAccount): boolean {
   // (An owner who has never had a password is the first claim, above.)
-  return isPublic(req) && account.pwHash !== '' && (account.hostOwner || (req.server.publicAccess?.hasOwnerRights(account.id) ?? false));
+  return isPublic(req) && account.pwHash !== '' && store.isMachineOwner(account.id);
 }
 
 /** Session signature. The account's password hash rides in the material, so
@@ -221,7 +221,7 @@ export function signInLocalByLink(store: Store, accounts: Pick<LocalAccounts, 'l
   if (!account) return { kind: 'refused', why: 'no-account' };
   if (account.disabled) return { kind: 'refused', why: 'disabled' };
   if (account.pwHash === '') {
-    if (ownerFirstClaimFromPublic(req, account)) return { kind: 'refused', why: 'no-account' };
+    if (ownerFirstClaimFromPublic(store, req, account)) return { kind: 'refused', why: 'no-account' };
     return { kind: 'claim', ownerId: account.id, code: accounts.linkClaim(account.id) };
   }
   setSessionCookie(reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
@@ -276,16 +276,15 @@ export function registerAccountRoutes(
   };
   const PASSWORD_CHANGED_MEANWHILE = 'Your password was changed while this was being checked (a reset?). Sign in again with the new one.';
   /**
-   * Who may manage accounts: the host owner's local account or, with Google
-   * sign-in plus local accounts, the Google account that owns this machine
-   * (it has no local row, so every account route answered 403; night review).
+   * Who may manage accounts: an owner of this machine (Store.isMachineOwner),
+   * signed in. With Google sign-in plus local accounts that is the Google
+   * account too (it has no local row, so every account route answered 403;
+   * night review). A local account that was disabled manages nothing.
    */
   const manager = (req: FastifyRequest): { id: string } | undefined => {
     const pid = req.principal?.ownerId ?? '';
-    const me = store.localAccount(pid);
-    if (me) return me.hostOwner && !me.disabled ? me : undefined;
-    if (opts.bootstrap === false && pid && store.listHosts(pid).some((h) => h.kind === 'local' && h.ownerId === pid)) return { id: pid };
-    return undefined;
+    if (!pid || !store.isMachineOwner(pid)) return undefined;
+    return store.localAccount(pid)?.disabled ? undefined : { id: pid };
   };
 
   /**
@@ -357,8 +356,8 @@ export function registerAccountRoutes(
       guard.noteFailure(req);
       return reply.code(404).send({ error: 'That invitation has been used already, or it has expired. Ask for a new one.' });
     }
-    if (ownerFirstClaimFromPublic(req, account)) return reply.code(403).send({ error: OWNER_CLAIM_PRIVATE_ONLY });
-    if (ownerRecoveryFromPublic(req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
+    if (ownerFirstClaimFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_CLAIM_PRIVATE_ONLY });
+    if (ownerRecoveryFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
     const { hash, salt } = await hashPassword(password);
     // Checked again after the await, and claimed in the same synchronous step:
     // two people opening one link at once both got in (night review).
@@ -370,7 +369,7 @@ export function registerAccountRoutes(
     // An owner made from the command line (`hatchabot accounts create`) meets the app here, for the first
     // time: the one person nobody can send a reset link gets a recovery code
     // now, as account #1 does at bootstrap.
-    const recoveryCode = account.hostOwner && !account.recoveryHash ? await issueRecoveryCode(account.id) : undefined;
+    const recoveryCode = store.isMachineOwner(account.id) && !account.recoveryHash ? await issueRecoveryCode(account.id) : undefined;
     setSessionCookie(reply, req, mintSession(secret, account.id, hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
     return { ok: true, id: account.id, username: account.username, ...(recoveryCode ? { recoveryCode } : {}) };
   });
@@ -387,16 +386,16 @@ export function registerAccountRoutes(
       guard.noteFailure(req, undefined, 'link');
       return reply.code(404).send({ error: 'That link has been used already, or it has expired.' });
     }
-    if (ownerFirstClaimFromPublic(req, account)) return reply.code(403).send({ error: OWNER_CLAIM_PRIVATE_ONLY });
+    if (ownerFirstClaimFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_CLAIM_PRIVATE_ONLY });
     // The code is the credential, so this tells only its holder; the link is kept for the private address.
-    if (ownerRecoveryFromPublic(req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
+    if (ownerRecoveryFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
     // An account that already has a password is being RESET, not invited: the
     // page should say so, or people wonder why they are "joining" again.
     return {
       username: account.username,
       reset: account.pwHash !== '',
       // Made from the command line: this is its owner's first visit, not an invitation.
-      owner: account.hostOwner && account.pwHash === '',
+      owner: store.isMachineOwner(account.id) && account.pwHash === '',
     };
   });
 
@@ -442,7 +441,7 @@ export function registerAccountRoutes(
     release();
     setSessionCookie(reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
     deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
-    return { ok: true, id: account.id, username: account.username, hostOwner: account.hostOwner };
+    return { ok: true, id: account.id, username: account.username, hostOwner: store.isMachineOwner(account.id) };
   });
 
   /** Who am I, for the app's header and the Access tab. */
@@ -450,7 +449,7 @@ export function registerAccountRoutes(
     const account = store.localAccount(req.principal?.ownerId ?? '');
     if (!account) return reply.code(404).send({ error: 'Not found' });
     return {
-      id: account.id, username: account.username, displayName: account.displayName, hostOwner: account.hostOwner,
+      id: account.id, username: account.username, displayName: account.displayName, hostOwner: store.isMachineOwner(account.id),
       recoveryCodeCreatedAt: account.recoveryHash ? account.recoveryCreatedAt ?? null : null,
     };
   });
@@ -517,7 +516,7 @@ export function registerAccountRoutes(
     }
     release();
     // Said only to someone who gave the right code (so it tells a stranger nothing), and the code is not spent.
-    if (ownerRecoveryFromPublic(req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
+    if (ownerRecoveryFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_RECOVERY_PRIVATE_ONLY, privateOnly: true });
     // Both hashes first; then the code is spent, and the new password and the
     // new code stored, in one compare-and-swap on the code that was checked.
     // Spending it in a later step let two requests with one code both reset
@@ -544,6 +543,7 @@ export function registerAccountRoutes(
   app.get('/v1/local-accounts', async (req, reply) => {
     if (!manager(req)) return reply.code(403).send({ error: 'Only the host owner manages accounts.' });
     const now = new Date().toISOString();
+    const owners = store.machineOwners();
     return store.listLocalAccounts().map((a) => {
       // A code outlives its expiry on the row, and a reset puts one on someone
       // with a password: only no password yet and a live code is an invitation
@@ -554,7 +554,7 @@ export function registerAccountRoutes(
         id: a.id,
         username: a.username,
         displayName: a.displayName,
-        hostOwner: a.hostOwner,
+        hostOwner: owners.includes(a.id),
         disabled: a.disabled,
         createdAt: a.createdAt,
         pending,
@@ -633,7 +633,7 @@ export function registerAccountRoutes(
     if (!manager(req)) return reply.code(403).send({ error: 'Only the host owner removes accounts.' });
     const target = store.localAccount(req.params.id);
     if (!target) return reply.code(404).send({ error: 'Not found' });
-    if (target.hostOwner) return reply.code(400).send({ error: 'The host owner account cannot be removed.' });
+    if (store.isMachineOwner(target.id)) return reply.code(400).send({ error: 'The host owner account cannot be removed.' });
     // Their agents would become unreachable — no owner can see them, and
     // nothing would ever clean them up. Make the human deal with them first.
     const agents = store.listAgents(target.id).filter((a) => a.state !== 'DELETED');

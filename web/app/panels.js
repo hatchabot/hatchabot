@@ -843,7 +843,7 @@ async function runCron(jobId, isShell) {
   finally { cronRunBusy = false; }
 }
 async function deleteCron(jobId, name) {
-  if (!await askConfirm(`Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`)) return;
+  if (!await askConfirm(`Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`, { yes: 'Delete', danger: true })) return;
   $('cronErr').textContent = '';
   try {
     await api(`/v1/agents/${cronAgentId}/crons/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
@@ -1219,7 +1219,7 @@ async function kick(agentId, userId, label) {
   // once another agent's sheet is shown (HB-1486); nothing once the page is another person's, or signed out (HB-1486 review):
   // the page as it was at the press, before the question (the page's own dialog, HB-1626).
   const f = forAgent(agentId), page = sharingPage();
-  if (!await askConfirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`)) return;
+  if (!await askConfirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`, { yes: 'Remove', danger: true })) return;
   try {
     await api(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     if (!page()) return;

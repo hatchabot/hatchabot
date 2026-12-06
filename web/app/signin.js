@@ -297,14 +297,14 @@ async function sfAddPasskey(btn) {
   finally { btn.disabled = !sfState?.passkeyHere; }
 }
 async function sfNewBackupCodes(btn) {
-  if (!await askConfirm('Make new backup codes? The old ones stop working.')) return;
+  if (!await askConfirm('Make new backup codes? The old ones stop working.', { yes: 'Make new codes', danger: true })) return;
   await withBusy(btn, async () => {
     try { await sfAfterChange(await pageHold(() => api('/v1/second-factor/backup-codes', { method: 'POST', body: sfProof() }))); }
     catch (e) { sfFail(e); }
   });
 }
 async function sfRemove(btn) {
-  if (!await askConfirm('Remove this second factor?')) return;
+  if (!await askConfirm('Remove this second factor?', { yes: 'Remove', danger: true })) return;
   try {
     await withBusy(btn, async () => {
       await api('/v1/second-factor/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE', body: sfProof() });
@@ -399,7 +399,7 @@ async function reachTurnOn(btn) {
   });
 }
 async function reachTurnOff(btn) {
-  if (!await askConfirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.')) return;
+  if (!await askConfirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.', { yes: 'Turn off', danger: true })) return;
   await withBusy(btn, async () => {
     try {
       const r = await api('/v1/public-access/off', { method: 'POST', body: {} });
@@ -433,7 +433,7 @@ async function reachToggleLog() {
   } catch (e) { el.textContent = e.message; }
 }
 async function reachSignOut(btn) {
-  if (!await askConfirm(`Sign ${btn.dataset.who || 'this person'} out on every device? Their browsers and command-line sign-ins all end; they sign in again with their password.`)) return;
+  if (!await askConfirm(`Sign ${btn.dataset.who || 'this person'} out on every device? Their browsers and command-line sign-ins all end; they sign in again with their password.`, { yes: 'Sign out', danger: true })) return;
   try { await withBusy(btn, async () => { await api('/v1/security/sign-out/' + encodeURIComponent(btn.dataset.owner), { method: 'POST', body: {} }); toast('Signed out everywhere'); }, { on: 'failed' }); }
   catch (e) { toast(e.message); }
 }
@@ -607,7 +607,7 @@ async function signOut() {
 async function signOutEverywhere() {
   // Command-line tokens end too (2026-09-30): they never read the sign-in
   // generation, so "every device" left them working for up to 90 days.
-  if (!await askConfirm('Sign out on every device? Every browser signed in as you, this one included, will need to sign in again. Command-line sign-ins are ended too; a Google-signed-in hatchabot CLI needs `hatchabot logout` on that computer.')) return;
+  if (!await askConfirm('Sign out on every device? Every browser signed in as you, this one included, will need to sign in again. Command-line sign-ins are ended too; a Google-signed-in hatchabot CLI needs `hatchabot logout` on that computer.', { yes: 'Sign out', danger: true })) return;
   try { await api('/v1/logout/everywhere', { method: 'POST' }); }
   catch (e) { if (e.message !== 'auth required') toast(e.message); return; }
   try { localStorage.removeItem('hatchabot_email'); } catch {}
@@ -854,7 +854,7 @@ async function loadAccounts() {
 async function turnOnFamilyAccounts(btn) {
   const username = $('famUser').value.trim(), password = $('famPw').value;
   $('famErr').textContent = '';
-  if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nEverything on this machine becomes yours. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`)) return;
+  if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nEverything on this machine becomes yours. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`, { yes: 'Turn on', danger: true })) return;
   try {
     await withBusy(btn, async () => {
       const r = await api('/v1/auth/family-accounts', { method: 'POST', body: { username, password } });
@@ -938,14 +938,17 @@ async function sendResetLink(id, username, invitation = false) {
     $('acctInviteOut').style.display = '';
     $('acctInviteOut').textContent = url;
     $('acctInviteNote').textContent = '';
+    // The row first, not behind the clipboard: a copy the browser never answers (a tab without
+    // focus, a question it put to the person) left the row saying "invitation expired" (HB-1694).
+    const listed = invitation ? loadAccounts().catch((e) => toast(e.message)) : undefined;
     const copied = await copyText(url);
     toast(`${what} ${copied ? 'copied' : 'ready below'} — send it to ${username}. It works once and expires in 48 hours.`, 9000);
-    if (invitation) await loadAccounts();
+    await listed;
   } catch (e) { toast(e.message); }
 }
 
 async function removeAccount(id, username) {
-  if (!await askConfirm(`Remove the account ${username}? Their agents must be gone first.`)) return;
+  if (!await askConfirm(`Remove the account ${username}? Their agents must be gone first.`, { yes: 'Remove', danger: true })) return;
   try { await api(`/v1/local-accounts/${id}`, { method: 'DELETE' }); toast('Account removed'); await loadAccounts(); }
   catch (e) { toast(e.message); }
 }
@@ -1292,7 +1295,7 @@ async function loadMyAccount() {
 }
 
 async function unlinkDiscord() {
-  if (!await askConfirm('Unlink your Discord from this login?\n\nYour agents forget your Discord identity: each asks again ("That\'s me") the next time you message it, and stops admitting it at its next rebuild.')) return;
+  if (!await askConfirm('Unlink your Discord from this login?\n\nYour agents forget your Discord identity: each asks again ("That\'s me") the next time you message it, and stops admitting it at its next rebuild.', { yes: 'Unlink', danger: true })) return;
   try {
     await api('/v1/account/discord', { method: 'DELETE' });
     toast('Unlinked.');
@@ -1301,7 +1304,7 @@ async function unlinkDiscord() {
 }
 
 async function unlinkTelegram() {
-  if (!await askConfirm('Unlink your Telegram from this login?\n\nExisting agents keep working — only agents created afterwards stop admitting this Telegram automatically.')) return;
+  if (!await askConfirm('Unlink your Telegram from this login?\n\nExisting agents keep working — only agents created afterwards stop admitting this Telegram automatically.', { yes: 'Unlink', danger: true })) return;
   try {
     await api('/v1/account/telegram', { method: 'DELETE' });
     toast('Unlinked.');

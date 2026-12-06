@@ -109,7 +109,12 @@ key that expired), not a bug. Say which it is.
   - Moving a channel forward (`scripts/promote.sh`) checks CI first.
 - **Lists a test enforces:**
   - a new API route is classified in `src/api/publicRoutes.ts` (and the table
-    in `docs/public-access.md`);
+    in `docs/public-access.md`), and has its line, with its class, in
+    `test/fixtures/public-route-classes.txt`; and its line, with who may
+    call it (its owner, a member, the machine's owner, any account), in
+    `test/fixtures/route-callers.txt`: `test/otherAccountSweep.test.ts` asks
+    every route as each of them, and a kind that is not the one meant is a
+    handler missing its check;
   - a new route that changes something gets an entry in the manager's
     coverage ledger (`src/mgmt/coverage.ts`);
   - a new `HATCHABOT_*` setting goes in `src/config/envCatalog.ts` and
@@ -139,7 +144,11 @@ key that expired), not a bug. Say which it is.
     restarts in the middle, as `test/holdsAcrossRestart.test.ts` does.
 - **Tests that run real scripts stay in a sandbox:** a temp HOME, a PATH of
   shims, and git hooks off. A script under test must never reach the real
-  machine.
+  machine. Nor a test through a port: one that sends console requests
+  (`/v1/agents/:id/ui/…`) gives its agent a gateway it opens itself
+  (`listen(0)`, the port set on the agent's row), never one from the store's
+  range (`ensureGatewayAccess`, 19100 up), where this machine's real agents
+  listen.
 - **Test data is made up.** No real tokens, or anything shaped like one; no
   real names, addresses or ids.
 - **Public files** (docs, CHANGELOG, this file) carry no personal data,

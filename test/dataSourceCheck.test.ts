@@ -169,7 +169,9 @@ describe('probeGitSource', () => {
       // An ssh that hangs after it connected, keeping git's output open far longer than the test runs: an
       // answer that waits for it never comes. Not a race against the wall clock, which a loaded machine
       // stretches (HB-1631): either the time limit ends git and its ssh, or nothing does.
-      '/bin/sleep 600 &\necho $! > "$HOME/ssh.pid.part"\n/bin/mv "$HOME/ssh.pid.part" "$HOME/ssh.pid"\nprintf "%s" "$GIT_SSH_COMMAND" > "$HOME/ssh-command"\nwait',
+      // Its command written before its pid appears: the test moves the time limit as soon as it sees the pid, and a
+      // shim killed between the two lines left no command to read (once in six full runs, 2026-12-05; HB-1676).
+      '/bin/sleep 600 &\nprintf "%s" "$GIT_SSH_COMMAND" > "$HOME/ssh-command"\necho $! > "$HOME/ssh.pid.part"\n/bin/mv "$HOME/ssh.pid.part" "$HOME/ssh.pid"\nwait',
       async (home) => {
         // The time limit is a timer the test moves (setTimeout faked), set as git starts: no answer at 999 ms of
         // its 1000, the answer at 1000. A wait on the wall clock alone also passed a limit floored at 10 s, where

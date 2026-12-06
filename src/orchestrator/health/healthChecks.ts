@@ -198,7 +198,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // A machine's own operations (a runner's image copy, Back up now) have no
     // agent and so no agent_events row: read from the operations table, one
     // row each, for that machine's owner only (design, "On the page").
-    const hosts = store.listHosts(callerId).filter((h) => h.ownerId === callerId);
+    const hosts = store.listHosts(callerId).filter((h) => store.ownsHost(h, callerId));
     const hostName = new Map(hosts.map((h) => [h.id, h.kind === 'local' ? 'This machine' : h.name]));
     const machine = store.listMachineOperations([...hostName.keys()], limit).map((op) => {
       const pub = publicOperation(op, { recovery: false })!;

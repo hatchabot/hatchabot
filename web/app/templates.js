@@ -779,7 +779,7 @@ async function resolveProposal(pid, action, push) {
   if (push) {
     // The same confirmation as Push: this rewrites every child's definition in one go.
     const kids = agents.filter(k => k.parentAgentId === forId).map(k => k.name);
-    if (!await askConfirm(`Merge this into the master's AGENTS.md and push it to ${kids.length} child agent${kids.length === 1 ? '' : 's'}?\n\n${kids.join(', ')}\n\nEach child's definition is replaced; there is no undo.`)) return;
+    if (!await askConfirm(`Merge this into the master's AGENTS.md and push it to ${kids.length} child agent${kids.length === 1 ? '' : 's'}?\n\n${kids.join(', ')}\n\nEach child's definition is replaced; there is no undo.`, { yes: 'Merge and push', danger: true })) return;
   }
   try {
     const r = await api(`/v1/agents/${forId}/proposals/${encodeURIComponent(pid)}/resolve`, { method: 'POST', body: { action, push } });
@@ -795,7 +795,7 @@ async function pushDefinition(id, masterName) {
     `${kids.join(', ')}\n\n` +
     `Each child keeps its own setup values (they re-render into the new files) and its own MEMORY.md. ` +
     `A snapshot is taken per child first where one can be (a child whose files are too large to snapshot has no undo point).`
-  )) return;
+  , { yes: 'Push', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${id}/push-definition`, { method: 'POST', body: {} });
     const bad = r.results.filter(x => !x.ok);

@@ -140,7 +140,7 @@ const CEILING = {
    * files; a rule, a cache or a timer of a feature is the feature's service
    * in src/orchestrator/, or a small new one there.
    */
-  registerRoutesLines: 1234,
+  registerRoutesLines: 1233,
   /**
    * Declarations at the top of `registerRoutes`'s body (esbuild's printing,
    * so its comments aside) that are not wiring (HB-1619): every `const`,

@@ -104,6 +104,55 @@
         opener.remove();
       }
     },
+    // HB-1637: a question whose yes takes something away says what on its button, in the danger style; Cancel as ever,
+    // and the next plain question has OK back.
+    destructiveQuestionNamesItsAction: async () => {
+      const dlg = document.getElementById('confirmDlg'), text = () => document.getElementById('confirmText').textContent;
+      const yes = document.getElementById('confirmYes'), no = document.getElementById('confirmNo');
+      const answered = (p) => { let v; p.then((x) => { v = x; }); return () => v; };
+      const shown = () => ({ no: no.textContent, yes: yes.textContent, danger: yes.classList.contains('danger'), primary: yes.classList.contains('primary') });
+      window.__confirmByHand = true;
+      try {
+        // A real one, as the page asks it: removing a runner.
+        const calls = () => window.__calls.filter((c) => c.method === 'DELETE' && c.path === '/v1/hosts/h2').length;
+        const before = calls();
+        const removing = deleteHost('h2', 'Laptop');
+        await until(() => dlg.open && text().startsWith('Remove runner "Laptop"?'));
+        eq('its button says Remove, in the danger style', shown(), { no: 'Cancel', yes: 'Remove', danger: true, primary: false });
+        ok('and has the focus, as OK had', document.activeElement === yes);
+        ok('red, as the page\'s other danger buttons', getComputedStyle(yes).color === getComputedStyle(Object.assign(document.body.appendChild(document.createElement('button')), { className: 'danger', id: 'madeUpDanger' })).color);
+        document.getElementById('madeUpDanger').remove();
+        no.click();
+        await removing;
+        eq('Cancel removes nothing', calls(), before);
+        // A plain question after it: OK again, and not red.
+        let said = answered(askConfirm('A made-up plain question?'));
+        await until(() => dlg.open && text() === 'A made-up plain question?');
+        eq('a plain question keeps OK', shown(), { no: 'Cancel', yes: 'OK', danger: false, primary: true });
+        yes.click();
+        await until(() => said() !== undefined);
+        // Words alone, with no danger: named, and still the plain style.
+        said = answered(askConfirm('Another made-up question?', { yes: 'Restart' }));
+        await until(() => dlg.open && text() === 'Another made-up question?');
+        eq('words without the style', shown(), { no: 'Cancel', yes: 'Restart', danger: false, primary: true });
+        no.click();
+        await until(() => said() !== undefined);
+        // A text question after a dangerous one is plain too.
+        said = answered(askConfirm('A made-up delete?', { yes: 'Delete', danger: true }));
+        await until(() => dlg.open && text() === 'A made-up delete?');
+        yes.click();
+        await until(() => said() !== undefined);
+        eq('Yes on a named button says yes', said(), true);
+        said = answered(askText('A made-up name?'));
+        await until(() => dlg.open && text() === 'A made-up name?');
+        eq('a text question after it is plain', shown(), { no: 'Cancel', yes: 'OK', danger: false, primary: true });
+        no.click();
+        await until(() => said() !== undefined);
+      } finally {
+        window.__confirmByHand = false;
+        if (dlg.open) no.click();
+      }
+    },
     // HB-1626: the page's own prompt() (askText): the same small box, a field under the words holding its value selected
     // and the focus, Enter or Yes giving what is typed, No, Esc and any other close null; in turn with askConfirm's.
     pageQuestionKeepsADoubleClickAndAnEsc: async () => {

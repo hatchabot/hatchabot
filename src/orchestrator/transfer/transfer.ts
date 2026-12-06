@@ -1313,7 +1313,7 @@ async function importAgentInner(
     // and safe to share — a different machine's path is not quietly mounted. And only for the
     // machine's owner: the data-sources routes let nobody else name a host folder, and an import
     // bundle is unsigned, so a member's manifest could have named any folder here (2026-10-24).
-    const hostLocal = host.kind === 'local' && host.ownerId === opts.ownerId;
+    const hostLocal = host.kind === 'local' && store.isMachineOwner(opts.ownerId);
     const skippedFolders: string[] = [];
     const skippedRepos: string[] = [];
     for (const d of manifest.agent.dataSources ?? []) {

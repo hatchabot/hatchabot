@@ -414,14 +414,13 @@ export function runPostureSweep(
   // before logged the same change again after every restart that day (the
   // Spark restarts at every deploy; night review, 2026-09-27).
   const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-  const hostOwner = store.localHostOwnerId();
-  // The machine's owner always: the install-wide checks are theirs, agents
+  const machineOwners = store.machineOwners();
+  // The machine's owners always: the install-wide checks are theirs, agents
   // or not. Only owners with agents were swept, so a fresh or emptied
   // install never logged that any Google account could sign in (HB-1104).
-  const owners = new Set(store.ownersWithAgents());
-  if (hostOwner) owners.add(hostOwner);
+  const owners = new Set([...store.ownersWithAgents(), ...machineOwners]);
   for (const ownerId of owners) {
-    const report = computePosture(store, { ownerId, isHostOwner: ownerId === hostOwner, authMode: opts.authMode });
+    const report = computePosture(store, { ownerId, isHostOwner: machineOwners.includes(ownerId), authMode: opts.authMode });
     const keys = riskKeys(report);
     const prev = baselineOf(store.latestPostureSnapshotBefore(ownerId, tomorrow));
     // None: everything found is new. One of an older key format: this run is the baseline.

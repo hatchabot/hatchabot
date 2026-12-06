@@ -157,9 +157,8 @@ export function createRoster(deps: MembersDeps): Roster {
     let people = store.listSignInAccounts().filter((p) =>
       p.id !== me && p.id !== agent.ownerId && (p.kind === 'google' ? deps.authMode() === 'identity' : deps.localAccountsOn()));
     if (!ownsMachine()) {
-      const hostOwner = store.listHosts(me).find((h) => h.kind === 'local')?.ownerId;
-      const known = new Set(store.listRelatedAccounts(me, hostOwner ? [hostOwner] : []).map((a) => a.ownerId));
-      if (hostOwner) known.add(hostOwner);
+      const owners = store.machineOwners();
+      const known = new Set([...store.listRelatedAccounts(me, owners).map((a) => a.ownerId), ...owners]);
       for (const a of store.listAgents(me)) {
         for (const m of store.listMemberships(a.id)) if (m.status === 'active') known.add(m.userId);
       }

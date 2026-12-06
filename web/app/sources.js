@@ -765,7 +765,7 @@ async function delAiProfile(id, name) {
     else if (mine && !others && await askConfirm(`${msg}\n\nOpen "Move agents" to pick where they go?`)) { const t = profiles.find(x => x.id !== id && (x.mine !== false || x.shared)); if (t) moveAgentsToSource(t.id, t.name); }
     return;
   }
-  if (!await askConfirm(`Remove AI source "${name}"?`)) return;
+  if (!await askConfirm(`Remove AI source "${name}"?`, { yes: 'Remove', danger: true })) return;
   try {
     await api(`/v1/ai-profiles/${id}`, { method: 'DELETE' });
     toast('Removed');

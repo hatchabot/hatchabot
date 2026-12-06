@@ -409,3 +409,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** open the tab again once the machine answers. After upgrading, only a 404 means the Google owner: any other failure shows their own section with `Your account could not be read just now: <why>. Open this again in a moment.`
 - **Fixed in:** `v2.193.0` (HB-1281).
 - **Code:** `web/app/signin.js` — `loadAccounts`
+
+### An owner's account manages the people here, and every machine setting refuses it
+- **Symptom:** an account that is an owner of this machine (Settings → Access shows it the accounts, and it is asked for a second factor as an owner) is answered `Only the owner of this machine…` by the machine's own settings: backups, images, runners, keys, Reach it from anywhere. It was made with `hatchabot accounts create <name> --host-owner` on an install whose owner signs in with Google, or it is account #1 of an install whose database a Google account had set up before.
+- **Check:** `hatchabot accounts list` marks the account `(host owner)`, and signed in as it `GET /v1/account` answers `"hostOwner": false`.
+- **Cause:** who owns the machine was worked out in several places, some by the mark on the account and others by whom the row for this machine belongs to. In those two states the two differ, so the account was an owner to the accounts' routes and nobody to the machine's.
+- **Fix:** upgrade: there is one answer (whom the row belongs to, and every account made as an owner), and every place asks it. Before upgrading, the machine's settings are changed from the account the row belongs to (the Google owner).
+- **Fixed in:** — (HB-1686; the release after `v2.202.0`)
+- **Code:** `src/store/machineOwner.ts` — `machineOwners`; `src/store/store.ts` — `isMachineOwner`, `ownsHost`; `src/api/agentChecks.ts` — `ownsLocalHost`
+
+### After "Send a new invitation" the row still says "invitation expired"
+- **Symptom:** under Settings → Access, pressing **Send a new invitation** on an account whose invitation ran out shows the new link below the list, but the row keeps saying `invitation expired` with the same button, and no "copied" message comes.
+- **Check:** the new link is shown under the list, and reloading the page shows the row as `invitation not accepted yet`. The browser has not let the page write to the clipboard: the tab had lost focus, or the browser is asking whether the page may.
+- **Cause:** the list was read again only after the copy to the clipboard had answered, so a copy the browser never answered held the row as it was.
+- **Fix:** the invitation was made: copy the link shown below the list, or reload and press **Copy invitation**. After upgrading, the row is read again at once, whatever the clipboard does.
+- **Fixed in:** — (HB-1694; the release after `v2.202.0`)
+- **Code:** `web/app/signin.js` — `sendResetLink`, `loadAccounts`; `web/app/core.js` — `copyText`

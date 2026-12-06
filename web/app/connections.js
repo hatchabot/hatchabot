@@ -184,7 +184,7 @@ async function pickEditFile() {
   const sel = $('editFile'), box = $('editContent');
   const shown = v2SheetNotes.get(sel), drawn = v2SheetNotes.get(box);
   if (shown !== undefined && shown !== sel.value && drawn !== undefined && box.value !== drawn
-      && !await askConfirm(`Your changes to ${shown} are not saved. Open ${sel.value} and lose them?`)) {
+      && !await askConfirm(`Your changes to ${shown} are not saved. Open ${sel.value} and lose them?`, { yes: 'Discard changes', danger: true })) {
     sel.value = shown;
     return;
   }
@@ -406,7 +406,7 @@ async function removePeer(peerId, name) {
   if ($('peerApplyBtn').disabled) return; // a change to its list still out: its ×s are off with Apply (peerSend)
   const c = peerCandidates.find(x => x.id === peerId), page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
   const stops = [`${me} stops asking ${name}${c?.allowActions ? ', and having it act' : ''}`].concat(c?.asksBack ? [`${name} stops asking ${me}${c.asksBackActs ? ', and having it act' : ''}`] : []);
-  if (!await askConfirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`)) return;
+  if (!await askConfirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`, { yes: 'Remove', danger: true })) return;
   await peerSend(f, page, peerId, { method: 'DELETE' }, `Removed: ${stops.join('; ')}.`);
 }
 /**
@@ -702,7 +702,7 @@ async function saveOAuthClient() {
 }
 
 async function removeOAuthClient() {
-  if (!await askConfirm('Remove the Google OAuth client?\n\nNew connects stop working until one is configured again. Put the same client back to keep the accounts already connected: a different one means each must be connected again.')) return;
+  if (!await askConfirm('Remove the Google OAuth client?\n\nNew connects stop working until one is configured again. Put the same client back to keep the accounts already connected: a different one means each must be connected again.', { yes: 'Remove', danger: true })) return;
   try { await api('/v1/google-oauth/client', { method: 'DELETE' }); await loadConnections(); } catch (e) { toast(e.message, 10000); }
 }
 
@@ -716,7 +716,7 @@ async function startGoogleConnect() {
 }
 
 async function removeConnection(id, email) {
-  if (!await askConfirm(`Remove ${email} from this server?\n\nEvery agent it's attached to loses access, and the token is revoked at Google.`)) return;
+  if (!await askConfirm(`Remove ${email} from this server?\n\nEvery agent it's attached to loses access, and the token is revoked at Google.`, { yes: 'Remove', danger: true })) return;
   try {
     const r = await api(`/v1/connections/${id}`, { method: 'DELETE' });
     const later = r?.pendingOn ? ` ${r.pendingOn} agent${r.pendingOn === 1 ? '' : 's'} not running now lose${r.pendingOn === 1 ? 's' : ''} it at the next start.` : '';
@@ -733,7 +733,7 @@ async function removeConnection(id, email) {
 
 async function disconnectAccount(email) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`)) return;
+  if (!await askConfirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`, { yes: 'Disconnect', danger: true })) return;
   try {
     // The server tells the two apart: a platform-attached account is DETACHED
     // (removing only the container copy re-imported it on the next rebuild),
@@ -840,7 +840,7 @@ async function takeSnapshot() {
 
 async function deleteSnapshot(snapId, label) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`)) return;
+  if (!await askConfirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`, { yes: 'Delete', danger: true })) return;
   try {
     await api(`/v1/agents/${f.id}/snapshots/${snapId}`, { method: 'DELETE' });
     f.say('Snapshot deleted');
@@ -1177,7 +1177,7 @@ async function removeDataSource(id) {
   // out, that list is not yet the agent's, and a second quick × sent back the folder the first removed (HB-1485). api()
   // has no time limit: a change whose request never ends keeps this refused until the page is loaded again.
   if (src.legacy && f.busy('data')) { f.say('Wait for the last change to its folders to be saved, then press × again.', 9000); return; }
-  if (!await askConfirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`)) return;
+  if (!await askConfirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`, { yes: 'Remove', danger: true })) return;
   f.redraws('data');
   try {
     let updated;
@@ -1227,7 +1227,7 @@ async function addEnvVar() {
 
 async function removeEnvVar(id, name) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Remove ${name}? The agent loses this variable on its next rebuild.`)) return;
+  if (!await askConfirm(`Remove ${name}? The agent loses this variable on its next rebuild.`, { yes: 'Remove', danger: true })) return;
   f.draw(() => { $('editErr').textContent = ''; });
   f.redraws('env'); // removed from the agent pressed for: its list only is drawn again
   try {

@@ -566,7 +566,7 @@ describe('a template read beside a change to its definition', () => {
       ownedAgent: (_req: unknown, agentId: string) => w.store.getAgent(agentId),
       movedAway: () => false, busyNow: () => false, capProblem: () => undefined, capRowMade: () => {},
       publicAgent: (a: { id: string }) => ({ id: a.id }), hostBeingRemoved: () => false,
-      transfers: w.svc,
+      transfers: w.svc, files: { fileMaxBytes: 512 * 1024 * 1024 }, // how much an import or a restore reads (`takesAFile`)
     } as unknown as RouteContext);
     try {
       const res = await app.inject({ method, url, headers: { 'x-hatchabot-owner': OWNER }, ...(body ? { payload: body } : {}) });

@@ -20,7 +20,7 @@ import { GuestConsoleLog } from './guestConsoleLog.js';
 import { ownerIdOf } from '../principal.js';
 import { deviceLabel } from '../publicAccess.js';
 import { foreignRequest } from '../requestOrigin.js';
-import { escapeHtml, NO_COMPRESS, type RouteContext } from '../routeContext.js';
+import { escapeHtml, NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
 import { readSessionCookie, requestIsHttps, SESSION_COOKIE_NAME, type RequestLike } from '../signIn/sessionCookie.js';
 import { isPublic, publicClientAddress } from '../trust.js';
 
@@ -87,6 +87,8 @@ const lastLine = (text: string | undefined): string | undefined => (text ?? '').
  */
 export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { store, trace, providerFor, ownedAgent, watchConsoleHttp, watchConsoleSession, hostKnownAway } = ctx;
+  /** The proxied console: sent on as it comes, and its attachments read whole (the Control UI's uploads). */
+  const PROXIED = { ...NO_COMPRESS, ...takesAFile(ctx.files.fileMaxBytes) };
   const {
     gatewayAddr, consoleTarget, consoleAccess, consoleCaller, consoleContext, consoleStillCurrent,
     signedOut, addSocket, revalidateConsoleSockets, closeSocketsFor, socketCount, stop: stopConsoleSweep,
@@ -256,7 +258,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     return { approved, ...(failed ? { failed } : {}) };
   });
 
-  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui', NO_COMPRESS, async (req, reply) => {
+  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui', PROXIED, async (req, reply) => {
     // The UI is a SPA served from a directory; without the trailing slash its
     // relative asset paths would resolve one level too high.
     return reply.redirect(`/v1/agents/${req.params.id}/ui/`);
@@ -304,7 +306,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     return reply.code(503).header('cache-control', 'no-store').type('text/html; charset=utf-8')
       .send(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(agent.name)}</title><body style="font:15px system-ui,sans-serif;padding:32px;color:#555;max-width:520px">${escapeHtml(text)}</body>`);
   };
-  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui/*', NO_COMPRESS, async (req, reply) => {
+  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui/*', PROXIED, async (req, reply) => {
     const me = ownerIdOf(req);
     const caller = consoleCaller(me, req.params.id);
     if (!caller) return reply.code(404).send({ error: 'No debug gateway for this agent.' });

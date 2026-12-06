@@ -745,10 +745,10 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     req.publicRule = rule;
     // Bodies. A request with no declared length is refused; before sign-in
     // (open and second-step routes) nothing over a few hundred kilobytes is
-    // read at all. The app accepts uploads of hundreds of megabytes on any
-    // route, and a stranger could otherwise make it hold that much per
-    // request (review, 2026-10-01). Signed-in routes are answered 401 by the
-    // sign-in hook before a byte of body is read.
+    // read at all. The app reads a megabyte on a route that takes no file
+    // (hundreds, on any route, until HB-1688), and a stranger is held to less
+    // here and to a deadline (review, 2026-10-01). Signed-in routes are
+    // answered 401 by the sign-in hook before a byte of body is read.
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const te = req.headers['transfer-encoding'];
       const len = Number(req.headers['content-length'] ?? 0);

@@ -141,7 +141,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     // of a machine that is not theirs (HB-0059).
     return hosts.map(({ settings, ...h }) => ({
       ...h,
-      ...(admin || h.ownerId === ownerId ? { settings } : {}),
+      ...(admin || store.ownsHost(h, ownerId) ? { settings } : {}),
       ...(reach.has(h.id) && reach.get(h.id) !== undefined ? { reachable: reach.get(h.id) } : {}),
       agentCount: active.filter((a) => a.hostId === h.id).length,
       // The local host's stored NAME is a label ("This machine (its hostname)");

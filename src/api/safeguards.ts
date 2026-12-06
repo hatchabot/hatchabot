@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { machineOwners } from '../store/machineOwner.js';
 
 /**
  * What must be true before this Hatchabot's sign-in page may be reachable
@@ -209,14 +210,15 @@ export function adminAccounts(db: Database.Database, authMode: string): AdminAcc
   const all = <T>(sql: string, ...args: unknown[]): T[] => {
     try { return db.prepare(sql).all(...args) as T[]; } catch { return []; }
   };
+  // With one shared password nobody signs in as themselves. Otherwise the
+  // machine's owners (machineOwner.ts) who can: a local account that is not
+  // disabled, by its username, or a Google account, by its address. The
+  // stand-in the row belongs to before anyone took the install is nobody.
   if (authMode !== 'password') {
-    for (const r of all<{ id: string; username: string }>(`SELECT id, username FROM local_accounts WHERE host_owner = 1 AND disabled = 0`)) admins.set(r.id, r.username);
-    // Whoever owns the row for this machine: in identity mode, the Google account that set it up.
-    for (const r of all<{ owner_id: string }>(`SELECT owner_id FROM hosts WHERE kind = 'local'`)) {
-      if (r.owner_id === 'dev-owner' || admins.has(r.owner_id)) continue;
-      const email = all<{ email: string | null }>(`SELECT email FROM accounts WHERE owner_id = ?`, r.owner_id)[0]?.email;
-      const local = all<{ username: string }>(`SELECT username FROM local_accounts WHERE id = ? AND disabled = 0`, r.owner_id)[0]?.username;
-      if (r.owner_id.startsWith('user-') || local) admins.set(r.owner_id, local ?? email ?? r.owner_id);
+    for (const id of machineOwners(db)) {
+      const local = all<{ username: string; disabled: number }>(`SELECT username, disabled FROM local_accounts WHERE id = ?`, id)[0];
+      if (local) { if (!local.disabled) admins.set(id, local.username); continue; }
+      if (id.startsWith('user-')) admins.set(id, all<{ email: string | null }>(`SELECT email FROM accounts WHERE owner_id = ?`, id)[0]?.email ?? id);
     }
   }
   return [...admins].map(([id, name]) => {

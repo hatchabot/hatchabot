@@ -6,7 +6,7 @@ import { publicOperation, runInBackground } from '../../orchestrator/coordinatio
 import { ImageDecisionNeeded, ImportCleanupPending, TransferError } from '../../orchestrator/transfer/transfer.js';
 import { SourceGoneError } from '../../store/store.js';
 import { ownerIdOf, principalOf } from '../principal.js';
-import { HOST_GOING, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, NO_COMPRESS, zodMessage, type RouteContext } from '../routeContext.js';
+import { HOST_GOING, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, NO_COMPRESS, takesAFile, zodMessage, type RouteContext } from '../routeContext.js';
 
 /** The manager lives with its machine: its door, network and tools are this machine's (night review, 2026-09-27). */
 const OPS_STAYS_HERE = 'The Hatchabot agent stays on this machine: its locked-down network and its tools belong here. Set one up on the other machine instead.';
@@ -360,6 +360,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   // too, so the background is the opt-in, never the default.
   app.post<{ Querystring: { aiProfileId?: string; hostId?: string; image?: string; async?: string } }>(
     '/v1/agents/restore',
+    takesAFile(ctx.files.fileMaxBytes),
     async (req, reply) => {
       { const capErr = capProblem(req); if (capErr) return reply.code(429).send({ error: capErr }); }
       const body = req.body;
@@ -665,6 +666,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   // stays for the CLI's explicit `restore` verb.
   app.post<{ Querystring: { aiProfileId?: string; hostId?: string; name?: string; values?: string; image?: string; telegram?: string } }>(
     '/v1/agents/import',
+    takesAFile(ctx.files.fileMaxBytes),
     async (req, reply) => {
       { const capErr = capProblem(req); if (capErr) return reply.code(429).send({ error: capErr }); }
       /** A full copy's import operation (operations.ts), returned either way. */

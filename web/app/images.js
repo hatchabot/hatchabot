@@ -102,7 +102,7 @@ async function toggleImageDetails(tag, key) {
   } catch (e) { pre.textContent = e.message; }
 }
 async function deleteImageTag(tag) {
-  if (!await askConfirm(`Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`)) return;
+  if (!await askConfirm(`Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`, { yes: 'Remove', danger: true })) return;
   try { await api(`/v1/runtime/images/${encodeURIComponent(tag)}`, { method: 'DELETE' }); toast(`Removed ${tag}.`); await loadRuntimeImages(); }
   catch (e) { $('rtErr').textContent = e.message; }
 }
@@ -218,7 +218,7 @@ async function discardTrial(id, name) {
   const running = (agents.find(a => a.id === id) ?? rtData?.tags.flatMap(t => t.pinned).find(p => p.id === id))?.state === 'RUNNING';
   if (!await askConfirm(running
     ? `Discard the trial: return "${name}" to the fleet default image and rebuild it now?`
-    : `Discard the trial: return "${name}" to the fleet default image?\n\nIt is not running, so it stays that way and moves onto the fleet default when it next starts.`)) return;
+    : `Discard the trial: return "${name}" to the fleet default image?\n\nIt is not running, so it stays that way and moves onto the fleet default when it next starts.`, { yes: 'Discard', danger: true })) return;
   let r;
   try { r = await api(`/v1/agents/${id}`, { method: 'PATCH', body: { image: null } }); }
   catch (e) { $('rtErr').textContent = e.message; return; }
@@ -492,7 +492,7 @@ function askMgmtForImage() {
 /** `without`: its base packages (an import's), which every build otherwise lays on again, are let go of (HB-1562). */
 async function rebuildDerivedImage(name, without) {
   const pkgs = Array.isArray(without) ? without.filter(p => typeof p === 'string' && p) : [];
-  if (pkgs.length && !await askConfirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`)) return;
+  if (pkgs.length && !await askConfirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`, { yes: 'Rebuild without them', danger: true })) return;
   try {
     await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: pkgs.length ? { withoutBasePackages: true } : {} });
     toast(pkgs.length ? `Rebuilding ${name} without its base packages…` : `Rebuilding ${name}…`);
@@ -502,7 +502,7 @@ async function rebuildDerivedImage(name, without) {
 }
 
 async function deleteDerivedImage(name) {
-  if (!await askConfirm(`Delete derived image "${name}"? This removes it from docker.`)) return;
+  if (!await askConfirm(`Delete derived image "${name}"? This removes it from docker.`, { yes: 'Delete', danger: true })) return;
   try {
     await api(`/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' });
     toast(`Removed "${name}".`);

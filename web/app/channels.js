@@ -539,7 +539,7 @@ async function v2SkillsSetup(kind) {
   v2SkillsSyncAvailability(ctx);
   if (ctx.availability?.status !== 'checked' || !ctx.availability.skills.some(s => Array.isArray(s?.dependencies) && s.dependencies.some(d => d?.kind === kind))) return;
   const changed = ctx.choices.size !== ctx.data.selected.length || ctx.data.selected.some(id => !ctx.choices.has(id));
-  if (changed && !await askConfirm('Leave without saving these skill choices?')) return;
+  if (changed && !await askConfirm('Leave without saving these skill choices?', { yes: 'Discard changes', danger: true })) return;
   const id = ctx.id;
   v2SkillsClose(); openV2Agent(id, kind === 'google_accounts' ? 'knowledge' : 'advanced');
   const target = $(kind === 'google_accounts' ? 'paneEditConn' : 'v2Browser');
@@ -782,7 +782,7 @@ async function v2SetKeepLogins(id, on, el) {
         if (!current()) return;
         const list = who.length ? who.map((w) => `  • ${w}`).join('\n') : '  • nobody else: only you message it';
         if (!await askConfirm(`Keep ${name}'s logins?\n\nSites you sign in to in its browser stay signed in until you forget them. While they are, the agent can act as you there, and so can a web page that tricks it, or anyone who can message it:\n${list}\n\nIt can also copy a sign-in out of its browser. Sign it in only where you would let it act for you: never your email, bank or password manager. Logins are not in backups or downloads.\n\nIts browser starts again, empty: sign it in after.`)) { undo(); return; }
-      } else if (!await askConfirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`)) { undo(); return; }
+      } else if (!await askConfirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`, { yes: 'Stop keeping', danger: true })) { undo(); return; }
       const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'PUT', body: { keep: on } });
       if (!current()) return;
       toast(r?.message || (on ? 'It keeps its logins now.' : 'It keeps no logins now.'), 9000);
@@ -792,7 +792,7 @@ async function v2SetKeepLogins(id, on, el) {
 }
 async function v2ForgetLogins(id) {
   const name = v2Find(id)?.name ?? 'this agent';
-  if (!await askConfirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`)) return;
+  if (!await askConfirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`, { yes: 'Forget', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'DELETE' });
     toast(r?.message || 'Forgotten.', 9000);
@@ -1184,8 +1184,8 @@ async function chanRemove(id, kind) {
   const a = v2Find(id); const label = V2_CHAN_LABEL[kind];
   if (kind === 'telegram') return v2RemoveTelegram(id, a?.name || '', a?.botUsername || '');
   if (kind !== 'slack'
-    ? !await askConfirm(`Detach Discord from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on Discord and get a goodbye message. The bot is parked under Settings → Messaging, with its name and servers, ready for another agent. ${chanApplyNote(id)}`)
-    : !await askConfirm(`Detach ${label} from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on ${label} and get a goodbye message. The app is parked under Settings → Messaging, with its workspace and channels, ready for another agent. ${chanApplyNote(id)}`)) return;
+    ? !await askConfirm(`Detach Discord from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on Discord and get a goodbye message. The bot is parked under Settings → Messaging, with its name and servers, ready for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })
+    : !await askConfirm(`Detach ${label} from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on ${label} and get a goodbye message. The app is parked under Settings → Messaging, with its workspace and channels, ready for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'DELETE' });
     toast((r.parked ? `${label} detached — ${kind === 'slack' ? 'the app' : 'the bot'} is parked for another agent.` : `${label} detached.`) + (r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);

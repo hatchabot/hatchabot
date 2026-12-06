@@ -36,8 +36,8 @@ export interface AgentChecks {
   agentGone(id: string): boolean;
   /**
    * May this caller name arbitrary HOST paths (inspect / adopt / sharedPaths /
-   * fromWorkspace)? Only the account that owns the local host — i.e. the
-   * person who set the machine up. Those routes mount or read host
+   * fromWorkspace)? Only an owner of this machine (Store.isMachineOwner: the
+   * person who set it up). Those routes mount or read host
    * directories at uid 1000; the `sharePathProblem` blocklist protects a few
    * well-known secrets but is owner-blind, so on a shared box a second
    * account could otherwise mount another user's home and read it through
@@ -126,11 +126,7 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     reply.code(409).send({ error: 'Another operation is already running on this agent.' });
     return true;
   };
-  const ownsLocalHost = (req: FastifyRequest): boolean => {
-    const ownerId = ownerIdOf(req);
-    const local = store.listHosts(ownerId).find((h) => h.kind === 'local');
-    return !!local && local.ownerId === ownerId;
-  };
+  const ownsLocalHost = (req: FastifyRequest): boolean => store.isMachineOwner(ownerIdOf(req));
   // The scheduled tasks' routes (scheduleRoutes.ts) and the memory turns'
   // (memoryRoutes.ts): the gateway must be up, so each needs RUNNING.
   const runningAgent = (req: FastifyRequest, id: string, reply: FastifyReply, action = 'manage its scheduled tasks'): Agent | undefined => {

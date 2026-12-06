@@ -105,7 +105,7 @@ async function updateClass(id, field, value) {
   }
 }
 async function deleteClass(id, name) {
-  if (!await askConfirm(`Delete class "${name}"?\n\nAgents in it keep their current model/source — they just lose the class tag.`)) return;
+  if (!await askConfirm(`Delete class "${name}"?\n\nAgents in it keep their current model/source — they just lose the class tag.`, { yes: 'Delete', danger: true })) return;
   try {
     const r = await api(`/v1/agent-classes/${id}`, { method: 'DELETE' });
     // Members on the class's memory cap get the limits that now apply; one whose container said no keeps the old until a rebuild.

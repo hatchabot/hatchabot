@@ -193,8 +193,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
             '(same subscription, nothing mounted) — or use an API key or a local model.',
         });
       }
-      const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
-      if (localHost && localHost.ownerId !== ownerIdOf(req)) {
+      if (store.localHostId() && !ownsLocalHost(req)) {
         return reply.code(400).send({
           error:
             "This machine's Claude login belongs to the account that set the server up — " +

@@ -53,7 +53,9 @@ export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext
    */
   app.post<{ Params: { id: string } }>('/v1/agents/:id/push-definition', async (req, reply) => {
     const master = ownedAgent(req, req.params.id);
-    if (!master?.runtimeRef || master.state !== 'RUNNING') {
+    // Not the caller's, or not there: the answer every agent route gives (it said "Start the master", HB-1686).
+    if (!master) return reply.code(404).send({ error: 'Not found' });
+    if (!master.runtimeRef || master.state !== 'RUNNING') {
       return reply.code(409).send({ error: 'Start the master to push its definition.' });
     }
     // The master mid-operation (a restore, a move) has files that are not its

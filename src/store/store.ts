@@ -22,6 +22,7 @@ import type {
 import { assertTransition } from '../domain/stateMachine.js';
 import { SCHEMA_STEPS, applySchemaSteps, checkSchemaVersion, type SchemaStanding, type SchemaStep } from './schemaVersion.js';
 import { beginSchemaWork, copyBeforeSchemaSteps, type FolderRoom, type SchemaWork } from './schemaCopy.js';
+import { machineOwners } from './machineOwner.js';
 
 /**
  * What is kept for an agent across a restart (the `agent_holds` table,
@@ -1839,9 +1840,16 @@ export class Store {
       .run(h.id, h.ownerId, h.kind, h.provider, h.name, JSON.stringify(h.settings), h.createdAt);
   }
 
-  /** Who set this machine up: the owners of its local hosts. */
-  listAllLocalHostOwners(): string[] {
-    return (this.db.prepare(`SELECT DISTINCT owner_id FROM hosts WHERE kind = 'local' ORDER BY created_at`).all() as Array<{ owner_id: string }>).map((r) => r.owner_id);
+  /** Who owns this machine, the row's owner first: the one answer (machineOwner.ts). */
+  machineOwners(): string[] {
+    return machineOwners(this.db);
+  }
+  isMachineOwner(ownerId: string): boolean {
+    return this.machineOwners().includes(ownerId);
+  }
+  /** Is this machine the account's to run: a runner it added, or this one and the account an owner of it? */
+  ownsHost(host: Pick<Host, 'kind' | 'ownerId'>, ownerId: string): boolean {
+    return host.kind === 'local' ? this.isMachineOwner(ownerId) : host.ownerId === ownerId;
   }
 
   listHosts(ownerId: string): Host[] {
@@ -5337,13 +5345,12 @@ export class Store {
     return (this.db.prepare(`SELECT DISTINCT owner_id FROM agents WHERE state != 'DELETED'`).all() as any[]).map((r) => r.owner_id);
   }
 
-  /** The owner of the shared local host — the operator, who sees install-level
-   *  posture checks. undefined if no local host is registered. */
   /** The row for this machine, whoever set it up. */
   localHostId(): string | undefined {
     const r = this.db.prepare(`SELECT id FROM hosts WHERE kind = 'local' LIMIT 1`).get() as { id: string } | undefined;
     return r?.id;
   }
+  /** Whom that row belongs to: what the hand-over reads and moves. Who owns the machine is `machineOwners`. */
   localHostOwnerId(): string | undefined {
     const r = this.db.prepare(`SELECT owner_id FROM hosts WHERE kind = 'local' LIMIT 1`).get() as { owner_id: string } | undefined;
     return r?.owner_id;

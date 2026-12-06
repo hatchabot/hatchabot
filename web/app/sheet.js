@@ -125,7 +125,7 @@ async function v2SwitchAgent(id) {
   if (id === v2AgentId) return;
   const next = v2Find(id);
   if (!next || next.state === 'DELETED' || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
-  if (v2SheetUnsaved() && !await askConfirm('Discard unsaved changes and switch agents?')) {
+  if (v2SheetUnsaved() && !await askConfirm('Discard unsaved changes and switch agents?', { yes: 'Discard changes', danger: true })) {
     $('v2AgentSwitch').value = v2AgentId;
     return;
   }
@@ -452,7 +452,7 @@ async function v2AppRollback(id, btn) {
   void v2LoadApp(id, true);
 }
 async function v2AppRemove(id, name, btn) {
-  if (!await askConfirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`)) return;
+  if (!await askConfirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`, { yes: 'Stop', danger: true })) return;
   btn.disabled = true;
   try { const r = await api(`/v1/agents/${id}/app`, { method: 'DELETE' }); toast(`${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
   catch (e) { toast(e.message, 10000); }
@@ -854,7 +854,7 @@ async function v2UploadFiles(id, path, files) {
     try {
       let res = await put(false);
       if (res.status === 409) {
-        if (!await askConfirm(`${f.name} is already in this folder. Replace it?`)) continue;
+        if (!await askConfirm(`${f.name} is already in this folder. Replace it?`, { yes: 'Replace', danger: true })) continue;
         res = await put(true);
       }
       if (!res.ok) { const e = await res.json().catch(() => ({})); failed.push(`${f.name}: ${e.error || res.statusText}`); continue; }
@@ -1449,7 +1449,7 @@ async function v2AddTelegram(id, withToken) {
   }
 }
 async function v2RemoveTelegram(id, name, bot) {
-  if (!await askConfirm(`Detach @${bot} from "${name}"?\n\nIt keeps everything it knows, and you keep talking to it here. People who reach it on Telegram lose access and get a goodbye message. The bot goes back to your pool for another agent. ${chanApplyNote(id)}`)) return;
+  if (!await askConfirm(`Detach @${bot} from "${name}"?\n\nIt keeps everything it knows, and you keep talking to it here. People who reach it on Telegram lose access and get a goodbye message. The bot goes back to your pool for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${id}/telegram`, { method: 'DELETE' });
     toast(`@${bot} is back in your pool.${r?.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);

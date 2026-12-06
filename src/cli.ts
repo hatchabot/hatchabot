@@ -1605,7 +1605,7 @@ async function main() {
       }
       for (const a of rows) {
         const agents = store.listAgents(a.id).filter((x) => x.state !== 'DELETED').length;
-        console.log(`${a.username}${a.hostOwner ? '  (host owner)' : ''}${a.disabled ? '  [disabled]' : ''}  ${agents} agent${agents === 1 ? '' : 's'}`);
+        console.log(`${a.username}${store.isMachineOwner(a.id) ? '  (host owner)' : ''}${a.disabled ? '  [disabled]' : ''}  ${agents} agent${agents === 1 ? '' : 's'}`);
       }
       return;
     }

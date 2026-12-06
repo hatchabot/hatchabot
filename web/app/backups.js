@@ -106,7 +106,7 @@ async function runBackupNow() {
 }
 
 async function pruneBackup(date) {
-  if (!await askConfirm(`Delete the backup from ${date}? This can't be undone.`)) return;
+  if (!await askConfirm(`Delete the backup from ${date}? This can't be undone.`, { yes: 'Delete', danger: true })) return;
   try {
     await api(`/v1/backups/${date}`, { method: 'DELETE' });
     toast(`Deleted backup ${date}`);

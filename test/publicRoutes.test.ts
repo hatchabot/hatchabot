@@ -71,6 +71,25 @@ describe('public route classification', () => {
     expect(unnamed).toEqual([]);
   });
 
+  // A rule with `(/.*)?` names every route under it, so a route added there took its group's class
+  // without anyone choosing: 130 of 381 routes, 102 of them under /v1/agents, and the test above
+  // passed for each (HB-1689). So every route's class is written down, a line each.
+  it("every route's class is written down: a new route gets a line of its own, whatever rule names it (HB-1689)", () => {
+    const file = 'test/fixtures/public-route-classes.txt';
+    const pinned = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
+    const now = all().filter((l) => !l.startsWith('HEAD ')).map((l) => `${classOf(l)} ${l}`).sort();
+    expect({
+      [`add to ${file}, once the class is the one meant for it`]: now.filter((l) => !pinned.includes(l)),
+      [`take out of ${file}: the route is gone, or its class is another now`]: pinned.filter((l) => !now.includes(l)),
+    }).toEqual({
+      [`add to ${file}, once the class is the one meant for it`]: [],
+      [`take out of ${file}: the route is gone, or its class is another now`]: [],
+    });
+    expect(pinned, 'in order, one line a route').toEqual(now);
+    // A HEAD is its GET: Fastify answers it with the GET's handler, so it has the GET's class.
+    for (const l of all().filter((x) => x.startsWith('HEAD '))) expect(classOf(l), l).toBe(classOf(l.replace(/^HEAD /, 'GET ')));
+  });
+
   it('a route no rule names is refused', () => {
     expect(publicClassFor('GET', '/v1/something-new')).toBe('never');
     expect(publicClassFor('POST', '/v1/hosts/:id/brand-new-action')).toBe('step-up'); // a write under a machine group inherits its group's class
@@ -131,6 +150,25 @@ describe('public route classification', () => {
     ]) {
       expect(routes.has(line), `${line} is registered`).toBe(true);
       expect(classOf(line), line).toBe('step-up');
+    }
+  });
+
+  it('what lets someone in, sends an agent out or deletes it needs step-up; the everyday changes beside them do not (the owner chose, HB-1689)', () => {
+    for (const line of [
+      'DELETE /v1/agents/:id', 'POST /v1/agents/:id/send', 'POST /v1/agents/:id/push-definition', 'POST /v1/agents/:id/connections/attach',
+      'POST /v1/agents/:id/invites', 'POST /v1/agents/:id/members/known', 'POST /v1/agents/:id/web-chat/people', 'PUT /v1/agents/:id/members/:userId/web-chat',
+    ]) {
+      expect(routes.has(line), `${line} is registered`).toBe(true);
+      expect(classOf(line), line).toBe('step-up');
+    }
+    // Taking someone out, and taking a connection away, are the safe direction; approving a knock, skills,
+    // instructions and schedules were left as they are on purpose.
+    for (const line of [
+      'DELETE /v1/agents/:id/members/:userId', 'POST /v1/agents/:id/connections/detach', 'POST /v1/agents/:id/pairing/approve', 'POST /v1/agents/:id/members/:userId/reopen',
+      'PUT /v1/agents/:id/skills', 'PUT /v1/agents/:id/files/:name', 'POST /v1/agents/:id/crons', 'PATCH /v1/agents/:id', 'POST /v1/agents/:id/archive', 'POST /v1/agents',
+    ]) {
+      expect(routes.has(line), `${line} is registered`).toBe(true);
+      expect(classOf(line), line).toBe('signed-in');
     }
   });
 

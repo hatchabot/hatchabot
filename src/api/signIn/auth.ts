@@ -724,7 +724,7 @@ function registerAccountsAuth(app: FastifyInstance, opts: AuthOptions, changes: 
   registerLogoutEverywhere(app, changes.security);
 
   linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
-    const account = 'owner' in who ? store.listLocalAccounts().find((a) => a.hostOwner) : store.localAccountByUsername(who.user);
+    const account = 'owner' in who ? store.machineOwners().map((id) => store.localAccount(id)).find((a) => !!a) : store.localAccountByUsername(who.user);
     const r = signInLocalByLink(store, changes.localAccounts, opts.secret, req, reply, account);
     if (r.kind === 'session' && account) opts.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return r;
@@ -900,7 +900,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
   // on) signs in as in accounts mode.
   linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
     const store = opts.store!;
-    const ownerId = 'owner' in who ? store.localHostOwnerId() : store.identityOwnerForEmail(who.user);
+    const ownerId = 'owner' in who ? store.machineOwners().find((id) => id.startsWith('user-') || !!store.localAccount(id)) : store.identityOwnerForEmail(who.user);
     if (ownerId?.startsWith('user-')) {
       const email = store.emailForOwner(ownerId);
       if (process.env.HATCHABOT_ALLOWED_EMAILS?.trim() && allowedEmailProblem(email)) return { kind: 'refused', why: 'not-allowed' };

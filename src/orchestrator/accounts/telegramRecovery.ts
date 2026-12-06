@@ -48,10 +48,8 @@ export interface RecoveryAsker {
 }
 
 export interface TelegramRecoveryDeps {
-  store: Pick<Store, 'localAccountByUsername' | 'knownChannelUserId' | 'identityOfUserAnywhere' | 'listLocalAccounts' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent' | 'setLocalAccountClaim'>;
+  store: Pick<Store, 'localAccountByUsername' | 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent' | 'setLocalAccountClaim'>;
   secrets: Pick<SecretStore, 'get'>;
-  /** The public gate's owner rights (an admin as well as the host owner); false with no gate. */
-  hasOwnerRights: (accountId: string) => boolean;
   /** The app's addresses (reach/appAddress.ts): the private one, and the one links are made for. */
   appUrlFor: () => string | undefined;
   linkUrlFor: () => string | undefined;
@@ -176,7 +174,7 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     // Asked from the internet: a link that is still good stays as it is.
     if (fromPublic && account.claimCode && account.claimExpires && Date.parse(account.claimExpires) > Date.now()) return;
     // Owner rights are recovered at the private address only (accountsAuth.ts): no link is made from here.
-    const ownerFromPublic = fromPublic && (account.hostOwner || deps.hasOwnerRights(account.id));
+    const ownerFromPublic = fromPublic && store.isMachineOwner(account.id);
     const tgId = store.knownChannelUserId(account.id);
     const dcId = store.identityOfUserAnywhere(account.id, 'discord');
     if (!tgId && !dcId) return;
@@ -185,7 +183,7 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     // or the machine owner's (who can read every stored token here anyway).
     // Another member's pasted bot or Discord app would let THAT member read
     // the link back and take the account (night review, 2026-09-28).
-    const hostOwners = new Set(store.listLocalAccounts().filter((x) => x.hostOwner).map((x) => x.id));
+    const hostOwners = new Set(store.machineOwners());
     const mayCarry = (a: Agent) => a.ownerId === account.id || hostOwners.has(a.ownerId);
     // A bot that has already talked to this person — the manager first.
     const candidates = tgId ? store.listAllActiveAgents()
@@ -231,7 +229,7 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     }
     if (!routes.length) return;
 
-    const ownerRights = account.hostOwner || deps.hasOwnerRights(account.id);
+    const ownerRights = store.isMachineOwner(account.id);
     const code = ownerFromPublic ? undefined : randomBytes(16).toString('base64url');
     // The link they have now, if any: kept when this one reaches nobody.
     const before = { code: account.claimCode ?? null, expires: account.claimExpires ?? null };

@@ -182,7 +182,8 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
     localAccountByUsername: (u: string) => accounts.find((a) => a.username === u.toLowerCase()),
     knownChannelUserId: (id: string) => tg[id],
     identityOfUserAnywhere: () => undefined,
-    listLocalAccounts: () => accounts,
+    machineOwners: () => accounts.filter((a) => a.hostOwner).map((a) => a.id),
+    isMachineOwner: (id: string) => accounts.some((a) => a.id === id && a.hostOwner),
     listAllActiveAgents: () => [{ id: 'a1', ownerId: 'acct-owner', state: 'RUNNING', ops: true }],
     listAllowedChannelUserIds: () => ['424242', '434343'],
     getChannelForAgent: (_id: string, kind: string) => (kind === 'telegram' ? { secretRef: 'tg/a1', accountId: 'bot1' } : undefined),
@@ -195,7 +196,6 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
   const svc = createTelegramRecovery({
     store,
     secrets: { get: async () => BOT },
-    hasOwnerRights: () => false,
     appUrlFor: () => 'https://box.example-tailnet.ts.net',
     linkUrlFor: () => 'https://box.example-tailnet.ts.net:8443',
     connectorFor: () => undefined,
@@ -556,7 +556,7 @@ describe('people', () => {
     const calls: unknown[][] = [];
     const store = {
       listAccounts: (...a: unknown[]) => { calls.push(['all', ...a]); return [{ ownerId: 'x' }]; },
-      listHosts: () => [{ kind: 'local', ownerId: 'acct-owner' }],
+      machineOwners: () => ['acct-owner'],
       listRelatedAccounts: (...a: unknown[]) => { calls.push(['related', ...a]); return [{ ownerId: 'acct-owner' }]; },
     } as never;
     const people = createPeople({ store, providerFor: () => { throw new Error('not used'); } });

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { catArgv, cleanFileName, cleanRelPath, downloadName, inlineType, tarArgv, uploadAllowed } from '../../orchestrator/files/agentFiles.js';
 import { EDITABLE_FILES, type FileRefusal } from '../../orchestrator/files/coreFiles.js';
 import { MAX_FILE_BYTES } from '../../orchestrator/files/snapshots.js';
-import { NO_COMPRESS, type RouteContext } from '../routeContext.js';
+import { NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
 
 /**
  * PUT /v1/agents/:id/files/:name (HB-0814; was a cast of the body read for `content`):
@@ -25,7 +25,8 @@ const SaveCoreFile = z.object({ content: z.string() });
  * the agent files service (`ctx.files`, src/orchestrator/files/files.ts). A
  * download's headers and stream are made here. No hook; the raw body of an
  * upload is read by the `application/octet-stream` parser routes.ts registers
- * for the instance (its limit, HATCHABOT_FILE_MAX_MB, covers this route).
+ * for the instance, as far as the upload route says (`takesAFile`: up to
+ * HATCHABOT_FILE_MAX_MB).
  */
 export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { ownedAgent, busyNow } = ctx;
@@ -118,7 +119,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
   });
 
   /** Upload one file into a folder of the agent's home (raw body). */
-  app.put<{ Params: { id: string }; Querystring: { path?: string; name?: string; overwrite?: string } }>('/v1/agents/:id/fs/file', async (req, reply) => {
+  app.put<{ Params: { id: string }; Querystring: { path?: string; name?: string; overwrite?: string } }>('/v1/agents/:id/fs/file', takesAFile(FILE_MAX_BYTES), async (req, reply) => {
     const t = fsAgent(req, reply, req.params.id, req.query.path); if (!t) return reply;
     const name = cleanFileName(req.query.name);
     if (!name) return reply.code(400).send({ error: 'Give the file a plain name (no folders in it).' });

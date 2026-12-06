@@ -52,7 +52,7 @@ async function saveMediaKey() {
   } catch (e) { toast(e.message, 10000); }
 }
 async function removeMediaKey() {
-  if (!await askConfirm('Remove the shared Gemini key? Agents holding it keep it until their next Rebuild. A Gemini AI source\'s own key is unchanged. Browser Talk is configured separately.')) return;
+  if (!await askConfirm('Remove the shared Gemini key? Agents holding it keep it until their next Rebuild. A Gemini AI source\'s own key is unchanged. Browser Talk is configured separately.', { yes: 'Remove', danger: true })) return;
   try { await api('/v1/media-key', { method: 'DELETE' }); loadMediaKey(); }
   catch (e) { toast(e.message, 10000); }
 }
@@ -222,7 +222,7 @@ async function saveSearchKey() {
   } catch (e) { toast(e.message, 10000); }
 }
 async function removeSearchKey() {
-  if (!await askConfirm('Remove the fleet search key? Agents move to DuckDuckGo within a few minutes.')) return;
+  if (!await askConfirm('Remove the fleet search key? Agents move to DuckDuckGo within a few minutes.', { yes: 'Remove', danger: true })) return;
   try { await api('/v1/search-key', { method: 'DELETE' }); loadSearchKey(); }
   catch (e) { toast(e.message, 10000); }
 }

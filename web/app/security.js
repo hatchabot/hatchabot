@@ -217,7 +217,7 @@ async function loadCliTokens() {
 }
 
 async function revokeCliToken(id, label) {
-  if (!await askConfirm(`Revoke the "${label}" token?\n\nAnything signed in with it — a terminal, a cluster server — stops working immediately.`)) return;
+  if (!await askConfirm(`Revoke the "${label}" token?\n\nAnything signed in with it — a terminal, a cluster server — stops working immediately.`, { yes: 'Revoke', danger: true })) return;
   try { await api(`/v1/cli-tokens/${id}`, { method: 'DELETE' }); toast('Revoked.'); loadCliTokens(); }
   catch (e) { toast(e.message); }
 }

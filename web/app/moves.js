@@ -28,7 +28,7 @@ async function addPeer() {
 }
 
 async function delPeer(id, name) {
-  if (!await askConfirm(`Forget "${name}"? Agents already moved there are unaffected.`)) return;
+  if (!await askConfirm(`Forget "${name}"? Agents already moved there are unaffected.`, { yes: 'Forget', danger: true })) return;
   try { await api(`/v1/peers/${id}`, { method: 'DELETE' }); await renderPeers(); }
   catch (e) { toast(e.message); }
 }

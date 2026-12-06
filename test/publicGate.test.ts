@@ -267,7 +267,7 @@ describe('before sign-in, the public address reads almost nothing', () => {
     await h.addAccount('owner', { owner: true });
     await h.app.publicAccess!.evaluate();
     const post = (headers: Record<string, string>, body: Buffer | string) => fetch(`http://127.0.0.1:${h!.port}/v1/login`, { method: 'POST', headers: { 'x-forwarded-for': '203.0.113.9', ...headers }, body });
-    // The app accepts hundreds of megabytes of application/octet-stream on any route (imports, uploads).
+    // Stricter than the private address, which reads a megabyte on a route that takes no file (HB-1688).
     expect((await post({ 'content-type': 'application/octet-stream' }, Buffer.alloc(300 * 1024, 0x41))).status).toBe(413);
     expect((await post({ 'content-type': 'application/json' }, JSON.stringify({ username: 'x', password: 'y'.repeat(300 * 1024) }))).status).toBe(413);
     // Never read at all: the answer comes although the body is never sent.
@@ -279,6 +279,11 @@ describe('before sign-in, the public address reads almost nothing', () => {
     expect((await h.pub('/v1/login', { body: { username: 'nobody', password: 'wrong' } })).status).toBe(401);
     const priv = await h.app.inject({ method: 'POST', url: '/v1/login', headers: { 'content-type': 'application/octet-stream' }, payload: Buffer.alloc(300 * 1024, 0x41) });
     expect(priv.statusCode).not.toBe(413);
+    // …which are its megabyte, before sign-in too: it held up to the Files cap for a route that takes no file (HB-1688).
+    for (const type of ['application/octet-stream', 'application/x-made-up']) {
+      const large = await h.app.inject({ method: 'POST', url: '/v1/login', headers: { 'content-type': type }, payload: Buffer.alloc(2 * 1024 * 1024, 0x41) });
+      expect([large.statusCode, type]).toEqual([413, type]);
+    }
   }, 30_000);
 
   it('an address the router cannot decode gets a bare 400 and never reaches the app', async () => {

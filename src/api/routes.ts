@@ -112,7 +112,7 @@ import { createHatchabotAgent } from '../orchestrator/ops/hatchabotAgent.js';
 import { createOwnerNotes, type OwnerNotes } from '../orchestrator/ops/ownerNotes.js';
 import { createTrace } from '../orchestrator/coordination/trace.js';
 import { sixAtATimeWhenReady } from '../util/queues.js';
-import { HOST_GOING, IMAGE_TAG_RE, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, type RouteContext } from './routeContext.js';
+import { HOST_GOING, IMAGE_TAG_RE, IMPORT_WITH_VALUES, type RouteContext } from './routeContext.js';
 import { ownerChatRoutes, tellOwner } from '../channels/notify.js';
 
 /** The largest file (or folder as .tar.gz) that moves through an agent's Files tab, either way. */
@@ -287,12 +287,12 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     return payload;
   });
 
-  // Agent archives arrive as raw bytes (import). The ceiling is what an
-  // import can accept at all (transfer.ts's MAX_STATE_BYTES, base64-inflated)
-  // — a bigger body only ever sat in memory to be refused (26th audit).
+  // Agent archives and Files uploads arrive as raw bytes. How much of a body
+  // is read is the route's to say (`takesAFile`, routeContext.ts), not the
+  // parser's: with the limit here, every route held it in memory (HB-1688).
   app.addContentTypeParser(
     'application/octet-stream',
-    { parseAs: 'buffer', bodyLimit: Math.max(272 * 1024 * 1024, FILE_MAX_BYTES) }, // imports, and Files uploads up to their own cap
+    { parseAs: 'buffer' },
     (_req, body, done) => done(null, body),
   );
   // An import with a template's setup answers (HB-0093): one line of JSON
@@ -300,7 +300,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // import route takes it; the answers in the address passed Node's 16 KB limit.
   app.addContentTypeParser(
     IMPORT_WITH_VALUES,
-    { parseAs: 'buffer', bodyLimit: 272 * 1024 * 1024 + IMPORT_HEAD_MAX_BYTES },
+    { parseAs: 'buffer' },
     (req, body, done) => {
       if (req.routeOptions?.url === '/v1/agents/import') return done(null, body);
       done(Object.assign(new Error(`Unsupported Media Type: ${IMPORT_WITH_VALUES}`), { statusCode: 415 }), undefined);
@@ -311,7 +311,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   // proxy saw it (audit, 2026-10-23). Every other route keeps its 415.
   app.addContentTypeParser(
     '*',
-    { parseAs: 'buffer', bodyLimit: Math.max(64 * 1024 * 1024, FILE_MAX_BYTES) },
+    { parseAs: 'buffer' },
     (req, body, done) => {
       if ((req.routeOptions?.url ?? '').startsWith('/v1/agents/:id/ui/')) return done(null, body);
       done(Object.assign(new Error(`Unsupported Media Type: ${String(req.headers['content-type'] ?? '')}`), { statusCode: 415 }), undefined);
@@ -838,7 +838,7 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
   const machineSettings = createMachineSettings({
     store, secrets, providerFor, trace, isBusy, inLimitsTurn,
     notify: (headline, detail) => {
-      const owner = store.listAllLocalHostOwners()[0];
+      const owner = store.machineOwners()[0];
       if (owner) void opsPush.waiting(owner, headline, detail, { note: true });
     },
     info: (event, detail) => app.log.info(detail, event),
@@ -957,7 +957,6 @@ export async function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promi
     supervised: () => !!(process.env.INVOCATION_ID || process.env.XPC_SERVICE_NAME),
     restartOn: () => !process.env.VITEST,
     exit: () => process.exit(0),
-    hasOwnerRights: (accountId) => app.publicAccess?.hasOwnerRights(accountId) ?? false,
     appUrlFor, linkUrlFor,
     connectorFor,
     telegramFetch: () => deps.oauthFetch ?? fetch,

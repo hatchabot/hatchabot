@@ -614,7 +614,7 @@ async function addTodo(boxId = 'v2TodoNew') {
   } catch (e) { toast(e.message); }
 }
 async function removeTodo(id, name) {
-  if (!await askConfirm(`Remove "${name}" from the plan?`)) return;
+  if (!await askConfirm(`Remove "${name}" from the plan?`, { yes: 'Remove', danger: true })) return;
   try {
     await api(`/v1/agent-todos/${id}`, { method: 'DELETE' });
     await loadTodos();

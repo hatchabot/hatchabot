@@ -492,6 +492,18 @@ export const IMAGE_TAG_RE = /^(?:[a-z0-9][a-z0-9.-]*:[0-9]{1,5}\/)?[a-z0-9][a-z0
  *  console proxy (review, 2026-09-29). */
 export const NO_COMPRESS = { compress: false } as const;
 
+/**
+ * The option of a route that takes a file's bytes: how much of a body it reads. That is an
+ * import's .hatchabot file as large as an import can accept at all (transfer.ts's
+ * MAX_STATE_BYTES, base64-inflated: 272 MB) with its answers' line, or a Files upload up to
+ * its own cap (HATCHABOT_FILE_MAX_MB), whichever is more. Only a route that names this reads
+ * so much: every other one reads Fastify's megabyte, so a body its handler would only refuse
+ * never sits in memory first, before sign-in either (HB-1688; test/bodyLimits.test.ts lists
+ * the routes).
+ */
+export const takesAFile = (fileMaxBytes: number): { bodyLimit: number } =>
+  ({ bodyLimit: Math.max(272 * 1024 * 1024 + IMPORT_HEAD_MAX_BYTES, fileMaxBytes) });
+
 /** A page size from the query: a whole number in 1–max, else `def`. A
  *  fractional one reached SQLite's LIMIT as 1.5 and failed with a 500
  *  (audit, 2026-10-22). */

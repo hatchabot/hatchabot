@@ -17,9 +17,11 @@
  *                few minutes: machine-level and dangerous actions.
  *   never        refused at the public address whoever asks.
  *
- * A route no rule names is `never`: a route added later is closed to the
- * internet until someone classifies it here, and test/publicRoutes.test.ts
- * fails until they do.
+ * A route no rule names is `never`: closed to the internet until someone
+ * classifies it here. A route under a group's pattern (`(/.*)?`) takes the
+ * group's class. Either way test/publicRoutes.test.ts fails until the route
+ * has its line, with its class, in test/fixtures/public-route-classes.txt:
+ * no route's class is one nobody chose (HB-1689).
  */
 export type PublicClass = 'open' | 'second-step' | 'signed-in' | 'step-up' | 'never';
 
@@ -157,6 +159,16 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   r(['POST', 'DELETE'], /^\/v1\/(discord-bots|slack-apps)(\/.*)?$/, 'step-up', 'Bot pools (they hold bot tokens)'),
   r(['POST'], /^\/v1\/agents\/:id\/(channel-token|channel\/swap|channels\/:kind\/swap|telegram)$/, 'step-up', 'Bot pools (they hold bot tokens)'),
   r(['POST', 'PATCH'], /^\/v1\/agents\/:id\/channels\/:kind$/, 'step-up', 'Bot pools (they hold bot tokens)'),
+
+  // ---- step-up: what lets someone in, sends an agent out, or is not undone -----
+  // The owner chose these one by one (2026-12-05, HB-1689): rare, and what a borrowed
+  // session should not reach. Approving a knock, an agent's skills, its instructions and
+  // its schedules stay signed-in: chat is, and an agent told to in chat changes those itself.
+  r(['DELETE'], /^\/v1\/agents\/:id$/, 'step-up', 'Deleting an agent'),
+  r(['POST'], /^\/v1\/agents\/:id\/(send|push-definition)$/, 'step-up', "Sending an agent to someone here, and pushing a master's definition to its copies"),
+  r(['POST'], /^\/v1\/agents\/:id\/connections\/attach$/, 'step-up', 'Giving an agent a Google connection'),
+  r(['POST'], /^\/v1\/agents\/:id\/(invites|members\/known|web-chat\/people)$/, 'step-up', 'Letting a person into an agent (an invitation, someone already here, web chat)'),
+  r(['PUT'], /^\/v1\/agents\/:id\/members\/:userId\/web-chat$/, 'step-up', 'Letting a person into an agent (an invitation, someone already here, web chat)'),
 
   // The management agent's change cards: confirming one executes it, and it may be machine-level.
   r(['POST'], /^\/v1\/proposals\/:id\/:verb$/, 'step-up', 'Confirming a change the management agent proposed'),

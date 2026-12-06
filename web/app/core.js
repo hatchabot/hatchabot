@@ -439,10 +439,12 @@ $('choiceDlg').addEventListener('close', () => { if (!$('choiceDlg').open) choic
  * `yes` (Cancel and OK, a browser's words, unless given). Resolves true on Yes; false on No, Esc, or the dialog
  * closed any other way. Yes has the focus, as OK has in a browser's confirm(), so Enter says yes and Esc no; the
  * element that had the focus has it back once it is answered. A question asked while one is open waits its turn.
+ * A question whose yes takes something away names it there, `yes: 'Delete'`, with `danger: true` for the page's
+ * danger style (HB-1637): the button says what a press does, and test/destructiveQuestions.test.ts holds them to it.
  */
 let confirmTurn = Promise.resolve(), confirmAnswer = null;
-function askConfirm(text, { yes = 'OK', no = 'Cancel' } = {}) {
-  return askInConfirmDlg(text, yes, no, null);
+function askConfirm(text, { yes = 'OK', no = 'Cancel', danger = false } = {}) {
+  return askInConfirmDlg(text, yes, no, null, danger);
 }
 /**
  * The page's own prompt() (HB-1626): `text` asked in the same dialog as askConfirm, with a field under it holding
@@ -454,11 +456,12 @@ function askText(text, { value = '', placeholder = '', yes = 'OK', no = 'Cancel'
   return askInConfirmDlg(text, yes, no, { value: String(value ?? ''), placeholder: String(placeholder ?? '') });
 }
 /** One question in #confirmDlg once the one before is answered: a yes or no, or with `field`, a text (askConfirm, askText). */
-function askInConfirmDlg(text, yes, no, field) {
+function askInConfirmDlg(text, yes, no, field, danger = false) {
   const asked = confirmTurn.then(() => new Promise((resolve) => {
     const dlg = $('confirmDlg'), input = $('confirmField'), back = document.activeElement;
     $('confirmText').textContent = text;
     $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
+    $('confirmYes').className = danger ? 'danger' : 'primary';
     input.hidden = !field;
     input.value = field?.value ?? ''; input.placeholder = field?.placeholder ?? '';
     confirmAnswer = (said) => {

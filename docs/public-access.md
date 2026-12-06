@@ -398,6 +398,10 @@ reads inside the agent (docs/access-overview-design.md).
 | step-up | Choosing how an interrupted move or import ends (put it back, try again, it arrived) |
 | step-up | Creating the management agent |
 | step-up | Bot pools (they hold bot tokens) |
+| step-up | Deleting an agent |
+| step-up | Sending an agent to someone here, and pushing a master's definition to its copies |
+| step-up | Giving an agent a Google connection |
+| step-up | Letting a person into an agent (an invitation, someone already here, web chat) |
 | step-up | Confirming a change the management agent proposed |
 | never | First run: creating the first account |
 | never | Agent-to-agent calls (agents reach Hatchabot inside the machine) |
@@ -413,7 +417,9 @@ Before sign-in (open and second-step routes) a body over 256 KB is refused
 by its declared length and never read, a body with no declared length is
 refused on every route, and a body that has not arrived within 15 seconds
 closes the connection (the listener otherwise allows a request ten minutes,
-for a signed-in upload). The public listener holds at most 512 connections
+for a signed-in upload). At the private address a route that takes no file
+reads at most a megabyte, before sign-in too; only an upload, an import, a
+restore and the console read more, and those are behind sign-in. The public listener holds at most 512 connections
 at once; more are refused at the door, so a flood there cannot take the
 process's memory or file descriptors, and with them the private address. `/v1/config` leaves out the private address and the
 provider's notice there (`publicConfigView` in `src/orchestrator/reach/appConfig.ts`).

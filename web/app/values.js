@@ -165,7 +165,7 @@ async function resetSetupValues() {
   const f = sheetSave();
   const a = agents.find(x => x.id === f.id);
   if (!a) return;
-  if (!await askConfirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.')) return;
+  if (!await askConfirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.', { yes: 'Reset', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { reset: true } });
     f.say(r?.warning ? `Reset to defaults, but ⚠ ${r.warning}` : 'Reset to defaults.', r?.warning ? 12000 : undefined);

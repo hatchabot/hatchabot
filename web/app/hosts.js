@@ -91,7 +91,7 @@ async function loadEmbedder() {
   } catch (e) { st.textContent = `· ${e.message}`; }
 }
 async function embedderAction(action, hostId) {
-  if (action === 'stop' && !await askConfirm(`Stop the memory search service${hostId ? ' on that machine' : ''}?\n\nEvery agent that uses it loses memory search until it is started again, and their rebuilds wait for it. It stays stopped — for everyone — until you start it.`)) return;
+  if (action === 'stop' && !await askConfirm(`Stop the memory search service${hostId ? ' on that machine' : ''}?\n\nEvery agent that uses it loses memory search until it is started again, and their rebuilds wait for it. It stays stopped — for everyone — until you start it.`, { yes: 'Stop', danger: true })) return;
   const st = hostId ? $(`hostembed-${hostId}`) : $('embedStatus');
   if (st) st.textContent = action === 'stop' ? '· stopping…' : hostId ? '· starting (the first start copies the model over, a minute or two)…' : '· starting (the first start fetches the model)…';
   const acts = hostId ? $(`hostembedacts-${hostId}`) : $('embedActions');
@@ -236,7 +236,7 @@ async function addHost() {
 }
 
 async function drainHost(id, name) {
-  if (!await askConfirm(`Drain "${name}"? Every running agent on it is stopped (take the runner out of service). You can delete or move them afterward.`)) return;
+  if (!await askConfirm(`Drain "${name}"? Every running agent on it is stopped (take the runner out of service). You can delete or move them afterward.`, { yes: 'Drain', danger: true })) return;
   try {
     const r = await api(`/v1/hosts/${id}/drain`, { method: 'POST', body: {} });
     await loadHosts();
@@ -247,14 +247,14 @@ async function drainHost(id, name) {
 }
 
 async function deleteHost(id, name) {
-  if (!await askConfirm(`Remove runner "${name}"? Agents can no longer be placed there.`)) return;
+  if (!await askConfirm(`Remove runner "${name}"? Agents can no longer be placed there.`, { yes: 'Remove', danger: true })) return;
   try {
     let r;
     try { r = await api(`/v1/hosts/${id}`, { method: 'DELETE' }); }
     catch (e) {
       // An image copy under way to it: Remove anyway stops it (HB-1254); waiting for it took up to hours.
       if (e.code !== 'image_copy') throw e;
-      if (!await askConfirm(`${e.message}\n\nRemove anyway? That stops the copy to "${name}" where it is.`)) { toast('Not removed.', 6000); return; }
+      if (!await askConfirm(`${e.message}\n\nRemove anyway? That stops the copy to "${name}" where it is.`, { yes: 'Remove anyway', danger: true })) { toast('Not removed.', 6000); return; }
       r = await api(`/v1/hosts/${id}`, { method: 'DELETE', body: { stopImageCopy: true } });
     }
     await loadHosts();

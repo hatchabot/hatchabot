@@ -35,14 +35,17 @@
         copyBtn.click();
         await until(() => [...document.querySelectorAll('.toast, #toastBox')].some((t) => /expires/.test(t.textContent) || t.textContent.includes('/?claim=madeup')));
         ok('and never claims 48 hours', ![...document.querySelectorAll('.toast, #toastBox')].some((t) => t.textContent.includes('48 hours')));
-        // A new invitation, from the row itself.
+        // A new invitation, from the row itself. The clipboard never answers (a tab without focus, a question
+        // the browser put to the person): the row does not wait for it (HB-1694).
         window.__answer = { 'POST /v1/local-accounts/la-4/reset-link': [{ body: { username: 'robin', claimPath: '/?claim=fresh', expiresAt: soon } }] };
         window.__override['/v1/local-accounts'] = rows().map((a) => (a.id === 'la-4' ? { ...a, pending: true, invitationExpired: false, claimPath: '/?claim=fresh', claimExpires: soon } : a));
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: () => new Promise(() => {}) } });
         [...robin.querySelectorAll('button')].find((b) => b.textContent.includes('Send a new invitation')).click();
         await until(() => document.getElementById('acctInviteOut').textContent.includes('/?claim=fresh'));
         await until(() => row('robin').textContent.includes('invitation not accepted yet'));
-        ok('the row is pending again', [...row('robin').querySelectorAll('button')].some((b) => b.textContent.includes('Copy invitation')));
+        ok('the row is pending again, with the clipboard still silent', [...row('robin').querySelectorAll('button')].some((b) => b.textContent.includes('Copy invitation')));
       } finally {
+        delete navigator.clipboard; // the browser's own again
         Object.assign(appConfig, was);
         delete window.__override['/v1/local-accounts']; delete window.__override['/v1/local-accounts/me'];
         window.__answer = {};

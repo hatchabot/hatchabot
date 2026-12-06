@@ -191,7 +191,7 @@ async function addPoolBot() {
 }
 
 async function removePoolBot(username) {
-  if (!await askConfirm(`Delete @${username} from the pool?\n\nHatchabot discards its stored token and forgets the bot. The bot itself still exists — remove it for good at @BotFather → /mybots → /deletebot, which also frees one of your ~20 bot slots.`)) return;
+  if (!await askConfirm(`Delete @${username} from the pool?\n\nHatchabot discards its stored token and forgets the bot. The bot itself still exists — remove it for good at @BotFather → /mybots → /deletebot, which also frees one of your ~20 bot slots.`, { yes: 'Delete', danger: true })) return;
   try {
     await api(`/v1/pool/${encodeURIComponent(username)}`, { method: 'DELETE' });
     await loadPool();
@@ -280,7 +280,7 @@ async function recheckPoolApp(kind, id, btn) {
 }
 async function removePoolApp(kind, id, name) {
   const U = POOL_UI[kind];
-  if (!await askConfirm(`Delete ${name} from the pool?\n\nHatchabot discards its stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists — remove it for good at ${U.label}.`)) return;
+  if (!await askConfirm(`Delete ${name} from the pool?\n\nHatchabot discards its stored token${kind === 'slack' ? 's' : ''}. The ${kind === 'slack' ? 'app' : 'bot'} itself still exists — remove it for good at ${U.label}.`, { yes: 'Delete', danger: true })) return;
   try { await api(`${U.path}/${encodeURIComponent(id)}`, { method: 'DELETE' }); await loadPoolPane(kind); }
   catch (e) { toast(e.message, 10000); }
 }

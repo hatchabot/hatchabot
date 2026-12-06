@@ -28,7 +28,7 @@ export type RosterRow = {
 };
 
 export interface PeopleDeps {
-  store: Pick<Store, 'listAllActiveAgents' | 'listMemberships' | 'listAccounts' | 'listHosts' | 'listRelatedAccounts'>;
+  store: Pick<Store, 'listAllActiveAgents' | 'listMemberships' | 'listAccounts' | 'machineOwners' | 'listRelatedAccounts'>;
   providerFor: (hostId: string) => RuntimeProvider;
 }
 
@@ -147,8 +147,7 @@ export function createPeople(deps: PeopleDeps): People {
     roster,
     addressees: (me, ownsMachine) => {
       if (ownsMachine()) return { accounts: store.listAccounts(me) };
-      const hostOwner = store.listHosts(me).find((h) => h.kind === 'local')?.ownerId;
-      return { accounts: store.listRelatedAccounts(me, hostOwner ? [hostOwner] : []) };
+      return { accounts: store.listRelatedAccounts(me, store.machineOwners()) };
     },
   };
 }

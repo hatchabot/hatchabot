@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
-import type { Agent } from '../../domain/types.js';
+import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
@@ -19,9 +19,9 @@ import { exportAgent, importAgent, ownersModel, peekFormat, TemplateTaskRefused,
  * of whoever owns the machine it lands on: building runs the recipe's lines
  * here as root (the same privilege as making a derived image).
  */
-export const imageChoice = (q: string | undefined, host: { ownerId: string }, ownerId: string) => ({
+export const imageChoice = (q: string | undefined, mayBuild: boolean) => ({
   image: q === 'build' || q === 'drop' ? (q as 'build' | 'drop') : undefined,
-  mayBuild: host.ownerId === ownerId,
+  mayBuild,
 });
 
 /**
@@ -55,7 +55,7 @@ export interface Copies {
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
   isTemplate(data: Buffer): Promise<boolean>;
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
-  importCopy(host: { id: string; ownerId: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void }): Promise<Agent>;
+  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
   importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
@@ -254,7 +254,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       // No id yet — trace() picks it up from the orchestrator's log detail.
       { store, secrets, provider: providerFor(host.id), channel: deps.channel, log: trace(), embedder: deps.embedder() },
       body,
-      { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, host, o.ownerId), verifyToken: deps.verifyImportedToken,
+      { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, store.ownsHost(host, o.ownerId)), verifyToken: deps.verifyImportedToken,
         onOperation: o.onOperation, watchOwner: watchImportedOwner },
     ),
 

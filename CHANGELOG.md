@@ -2,6 +2,28 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.203.0] — 2026-12-06
+
+### Upgrading
+- A tab left open across the upgrade shows "Hatchabot was just upgraded. Reload to finish.": press Reload. Agents need no rebuild, and nothing changes in the database or in `.env`.
+
+### Security
+- A request's body is read only as far as its route takes: a megabyte, unless the route takes a file (saving a file in Files, importing or restoring an agent, and the console's uploads, all behind sign-in). Before, the server read a body of up to hundreds of megabytes before the route could refuse it, also from someone not signed in at the private address.
+- At the public address, five changes ask for the second factor again, as signing in there does: deleting an agent, sending an agent to someone here, pushing a master's definition, giving an agent a Google connection, and letting a person in (an invitation, adding someone already here, web chat for a member). Nothing changes while public access is off.
+
+### Changed
+- A question whose yes takes something away says what on its button, in red: Delete, Remove, Revoke, Disconnect, Sign out and the like, instead of OK. Cancel, Esc and Enter work as before.
+
+### Fixed
+- Who owns the machine has one answer everywhere. An owner account made with `hatchabot accounts create --host-owner` on a machine whose owner signs in with Google could manage the people here while every machine setting refused it; it now has both. With accounts, the first account is the machine's owner even when the machine's record still names the stand-in owner it replaced.
+- Pushing a master's definition to an agent that is not yours answers "Not found", as every other change to it does, instead of saying to start the master.
+- After Send a new invitation in Settings → People, the person's row says "invitation not accepted yet" at once. It could go on saying "invitation expired" while the browser was slow to copy the link, or never answered.
+
+### For developers
+- `test/fixtures/route-callers.txt` says who may call each route (its owner, a member, the machine's owner, any account), and `test/otherAccountSweep.test.ts` asks every route as another account, as a member and as the owner and holds each to its line; `test/fixtures/public-route-classes.txt` gives each route's class at the public address. A new route fails both until it has its lines.
+- `src/store/machineOwner.ts` is the one answer to who owns the machine (`Store.machineOwners`, `isMachineOwner`, `ownsHost`); `test/machineOwner.test.ts` asks it in each sign-in mode.
+- A test that sends console requests opens its own gateway on a free port, never one in the range the machine's agents use.
+
 ## [2.202.0] — 2026-12-05
 
 ### Upgrading
