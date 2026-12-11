@@ -1,22 +1,25 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { pbkdf2 } from 'node:crypto';
-import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { execFile, execFileSync, spawn, type ChildProcess, type ExecFileOptions, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
+import { dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import { IMAGE_FACTS_FORMAT } from '../src/providers/provider.js';
 import { baseProblem, buildDerivedImage, checkTag, removeDerivedImage, deriveTag, dockerfileProblem, openBuildLog, readLogTail, recipeStamp, renderDockerfile, runFlags } from '../src/orchestrator/machines/derivedImage.js';
 import { derivedNameProblem } from '../src/domain/derivedImageName.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { buildRecipeOn } from '../src/orchestrator/machines/imageRecipe.js';
+import { descendants } from '../src/util/processTree.js';
+import { scriptEnv } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Derived images: an owner builds `FROM hatchabot-runtime:<base>` + their own
@@ -423,18 +426,43 @@ describe("a RUN --network=host in a derived image's lines is refused, and Docker
   });
 
   let dir: string;
-  let was: { PATH?: string; HOME?: string };
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-derive-net-'));
-    was = { PATH: process.env.PATH, HOME: process.env.HOME };
+    dir = mkdtempSync(resolve(tmpdir(), 'hb-derive-net-'));
     mkdirSync(join(dir, 'bin'));
-    process.env.PATH = join(dir, 'bin');
-    process.env.HOME = dir;
+    useDockerFixture(dir);
   });
   afterEach(() => {
-    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(dir, { recursive: true, force: true });
   });
+  const exitedCleanly = (child: ChildProcess) => expect(once(child, 'close')).resolves.toEqual([0, null]);
+  it.each([
+    { call: 'spawn with argv', run: () => exitedCleanly(spawn('docker', ['spawn'])), args: ['spawn'] },
+    { call: 'spawn with options', run: (bin: string) => exitedCleanly(spawn(bin, { stdio: 'pipe' })), args: [] },
+    { call: 'execFile with a callback', run: (bin: string) => new Promise<void>((resolve, reject) => {
+      execFile(bin, err => err ? reject(err) : resolve());
+    }), args: [] },
+    { call: 'promisified execFile with argv', run: (bin: string) => promisify(execFile)(bin, ['exec']), args: ['exec'] },
+    { call: 'promisified execFile with options', run: async (bin: string) => {
+      const { stdout } = await promisify(execFile)(bin, { encoding: 'buffer' });
+      expect(Buffer.isBuffer(stdout)).toBe(true);
+    }, args: [] },
+  ])('runs the Docker shim through $call in the fixture with only its environment', async ({ run, args }) => {
+    const bin = join(dir, 'bin', 'docker');
+    const coverage = join(dir, 'coverage');
+    mkdirSync(coverage);
+    vi.stubEnv('NODE_V8_COVERAGE', coverage);
+    vi.stubEnv('NODE_OPTIONS', '--no-warnings');
+    writeFileSync(bin, `#!${process.execPath}
+const { HOME, PATH, TMPDIR, NODE_OPTIONS } = process.env;
+require('node:fs').writeFileSync(process.argv[1] + '.json', JSON.stringify({ cwd: process.cwd(), HOME, PATH, TMPDIR, NODE_OPTIONS, args: process.argv.slice(2) }));
+`, { mode: 0o755 });
+    await run(bin);
+    expect(JSON.parse(readFileSync(bin + '.json', 'utf8'))).toEqual({
+      cwd: realpathSync(dir), HOME: dir, PATH: join(dir, 'bin'), TMPDIR: dir, args,
+    });
+    expect(readdirSync(coverage)).toEqual([]);
+  });
+
   /** A made-up docker that notes each command's words; no real docker runs. Its build fails when `fail`. */
   const fake = (fail: boolean) => {
     const calls = join(dir, 'calls');
@@ -462,7 +490,7 @@ if (a[0] === 'build' && ${fail}) { process.stderr.write('fixture: not built\\n')
 
   it("a recipe's build on a machine (a move's, an import's) asks docker for none either", async () => {
     const d = fake(false);
-    const p = new LocalDockerProvider({ docker: d.bin, image: 'hatchabot-runtime:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: d.bin, image: 'hatchabot-runtime:latest' });
     expect(await p.buildImage('hatchabot-runtime-check:derived-media', 'FROM hatchabot-runtime:2026.9.8\nUSER root\nRUN true\nUSER node\n', { 'org.hatchabot.derived': 'media' })).toEqual({ ok: true });
     const [build, ...more] = d.builds();
     expect(more).toEqual([]);
@@ -791,18 +819,11 @@ describe('Store derived_images', () => {
   });
 });
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 const OWNER = 'user-owner';
 const OTHER = 'user-other';
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld();
   // The local host, owned by OWNER — what ownsLocalHost checks.
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-opus-4-8'], secretRef: 'ai/p1', createdAt: 'now' });
@@ -811,11 +832,7 @@ async function world() {
   // Deterministic stub builder — no docker. Records calls and reports success.
   const builds: string[] = [];
   const asked: Array<{ name: string; basePackages?: readonly string[]; dockerfile: string }> = [];
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', new MockProvider()]]),
+  await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     buildImage: async (opts: any) => { builds.push(opts.name); asked.push(opts); return { ok: true }; },
     removeImage: async () => ({ ok: true }), // no docker rmi here: CI runners may have no docker
@@ -986,15 +1003,11 @@ describe('DELETE /v1/images/:name', () => {
 
 describe("removing a derived image's image", () => {
   let dir: string;
-  let was: { PATH?: string; HOME?: string };
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-derive-rmi-'));
-    was = { PATH: process.env.PATH, HOME: process.env.HOME };
-    process.env.PATH = join(dir, 'bin');
-    process.env.HOME = dir;
+    dir = mkdtempSync(resolve(tmpdir(), 'hb-derive-rmi-'));
+    useDockerFixture(dir);
   });
   afterEach(() => {
-    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(dir, { recursive: true, force: true });
   });
   /** A made-up docker whose `rmi` of each name answers as `answers` says (default: removed). No real docker runs. */
@@ -1050,13 +1063,10 @@ describe("a derived image named no base, on a fleet whose default is pinned by d
     const pin = `hatchabot-runtime@sha256:${'ab'.repeat(32)}`;
     process.env.HATCHABOT_IMAGE = pin;
     try {
-      const store = new Store(new Database(':memory:'));
+      const { store, provider, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-      const provider = new MockProvider();
       const builds: Array<{ name: string; base: string }> = [];
-      const f = Fastify();
-      await registerRoutes(f, {
-        store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
+      await register({
         channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
         buildImage: async (opts: any) => { builds.push({ name: opts.name, base: opts.base }); return { ok: true }; },
         removeImage: async () => ({ ok: true }),
@@ -1116,11 +1126,9 @@ describe('GET /v1/images', () => {
 
 describe('deleting a derived image', () => {
   it('keeps the row when docker refuses, and says why', async () => {
-    const store = new Store(new Database(':memory:'));
-    const f = Fastify();
+    const { store, f, register } = testWorld();
     let refuse = true;
-    await registerRoutes(f, {
-      store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
+    await register({
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
       removeImage: async () => (refuse
         ? { ok: false, error: 'conflict: unable to remove repository reference (must force) - container 9f2 is using it' }
@@ -1147,12 +1155,67 @@ describe('deleting a derived image', () => {
 
 /** A program's full path: the docker shim runs on a PATH that has only itself. */
 const tool = (name: string) => ['/usr/bin', '/bin'].map((d) => join(d, name)).find((p) => existsSync(p)) ?? name;
-/**
- * A made-up docker's processes still running, by the process table: each is `sh <its path> …`, and its path is in
- * the test's own folder. Every docker a build runs is started before its answer (each step refuses once it has
- * ended), so once none is left, all it ran has written what it was asked (HB-1631).
- */
-const running = (bin: string) => execFileSync(tool('ps'), ['-A', '-o', 'args='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(bin));
+let dockerHome: string | undefined;
+function useDockerFixture(dir: string) {
+  dockerHome = dir;
+  vi.stubEnv('PATH', join(dir, 'bin'));
+  vi.stubEnv('HOME', dir);
+  onTestFinished(() => { vi.unstubAllEnvs(); dockerHome = undefined; });
+}
+function dockerOptions() {
+  if (!dockerHome) throw new Error('A child process needs a Docker fixture');
+  return { cwd: dockerHome, env: scriptEnv(dockerHome, join(dockerHome, 'bin'), { TMPDIR: dockerHome, NODE_V8_COVERAGE: '' }) };
+}
+/** Observe the fixture executable at the call site, including a launch stopped before the shim runs. */
+let watchedShim: { bin: string; launches: number; running: Set<ChildProcess> } | undefined;
+// Group-stop tests use real fixture groups. Only the separate-session test needs a descendant.
+vi.mock('../src/util/processTree.js', () => ({ descendants: vi.fn((): number[] => []) }));
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof import('node:child_process')>();
+  // Always pass an explicit argv so Node reads the fixture options in the same position.
+  function dockerArgs<T extends SpawnOptions | ExecFileOptions>(args?: string[] | T | null, options?: T | null) {
+    const argv = Array.isArray(args) ? args : [];
+    const opts = Array.isArray(args) ? options : args ?? options;
+    return [argv, { ...opts, ...dockerOptions() }] as const;
+  }
+  function spawn(file: string, args?: string[] | SpawnOptions, options?: SpawnOptions) {
+    const shim = watchedShim?.bin === file ? watchedShim : undefined;
+    if (shim) shim.launches++;
+    const child = real.spawn(file, ...dockerArgs(args, options));
+    if (shim) {
+      shim.running.add(child);
+      child.once('exit', () => shim.running.delete(child));
+      child.once('close', () => shim.running.delete(child)); // also closes after a failed spawn
+    }
+    return child;
+  }
+  type Callback = Parameters<typeof real.execFile>[3];
+  function execFile(file: string, args?: string[] | ExecFileOptions | Callback, opts?: ExecFileOptions | Callback, cb?: Callback) {
+    if (typeof args === 'function') return real.execFile(file, [], dockerOptions(), args);
+    if (typeof opts === 'function') return real.execFile(file, ...dockerArgs(args), opts);
+    return real.execFile(file, ...dockerArgs(args, opts), cb);
+  }
+  // The provider uses Node's custom promisified execFile, which returns both output streams.
+  const { promisify } = await import('node:util');
+  Object.assign(execFile, {
+    [promisify.custom]: (file: string, args?: string[] | ExecFileOptions | null, opts?: ExecFileOptions) =>
+      promisify(real.execFile)(file, ...dockerArgs(args, opts)),
+  });
+  return { ...real, spawn, execFile };
+});
+
+function watchShim(bin: string) {
+  watchedShim = { bin, launches: 0, running: new Set<ChildProcess>() };
+  onTestFinished(() => { watchedShim = undefined; });
+  return watchedShim;
+}
+
+function dockerShim(dir: string, body: string) {
+  const bin = join(dir, 'bin', 'docker');
+  mkdirSync(dirname(bin), { recursive: true });
+  writeFileSync(bin, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return bin;
+}
 /**
  * Shell that waits until `go` is there: a docker that hangs until the test lets it go. A minute at most, and no
  * longer than `go`'s folder is there, so none outlives a failed test.
@@ -1182,25 +1245,15 @@ const CHECKS = `case "$1" in image) case "$5" in *-check:*) echo '["${LAYER('c')
 
 describe("a derived build's log (HB-1026)", () => {
   let dir: string;
-  let was: { PATH?: string; HOME?: string };
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-derive-log-'));
-    was = { PATH: process.env.PATH, HOME: process.env.HOME };
-    process.env.PATH = join(dir, 'bin');
-    process.env.HOME = dir;
+    dir = mkdtempSync(resolve(tmpdir(), 'hb-derive-log-'));
+    useDockerFixture(dir);
   });
   afterEach(() => {
-    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(dir, { recursive: true, force: true });
   });
   /** A made-up docker: `docker build -t <tag> <dir>` runs this, so `$3` is the tag (the one it builds to). No real docker runs. */
-  const docker = (body: string) => {
-    mkdirSync(join(dir, 'bin'), { recursive: true });
-    const p = join(dir, 'bin', 'docker');
-    writeFileSync(p, `#!/bin/sh\n${CHECKS}\n${body}\n`);
-    chmodSync(p, 0o755);
-    return p;
-  };
+  const docker = (body: string) => dockerShim(dir, `${CHECKS}\n${body}`);
   const sleep = tool('sleep');
   const head = (tag: string) => `# building ${tag}\n# FROM hatchabot-runtime:latest\n\n`;
   /** Keep every thread that writes files busy for a while, as a slow disk does. */
@@ -1297,7 +1350,7 @@ esac`);
     const bin = docker(`i=1; while [ $i -le 3000 ]; do echo "a line of build output for a pipe nobody reads $i"; i=$((i+1)); done; ${hangUntil(go)}`);
     const logPath = join(dir, 'data', 'derived-builds', 'media.log');
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
-    execFileSync(tool('mkfifo'), [logPath]);
+    execFileSync(tool('mkfifo'), [logPath], dockerOptions());
     const reader = openSync(logPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     try {
       const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 }));
@@ -1360,7 +1413,7 @@ esac`);
     const store = new Store(new Database(':memory:'));
     const told: string[] = [];
     const images = createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
       notify: async (_owner, body) => { told.push(body); }, log: { info: () => {}, error: () => {} },
     });
     store.upsertDerivedImage({ name: 'media', tag: deriveTag('media'), base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', createdBy: 'owner-a' });
@@ -1384,41 +1437,41 @@ esac`);
     // The stop's listener was added only after the build context and the log
     // were made: a stop in that while was never heard, and docker ran on to
     // its time limit.
-    const mark = join(dir, 'docker-ran');
-    const bin = docker(`echo ran > "${mark}"`);
+    const bin = docker('exit 0');
+    const shim = watchShim(bin);
     const halt = new AbortController();
     const building = buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), signal: halt.signal });
     halt.abort(); // the build is making its context now
     expect(await building).toEqual({ ok: false, error: 'The build was stopped: the service stopped.' });
-    // Any docker a build runs is started before its answer: none is running now, so none ran, rather than none
-    // having left its mark 300 ms after (HB-1631). One that ran would have written it before it ended.
-    await until('every docker the build started to have ended', () => !running(bin).length);
-    expect(existsSync(mark)).toBe(false);
+    expect(shim.launches).toBe(0);
     expect(readFileSync(join(dir, 'data', 'derived-builds', 'media.log'), 'utf8')).toBe(`${head('hatchabot-runtime:derived-media')}\n[stopped: the service stopped]\n`);
   });
 
-  it.runIf(existsSync(sleep) && existsSync(tool('setsid')))('a step that starts a session of its own is stopped with the build (HB-1506)', async () => {
-    // setsid puts the step in a session, and so a process group, of its own:
-    // the kill of docker's group did not reach it, and it ran on.
-    const partPid = join(dir, 'part-pid');
-    const bin = docker(`${tool('setsid')} ${sleep} 30 & echo $! > "${partPid}"; echo started; wait`);
-    const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
-    let part = 0;
-    // The time limit is a timer the test moves (setTimeout faked) once the step has started: 1.5 s of the wall
-    // clock could pass on a loaded machine before docker had started it (HB-1631).
+  it.runIf(existsSync(sleep) && existsSync(tool('cat')))('a step that starts a session of its own is stopped with the build (HB-1506)', async () => {
+    const rootPid = join(dir, 'build-pid');
+    const bin = docker(`echo $$ > "${rootPid}"; exec ${sleep} 30`);
+    // The test owns the step's handle and stdin. Detached puts it outside docker's
+    // process group, and closing the pipe lets it exit even if the build misses it.
+    const step = spawn(tool('cat'), [], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const closed = new Promise<void>(done => step.once('close', () => done()));
+    const halt = new AbortController();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 1500 }));
-      part = await until('the step in a session of its own to start', () => pidIn(partPid));
-      expect(part).toBeGreaterThan(1);
+      await once(step, 'spawn');
+      const building = outcome(buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: bin, dataDir: join(dir, 'data'), timeoutMs: 1500, signal: halt.signal }));
+      const root = await until('the fixture build to start', () => pidIn(rootPid));
+      vi.mocked(descendants).mockImplementation(pid =>
+        pid === root && step.pid && step.exitCode === null && step.signalCode === null ? [step.pid] : []);
       await vi.advanceTimersByTimeAsync(1500);
       expect(await until("the build's answer once its time is up", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
-      await until('the step in a session of its own to be killed with the build', () => gone(part));
-      expect(gone(part)).toBe(true);
+      await until('the separate-session step to exit on the build signal', () => step.signalCode);
+      expect(step.signalCode).toBe('SIGKILL');
     } finally {
+      vi.mocked(descendants).mockReset();
+      step.stdin.end();
+      halt.abort();
       vi.useRealTimers();
-      // Left running (the old way): ended here, by its own pid only.
-      if (part > 1 && !gone(part)) try { process.kill(part, 'SIGKILL'); } catch { /* gone */ }
+      await closed;
     }
   });
 
@@ -1453,16 +1506,14 @@ describe("a derived build's image is used only if it runs as node, on its base (
   // line closes; a FROM hidden in an escape): what the build made is looked
   // at instead.
   let dir: string;
-  let was: { PATH?: string; HOME?: string };
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-derive-user-'));
-    was = { PATH: process.env.PATH, HOME: process.env.HOME };
-    process.env.PATH = join(dir, 'bin');
-    process.env.HOME = dir;
+    dir = mkdtempSync(resolve(tmpdir(), 'hb-derive-user-'));
+    useDockerFixture(dir);
   });
   afterEach(() => {
-    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    rmSync(dir, { recursive: true, force: true });
+    // A made-up docker a build left running may still note its call as the folder goes: under
+    // load that failed with ENOTEMPTY, so the removal tries again, as Node's rmSync can.
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const TAG = 'hatchabot-runtime:derived-media', BUILT = 'hatchabot-runtime-check:derived-media', BASE = 'hatchabot-runtime:latest';
   const ID = LAYER('c'), LA = LAYER('a');
@@ -1470,10 +1521,7 @@ describe("a derived build's image is used only if it runs as node, on its base (
   /** A made-up docker that notes each command; what it says of the base, of what it built, and of the tag are the test's. No real docker runs. */
   const fake = (o: { build?: string; user?: string; layers?: string; labels?: string; baseLabels?: string; inspect?: string; base?: string; tag?: string; rmi?: string } = {}) => {
     const calls = join(dir, 'calls');
-    mkdirSync(join(dir, 'bin'), { recursive: true });
-    const p = join(dir, 'bin', 'docker');
-    writeFileSync(p, `#!/bin/sh
-echo "$*" >> "${calls}"
+    const p = dockerShim(dir, `echo "$*" >> "${calls}"
 case "$1" in
   build) ${o.build ?? 'echo "built"'};;
   image) case "$5" in
@@ -1482,12 +1530,11 @@ case "$1" in
     esac;;
   tag) ${o.tag ?? 'exit 0'};;
   rmi) ${o.rmi ?? 'exit 0'};;
-esac
-`);
-    chmodSync(p, 0o755);
+esac`);
+    const shim = watchShim(p);
     const read = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map((l) => l.replace(/ \S*hatchabot-derive-media-\S*$/, ' <context>')) : []);
     return {
-      bin: p,
+      bin: p, shim,
       /** The commands asked so far. */
       now: read,
       /**
@@ -1495,7 +1542,11 @@ esac
        * answer, as best it can be): each wrote its line first. Not 2 s waited for an rmi, which a build that
        * never makes one sat through, and a loaded machine could outrun (HB-1631).
        */
-      calls: async () => { await until("every docker the build ran to have ended", () => !running(p).length); return read(); },
+      calls: async (lastCommand?: string) => {
+        if (lastCommand) await asked(lastCommand);
+        await until("every docker the build ran to have ended", () => shim.running.size === 0);
+        return read();
+      },
     };
   };
   const build = (bin: string, more: { timeoutMs?: number; signal?: AbortSignal; nameGraceMs?: number } = {}) =>
@@ -1512,7 +1563,7 @@ esac
   it("an image that runs as node on its base takes the record's tag, by the id that was looked at, and the name it was built to goes", async () => {
     const d = fake();
     expect(await build(d.bin)).toEqual({ ok: true });
-    expect(await d.calls()).toEqual([READ_BASE, BUILD, CHECK, `tag ${ID} ${TAG}`, `rmi ${BUILT}`]);
+    expect(await d.calls('rmi')).toEqual([READ_BASE, BUILD, CHECK, `tag ${ID} ${TAG}`, `rmi ${BUILT}`]);
     expect(log()).toBe(`# building ${TAG}\n# FROM ${BASE}\n\nbuilt\n`);
   });
 
@@ -1644,7 +1695,7 @@ esac
       await until('the check of the built image to begin', () => d.now().includes(CHECK));
       await vi.advanceTimersByTimeAsync(500);
       expect(await until("the build's answer once its time is up, the check still hanging", building)).toEqual({ value: { ok: false, error: 'Build timed out.' } });
-      await until('the check to be killed with the build', () => !running(d.bin).length);
+      await until('the check to be killed with the build', () => d.shim.running.size === 0);
     } finally {
       vi.useRealTimers();
       writeFileSync(go, '');
@@ -1657,7 +1708,7 @@ esac
     const store = new Store(new Database(':memory:'));
     const told: string[] = [];
     const images = createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
       notify: async (_owner, body) => { told.push(body); }, log: { info: () => {}, error: () => {} },
     });
     store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
@@ -1688,7 +1739,7 @@ esac
     stop.abort();
     writeFileSync(go, '');
     expect(await building).toEqual({ ok: true });
-    expect((await d.calls()).slice(-2)).toEqual([`tag ${ID} ${TAG}`, `rmi ${BUILT}`]);
+    expect((await d.calls('rmi')).slice(-2)).toEqual([`tag ${ID} ${TAG}`, `rmi ${BUILT}`]);
   });
 
   it.runIf(existsSync(sleep))('a time limit that comes while a checked image is being named lets that end too', async () => {
@@ -1707,7 +1758,7 @@ esac
       vi.useRealTimers();
       writeFileSync(go, '');
     }
-    expect(await d.calls()).toContain(`tag ${ID} ${TAG}`);
+    expect(await d.calls('rmi')).toContain(`tag ${ID} ${TAG}`);
   });
 
   it.runIf(existsSync(sleep))('a naming that does not end is ended after its grace, with all it started', async () => {
@@ -1725,10 +1776,10 @@ esac
       stop.abort();
       await vi.advanceTimersByTimeAsync(299);
       expect(building(), 'the answer came before the naming\'s grace had ended').toBeUndefined();
-      expect(running(d.bin).length, 'the naming was ended before its grace had').toBeGreaterThan(0);
+      expect(d.shim.running.size, 'the naming was ended before its grace had').toBeGreaterThan(0);
       await vi.advanceTimersByTimeAsync(1);
       expect(await until('the answer once the grace has ended the naming', building)).toEqual({ value: { ok: false, error: 'The build was stopped: the service stopped.' } });
-      await until('the naming to be killed with the build', () => !running(d.bin).length);
+      await until('the naming to be killed with the build', () => d.shim.running.size === 0);
     } finally {
       vi.useRealTimers();
       writeFileSync(go, '');
@@ -1750,7 +1801,7 @@ esac
         vi.useRealTimers();
         writeFileSync(go, '');
       }
-      expect((await d.calls()).at(-1)).toBe(`rmi ${BUILT}`);
+      expect((await d.calls('rmi')).at(-1)).toBe(`rmi ${BUILT}`);
     }
   });
 
@@ -1760,7 +1811,7 @@ esac
     const d = fake({ tag: hangUntil(go) });
     const store = new Store(new Database(':memory:'));
     const images = createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
       notify: async () => {}, log: { info: () => {}, error: () => {} },
     });
     store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
@@ -1770,7 +1821,7 @@ esac
     writeFileSync(go, '');
     await until('the build to end', () => !images.isBuilding('media'));
     expect(store.getDerivedImage('media')?.status).toBe('READY');
-    expect(await d.calls()).toContain(`tag ${ID} ${TAG}`);
+    expect(await d.calls('rmi')).toContain(`tag ${ID} ${TAG}`);
   });
 
   it('a build started after a stop is not stopped with the ones before it (HB-1622 review)', async () => {
@@ -1778,7 +1829,7 @@ esac
     const told: string[] = [];
     const stoppedWhenAsked: boolean[] = [];
     const images = createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
       notify: async (_owner, body) => { told.push(body); }, log: { info: () => {}, error: () => {} },
       buildImage: async (opts) => { stoppedWhenAsked.push(!!opts.signal?.aborted); return { ok: true }; },
     });
@@ -1796,7 +1847,7 @@ esac
     const store = new Store(new Database(':memory:'));
     const told: string[] = [];
     const images = createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: BASE, dataDir: join(dir, 'data'),
       notify: async (_owner, body) => { told.push(body); }, log: { info: () => {}, error: () => {} },
     });
     store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN true', createdBy: 'owner-a' });
@@ -1809,7 +1860,7 @@ esac
 
 describe('build logs are capped, and a few kept (HB-1190)', () => {
   let dir: string;
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'hb-build-logs-')); });
+  beforeEach(() => { dir = mkdtempSync(resolve(tmpdir(), 'hb-build-logs-')); });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
   const small = { cap: 2000, head: 200, keep: 600, kept: 3 };
   const write = async (path: string, chunks: string[], limits = small) => {
@@ -1902,23 +1953,17 @@ describe('build logs are capped, and a few kept (HB-1190)', () => {
   });
 
   it.runIf(existsSync(tool('yes')) && existsSync(tool('head')))('a derived build that prints more than its cap leaves a log under it, with its last lines', async () => {
-    const was = { PATH: process.env.PATH, HOME: process.env.HOME };
-    process.env.PATH = join(dir, 'bin');
-    process.env.HOME = dir;
-    try {
-      mkdirSync(join(dir, 'bin'));
-      writeFileSync(join(dir, 'bin', 'docker'), `#!/bin/sh\n${CHECKS}\n${tool('yes')} "#7 3.21 Unpacking a package of the build" | ${tool('head')} -n 150000\necho "Successfully tagged"\n`);
-      chmodSync(join(dir, 'bin', 'docker'), 0o755);
-      const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: join(dir, 'bin', 'docker'), dataDir: join(dir, 'data') });
-      expect(res).toEqual({ ok: true });
-      const p = join(dir, 'data', 'derived-builds', 'media.log');
-      expect(statSync(p).size).toBeLessThanOrEqual(4 * 2 ** 20); // BUILD_LOG.cap
-      const log = readFileSync(p, 'utf8');
-      expect(log).toMatch(/^# building hatchabot-runtime:derived-media\n# FROM hatchabot-runtime:latest\n\n#7 3\.21 Unpacking/);
-      expect(log).toMatch(/Unpacking a package of the build\nSuccessfully tagged\n$/);
-    } finally {
-      for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    }
+    useDockerFixture(dir);
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'docker'), `#!/bin/sh\n${CHECKS}\n${tool('yes')} "#7 3.21 Unpacking a package of the build" | ${tool('head')} -n 150000\necho "Successfully tagged"\n`);
+    chmodSync(join(dir, 'bin', 'docker'), 0o755);
+    const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: join(dir, 'bin', 'docker'), dataDir: join(dir, 'data') });
+    expect(res).toEqual({ ok: true });
+    const p = join(dir, 'data', 'derived-builds', 'media.log');
+    expect(statSync(p).size).toBeLessThanOrEqual(4 * 2 ** 20); // BUILD_LOG.cap
+    const log = readFileSync(p, 'utf8');
+    expect(log).toMatch(/^# building hatchabot-runtime:derived-media\n# FROM hatchabot-runtime:latest\n\n#7 3\.21 Unpacking/);
+    expect(log).toMatch(/Unpacking a package of the build\nSuccessfully tagged\n$/);
   }, 20_000);
 
   it("deleting a derived image deletes its build logs", async () => {

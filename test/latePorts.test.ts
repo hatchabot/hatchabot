@@ -12,9 +12,11 @@ describe('latePorts', () => {
     expect(garden.water()).toBe('watered');
     expect(late.ports.garden.water()).toBe('watered');
     expect(late.unfilled()).toEqual(['shed']);
+    expect(() => late.assertFilled()).toThrow('registerRoutes left named ports unfilled: shed');
     late.fill('shed', () => 3);
     expect(late.ports.shed()).toBe(3);
     expect(late.unfilled()).toEqual([]);
+    late.assertFilled();
   });
 
   it('refuses a port filled twice, or one it was not told of', () => {

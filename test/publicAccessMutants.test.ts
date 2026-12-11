@@ -47,6 +47,16 @@ const once = (find: string, put: string) => (s: string) => {
   return s.replace(find, put);
 };
 
+it('account, member, inbox and agent-call storage changes require the full public-access mutation run', () => {
+  const rules = readFileSync(join(REPO, 'AGENTS.md'), 'utf8').split('\n- ');
+  const guardRule = rules.find(rule => rule.includes('node scripts/public-access-mutants.mjs --check'));
+  expect(guardRule).toContain('`src/store/accountStore.ts`');
+  expect(guardRule).toContain('`src/store/memberStore.ts`');
+  expect(guardRule).toContain('`src/store/inboxStore.ts`');
+  expect(guardRule).toContain('`src/store/agentCallStore.ts`');
+  expect(guardRule?.replace(/\s+/g, ' ')).toContain('`node scripts/public-access-mutants.mjs`');
+});
+
 describe('the public-access mutant script\'s entries (HB-0867 review)', () => {
   it('are each well formed: --check says so, and runs nothing', () => {
     const r = run(['--check']);

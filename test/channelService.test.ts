@@ -9,8 +9,8 @@ import { pairingKind } from '../src/orchestrator/channels/knocks.js';
 import { claimFirstContact } from '../src/orchestrator/members/claim.js';
 import type { ChannelConnector } from '../src/channels/connector.js';
 import type { Agent, Channel } from '../src/domain/types.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { routesWorld } from './helpers/routesWorld.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The channels service (HB-0808): an agent's chat bots and the people knocking
@@ -961,13 +961,6 @@ describe('knocks', () => {
 
 const H = { 'x-hatchabot-owner': OWNER };
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 describe('two Telegram attaches at once (routes-b #1)', () => {
   it('the second answers 409, not 500, and one channel row is made', async () => {
     const secrets = new MemSecrets();
@@ -1000,15 +993,13 @@ describe('two Telegram attaches at once (routes-b #1)', () => {
 describe('a spare pool bot\'s token pasted while the agent waits for one (runtime #1)', () => {
   it('is refused with the pool named, as the attach route does', async () => {
     const channel = { kind: 'telegram', pool: { availableCount: () => 1, owns: (u: string) => u.toLowerCase() === 'sparebot' }, release: async () => {}, submitToken: async () => ({ username: 'sparebot' }) };
-    const w = await routesWorld({ channel });
+    const oauthFetch = async () => new Response(JSON.stringify({ ok: true, result: { username: 'sparebot' } }));
+    const w = await routesWorld({ channel, oauthFetch });
     w.agent('park', { state: 'PROVISIONING' });
     w.store.setAgentPendingAction('park', { type: 'bot_token' } as never);
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true, result: { username: 'sparebot' } }), { status: 200 }));
-    try {
-      const r = await w.f.inject({ method: 'POST', url: '/v1/agents/park/channel-token', headers: H, payload: { token: '123456:made-up-token-for-the-test' } });
-      // A token problem: 400, so the CLI's adopt asks for another (twelfth review of fix/r3-cli).
-      expect(r.statusCode).toBe(400);
-      expect(r.json().error).toMatch(/spare bot in the pool/);
-    } finally { fetchSpy.mockRestore(); }
+    const r = await w.f.inject({ method: 'POST', url: '/v1/agents/park/channel-token', headers: H, payload: { token: '123456:made-up-token-for-the-test' } });
+    // A token problem: 400, so the CLI's adopt asks for another (twelfth review of fix/r3-cli).
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toMatch(/spare bot in the pool/);
   });
 });

@@ -17,7 +17,8 @@ xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/
 
 # .env is read as a shell reads it (set -a exports each line), then the job.
 case "$KIND" in
-  service) LABEL=com.hatchabot.control-plane; RUN='./node_modules/.bin/tsx src/index.ts'; LOG=server.log
+  service) LABEL=com.hatchabot.control-plane; LOG=server.log
+    RUN='node --import ./node_modules/tsx/dist/loader.mjs src/index.ts'
     WHEN='  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>' ;;
   backup) LABEL=com.hatchabot.backup; RUN='./scripts/backup-volumes.sh'; LOG=backup.log

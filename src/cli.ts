@@ -551,7 +551,7 @@ function fail(msg: string): never {
 }
 
 /** The archive route's answer: where the bot went (HB-0476); null when it had none. */
-type ArchiveAnswer = { botReturn?: { username: string; outcome: 'pool' | 'left-to-copy' | 'not-parked' | string } | null };
+type ArchiveAnswer = { botReturn?: { username: string; outcome: 'pool' | 'left-to-copy' | 'left-to-other-docker' | 'not-parked' | string } | null };
 
 /**
  * What became of an archived agent's bot, as the server says it happened: a
@@ -563,6 +563,7 @@ export function archivedBotLine(r: ArchiveAnswer): string {
   const b = r.botReturn;
   if (!b) return '';
   if (b.outcome === 'left-to-copy') return ` — bot @${b.username} was left to the downloaded copy, not put back in the pool`;
+  if (b.outcome === 'left-to-other-docker') return ` — bot @${b.username} was not put back in the pool: its container may still answer on it from the other Docker; stop it there (docker --context <it> stop <its container>) before giving the bot to another agent`;
   if (b.outcome === 'not-parked') return ` — its bot @${b.username} could not be put back in the pool; to use it again, paste its token into an agent`;
   return ' — its bot is back in the pool';
 }
@@ -1349,11 +1350,12 @@ export async function runFolders(
     io.log(`"${a.name}" has no data sources.`);
     return;
   }
-  io.log(`"${a.name}" data (each mounted at /data/<name>):`);
+  io.log(`"${a.name}" data sources:`);
   for (const d of sources) {
     const where = d.kind === 'git' ? d.repoUrl : d.hostPath;
     const tag = `${d.access} ${d.kind}`.padEnd(11);
-    io.log(`  ${tag} ${String(d.mountName).padEnd(16)} ${where}${d.legacy ? '   (legacy)' : ''}`);
+    const mount = where ? `${String(d.mountName).padEnd(16)} ${where}` : d.mountName;
+    io.log(`  ${tag} ${mount}${d.legacy ? '   (legacy)' : ''}`);
   }
 }
 
@@ -1926,14 +1928,17 @@ async function main() {
       const sub = rest[0] ?? 'status';
       const show = async (r: any): Promise<void> => {
         if (flags.has('json')) return console.log(JSON.stringify(r));
-        console.log(r.on
-          ? (r.serving ? `Public access: ON — ${r.url}\n  The sign-in page is reachable from the internet.` : `Public access: ON but REFUSED — a safeguard is off, so the public address answers 503.`)
+        console.log(r.recovered?.warning
+          ? (r.listening === false ? 'The public listener is closed.' : 'Public cleanup is incomplete.')
+          : r.on
+          ? (r.serving ? `Public access: ON — ${r.url}\n  The sign-in page is reachable from the internet.` : r.listening === false ? 'Public access is configured on. The public listener is closed.' : `Public access: ON but REFUSED — a safeguard is off, so the public address answers 503.`)
           : 'Public access: off (private only).');
         for (const c of r.safeguards ?? []) console.log(`  ${c.ok ? '✓' : '✗'} ${c.letter}. ${c.title}${c.builtIn ? ' (built in)' : ''}${c.ok ? '' : ` — ${c.detail}`}${!c.ok && c.fix ? `\n      → ${c.fix}` : ''}`);
         for (const m of r.tailscale?.missing ?? []) console.log(`  ✗ Tailscale: ${m.what} ${m.fix}${m.link ? `\n      → ${m.link}` : ''}`);
         if (r.recovered?.rolledBack) console.log('  ! Turning public access on had begun and never finished: it has been turned back off.');
         if (r.recovered?.leftoverRemoved) console.log('  ! Tailscale Funnel pointed at the public port while public access was off: that entry has been removed.');
-        if (r.recovered?.funnelError) console.log(`  ! Tailscale kept a Funnel entry for the public port (${r.recovered.funnelError}). Run: ${r.recovered.command}`);
+        if (r.recovered?.warning) console.log(`  ! ${r.recovered.warning}`);
+        else if (r.recovered?.funnelError) console.log(`  ! Tailscale kept a Funnel entry for the public port (${r.recovered.funnelError}). Run: ${r.recovered.command}`);
         console.log(r.guestsWithoutSecondFactor
           ? '  Second factor: required of everyone with a password, EXCEPT chat-only guests (your choice: hatchabot reach guests off).'
           : '  Second factor: required of everyone who signs in with a password.');
@@ -1966,7 +1971,8 @@ async function main() {
           for (const c of d.failing ?? []) console.error(`  ✗ ${c.letter ?? ''}. ${c.title}: ${c.detail}${c.fix ? `\n      → ${c.fix}` : ''}`);
           for (const m of d.missing ?? []) console.error(`  ✗ Tailscale: ${m.what} ${m.fix}${m.link ? `\n      → ${m.link}` : ''}`);
           if (d.link) console.error(`      → ${d.link}`);
-          if (d.command) console.error(`      (the command was: ${d.command})`);
+          if (d.warning) console.error(d.warning);
+          else if (d.command) console.error(`      (the command was: ${d.command})`);
           fail((err as Error).message);
         }
         return;
@@ -2140,6 +2146,8 @@ async function main() {
       if (bot) {
         // Moved to another Hatchabot: the server leaves its bot to the peer that has it now.
         if (typeof a.migratedTo === 'string' && a.migratedTo) console.log(`note: bot @${bot} is left to "${a.name}" on ${a.migratedTo}, where it was moved: it is not parked for another agent here.`);
+        // Held while Hatchabot's Docker had none of this machine's agents (HB-1733 review 2): the server leaves its bot out of the pool.
+        else if (a.dockerHold) console.log(`note: bot @${bot} is not parked for another agent: "${a.name}"'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).`);
         else if (a.exportedAt && a.state !== 'RUNNING') console.log(`note: bot @${bot} is left to the copy of "${a.name}" that was downloaded, which may answer on it: it is not parked for another agent here.`);
         else if (a.botPooled) console.log(`note: bot @${bot} goes back to the Bot pool it came from.`);
         else if (flags.has('no-recycle')) console.log(`note: bot @${bot} is forgotten, not parked: save its token first (hatchabot token ${a.id}) if you want it for another agent.`);
@@ -2591,6 +2599,16 @@ async function main() {
       for (const k of [...daemon, 'HATCHABOT_IMAGE', 'HATCHABOT_IMAGE_REGISTRY']) {
         if (k in dotenv) { if (dotenv[k]) env[k] = dotenv[k]; else delete env[k]; }
       }
+      // And the context the service's start pinned, unless .env names a
+      // daemon: the docker CLI's current one is not the service's once
+      // Docker Desktop opened on Linux, and the build landed there (HB-1728).
+      // Its database is .env's, from the install's folder, as the service finds it.
+      const { serviceContextEnv, uncheckedContextWords, unusableContextWords } = await import('./providers/dockerContext.js');
+      const { defaultDbPath } = await import('./envCompat.js');
+      const pinned = serviceContextEnv(env, resolve(repoDir(), dotenv.HATCHABOT_DB ?? defaultDbPath(join(repoDir(), 'data'))));
+      if (pinned.context) env.DOCKER_CONTEXT = pinned.context;
+      if (pinned.unusable) console.log(`⚠ ${unusableContextWords(pinned.unusable)}`);
+      if (pinned.context && pinned.unchecked) console.log(`⚠ ${uncheckedContextWords(pinned.context, pinned.unchecked)}`);
       // The name the script writes (baseBuildTag, held to its dry run): -lite, -plus-… and -custom-… included.
       const dockerfileVersion = (() => { try { return /^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync(join(repoDir(), 'docker', 'Dockerfile.runtime'), 'utf8'))?.[1]; } catch { return undefined; } })();
       const fleetDefault = env.HATCHABOT_IMAGE || 'hatchabot-runtime:latest';
@@ -2977,6 +2995,17 @@ async function main() {
       const res = (await (await jsonPost('/v1/backups/restore', { agentId: a.id, date, ...(flags.has('other-key') ? { otherKey: true } : {}) })).json()) as any;
       const started = startedOperation(res);
       if (!started) { console.log(`restored "${a.name}" from the ${date} backup`); return; }
+      if (started.status === 'held') {
+        if (!started.kind) fail('Restore is held. The agent’s owner must choose how to recover it in Alerts.');
+        console.log('Restore is held. Choose how to recover it in Alerts.');
+        // Its outcome and recovery choices are already in this reply, even with --no-wait.
+        await followOperation(ctx, started, new Map(), a.name);
+        return;
+      }
+      if (!started.kind) {
+        console.log(`Restore started for "${a.name}" from the ${date} backup.`);
+        return;
+      }
       const op = await followOperation(ctx, started, flags, a.name);
       if (op.status === 'succeeded') console.log(`"${a.name}" is back as it was on ${date}.`);
       return;
@@ -3678,7 +3707,7 @@ async function main() {
       }
       if (want) {
         // Already so: the server changes nothing and starts no rebuild.
-        if (!!a.browser === (want === 'on')) { console.log(`"${a.name}" ${want === 'on' ? 'already has its own browser' : 'has no browser'}: nothing to change.`); return; }
+        if (a.role === 'owner' && !!a.browser === (want === 'on')) { console.log(`"${a.name}" ${want === 'on' ? 'already has its own browser' : 'has no browser'}: nothing to change.`); return; }
         const r: any = await (await api(ctx, `/v1/agents/${a.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ browser: want === 'on' }) })).json().catch(() => null);
         // A rebuild already under way, or an agent stopped or asleep (HB-0420):
         // saved, but no rebuild of its own started — say so, not "rebuilding" (HB-0357).
@@ -3713,11 +3742,14 @@ async function main() {
       const list = await agents(ctx);
       const cur: any = list.find((x: any) => x.id === a.id) ?? a;
       const mb = (b: number) => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.round(b / 1048576)} MB`;
-      console.log(`${cur.name}: ${cur.memoryCap ? `own cap ${cur.memoryCap}` : 'no cap of its own (class or fleet default)'} · container runs with ${cur.memoryCapEffective ?? '?'}`
+      const cap = cur.memoryCap ? `own cap ${cur.memoryCap}` : 'no cap of its own (class or fleet default)';
+      let swap = `allowance ${cur.swapAllowanceEffective}`;
+      if (cur.role === 'owner') swap = cur.swapWithheld ? `${cur.swapAllowanceEffective} allowed, withheld (no compressed swap here)` : `up to ${cur.swapAllowanceEffective}`;
+      console.log(`${cur.name}: ${cur.role === 'owner' ? cap + ' · ' : ''}container runs with ${cur.memoryCapEffective ?? '?'}`
         + (cur.memoryPeakBytes ? ` · peak ${mb(cur.memoryPeakBytes)}` : '')
         + (cur.memoryCapHits ? ` · hit its cap ${cur.memoryCapHits}×` : '')
         + (cur.memoryKills ? ` · ${cur.memoryKills} process${cur.memoryKills === 1 ? '' : 'es'} killed for memory` : '')
-        + (cur.swapAllowanceEffective && cur.swapAllowanceEffective !== 'off' ? ` · swap ${cur.swapWithheld ? `${cur.swapAllowanceEffective} allowed, withheld (no compressed swap here)` : `up to ${cur.swapAllowanceEffective}`}` : '')
+        + (cur.swapAllowanceEffective && cur.swapAllowanceEffective !== 'off' ? ` · swap ${swap}` : '')
         + (cur.swapBytes ? ` · ${mb(cur.swapBytes)} in swap` : ''));
       return;
     }
@@ -3734,8 +3766,9 @@ async function main() {
         return;
       }
       const cur: any = ((await agents(ctx)).find((x: any) => x.id === a.id) as any) ?? a;
-      if (flags.has('json')) { console.log(JSON.stringify({ swapAllowance: cur.swapAllowance ?? null, effective: cur.swapAllowanceEffective, inEffect: cur.swapInEffect, swapBytes: cur.swapBytes, withheld: cur.swapWithheld })); return; }
-      console.log(`${cur.name}: ${cur.swapAllowance ? `own setting ${cur.swapAllowance}` : 'no setting of its own (class or machine)'} · allowance ${cur.swapAllowanceEffective ?? 'off'}`
+      if (flags.has('json')) { console.log(JSON.stringify({ swapAllowance: cur.role === 'owner' ? cur.swapAllowance ?? null : undefined, effective: cur.swapAllowanceEffective, inEffect: cur.swapInEffect, swapBytes: cur.swapBytes, withheld: cur.swapWithheld })); return; }
+      const setting = cur.swapAllowance ? `own setting ${cur.swapAllowance}` : 'no setting of its own (class or machine)';
+      console.log(`${cur.name}: ${cur.role === 'owner' ? setting + ' · ' : ''}allowance ${cur.swapAllowanceEffective ?? 'unknown'}`
         + (cur.swapInEffect ? ` · container runs with ${cur.swapInEffect === 'off' ? 'no swap' : `${cur.swapInEffect} of swap`}` : '')
         + (cur.swapBytes !== undefined ? ` · ${mb(cur.swapBytes)} in swap now` : ''));
       if (cur.swapWithheld) console.log(`  ⚠ withheld: ${cur.swapWithheld}\n  Fix (the machine's owner): ${cur.swapFix}`);
@@ -3743,8 +3776,8 @@ async function main() {
     }
     case 'console': {
       const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot console <agent> [--check]'));
-      const prefix = `/v1/agents/${a.id}/ui`;
-      console.log(`${ctx.url}${prefix}/`);
+      const prefix = `/v1/agents/${a.id}/console-ui`;
+      console.log(`${ctx.url}/#console=${encodeURIComponent(a.id)}`);
       if (!flags.has('check')) return;
       // What a browser does: load the document, then the module script it
       // names — through the proxy, on the same path the browser would use.
@@ -3764,11 +3797,9 @@ async function main() {
       const js = await installRequest(`${ctx.url}${scriptPath}`, { headers: ctx.bearer ? { authorization: `Bearer ${ctx.bearer}` } : { cookie: ctx.cookie } });
       if (!js.ok) problems.push(`app script ${scriptPath} → HTTP ${js.status}`);
       else if (!/javascript/i.test(js.headers.get('content-type') ?? '')) problems.push(`app script served as ${js.headers.get('content-type')}`);
-      // The gateway answers its config with 401 until the browser presents
-      // the agent's token (carried in the URL fragment, which we do not have
-      // here): 401 means the request reached the gateway; 404 means it did not.
+      // Hatchabot authenticates the settings read on behalf of this caller.
       const cfg = await installRequest(`${ctx.url}${prefix}/control-ui-config.json`, { headers: ctx.bearer ? { authorization: `Bearer ${ctx.bearer}` } : { cookie: ctx.cookie } });
-      if (!cfg.ok && cfg.status !== 401) problems.push(`control-ui-config.json → HTTP ${cfg.status}`);
+      if (!cfg.ok) problems.push(`control-ui-config.json → HTTP ${cfg.status}`);
       if (problems.length) fail(`the console would not start in a browser:\n  ${problems.join('\n  ')}`);
       console.log(`ok: page, app script (${scriptPath.slice(prefix.length)}) and config all load through the proxy`);
       return;

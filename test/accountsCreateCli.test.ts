@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { Store } from '../src/store/store.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
 
@@ -45,7 +45,7 @@ describe('accounts create', () => {
     // The server side: the link is the owner's first visit, and yields a recovery code.
     const store = new Store(new Database(db));
     const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t) });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t) });
     f.get('/v1/whoami', async () => ({ ok: true }));
     const code = new URL(j.claimUrl).searchParams.get('claim')!;
     expect((await f.inject({ method: 'POST', url: '/v1/login', payload: { username: 'owner@example.com', password: '' } })).statusCode).toBe(401);
@@ -63,7 +63,7 @@ describe('accounts create', () => {
     const code = made.out.match(/claim=([\w-]+)/)![1]!;
     const store = new Store(new Database(db));
     const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
     expect((await f.inject({ method: 'GET', url: `/v1/local-accounts/claim?code=${code}` })).json().owner).toBe(false);
     const claimed = await f.inject({ method: 'POST', url: '/v1/local-accounts/claim', payload: { code, password: 'chosen-by-member' } });
     expect(claimed.json().recoveryCode).toBeUndefined();

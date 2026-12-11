@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { buildConfigCommands, memoryKeyPrefix } from '../src/openclaw/configWriter.js';
 import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { memoryIndexIncomplete, reindexMemoryIfSwitched } from '../src/orchestrator/provisioning/memoryIndex.js';
 import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
 import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
 import { embedKeyHash } from '../src/embedder/embedder.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Step 2 of the embedder: an agent switched to the machine's shared memory
@@ -19,12 +20,6 @@ import { embedKeyHash } from '../src/embedder/embedder.js';
  */
 
 const OWNER = 'o';
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 const channelStub = { kind: 'telegram', pool: { owns: () => false } } as never;
 
 describe('what OpenClaw is told', () => {
@@ -76,7 +71,7 @@ function world(hostKind: 'local' | 'cloud' = 'local') {
   const embedder: NonNullable<ProvisionDeps['embedder']> = {
     async credentialsFor(id, hostId) { const t = `key-for-${id}`; minted.push(t); mintedFor.push(hostId); store.setEmbedToken(id, embedKeyHash(t)); return { baseUrl: 'http://172.17.0.1:8093/v1', token: t, model: 'embeddinggemma' }; },
   };
-  const deps = (withEmbedder: boolean): ProvisionDeps => ({ store, secrets, provider, channel: channelStub, log: (e) => events.push(e), sleep: async () => {}, ...(withEmbedder ? { embedder } : {}) });
+  const deps = (withEmbedder: boolean): ProvisionDeps => ({ store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, log: (e) => events.push(e), sleep: async () => {}, ...(withEmbedder ? { embedder } : {}) });
   return { store, provider, events, minted, mintedFor, deps };
 }
 
@@ -191,12 +186,11 @@ describe('re-indexing after a switch', () => {
 
 describe('over the API', () => {
   it('the owner switches an agent; the record shows the mode and what was applied', async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
     store.insertAgent({ id: 'todo', ownerId: OWNER, name: 'To Do', slug: 'to-do', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'docker://todo', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]), channel: channelStub } as never);
+    await register({ channel: channelStub as never });
     const H = { 'x-hatchabot-owner': OWNER };
     expect((await f.inject({ method: 'PATCH', url: '/v1/agents/todo', headers: H, payload: { embedMode: 'sideways' } })).statusCode).toBe(400);
     const r = await f.inject({ method: 'PATCH', url: '/v1/agents/todo', headers: H, payload: { embedMode: 'shared' } });

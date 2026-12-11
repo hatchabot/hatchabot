@@ -19,8 +19,8 @@ const OperatorProfile = z.object({ content: z.string().nullish() }).nullish();
  * Each route checks who is asking, reads its request and words the answer;
  * the rules and their state are the Hatchabot agent service's
  * (`ctx.hatchabotAgent`, src/orchestrator/ops/hatchabotAgent.ts). No hook.
- * The door itself (registerMgmtChat, src/api/ops/mgmtChat.ts) stays where it is
- * and asks the service who may use it.
+ * The door itself (createOpsListener, src/ops/opsServer.ts, built with
+ * createOpsDoorHandlers, src/api/ops/mgmtChat.ts) asks the service who may use it.
  */
 export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { store, publicAgent, holdOnce, capProblem } = ctx;
@@ -75,7 +75,7 @@ export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext):
   // One per account, on this machine, web-only until a bot is added.
   app.get('/v1/ops-agent', async (req) => {
     const a = store.getOpsAgent(ownerIdOf(req));
-    return { agent: a ? publicAgent(a) : null };
+    return { agent: a ? publicAgent(a, ownerIdOf(req)) : null };
   });
   app.post('/v1/ops-agent', async (req, reply) => {
     const ownerId = ownerIdOf(req);
@@ -87,6 +87,6 @@ export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext):
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     const made = await ops.create(ownerId, parsed.data?.aiProfileId);
     if ('refusal' in made) return reply.code(made.refusal === 'invalid' ? 400 : 409).send({ error: made.error });
-    return reply.code(202).send(publicAgent(store.getAgent(made.agent.id)!));
+    return reply.code(202).send(publicAgent(store.getAgent(made.agent.id)!, ownerIdOf(req)));
   });
 }

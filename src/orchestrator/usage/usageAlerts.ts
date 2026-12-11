@@ -1,4 +1,5 @@
-import type { Store } from '../../store/store.js';
+import { envSettings } from '../../config/envCatalog.js';
+import type { UsageStore } from '../../store/usageStore.js';
 import type { Agent } from '../../domain/types.js';
 import { loopCovering } from './tokenWatch.js';
 
@@ -26,12 +27,11 @@ export interface UsageAlertRules {
   newAgentTokens: number;
 }
 
-export function usageAlertRules(env: NodeJS.ProcessEnv = process.env): UsageAlertRules {
-  const num = (v: string | undefined, d: number) => { const n = Number(v); return v !== undefined && v !== '' && Number.isFinite(n) && n > 0 ? n : d; };
+export function usageAlertRules(env?: NodeJS.ProcessEnv): UsageAlertRules {
   return {
-    ratio: num(env.HATCHABOT_USAGE_ALERT_RATIO, 3),
-    minTokens: num(env.HATCHABOT_USAGE_ALERT_MIN_TOKENS, 20_000_000),
-    newAgentTokens: num(env.HATCHABOT_USAGE_ALERT_NEW_TOKENS, 100_000_000),
+    ratio: envSettings.usageAlertRatio.read(env),
+    minTokens: envSettings.usageAlertMinTokens.read(env),
+    newAgentTokens: envSettings.usageAlertNewTokens.read(env),
   };
 }
 
@@ -49,7 +49,7 @@ export interface UsageSpike {
 
 
 /** Agents whose last 24 hours are far above their usual day. Pure over the store. */
-export function findUsageSpikes(store: Store, agents: Agent[], rules: UsageAlertRules, now = Date.now()): UsageSpike[] {
+export function findUsageSpikes(store: Pick<UsageStore, 'firstTokenSample' | 'tokenDeltas'>, agents: readonly Agent[], rules: UsageAlertRules, now = Date.now()): UsageSpike[] {
   const out: UsageSpike[] = [];
   const dayStart = now - DAY;
   for (const a of agents) {
@@ -101,7 +101,9 @@ export function usageSpikeText(s: UsageSpike): string {
 }
 
 export interface UsageAlertDeps {
-  store: Store;
+  store: Pick<UsageStore, 'firstTokenSample' | 'tokenDeltas' | 'listTokenIncidents' | 'getTokenIncident'
+    | 'usageAlertsSince' | 'markUsageAlertTold' | 'addUsageAlert'>;
+  listActiveAgents(): readonly Agent[];
   /** Deliver the warning to the owner; resolves true if it reached them. */
   tell(ownerId: string, agent: Agent, text: string): Promise<boolean>;
   rules?: UsageAlertRules;
@@ -115,7 +117,7 @@ const retried = new Map<string, number>();
 export async function runUsageAlerts(deps: UsageAlertDeps, now = Date.now()): Promise<UsageSpike[]> {
   const { store } = deps;
   const rules = deps.rules ?? usageAlertRules();
-  const agents = store.listAllActiveAgents().filter((a) => a.state !== 'DELETED' && a.state !== 'ARCHIVED');
+  const agents = deps.listActiveAgents().filter((a) => a.state !== 'DELETED' && a.state !== 'ARCHIVED');
   const sent: UsageSpike[] = [];
   // A loop's message covers a spike once it went out, or while it is still to
   // go (open, behind the hourly cap). A loop that ended untold said nothing,

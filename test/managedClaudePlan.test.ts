@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { claudePlanAllowed, registerRoutes } from '../src/api/routes.js';
+import { claudePlanAllowed } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { installErrorHandler } from '../src/api/errorHandler.js';
 
 /**
@@ -20,23 +17,11 @@ const HOSTED = /On a hosted Hatchabot, connect Claude with an API key from conso
 const SETUP_TOKEN = ['sk', 'ant', 'oat01', 'made', 'up', 'for', 'tests'].join('-');
 const API_KEY = ['sk', 'ant', 'api03', 'made', 'up', 'for', 'tests'].join('-');
 
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 async function box() {
-  const store = new Store(new Database(':memory:'));
+  const { store, secrets, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-  const secrets = new MemSecrets();
-  const f = Fastify();
   installErrorHandler(f);
-  await registerRoutes(f, {
-    store, secrets, providers: new Map([['mock', new MockProvider()]]),
-    channel: { kind: 'telegram', pool: { owns: () => false } },
-  } as never);
+  await register();
   const add = (payload: Record<string, unknown>) => f.inject({ method: 'POST', url: '/v1/ai-profiles', headers: H, payload: { name: 'Claude', vendor: 'anthropic', model: 'claude-opus-4-8', ...payload } });
   return { f, store, secrets, add };
 }

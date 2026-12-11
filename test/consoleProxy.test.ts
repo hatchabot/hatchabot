@@ -355,11 +355,35 @@ describe("what a guest's Control UI is told (2026-09-30)", () => {
   });
 
   it('control-ui-config.json: no community invite; the terminal flag is left alone (the app reloads itself when it differs from the page)', async () => {
-    const { guestControlUiConfig } = await import('../src/api/console/consoleProxy.js');
-    const out = JSON.parse(guestControlUiConfig(JSON.stringify({ basePath: '', communityInvite: true, terminalEnabled: true, cliAgentsEnabled: true }))!);
+    const { consoleBootstrapConfig } = await import('../src/api/console/consoleProxy.js');
+    const out = consoleBootstrapConfig(JSON.stringify({ basePath: '', communityInvite: true, terminalEnabled: true, cliAgentsEnabled: true }), true);
     expect(out).toEqual({ basePath: '', communityInvite: false, terminalEnabled: true, cliAgentsEnabled: true });
-    expect(guestControlUiConfig('not json')).toBeUndefined();
-    expect(guestControlUiConfig('[1]')).toBeUndefined();
+    for (const guest of [true, false]) {
+      expect(consoleBootstrapConfig('{"terminalEnabled":false,"embedSandbox":"trusted"}', guest)?.embedSandbox).toBe('scripts');
+      for (const body of [{}, { error: 'starting' }, { error: 'starting', terminalEnabled: false },
+        { terminalEnabled: 'false' }, { terminalEnabled: null }, { terminalEnabled: 1 },
+        { terminalEnabled: true, basePath: [] }, { terminalEnabled: true, embedSandbox: {} }]) {
+        expect(consoleBootstrapConfig(JSON.stringify(body), guest)).toBeUndefined();
+      }
+    }
+    expect(consoleBootstrapConfig('not json', true)).toBeUndefined();
+    expect(consoleBootstrapConfig('[1]', true)).toBeUndefined();
+  });
+
+  it('trims environment labels to the configured rules for both console roles', async () => {
+    const { consoleBootstrapConfig } = await import('../src/api/console/consoleProxy.js');
+    for (const guest of [false, true]) {
+      const environment = (label: string, color = 'blue') =>
+        consoleBootstrapConfig(JSON.stringify({ terminalEnabled: true, environment: { label, color } }), guest)?.environment;
+      const valid = '<Desk & "Lamp">';
+      expect(environment('  ' + valid + '  ')).toEqual({ label: valid, color: 'blue' });
+      const boundary = '🌱'.repeat(12);
+      expect(environment(boundary)).toEqual({ label: boundary, color: 'blue' });
+      for (const label of ['', '   ', boundary + 'a', 'a\u202eb', 'a\u2066b', 'a\u200eb', 'a\u0000b', 'a\nb', 'a\u2028b']) {
+        expect(environment(label)).toBeUndefined();
+      }
+      expect(environment('Desk', 'unknown')).toBeUndefined();
+    }
   });
 
   it("the guest's document loads the view script before any of the app's own scripts", async () => {
@@ -380,24 +404,24 @@ describe("what a guest's Control UI is told (2026-09-30)", () => {
   it('the view script prunes the sidebar to what a guest can open — and keeps their pinned conversations', async () => {
     const { GUEST_VIEW_SCRIPT, GUEST_SIDEBAR_ROUTES } = await import('../src/api/console/consoleProxy.js');
     const vm = await import('node:vm');
-    const run = (stored: Record<string, string>, pathname = '/v1/agents/a1/ui/chat') => {
+    const run = (stored: Record<string, string>, pathname = '/v1/agents/a1/console-ui/chat') => {
       const store = new Map(Object.entries(stored));
       const localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
       vm.runInNewContext(GUEST_VIEW_SCRIPT, { localStorage, location: { pathname, protocol: 'http:', host: 'box:8080' }, JSON });
       return store;
     };
-    const key = 'openclaw.control.settings.v1:ws://box:8080/v1/agents/a1/ui';
+    const key = 'openclaw.control.settings.v1:ws://box:8080/v1/agents/a1/console-ui';
     // First visit: the default pins never appear.
     const fresh = run({});
-    expect(JSON.parse(fresh.get(key)!)).toEqual({ gatewayUrl: 'ws://box:8080/v1/agents/a1/ui', sidebarEntries: [] });
+    expect(JSON.parse(fresh.get(key)!)).toEqual({ gatewayUrl: 'ws://box:8080/v1/agents/a1/console-ui', sidebarEntries: [] });
     // A browser that already had the default: owner pages go, their own things stay, the rest of the settings too.
-    const had = run({ [key]: JSON.stringify({ gatewayUrl: 'ws://box:8080/v1/agents/a1/ui', theme: 'claw', sidebarEntries: ['route:agents-home', 'route:dashboards', 'route:cron', 'plugin:x/y', 'route:sessions', 'session:agent:recipe:guest:1'] }) });
-    expect(JSON.parse(had.get(key)!)).toEqual({ gatewayUrl: 'ws://box:8080/v1/agents/a1/ui', theme: 'claw', sidebarEntries: [...GUEST_SIDEBAR_ROUTES, 'session:agent:recipe:guest:1'] });
+    const had = run({ [key]: JSON.stringify({ gatewayUrl: 'ws://box:8080/v1/agents/a1/console-ui', theme: 'claw', sidebarEntries: ['route:agents-home', 'route:dashboards', 'route:cron', 'plugin:x/y', 'route:sessions', 'session:agent:recipe:guest:1'] }) });
+    expect(JSON.parse(had.get(key)!)).toEqual({ gatewayUrl: 'ws://box:8080/v1/agents/a1/console-ui', theme: 'claw', sidebarEntries: [...GUEST_SIDEBAR_ROUTES, 'session:agent:recipe:guest:1'] });
     // Nothing to prune: not rewritten. Not a console page: nothing done. Broken storage: no throw.
     const clean = JSON.stringify({ sidebarEntries: ['route:sessions'] });
     expect(run({ [key]: clean }).get(key)).toBe(clean);
     expect(run({}, '/elsewhere').size).toBe(0);
     const blocked = { getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); } };
-    expect(() => vm.runInNewContext(GUEST_VIEW_SCRIPT, { localStorage: blocked, location: { pathname: '/v1/agents/a1/ui/', protocol: 'https:', host: 'h' }, JSON })).not.toThrow();
+    expect(() => vm.runInNewContext(GUEST_VIEW_SCRIPT, { localStorage: blocked, location: { pathname: '/v1/agents/a1/console-ui/', protocol: 'https:', host: 'h' }, JSON })).not.toThrow();
   });
 });

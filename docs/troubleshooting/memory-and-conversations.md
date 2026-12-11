@@ -118,6 +118,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.160.0`
 - **Code:** `src/embedder/embedder.ts` — `syncKeys`, `start`
 
+### An archive finishes but the memory search door still lists the agent's key
+
+- **Symptom:** SQLite shows the agent as archived and its embed token is gone, but the door's keys file still lists that agent.
+- **Check:** check whether the archive overlapped shutdown or a second API registration failed against the same store. The archive cases in `test/start.test.ts` compare the database and the fixture door's file in both situations.
+- **Cause:** cleanup detached the running embedder's key-retirement callback before the archive finished, or removed it while rolling back the second registration.
+- **Fix:** restart the affected memory search service from Settings → Hosts to refresh its keys. Upgrade to the release containing the shutdown fix.
+- **Fixed in:** — unreleased (HB-1651).
+- **Code:** `src/store/store.ts` — `setAgentState`, `embedKeyListeners`; `src/orchestrator/memorySearch/memorySearch.ts` — `createMemorySearch`, `onEmbedKeyRetired`.
+
 ### Memory search answers "rate limited" while an agent indexes a lot of text
 - **Check:** `docker logs <prefix>-embed-door` shows the agent's calls, and its memory search gets 429 "rate limited"; `HATCHABOT_EMBED_MB_PER_MIN` in `.env` is set low.
 - **Cause:** the memory search door holds each agent to a call count (`HATCHABOT_EMBED_PER_MIN`, 600) and, from v2.170.0, to an amount of text a minute (`HATCHABOT_EMBED_MB_PER_MIN`, 8 MB), so one agent cannot keep the engine busy for every other. The default is far more text than the engine embeds in a minute; a lowered value can make a large re-index wait.
@@ -280,7 +289,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** only an engine made after the change got the new limit: a start kept the engine it found.
 - **Fix:** before upgrading, `docker rm -f` the engine, then Restart under Settings → Hosts → Memory search service. After upgrading, change the limit: this machine's engine takes it at the restart, a runner's at its next health check that finds it idle, within about 5 minutes. If it says "Couldn't replace the memory search engine to start it on its new settings. Try again in a moment.", Docker refused to remove the old engine: try again, or `docker rm -f` it and Start. If the health check cannot replace it, memory search keeps serving on the old limit and the log shows "embedder health tick failed … embedder removal failed"; it tries again at each check.
 - **Fixed in:** `v2.191.0` (HB-1021).
-- **Code:** `src/providers/localDockerProvider.ts` — `ensureEmbedder`, `embedderStatus`, `engineOffLimit`; `src/providers/provider.ts` — `EmbedderUntouchedError`; `src/embedder/embedder.ts` — `healthTick`
+- **Code:** `src/providers/localDockerProvider.ts` — `ensureEmbedder`, `embedderStatus`, `engineOffLimit`; `src/domain/embedding.ts` — `EmbedderUntouchedError`; `src/embedder/embedder.ts` — `healthTick`
 
 ### Memory search or a new agent fails with an empty memory setting
 - **Symptom:** memory search will not start ("Could not start the embedding service.") while Settings → Hosts shows its limit as 2g, or a new agent fails with "The agent runtime could not be created." and the detail names `--memory`.
@@ -312,7 +321,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** since 2.191.0 a merge marks its proposal as being merged until its text is in, and the next start of 2.191.0 or newer puts back any that a restart cut off. A release before 2.191.0 knows no such mark: it neither lists the proposal nor puts it back.
 - **Fix:** before upgrading, start 2.191.0 or newer once: it puts the proposal back on the list (the service log has a `proposal.merges_reopened` line), and a merge then appends it once even if its text had landed. From 2.193.0, Hatchabot puts it back as it shuts down, so the older release lists it after the rollback. Only a crash, which runs no shutdown, still leaves it to the next start of 2.191.0 or newer. On a release before 2.178.0, which has no mark of a merged proposal in AGENTS.md, merging a put-back proposal whose text had already landed appends it a second time: look in AGENTS.md before merging it there, and dismiss it if its text is in.
 - **Fixed in:** `v2.193.0` (HB-1171).
-- **Code:** `src/orchestrator/memory/proposals.ts` — `stop`; `src/orchestrator/memory/agentMemory.ts` — `stop`; `src/store/store.ts` — `reopenInterruptedMerges`
+- **Code:** `src/orchestrator/memory/proposals.ts` — `stop`; `src/orchestrator/memory/agentMemory.ts` — `stop`; `src/store/memoryProposalStore.ts` — `reopenInterruptedMerges`
 
 ### After switching an agent's AI source, it has forgotten the conversation and Recover context is not offered
 - **Symptom:** you switched an agent's AI source with **Recover context after the switch** on, sent it a message as the rebuild finished, and now it does not remember the conversation before the switch. Its card has no "Its chat started fresh …" offer.
@@ -328,4 +337,4 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a start reads the running engine's key and memory limit to know whether to replace it. Docker failed that read three times, a second apart (or gave no answer in its time once: a hung daemon is not asked again), so the start stopped rather than keep an engine whose settings it could not read.
 - **Fix:** press Start again in a moment; if Docker keeps failing, restart Docker, then Start. If the engine still has an old memory limit, `docker rm -f` it and Start.
 - **Fixed in:** `v2.193.0` (HB-1402).
-- **Code:** `src/providers/localDockerProvider.ts` — `ensureEmbedder`; `src/providers/provider.ts` — `EmbedderUntouchedError`; `src/embedder/embedder.ts` — `bootStartEmbedder`
+- **Code:** `src/providers/localDockerProvider.ts` — `ensureEmbedder`; `src/domain/embedding.ts` — `EmbedderUntouchedError`; `src/embedder/embedder.ts` — `bootStartEmbedder`

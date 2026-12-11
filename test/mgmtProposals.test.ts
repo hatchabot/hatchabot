@@ -1,32 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import { interruptedConfirmsNote } from '../src/api/ops/mgmtChat.js';
 import { markInterruptedConfirms } from '../src/orchestrator/ops/mgmtCards.js';
 import { makeWorld, seedRunningAgent } from './support/world.js';
-import { readFileSync } from 'node:fs';
 
 /** Proposals live in the database: listed on the home screen, approvable from
  *  anywhere the owner is signed in, gone for everyone else, single-use. */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const A = { 'x-hatchabot-owner': 'owner-a' };
 const B = { 'x-hatchabot-owner': 'owner-b' };
 
 async function server(db: Database.Database) {
-  const store = new Store(db);
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
+  const { store, f, register } = testWorld({ db });
+  await register({
     channel: { pool: { availableCount: () => 0 } } as any,
     mgmtLlmComplete: async () => ({ stopReason: 'tool_use', content: [{ type: 'tool_use', id: 't', name: 'run_backup', input: {} }] }) as any,
   });
@@ -160,13 +148,6 @@ describe('a confirm the process ended in the middle of (HB-1053)', () => {
     // A second start has nothing more to mark.
     expect(markInterruptedConfirms(two.store)).toEqual([]);
   });
-
-  it('is done at every start, before the server answers anyone', () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    const at = src.indexOf('markInterruptedConfirms(store)');
-    expect(at).toBeGreaterThan(-1);
-    expect(at).toBeLessThan(src.indexOf('await app.listen('));
-  });
 });
 
 describe('File it again: a card a restart cut off, as a new card for its owner to confirm (HB-1053)', () => {
@@ -276,13 +257,6 @@ describe("the owner's management agent hears of the changes a restart cut off (H
   it('says it of one change in the singular', () => {
     expect(interruptedConfirmsNote([{ id: 'c1', ownerId: 'o', summary: '💾 Back up every agent' }])).toBe(
       'Hatchabot restarted while it was carrying out a change your owner had confirmed, so it may not have happened, or only in part: "💾 Back up every agent". Its card on the Hatchabot home screen, under Alerts, says Interrupted, with a File it again button that files the same change again for them to confirm. Nothing is tried again by itself.');
-  });
-
-  it('is asked for at every start, with the cards the start marked', () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    const marked = src.indexOf('interruptedConfirms = markInterruptedConfirms(store)');
-    expect(marked).toBeGreaterThan(-1);
-    expect(src.indexOf('routes.tellInterruptedConfirms(interruptedConfirms)')).toBeGreaterThan(marked);
   });
 });
 

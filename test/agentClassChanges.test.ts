@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { routesWorld } from './helpers/routesWorld.js';
 import { until } from './helpers/until.js';
 import { queuesIdle, turnWatch } from './helpers/lockTurns.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const OPUS55 = 'claude-opus-5-5', SONNET = 'claude-sonnet-5', HAIKU = 'claude-haiku-4-5';
 const WHO = { ownerId: 'user-owner', chatId: 7, fromUserId: 7, role: 'operator' as const };
@@ -142,7 +143,7 @@ describe('one check of what an agent will run (HB-0603 A)', () => {
   it('HB-0573: a source change waits for a held operation, directly and through a class, as the bulk switch does', async () => {
     const { w, id } = await setup();
     w.store.upsertAgentClass({ id: 'c-p1', ownerId: w.owner, name: 'Back to Claude', aiProfileId: 'p1' });
-    const op = beginOperation(w.store, 'migrate', id, { to: 'Garage box' });
+    const op = beginOperation(quietOperations(w.store), 'migrate', id, { to: 'Garage box' });
     op.hold('The other machine has not answered.', { actions: [{ action: 'retry', label: 'Ask again' }], recommended: 'retry' });
     try {
       const direct = await send(w, 'PATCH', `/v1/agents/${id}`, { aiProfileId: 'p1' });
@@ -1286,7 +1287,7 @@ describe('the class fixes, reviewed', () => {
     expect(w.store.getAgent(id)!.image).toBeUndefined();
   });
 
-  it('a move out of a class whose edit wrote the agent while the move checked it is checked again and goes ahead', async () => {
+  it.each([false, true])('a join retries after a class edit during its check (cheaper budget switch: %s)', async cheaper => {
     const { w, id, ref } = await setup();
     w.store.upsertAgentClass({ id: 'c-x', ownerId: w.owner, name: 'X', model: SONNET });
     w.store.upsertAgentClass({ id: 'c-y', ownerId: w.owner, name: 'Y', model: HAIKU, image: NEW_IMAGE });
@@ -1294,7 +1295,16 @@ describe('the class fixes, reviewed', () => {
     w.store.setAgentModel(id, SONNET);
     // While the move checks it, an edit of the class it leaves writes it a new model.
     let edited: { json: () => unknown } | undefined;
-    holdChecks(w, ref, 1, async () => { edited = await send(w, 'PUT', '/v1/agent-classes/c-x', { model: OPUS55 }); });
+    holdChecks(w, ref, 1, async () => {
+      edited = await send(w, 'PUT', '/v1/agent-classes/c-x', { model: OPUS55 });
+      if (cheaper) {
+        w.store.setCostDays(id, new Map([[dayKey(Date.now(), machineTz()), 25]]));
+        const budget = await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: 20, atLimit: 'cheaper' });
+        expect(budget.statusCode, budget.body).toBe(200);
+        expect(w.store.openCheaperPause(id)).toMatchObject({ fromModel: OPUS55, toModel: HAIKU });
+        expect(w.store.getAgent(id)!.model).toBe(HAIKU);
+      }
+    });
     const moved = await send(w, 'POST', `/v1/agents/${id}/class`, { classId: 'c-y' });
     expect(edited!.json()).toMatchObject({ applied: 1, skipped: [] });
     expect(moved.statusCode, moved.body).toBe(200);
@@ -1447,13 +1457,12 @@ describe('the class fixes, reviewed', () => {
     expect(w.store.openCheaperPause(id)).toBeUndefined();
   });
 
-  it("a deleted agent's count of model writes goes with it", async () => {
+  it("an agent's count of model writes is on its row, where the next process reads it (HB-1709)", async () => {
     const { w, id } = await setup();
     w.store.setAgentModel(id, HAIKU);
-    expect(w.store.modelGeneration(id)).toBeGreaterThan(0);
-    w.store.setAgentState(id, 'DELETING');
-    w.store.setAgentState(id, 'DELETED');
-    expect(w.store.modelGeneration(id)).toBe(0);
+    const count = w.store.modelGeneration(id);
+    expect(count).toBeGreaterThan(0);
+    expect(w.store.rawDb().prepare('SELECT model_revision FROM agents WHERE id = ?').pluck().get(id)).toBe(count);
   });
 
   it('a sleeping agent whose cap changed while it slept is told its budget once it wakes', async () => {
@@ -2137,7 +2146,7 @@ describe('the class fixes, reviewed', () => {
     closers.push(async () => rmSync(d, { recursive: true, force: true }));
     const log = join(d, 'argv.log'), stub = join(d, 'docker');
     writeFileSync(stub, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nprintf 'hatchabot-garden-1|2026.9.8\\nhatchabot-garden-2|\\nsomething-else|1.0\\n'\n`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     const v = await p.openclawVersions(['docker://hatchabot-garden-1', 'docker://hatchabot-garden-2', 'docker://hatchabot-garden-3']);
     expect([...v]).toEqual([['docker://hatchabot-garden-1', '2026.9.8']]);
     expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual([expect.stringMatching(/^ps --format /)]);
@@ -2152,14 +2161,14 @@ printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 if [ -e ${JSON.stringify(fail)} ]; then echo 'made-up daemon error' >&2; exit 1; fi
 printf 'hatchabot-garden-1|2026.9.8\\n'
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     const refs = ['docker://hatchabot-garden-1'];
     const [a, b] = await Promise.all([p.openclawVersions(refs), p.openclawVersions(refs)]);
     const c = await p.openclawVersions(refs);
     for (const v of [a, b, c]) expect([...v]).toEqual([['docker://hatchabot-garden-1', '2026.9.8']]);
     expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
     // A failed listing is not kept: the next call asks again.
-    const q = new LocalDockerProvider({ docker: stub });
+    const q = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     writeFileSync(fail, '');
     await expect(q.openclawVersions(refs)).rejects.toThrow(/docker ps failed/);
     rmSync(fail);
@@ -2176,7 +2185,7 @@ printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 printf 'hatchabot-garden-1|2026.9.8\\nhatchabot-garden-3|\\n'
 if [ -e ${JSON.stringify(started)} ]; then printf 'hatchabot-garden-2|2026.9.9\\n'; fi
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     expect([...(await p.openclawVersions(['docker://hatchabot-garden-1']))]).toEqual([['docker://hatchabot-garden-1', '2026.9.8']]);
     // Started by another path since the listing was kept.
     writeFileSync(started, '');
@@ -2196,7 +2205,7 @@ if [ -e ${JSON.stringify(started)} ]; then printf 'hatchabot-garden-2|2026.9.9\\
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 printf 'hatchabot-garden-1|2026.9.8\\n'
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     const lines = () => readFileSync(log, 'utf8').trim().split('\n').length;
     expect([...(await p.openclawVersions(['docker://hatchabot-garden-1']))]).toHaveLength(1);
     // garden-2 has exited: the kept listing lacks it, so it is listed again, once.
@@ -2217,7 +2226,7 @@ printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 printf 'hatchabot-garden-1|2026.9.8\\n'
 if [ -e ${JSON.stringify(started)} ]; then printf 'hatchabot-garden-2|2026.9.9\\n'; fi
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     const lines = () => readFileSync(log, 'utf8').trim().split('\n').length;
     expect([...(await p.openclawVersions(['docker://hatchabot-garden-1']))]).toHaveLength(1);
     writeFileSync(started, '');
@@ -2238,7 +2247,7 @@ if [ "$1" = stop ]; then : > ${JSON.stringify(stopped)}; exit 0; fi
 if [ "$1" = ps ] && [ ! -e ${JSON.stringify(stopped)} ]; then printf 'hatchabot-garden-1|2026.9.8\\n'; fi
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     const ps = () => readFileSync(log, 'utf8').trim().split('\n').filter((l) => l.startsWith('ps ')).length;
     expect([...(await p.openclawVersions(['docker://hatchabot-garden-1']))]).toEqual([['docker://hatchabot-garden-1', '2026.9.8']]);
     await p.stop('docker://hatchabot-garden-1');
@@ -2255,7 +2264,7 @@ exit 0
 echo 'made-up daemon error' >&2
 exit 1
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
     await expect(p.openclawVersions(['docker://hatchabot-garden-1'])).rejects.toThrow(/docker ps failed/);
   });
 

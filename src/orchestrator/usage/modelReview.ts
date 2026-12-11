@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
-import { addCron, cronTargetFor, deleteCron, listCrons } from '../schedules/crons.js';
+import { addCron, cronTargetFor, deleteCron, listCrons, markCutOffQuietAdd, type CronTargetStore } from '../schedules/crons.js';
 import { OPS_MODEL_REVIEW_MESSAGE } from '../../ops/opsAgent.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 
@@ -28,13 +30,21 @@ export const MODEL_REVIEW_CRON = '0 9 * * 1';
 export type ModelReviewSetting = 'weekly' | 'off';
 /** Which wording a task was made with: a new release's wording reaches an existing task at the agent's next build. */
 export const reviewMessageHash = (message = OPS_MODEL_REVIEW_MESSAGE): string => createHash('sha256').update(message).digest('hex').slice(0, 16);
-export function modelReviewSetting(raw = process.env.HATCHABOT_MODEL_REVIEW): ModelReviewSetting {
-  const v = (raw ?? '').trim().toLowerCase();
-  return ['off', '0', 'false', 'no', 'never'].includes(v) ? 'off' : 'weekly';
+export function modelReviewSetting(raw?: string): ModelReviewSetting {
+  const setting = envSettings.modelReview;
+  return raw === undefined ? setting.read() : setting.parse(raw);
 }
 
+/**
+ * What the review's task takes of the store: its record (`managed_crons`),
+ * where a task's results go (cronTargetFor), and the quiet mark of one made
+ * quiet (`store.cronMarks`); nothing else of Store (test/cronMarkStore.test.ts).
+ */
+export type ModelReviewStore = { cronMarks: Pick<CronMarkStore, 'addQuietedCron'> }
+  & Pick<Store, 'managedCron' | 'setManagedCron' | 'deleteManagedCron'> & CronTargetStore;
+
 export async function syncModelReviewCron(
-  deps: { store: Store; provider: RuntimeProvider; log?: (event: string, detail: Record<string, unknown>) => void },
+  deps: { store: ModelReviewStore; provider: RuntimeProvider; log?: (event: string, detail: Record<string, unknown>) => void },
   agent: Pick<Agent, 'id' | 'ownerId' | 'slug' | 'ops'>,
   runtimeRef: string,
   setting: ModelReviewSetting = modelReviewSetting(),
@@ -122,16 +132,19 @@ export async function syncModelReviewCron(
   // Recorded before the copy, with no id, and not there by its name: the
   // owner deleted it, or renamed it, by hand, and is not argued with.
   if (mine && !mine.afterCopy) { remember(undefined, mine.at, hash); return 'kept'; }
-  const out = await addCron(provider, runtimeRef, agent.slug, {
-    name: MODEL_REVIEW_NAME,
-    message: OPS_MODEL_REVIEW_MESSAGE,
-    cron: MODEL_REVIEW_CRON,
-    // The agents' zone (HATCHABOT_TIMEZONE), not the machine's (B03, 2026-10-22).
-    tz: agentTimeZone(),
-    deliverTo: cronTargetFor(store, agent),
-  }).catch(() => ({ ok: false as const, error: 'exec failed' }));
-  if (!out.ok) { deps.log?.('schedule.model_review_failed', { agentId: agent.id, error: out.error }); return 'failed'; }
-  if (out.quieted && out.id) store.addQuietedCron(agent.id, out.id, now);
+  // The agents' zone (HATCHABOT_TIMEZONE), not the machine's (B03, 2026-10-22).
+  const review = { name: MODEL_REVIEW_NAME, message: OPS_MODEL_REVIEW_MESSAGE, cron: MODEL_REVIEW_CRON, tz: agentTimeZone() };
+  const out = await addCron(provider, runtimeRef, agent.slug, { ...review, deliverTo: cronTargetFor(store, agent) })
+    .catch((): { ok: false; error: string; cutOff?: true; quieted?: true } => ({ ok: false, error: 'exec failed' }));
+  if (!out.ok) {
+    // Sent quiet and cut off, it may have landed, unmarked: looked for at once
+    // and marked if there (HB-1660). Not when found later ("present"), with
+    // no record or after a copy: a quiet one then may be the owner's doing.
+    if (out.quieted) await markCutOffQuietAdd(store, provider, runtimeRef, agent.slug, agent.id, review);
+    deps.log?.('schedule.model_review_failed', { agentId: agent.id, error: out.error });
+    return 'failed';
+  }
+  if (out.quieted && out.id) store.cronMarks.addQuietedCron(agent.id, out.id, now);
   remember(out.id, now, hash);
   deps.log?.('schedule.model_review_created', { agentId: agent.id });
   return 'created';

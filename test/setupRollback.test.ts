@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
@@ -8,9 +6,9 @@ import { ChannelSetupRequired } from '../src/channels/channel.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
+import './support/world.js'; // Keep the fixture's fast runtime-readiness polling.
 import { Store } from '../src/store/store.js';
-import { MemSecrets } from './support/world.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 
 /**
@@ -22,9 +20,7 @@ import { isBusy } from '../src/orchestrator/coordination/busy.js';
 const OWNER = 'owner-a';
 
 function world(providerOpts: ConstructorParameters<typeof MockProvider>[0] = {}) {
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const secrets = new MemSecrets();
+  const { db, store, secrets, provider, f, register } = testWorld({ provider: new MockProvider(providerOpts) });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' } as never);
   void secrets.put('ai/p1', 'not-a-real-key');
@@ -42,9 +38,8 @@ function world(providerOpts: ConstructorParameters<typeof MockProvider>[0] = {})
   const pool = new TelegramPoolProvisioner(db, secrets, { fetchImpl });
   const manual = new TelegramManualProvisioner(secrets);
   const channel = new CompositeTelegramProvisioner(pool, manual);
-  const provider = new MockProvider(providerOpts);
   const deps = { store, secrets, provider, channel, sleep: async () => {} };
-  return { store, secrets, pool, manual, channel, provider, deps, sent };
+  return { store, secrets, pool, manual, channel, provider, deps, sent, f, register };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -116,19 +111,16 @@ describe('waiting for a bot token after a failed setup (HB-0414)', () => {
 
 describe('Retry keeps the "comes back web-only" promise (HB-0415)', () => {
   async function routed(deps: { noBot: boolean }) {
-    const store = new Store(new Database(':memory:'));
-    const secrets = new MemSecrets();
+    const { store, secrets, f, register } = testWorld();
     await secrets.put('ai/p1', 'not-a-real-key');
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' } as never);
-    const provider = new MockProvider();
     const channel = {
       kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 },
       provision: async () => { if (deps.noBot) throw new ChannelSetupRequired('Make a bot', 'x'); return { accountId: 'bot', secretRef: 'pool/bot', deepLink: 'https://t.me/bot' }; },
       release: async () => {},
     };
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel } as never);
+    await register({ channel: channel as never });
     return { store, f };
   }
   const H = { 'x-hatchabot-owner': OWNER };
@@ -175,8 +167,8 @@ describe('a stale held token gives way once the agent gets a bot another way', (
     expect((await runProvisionSteps(w.deps as never, 'a1')).agent.state).toBe('RUNNING');
     await holdFromFailedSetup(w);
     await w.pool.addToPool('sparebot', 'not-a-real-token');
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', w.provider]]), channel: w.channel } as never);
+    const { f, register } = w;
+    await register({ channel: w.channel });
     const r = await f.inject({ method: 'POST', url: '/v1/agents/a1/telegram', headers: { 'x-hatchabot-owner': OWNER }, payload: {} });
     expect(r.statusCode, r.body).toBe(202);
     expect(r.json().username).toBe('sparebot');
@@ -219,8 +211,7 @@ describe('held bot tokens are read from the store once, at boot', () => {
     expect(await after.heldBot('a1', '123456:made-up-held-token')).toBe('made_up_held_bot');
     // registerRoutes reads it at boot.
     const booted = new TelegramManualProvisioner(w.secrets);
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', w.provider]]), channel: new CompositeTelegramProvisioner(w.pool, booted) } as never);
+    await w.register({ channel: new CompositeTelegramProvisioner(w.pool, booted) });
     expect(await booted.waitingFor('a1')).toBe(true);
   });
 });

@@ -182,13 +182,15 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   r('*', /^\/v1\/security\/(notices|notices\/:id\/seen|devices|posture)$/, 'signed-in', 'Your own account (who am I, sign out everywhere, security notices)'),
   r(READ, /^\/v1\/cli-tokens$/, 'signed-in', 'Command-line tokens: list and revoke'),
   r(['DELETE'], /^\/v1\/cli-tokens\/:id$/, 'signed-in', 'Command-line tokens: list and revoke'),
-  r('*', /^\/v1\/agents\/:id\/ui(\/.*)?$/, 'signed-in', 'An agent\'s OpenClaw console (the owner, or a web-chat guest in their own conversation)'),
+  r('*', /^\/v1\/agents\/:id\/(?:ui|console-ui)(\/.*)?$/, 'signed-in', 'An agent\'s OpenClaw console and its legacy bookmarks (the owner, or a web-chat guest in their own conversation)'),
   r('*', /^\/v1\/agents\/:id\/chat$/, 'signed-in', 'Web chat'),
   r(READ, /^\/v1\/agents\/:id\/voice$/, 'signed-in', 'An agent\'s voice configuration status (owner only; no audio or credentials)'),
   r(['POST'], /^\/v1\/agents\/:id\/voice$/, 'signed-in', 'Set up Talk and fixed manager voice-provider network access (owner only; no audio or credentials granted)'),
   r([...READ, 'PUT'], /^\/v1\/agents\/:id\/skills$/, 'signed-in', 'Curated skill choices (owner only; no tools or credentials granted)'),
   r(READ, /^\/v1\/agents\/:id\/skills\/status$/, 'signed-in', 'Skill availability checks (owner only; no AI tasks or credentials returned)'),
   r('*', /^\/v1\/(problem-reports(\/:id(\/sent)?)?|diagnostics|known-problems|source(\/search)?)$/, 'signed-in', 'Report a problem: your drafts, the diagnostics, the installed source and docs'),
+  // "Rebuild here, empty" (HB-1733) makes a volume where there is none, as a Retry or a Rebuild may: signed-in as they are, named here as the choice it is.
+  r(['POST'], /^\/v1\/agents\/:id\/rebuild-empty$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r('*', /^\/v1\/agents(\/.*)?$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r(READ, /^\/v1\/(recent|costs)$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r(READ, /^\/v1\/operations(\/:id)?$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
@@ -223,7 +225,7 @@ export function publicRuleFor(method: string, pattern: string | undefined): Publ
  * touch a step-up route.
  */
 const GUEST_WRITES: readonly RegExp[] = [
-  /^\/v1\/agents\/:id\/ui(\/.*)?$/,
+  /^\/v1\/agents\/:id\/(?:ui|console-ui)(\/.*)?$/,
   /^\/v1\/agents\/:id\/chat$/,
   /^\/v1\/logout\/everywhere$/,
   /^\/v1\/security\/notices\/:id\/seen$/,

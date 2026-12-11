@@ -7,13 +7,13 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 function world(kind: 'subscription' | 'api_key') {
   const store = new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind, model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-  const map = new Map([['ai/p1', 'not-a-real-credential']]);
-  const secrets = { async get(r: string) { const v = map.get(r); if (v === undefined) throw new Error('missing'); return v; }, async put() {}, async delete() {} };
+  const secrets = new MemSecrets({ map: new Map([['ai/p1', 'not-a-real-credential']]) });
   store.insertAgent({ id: 'a1', ownerId: 'o', name: 'A', slug: 'a', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
   return { store, secrets, provider: new MockProvider(), channel: { kind: 'telegram', pool: { owns: () => false } }, log: () => {}, sleep: async () => {} } as unknown as ProvisionDeps;
 }

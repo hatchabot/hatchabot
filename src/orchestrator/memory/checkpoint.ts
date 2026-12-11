@@ -4,6 +4,7 @@
  * resets the thread, before an archive, and when its owner asks; and whether
  * it wrote anything. (HB-1620: this was in lifecycle/provision.ts.)
  */
+import { envSettings } from '../../config/envCatalog.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { workspacePath } from '../files/snapshots.js';
 
@@ -17,7 +18,7 @@ import { workspacePath } from '../files/snapshots.js';
  * logged and swallowed — a missed summary is a smaller harm than a blocked or
  * failed switch.
  */
-export const CHECKPOINT_TIMEOUT_MS = Number(process.env.HATCHABOT_CHECKPOINT_TIMEOUT_MS ?? 180_000);
+export const CHECKPOINT_TIMEOUT_MS = envSettings.checkpointTimeoutMs.read();
 
 /**
  * A fingerprint of what the agent has saved: MEMORY.md's content and the

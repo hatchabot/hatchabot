@@ -1,5 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, registryVolumes, releaseBehind, serviceBackupMark, type DoctorFacts } from '../src/doctor.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, publicAccessFacts, registryVolumes, releaseBehind, serviceBackupMark, type DoctorFacts } from '../src/doctor.js';
+import * as publicIntent from '../src/ops/publicIntent.js';
+import { buildReport } from '../src/orchestrator/diagnostics/problemReport.js';
 import { ownerMark } from '../src/orchestrator/backups/backupFiles.js';
 import { cpuMs } from './helpers/cpuTime.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
@@ -23,6 +25,34 @@ const healthy: DoctorFacts = {
 };
 
 describe('hatchabot doctor report', () => {
+  it('keeps a private pending-switch filename out of the doctor and the public problem report', async () => {
+    const envPath = 'paper-moon-household';
+    const filename = publicIntent.publicIntentPath(envPath);
+    const denied = Object.assign(new Error(`permission denied, open '${filename}'`), { code: 'EACCES' });
+    const read = vi.spyOn(publicIntent, 'readPublicIntent').mockImplementationOnce(() => { throw denied; });
+    try {
+      const publicAccess = await publicAccessFacts({}, '/nonexistent.sqlite', 8080, {
+        envPath, funnel: async () => ({ readable: true, entries: [] }), autoUpgrade: async () => ({ ok: true }),
+      });
+      const doctor = doctorReport({ ...healthy, publicAccess });
+      const report = buildReport({ by: 'person', title: 'Public access', whatHappened: 'The switch failed.' }, {
+        version: '1.0.0', install: 'git', platform: 'linux', node: '22', doctor,
+      }, {});
+      const text = 'Could not read the pending public switch marker (EACCES)';
+      expect.soft(JSON.stringify(doctor)).not.toContain(envPath);
+      expect.soft(JSON.stringify(report)).not.toContain(envPath);
+      expect(doctor).toContainEqual(expect.objectContaining({ level: 'fail', text }));
+      expect(report.body).toContain(text);
+      for (const pending of [publicAccess.pending, { stale: true }]) {
+        const lines = doctorReport({ ...healthy, publicAccess: { ...publicAccess, on: true, pending,
+          funnel: { toPrivatePort: true, toPublicPort: false } } });
+        expect(JSON.stringify(lines)).not.toMatch(/hatchabot reach on|reachable from the internet/);
+        expect(lines.some(l => l.fix?.includes('hatchabot reach off'))).toBe(true);
+      }
+    } finally {
+      read.mockRestore();
+    }
+  });
   it('is all ✓ on a healthy install', () => {
     const lines = doctorReport(healthy);
     expect(lines.every((l) => l.level === 'ok')).toBe(true);

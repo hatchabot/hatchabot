@@ -1,15 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { setImmediate } from 'node:timers/promises';
+import type { Store } from '../src/store/store.js';
+import { testWorld } from './helpers/testWorld.js';
 import { logKey, parseModelCalls, sampleAgentUsage, sampleSourceUsage, summarizeSourceUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { aiSourceHealth } from '../src/orchestrator/health/health.js';
 import { totalOf } from './helpers/usageFake.js';
 import { runBudgets } from '../src/orchestrator/usage/budgets.js';
 import { HOUR_FIELDS } from '../src/orchestrator/usage/usage.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 // Lines exactly as OpenClaw writes them (docker logs --timestamps prefix).
 const line = (ts: string, status: number, model = 'claude-opus-4-8') =>
@@ -121,18 +118,11 @@ describe('the log cursor, and samples that overlap (#107, #108, #109)', () => {
   });
 });
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const OWNER = 'user-o';
 
 async function world() {
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const provider = new MockProvider();
+  const world = testWorld();
+  const { store, provider } = world;
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'max', ownerId: OWNER, name: 'Claude Max', vendor: 'anthropic', kind: 'subscription', model: 'claude-opus-4-8', secretRef: 'ai/max', shared: true, createdAt: 'now' } as any);
   for (const [id, slug, owner] of [['a', 'todo', OWNER], ['b', 'sched', OWNER], ['x', 'theirs', 'user-other']] as const) {
@@ -142,8 +132,54 @@ async function world() {
     store.setAgentRuntimeRef(id, runtimeRef);
     store.setAgentState(id, 'RUNNING');
   }
-  return { store, provider, db };
+  return world;
 }
+
+it.each([
+  [undefined, undefined, 6, 300_000],
+  ['0', '0', 6, 300_000],
+  ['', 'bad', 6, 300_000],
+  ['-2', '-1', 1, 10_000],
+  ['2.5', '16000', 2.5, 16_000],
+  ['Infinity', 'Infinity', Infinity, Infinity],
+] as const)('captures the worker count %s and pass deadline %s at module load', async (count, budget, workers, limit) => {
+  const { store, provider } = await world();
+  try {
+    vi.stubEnv('HATCHABOT_USAGE_CONCURRENCY', count);
+    vi.stubEnv('HATCHABOT_USAGE_PASS_MS', budget);
+    vi.resetModules();
+    const sampler = await import('../src/orchestrator/usage/sourceUsage.js');
+    vi.stubEnv('HATCHABOT_USAGE_CONCURRENCY', '99');
+    vi.stubEnv('HATCHABOT_USAGE_PASS_MS', '99000');
+    expect(sampler.PASS_CONCURRENCY).toBe(workers);
+
+    let inFlight = 0;
+    let peak = 0;
+    vi.spyOn(provider, 'modelCallLog').mockImplementation(async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await setImmediate(); // Keep the read open while the other workers start.
+      inFlight--;
+      return '';
+    });
+
+    // Advance the clock between setting the deadline and starting the workers.
+    const start = Date.UTC(2026, 8, 15);
+    const clock = vi.spyOn(Date, 'now');
+    const elapsedTimes = limit === Infinity ? [300_001] : [limit, limit + 1];
+    for (const elapsed of elapsedTimes) {
+      peak = 0;
+      clock.mockReturnValueOnce(start).mockReturnValue(start + elapsed);
+      const result = await sampler.sampleSourceUsage({ store, providerFor: () => provider }, start);
+      const expectedAgents = elapsed <= limit ? 3 : 0;
+      expect(result.agents).toBe(expectedAgents);
+      expect(peak).toBe(Math.min(expectedAgents, Math.floor(workers)));
+    }
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  }
+});
 
 describe('sampleSourceUsage + summarizeSourceUsage', () => {
   const NOW = Date.parse('2026-09-15T18:00:00Z');
@@ -367,9 +403,8 @@ describe('practice runs in the source counts (HB-1270)', () => {
 
 describe('GET /v1/ai-profiles/usage', () => {
   it('returns one entry per visible source with the summary shape', async () => {
-    const { store, provider } = await world();
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    const { f, register } = await world();
+    await register();
     const res = await f.inject({ method: 'GET', url: '/v1/ai-profiles/usage', headers: { 'x-hatchabot-owner': OWNER } });
     expect(res.statusCode).toBe(200);
     const [src] = res.json().sources;
@@ -405,7 +440,7 @@ describe('the cost of a summary (HB-0908)', () => {
     const { store } = await world();
     for (let i = 0; i < 4; i++) store.insertAIProfile({ id: `k${i}`, ownerId: OWNER, name: `Key ${i}`, vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: `ai/k${i}`, createdAt: 'now' } as any);
     store.setUsageCursor('a', '2026-09-15T17:00:00.000000000Z', '2026-09-15T17:00:00.000Z', undefined, 'max');
-    const reads = vi.spyOn(store, 'usageCursor');
+    const reads = vi.spyOn(store.usage, 'usageCursor');
     const out = summarizeSourceUsage(store, OWNER, Date.parse('2026-09-15T18:00:00Z'));
     expect(out).toHaveLength(5);
     expect(out.find((x) => x.id === 'max')!.lastOkAt).toBe('2026-09-15T17:00:00.000Z');

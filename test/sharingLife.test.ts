@@ -23,6 +23,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { createAgentRecord, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import { memoryFingerprint } from '../src/orchestrator/memory/checkpoint.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -320,7 +321,7 @@ describe('a clone carries the daily notes and USER.md', () => {
 
   it('its first build replaces the scaffold with them, and they are dropped once on the volume', async () => {
     const store = new Store(new Database(':memory:'));
-    const secrets = { m: new Map<string, string>(), async put(r: string, v: string) { this.m.set(r, v); }, async get(r: string) { const v = this.m.get(r); if (v === undefined) throw new Error(r); return v; }, async delete(r: string) { this.m.delete(r); } };
+    const secrets = new MemSecrets();
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'test-key');
@@ -339,7 +340,7 @@ describe('a clone carries the daily notes and USER.md', () => {
 
   it('a plain new agent\'s "What is it for?" persona replaces OpenClaw\'s generic SOUL.md on its first build (2026-09-30)', async () => {
     const store = new Store(new Database(':memory:'));
-    const secrets = { m: new Map<string, string>(), async put(r: string, v: string) { this.m.set(r, v); }, async get(r: string) { const v = this.m.get(r); if (v === undefined) throw new Error(r); return v; }, async delete(r: string) { this.m.delete(r); } };
+    const secrets = new MemSecrets();
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'test-key');

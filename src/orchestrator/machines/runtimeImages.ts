@@ -1,3 +1,5 @@
+import { envSettings } from '../../config/envCatalog.js';
+import { serviceEnvironment } from '../../config/liveSettings.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -5,7 +7,7 @@ import type { Agent, Host } from '../../domain/types.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { fetchOpenclawDistTags, type OpenclawDistTags } from '../../openclaw/npmVersion.js';
 import { quoteOutput } from '../../ops/notify.js';
-import { beginOperation, currentBootId, handleFor, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, currentBootId, handleFor, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
@@ -105,6 +107,8 @@ export interface RuntimeImages {
 /** What the images need from the process they run in. Functions only, so a test hands them fakes. */
 export interface RuntimeImagesDeps {
   store: Store;
+  /** Who records a base build's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** The fleet's default image, as registerRoutes read it. */
@@ -140,7 +144,7 @@ export const blockedMessage = (tag: string, blockers: ImageBlocker[]) =>
  * guards and the agents do not look (HB-1352).
  */
 export const baseBuildEnv = (opts: { version?: string; packages?: string; engine?: 'none'; candidate: boolean; repo?: string }): NodeJS.ProcessEnv => ({
-  ...process.env,
+  ...serviceEnvironment(),
   ...(opts.repo ? { HATCHABOT_IMAGE_REPO: opts.repo } : {}),
   ...(opts.version ? { OPENCLAW_VERSION: opts.version } : {}),
   ...(opts.packages ? { EXTRA_PACKAGES: opts.packages } : {}),
@@ -265,8 +269,9 @@ export function promoteRefusal(defaultBase: string): string | null {
  * baseBuildEnv's `repo`, HB-1352). A default build moves
  * its :latest, never HATCHABOT_IMAGE itself when that names another tag or a
  * digest: that is the owner's pin, which nothing moves (upgrade.sh, HB-1187).
+ * `env` is the settings the CLI hands in; the service's own are never read.
  */
-export const baseBuildRepo = (defaultBase: string, env: NodeJS.ProcessEnv = process.env): string => env.HATCHABOT_IMAGE_REPO || imageRepository(defaultBase);
+export const baseBuildRepo = (defaultBase: string, env: NodeJS.ProcessEnv): string => env.HATCHABOT_IMAGE_REPO || imageRepository(defaultBase);
 
 /**
  * The process group a base build of a process before this one left running
@@ -284,7 +289,7 @@ export function leftRunningBuild(pid: unknown, at: unknown): number | undefined 
   const ps = ['/bin/ps', '/usr/bin/ps'].find((p) => existsSync(p));
   if (!ps) return undefined;
   let said: string;
-  try { said = execFileSync(ps, ['-o', 'pgid=,etime=,args=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return undefined; }
+  try { said = execFileSync(ps, ['-o', 'pgid=,etime=,args=', '-p', String(pid)], { env: serviceEnvironment(), encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return undefined; }
   const m = /^\s*(\d+)\s+(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s+(.*)$/.exec(said.split('\n')[0] ?? '');
   if (!m || Number(m[1]) !== pid || !/(?:^|[\s/])scripts\/build-runtime-image\.sh(?:\s|$)/.test(m[6]!)) return undefined;
   const ran = (((Number(m[2] ?? 0) * 24 + Number(m[3] ?? 0)) * 60 + Number(m[4])) * 60 + Number(m[5])) * 1000;
@@ -349,7 +354,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     const error = left ? stoppedWords(p) : cutOffWords(p);
     const cutOff: BaseBuild = { running: false, candidate: false, ...(typeof p.version === 'string' ? { version: p.version } : {}), startedAt: op.requestedAt, ok: false, error };
     baseBuild = cutOff;
-    const h = handleFor(store, op.id);
+    const h = handleFor(deps.operations, op.id);
     // This process's to settle once docker has answered, not the boot's
     // pass's ("Interrupted by a restart."). Cut off again meanwhile, the
     // start after asks again.
@@ -463,7 +468,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
         proc.stdout?.pipe(out, { end: false }); proc.stderr?.pipe(out, { end: false });
         // A ceiling: a hung pull or npm call held "a build is already running"
         // until the service restarted (night review, 2026-09-28).
-        const limitMs = Number(process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS ?? 90 * 60_000);
+        const limitMs = envSettings.baseBuildTimeoutMs.read();
         const ceiling = setTimeout(() => { timedOut = true; stopAll(); }, limitMs);
         ceiling.unref();
         const halt = () => { clearTimeout(ceiling); shutDown = true; stopAll(); };
@@ -730,7 +735,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     // best it can be: the database may be closing.
     let op: OpHandle | undefined;
     if (promote) {
-      try { op = beginOperation(store, 'base-build', null, { version: promote.version, tag: promote.tag, latest: promote.latest }, { hostId: promote.hostId, requestedBy: forOwner }); } catch { /* the build goes ahead unrecorded */ }
+      try { op = beginOperation(deps.operations, 'base-build', null, { version: promote.version, tag: promote.tag, latest: promote.latest }, { hostId: promote.hostId, requestedBy: forOwner }); } catch { /* the build goes ahead unrecorded */ }
     }
     const record = (ended: (h: OpHandle) => void) => { try { if (op) ended(op); } catch { /* closing: the start after says it was cut off */ } };
     // The script builds a default as a candidate and says so as it ends ("candidate — :latest

@@ -7,11 +7,13 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { allowedPeerAddress, pinnedPeerFetch, type PeerFetch } from '../../util/peerAddress.js';
 import { markBusy } from '../coordination/busy.js';
+import type { OperationRecorder } from '../coordination/operations.js';
 import { derivedByTag, ensureImageOn } from '../machines/imageRecipe.js';
 import { migrateAgent, moveState, preflight, type MigrateOptions, type MigrateResult, type MoveState, type Peer, type PreflightAnswer } from './migrate.js';
 import { moveAgentToHost } from './moveHost.js';
 import { TransferError } from './transfer.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
 /** What another server asks before it sends an agent here (POST /v1/agents/preflight's body). */
 export type PreflightAsk = Parameters<typeof preflight>[2];
@@ -76,7 +78,10 @@ export interface Moves {
 
 /** What the moves need from the process they run in. Functions only, so a test hands them fakes. */
 export interface MovesDeps {
+  dbPath?: string;
   store: Store;
+  /** Who records a move's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -95,7 +100,7 @@ export interface MovesDeps {
 }
 
 export function createMoves(deps: MovesDeps): Moves {
-  const { store, secrets, providerFor, trace, agentGone } = deps;
+  const { store, operations, secrets, providerFor, trace, agentGone } = deps;
   return {
     foldersStayHere: (agent, host) => {
       // Folders are bind mounts of this machine's disk; a runner cannot mount
@@ -145,7 +150,7 @@ export function createMoves(deps: MovesDeps): Moves {
     },
 
     moveToHost: (agent, host, o) => moveAgentToHost(
-      { store, secrets, channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(),
+      { store, operations, opsDoor: NO_OPS_DOOR, dbPath: deps.dbPath, secrets, channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(),
         source: providerFor(agent.hostId), sourceHostId: agent.hostId, target: providerFor(host.id),
         requestedBy: o.requestedBy, onOperation: o.onOperation, dropPin: o.dropPin,
         rebuildWaiting: () => deps.isInFlight(agent.id), preflightRefusal: o.preflightRefusal },
@@ -154,7 +159,7 @@ export function createMoves(deps: MovesDeps): Moves {
     ),
 
     rehost: (agent, peer, o) => migrateAgent(
-      { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
+      { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
         log: trace(agent.id), peerFetch: deps.peerFetch },
       agent.id,
       peer,

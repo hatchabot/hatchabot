@@ -48,6 +48,11 @@ describe('hatchabot archive says where the bot went (HB-0476)', () => {
     expect(archivedBotLine({ botReturn: null })).toBe('');
   });
 
+  it('held while its container may still run on another Docker: not put back, and why (HB-1733 review 1)', () => {
+    expect(archivedBotLine({ botReturn: { username: 'made_up_pantry_bot', outcome: 'left-to-other-docker' } }))
+      .toBe(' — bot @made_up_pantry_bot was not put back in the pool: its container may still answer on it from the other Docker; stop it there (docker --context <it> stop <its container>) before giving the bot to another agent');
+  });
+
   it('a server too old to say gets the old line', () => {
     expect(archive({ ...AGENT, state: 'ARCHIVED' })).toBe('"Pantry Helper" archived — its bot is back in the pool.');
   }, 60_000);

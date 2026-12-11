@@ -56,6 +56,7 @@ describe('the door and the doorman preamble', () => {
 
   it('under a rootless daemon a bare loopback peer is not a doorman', () => {
     process.env.HATCHABOT_CONTAINERS_ON_LOOPBACK = '1';
-    expect(loopbackDoorman('127.0.0.1')).toBe(false);
+    // Even on Docker Desktop with the door on loopback, where a loopback peer is otherwise one.
+    expect(loopbackDoorman('127.0.0.1', '127.0.0.1', { ...process.env, HATCHABOT_DOCKER_DESKTOP: '1' })).toBe(false);
   });
 });

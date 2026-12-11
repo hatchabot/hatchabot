@@ -1,11 +1,8 @@
-import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
-import type { Agent } from '../../domain/types.js';
-import type { OpsPush } from '../../ops/push.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
-import type { Store } from '../../store/store.js';
-import { createTaskSweeps, type TaskSweeps } from './sweeps.js';
-import { createScheduledTasks, type ScheduledTasks } from './tasks.js';
-import { createCronTriggers, type CronTriggers } from './triggers.js';
+import { createTaskSweeps, type TaskSweeps, type TaskSweepsDeps } from './sweeps.js';
+import { createScheduledTasks, type ScheduledTasks, type ScheduledTasksDeps } from './tasks.js';
+import { createCronTriggers, type CronTriggers, type CronTriggersDeps } from './triggers.js';
+
+export type { ScheduleRefusal } from './tasks.js';
 
 /**
  * The schedules service (HB-0808): an
@@ -38,35 +35,8 @@ export interface Schedules {
   stop(): void;
 }
 
-/** Why not: `not-found` (404), `conflict` (409), `failed` (502: OpenClaw said no), each with its words. */
-export type ScheduleRefusal = { refused: 'not-found' | 'conflict' | 'failed'; error: string };
-
-/** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export interface SchedulesDeps {
-  store: Store;
-  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
-  providerFor: (hostId: string) => RuntimeProvider;
-  /** A line to the log AND to the agent's timeline. */
-  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
-  /** Deleted or being deleted: nothing more is stored for it. */
-  agentGone: (id: string) => boolean;
-  /** Keep a change for the agent's next start or wake, which is then a rebuild. Returns the stamp. */
-  oweRebuild: (agentId: string) => string;
-  /** Whether a task's note has a way to its owner (their Hatchabot agent's Telegram bot or Discord). */
-  noteReach: (ownerId: string) => boolean;
-  /** The task notes' push: the Hatchabot agent's bot, with a budget of its own (TASK_NOTES_PER_HOUR). */
-  taskNotePush: Pick<OpsPush, 'waiting'>;
-  /** This Hatchabot's address, for the link in a task's note; undefined when it has none. */
-  appUrl: () => string | undefined;
-  /** The per-app file ceiling written to one of the agent's chat apps (the full pass backfills it). */
-  applyFilesCap: (a: Agent, kind: ChannelKindForFiles) => Promise<{ applied: number }>;
-  /** The adopts still waiting for their agent's gateway: the quick pass gives them their turn first. */
-  finishDeferredAdopts: () => Promise<void>;
-  /** A line to the server's log for a pass that failed. */
-  warn: (detail: Record<string, unknown>, msg: string) => void;
-  /** Start the sweeps' timers (off in tests, as they always were). */
-  sweepsOn: boolean;
-}
+/** The three services' inputs. Looking up a runtime provider with `providerFor` throws on an unknown host. */
+export type SchedulesDeps = TaskSweepsDeps & ScheduledTasksDeps & CronTriggersDeps;
 
 export function createSchedules(deps: SchedulesDeps): Schedules {
   const sweeps = createTaskSweeps(deps);

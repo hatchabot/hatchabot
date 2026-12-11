@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { descendants } from '../util/processTree.js';
 
@@ -27,7 +28,7 @@ export function derivedBuildDocker(docker: string, ended: () => boolean) {
     step: (args: string[]) => new Promise<{ code: number | null; out: string; err: string; failed?: string }>((done) => {
       if (ended()) return done({ code: null, out: '', err: '' });
       let p: ChildProcess;
-      try { p = spawn(docker, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true }); }
+      try { p = spawn(docker, args, { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true }); }
       catch (err) { const m = err instanceof Error ? err.message : String(err); return done({ code: null, out: '', err: m, failed: m }); }
       proc = p;
       let said = '', whined = '';
@@ -43,7 +44,7 @@ export function derivedBuildDocker(docker: string, ended: () => boolean) {
      * and emits its error.
      */
     build: (tag: string, labels: Record<string, string>, contextDir: string): ChildProcess => {
-      const built = spawn(docker, ['build', '-t', tag, ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), contextDir], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      const built = spawn(docker, ['build', '-t', tag, ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), contextDir], { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
       proc = built;
       return built;
     },
@@ -68,7 +69,7 @@ export function derivedBuildDocker(docker: string, ended: () => boolean) {
 /** Remove one image name (`docker rmi`). A name already gone is removed; else docker's last words, or its exit. */
 export function removeImageName(docker: string, ref: string): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
-    const proc = spawn(docker, ['rmi', ref]);
+    const proc = spawn(docker, ['rmi', ref], { env: serviceEnvironment() });
     let tail = '';
     proc.stderr.on('data', (d) => (tail += d.toString()));
     proc.on('close', (code) => {

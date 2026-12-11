@@ -1,10 +1,7 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { SecretNotFoundError } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * HTTP tests for the highest-blast-radius routes the 2026-09-03 audit found
@@ -14,20 +11,11 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * (members.test.ts, snapshots tests) already cover the internals.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function liveWorld() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, provider, secrets, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({
     id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING',
@@ -38,18 +26,15 @@ async function liveWorld() {
     id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'kitchenbot',
     secretRef: 'chan/a1', deepLink: 'https://t.me/kitchenbot', createdAt: 'now',
   });
-  const { runtimeRef } = await provider.provision({
+  const { runtimeRef } = await provisionRunning(provider, {
     agentId: 'a1', slug: 'kitchen',
     workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {},
   } as any);
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.setAgentState('a1', 'RUNNING');
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-  });
-  return { store, f, provider };
+
+  await register();
+  return { store, f, provider, secrets };
 }
 
 const PAIRING_FILE = JSON.stringify([
@@ -439,13 +424,18 @@ describe('PATCH richMessages (telegram formatting opt-out)', () => {
 
 describe('GET /v1/bot-inventory', () => {
   it('host-owner gated; lists every known bot with a live verdict, no tokens', async () => {
-    const { f } = await liveWorld();
+    const { f, secrets } = await liveWorld();
+    const ref = 'chan/a1';
+    await secrets.put(ref, 'made-up-bot-token');
+    expect(await secrets.get(ref)).toBe('made-up-bot-token');
+    await secrets.delete(ref);
+    await expect(secrets.get(ref)).rejects.toBeInstanceOf(SecretNotFoundError);
     const stranger = await f.inject({ method: 'GET', url: '/v1/bot-inventory', headers: { 'x-hatchabot-owner': 'someone-else' } });
     expect(stranger.statusCode).toBe(403);
     const res = await f.inject({ method: 'GET', url: '/v1/bot-inventory', headers: H });
     expect(res.statusCode).toBe(200);
     const bots = res.json().bots;
-    expect(bots.some((b: any) => b.username === 'kitchenbot' && b.where === 'agent' && b.agentName === 'Kitchen')).toBe(true);
+    expect(bots).toContainEqual(expect.objectContaining({ username: 'kitchenbot', where: 'agent', agentName: 'Kitchen', tokenMissing: true }));
     expect(res.body).not.toContain('secretRef');
   });
 });

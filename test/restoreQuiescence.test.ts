@@ -17,6 +17,8 @@ import { clearBusy } from '../src/orchestrator/coordination/busy.js';
 import { newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { recoverOperation, resumeOperations, type ResumeContext } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { makeWorld, seedRunningAgent } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 const bdir = mkdtempSync(join(tmpdir(), 'hb-restore-quiet-'));
 const prevDir = process.env.HATCHABOT_BACKUP_DIR;
@@ -43,7 +45,7 @@ async function world() {
   const imp = w.provider.importState.bind(w.provider);
   w.provider.exportState = async (r) => { seen.push(`export:${await phase()}`); return exp(r); };
   w.provider.importState = async (r, d) => { seen.push(`import:${await phase()}`); return imp(r, d); };
-  const ctx: ResumeContext = { store: w.store, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: () => w.provider };
+  const ctx: ResumeContext = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: () => w.provider };
   return { w, id, ref, date, volume, phase, seen, ctx };
 }
 
@@ -55,7 +57,7 @@ describe('restore from a backup: the runtime is confirmed down first (issue #21)
     r.w.provider.stop = async ref => { if (++stops === 1) await stop(ref); };
     r.w.provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'configuration write failed' });
     const error = await restoreAgentFromBackup({
-      store: r.w.store, provider: r.w.provider,
+      store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider,
       reapply: async () => { await r.w.provider.start(r.ref); throw new Error('configuration failed after starting'); },
     }, r.id, r.date).catch(error => error);
     expect(await r.phase()).toBe('running');
@@ -76,7 +78,7 @@ describe('restore from a backup: the runtime is confirmed down first (issue #21)
     const r = await world();
     r.w.store.setAgentState(r.id, 'FAILED', 'A rebuild failed.');
     expect(await r.phase()).toBe('running'); // FAILED in the record, still up on the machine
-    const res = await restoreAgentFromBackup({ store: r.w.store, provider: r.w.provider }, r.id, r.date);
+    const res = await restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date);
     expect(r.seen).toEqual(['export:stopped', 'import:stopped']);
     expect(r.volume()).toBe('that-night');
     // Its record decided: it was not running, so it is not started; Retry does that.
@@ -90,7 +92,7 @@ describe('restore from a backup: the runtime is confirmed down first (issue #21)
     const r = await world();
     r.w.provider.stop = async () => { throw new Error('cannot connect to the docker daemon'); };
     r.w.provider.status = async () => ({ phase: 'unknown' });
-    await expect(restoreAgentFromBackup({ store: r.w.store, provider: r.w.provider }, r.id, r.date))
+    await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date))
       .rejects.toThrow(/could not be confirmed stopped.*nothing was changed/s);
     expect(r.seen).toEqual([]); // no safety copy taken, no import
     expect(r.volume()).toBe('current-memory');
@@ -105,7 +107,7 @@ describe('restore from a backup: the runtime is confirmed down first (issue #21)
     const r = await world();
     r.w.store.setAgentState(r.id, 'FAILED', 'A rebuild failed.');
     r.w.provider.stop = async () => {}; // says it stopped, but did not
-    await expect(restoreAgentFromBackup({ store: r.w.store, provider: r.w.provider }, r.id, r.date))
+    await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date))
       .rejects.toThrow(/could not be confirmed stopped.*still running/s);
     expect(r.seen).toEqual([]);
     expect(r.volume()).toBe('current-memory');
@@ -116,7 +118,7 @@ describe('restore from a backup: the runtime is confirmed down first (issue #21)
     it(`a held restore's "${action}" stops a runtime found running first, and refuses (still held) when it cannot`, async () => {
       const r = await world();
       setStepHookForTests((_op, k) => { if (k === 'replaced') throw new SimulatedCrash(); });
-      await expect(restoreAgentFromBackup({ store: r.w.store, provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
+      await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
       setStepHookForTests(undefined); clearBusy(r.id); newBootForTests();
       await resumeOperations(r.ctx);
       const op = r.w.store.listOperations([r.id])[0]!;
@@ -147,7 +149,7 @@ describe('a restore cut off by a restart: held stopped only when it is (B021), p
   /** Killed after that night's copy went in; a new process; the boot pass. */
   async function heldRestore(r: Awaited<ReturnType<typeof world>>, beforeBoot?: () => Promise<void>) {
     setStepHookForTests((_op, k) => { if (k === 'replaced') throw new SimulatedCrash(); });
-    await expect(restoreAgentFromBackup({ store: r.w.store, provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
     setStepHookForTests(undefined); clearBusy(r.id); newBootForTests();
     await beforeBoot?.();
     await resumeOperations(r.ctx);

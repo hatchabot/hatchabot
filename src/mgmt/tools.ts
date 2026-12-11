@@ -1,4 +1,8 @@
 import { REST_TOOLS } from './restTools.js';
+import type { ToolDef } from './toolDefinition.js';
+
+export type { Tier, ToolDef } from './toolDefinition.js';
+
 /**
  * The management broker's tool manifest — the SINGLE source of truth for what
  * the model (Phase 2) may propose and what the deterministic slash commands
@@ -9,21 +13,6 @@ import { REST_TOOLS } from './restTools.js';
  * regardless of what any prompt or injected text "wants". Anything not in this
  * manifest is FORBIDDEN — the model literally cannot call it.
  */
-
-export type Tier = 'read' | 'mutate';
-
-export interface ToolDef {
-  name: string;
-  tier: Tier;
-  description: string;
-  /** Claude tool-use input schema (draft 2020-12). Also documents slash args. */
-  input_schema: {
-    type: 'object';
-    additionalProperties: false;
-    properties: Record<string, unknown>;
-    required?: string[];
-  };
-}
 
 const agentRef = {
   type: 'string',

@@ -2,10 +2,23 @@ import { randomUUID } from 'node:crypto';
 import type { Agent, Channel } from '../../domain/types.js';
 import { NAMES_NOBODY, type Store } from '../../store/store.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
+import type { ConsoleAccess } from '../console/consoleAccess.js';
 import { AgentBusyError, markBusy, whileBusy } from '../coordination/busy.js';
-import { claimFirstContact, knockSeatFor } from './claim.js';
-import { AdmitError, allowlistScrubScript, grantChannelAccess, inChannelConfigTurn, removeUnboundChannelAccess, revokeMember } from './members.js';
-import type { MemberRefusal, MembersDeps } from './membersAndInvites.js';
+import { claimFirstContact, knockSeatFor, type ClaimDeps } from './claim.js';
+import { AdmitError, allowlistScrubScript, grantChannelAccess, inChannelConfigTurn, removeUnboundChannelAccess, revokeMember, type RevokeDeps } from './members.js';
+import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServiceTypes.js';
+
+export interface RosterDeps extends MemberServiceDeps {
+  store: ClaimDeps['store'] & RevokeDeps['store'] & MemberData<
+    'agentsWithIdentity' | 'inviteIdsRedeemedBy' | 'inviteJoinFor' | 'knownPeopleFor' | 'reactivateMembership'
+    | 'setMembershipWebChat' | 'unbindMemberIdentity',
+    'emailForOwner' | 'insertMembership' | 'listAgents' | 'listChannelsForAgent' | 'listRelatedAccounts'
+    | 'listSignInAccounts' | 'localAccount' | 'machineOwners'>;
+  /** Password accounts sign in here. */
+  localAccountsOn: () => boolean;
+  /** Keep the gateway's list in step and close a removed guest's consoles. */
+  consoleAccess: Pick<ConsoleAccess, 'ensureReady' | 'dropGuests'>;
+}
 
 /**
  * An agent's members (HB-0808): who
@@ -92,7 +105,7 @@ export type WebChatShared =
 
 export interface Reopened { reopened: true; minutes: 30; on: Channel['kind'][]; for?: string }
 
-export function createRoster(deps: MembersDeps): Roster {
+export function createRoster(deps: RosterDeps): Roster {
   const { store, providerFor, trace, consoleAccess, restDoor, logError } = deps;
   const notFound = (error: string): MemberRefusal => ({ refused: 'not-found', error });
   const invalid = (error: string): MemberRefusal => ({ refused: 'invalid', error });
@@ -111,7 +124,7 @@ export function createRoster(deps: MembersDeps): Roster {
     // `account`: they sign in here, so web chat can be given to them.
     store.listMemberships(agent.id).filter((m) => m.status === 'active')
       .map((m) => {
-        const joined = store.inviteJoinFor(agent.id, m.userId);
+        const joined = store.members.inviteJoinFor(agent.id, m.userId);
         return {
           ...m, identities: store.memberIdentities(agent.id, m.userId), account: isAccountId(m.userId),
           // With web chat added, they were taken for web chat alone, and offered no door (HB-1136 review).
@@ -135,7 +148,7 @@ export function createRoster(deps: MembersDeps): Roster {
     if (on && !isAccountId(m.userId)) {
       return conflict('They joined without signing in here, so they cannot open this page as themselves. Send them a “Chat on the web” invite instead.');
     }
-    store.setMembershipWebChat(agent.id, m.userId, on);
+    store.members.setMembershipWebChat(agent.id, m.userId, on);
     trace(agent.id)(on ? 'member.web_chat_on' : 'member.web_chat_off', { userId: m.userId });
     // Off: their open console closes now; on or off, the gateway's list of
     // people follows (a guest's name is only admitted while they may chat).
@@ -186,8 +199,8 @@ export function createRoster(deps: MembersDeps): Roster {
     store.transact(() => {
       const m = store.getMembership(agent.id, person.userId);
       // Already in on a chat app: web chat is added to the seat they have.
-      if (m?.status === 'active') store.setMembershipWebChat(agent.id, person.userId, true);
-      else if (m) store.reactivateMembership(agent.id, person.userId, name, true);
+      if (m?.status === 'active') store.members.setMembershipWebChat(agent.id, person.userId, true);
+      else if (m) store.members.reactivateMembership(agent.id, person.userId, name, true);
       else {
         store.insertMembership({
           id: randomUUID(), agentId: agent.id, userId: person.userId, role: 'user',
@@ -210,7 +223,7 @@ export function createRoster(deps: MembersDeps): Roster {
   const closeWindowsFor = (agentId: string, userId: string): string[] => {
     const m = store.getMembership(agentId, userId);
     if (!m || m.role === 'owner') return [];
-    const knocks = new Set(store.inviteIdsRedeemedBy(agentId, userId).map(knockSeatFor));
+    const knocks = new Set(store.members.inviteIdsRedeemedBy(agentId, userId).map(knockSeatFor));
     const theirs = store.pairingWindows(agentId, new Date(0)).filter((w) => w.openedFor === userId || (!!w.openedFor && knocks.has(w.openedFor)));
     for (const w of theirs) store.closePairingWindow(agentId, w.seat);
     return [...new Set(theirs.map((w) => w.seat.split(':')[0]!))];
@@ -262,7 +275,7 @@ export function createRoster(deps: MembersDeps): Roster {
    */
   const knownPeople: Roster['knownPeople'] = (agent) =>
     // The apps they are known on: the card offers "Add" only where this agent has one of them.
-    store.knownPeopleFor(agent.ownerId, agent.id).map((p) => ({ userId: p.userId, name: p.name, on: Object.keys(p.identities) }));
+    store.members.knownPeopleFor(agent.ownerId, agent.id).map((p) => ({ userId: p.userId, name: p.name, on: Object.keys(p.identities) }));
 
   /**
    * Hold the door open again for somebody who redeemed an invite and then got
@@ -284,7 +297,7 @@ export function createRoster(deps: MembersDeps): Roster {
     // anybody in it. Now: the app they joined with, only; or, when we never
     // learned which (joined before this was recorded), only for a named
     // @handle — the one their invite named, or one the owner types now.
-    const joinedBy = store.inviteJoinFor(agent.id, member.userId);
+    const joinedBy = store.members.inviteJoinFor(agent.id, member.userId);
     // Their invite named them by a link that names nobody (kept so by an older
     // release): that is no handle to open the door for, and no leave to open it
     // to anyone either. The one typed now, or one is asked for (HB-1439 review).
@@ -317,7 +330,7 @@ export function createRoster(deps: MembersDeps): Roster {
   };
 
   const addKnown: Roster['addKnown'] = async (agent, userId, ownedNow) => {
-    const person = store.knownPeopleFor(agent.ownerId, agent.id).find((p) => p.userId === userId);
+    const person = store.members.knownPeopleFor(agent.ownerId, agent.id).find((p) => p.userId === userId);
     if (!person) return notFound('Not someone you have admitted elsewhere — send them an invite instead.');
     // Every app this agent has that we know them on: Telegram by the seat,
     // Slack and Discord by the identity bound elsewhere.
@@ -357,7 +370,7 @@ export function createRoster(deps: MembersDeps): Roster {
           if (holder && holder.userId !== person.userId) throw new AdmitError('That Telegram identity now belongs to another member. Refresh and try again.');
         }
         if (current) {
-          if (current.status !== 'active') store.reactivateMembership(agent.id, person.userId, person.name);
+          if (current.status !== 'active') store.members.reactivateMembership(agent.id, person.userId, person.name);
           if (person.identities.telegram && !store.bindMembershipChannelUser(agent.id, person.userId, person.identities.telegram)) {
             throw new AdmitError('Their Telegram identity changed while granting access. Refresh and try again.');
           }
@@ -415,7 +428,7 @@ export function createRoster(deps: MembersDeps): Roster {
     // knew it, and a second unlink had nothing to find (review 2026-10-23).
     const failed: string[] = [], volumeGone: string[] = [], busy: string[] = [];
     let n = 0;
-    for (const id of store.agentsWithIdentity(me, 'discord')) {
+    for (const id of store.members.agentsWithIdentity(me, 'discord')) {
       // Each agent's scrub and its binding's removal under its lifecycle
       // lock, read once the lock is held, as a member's removal is
       // (`remove`): a move that exported the volume while the scrub
@@ -440,7 +453,7 @@ export function createRoster(deps: MembersDeps): Roster {
               return res?.volumeMissing ? 'volume-gone' as const : 'failed' as const;
             }
           }
-          n += store.unbindMemberIdentity(id, me, 'discord');
+          n += store.members.unbindMemberIdentity(id, me, 'discord');
           return 'done' as const;
         }));
       } catch (err) {

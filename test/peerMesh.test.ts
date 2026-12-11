@@ -1,24 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 // "Connect these agents to each other": one call grants every selected agent
 // access to every other selected agent (and back), or removes exactly those.
 
 const OWNER = 'user-o';
 const as = { 'x-hatchabot-owner': OWNER };
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 async function world() {
-  const store = new Store(new Database(':memory:'));
+  const { store, secrets, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const add = (id: string, name: string, owner = OWNER, state = 'RUNNING') => {
@@ -28,9 +17,7 @@ async function world() {
   add('stock', 'Stock'); add('ledger', 'Ledger'); add('legal', 'Legal'); add('cook', 'Cook');
   add('old', 'Old'); store.setAgentState('old', 'ARCHIVED');
   add('theirs', 'Theirs', 'user-other');
-  const secrets = new MemSecrets();
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  await register();
   const mesh = (agentIds: string[], connect: boolean) => f.inject({ method: 'POST', url: '/v1/agent-peers/mesh', headers: as, payload: { agentIds, connect } });
   return { store, secrets, mesh, f };
 }

@@ -1,0 +1,134 @@
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { lstat, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { ControlUiCopies } from '../src/orchestrator/console/controlUiCopies.js';
+import { imageFixture } from './helpers/controlUiImage.js';
+
+const files = { 'index.html': '<html lang="en">Image fixture</html>', 'assets/app.js': '/* fixture */', 'assets/base.css': '/* style */' };
+
+describe('the verified console copy', () => {
+  it('publishes once per immutable image across concurrent readers and restarts', async () => {
+    const f = await imageFixture(files);
+    const copies = new ControlUiCopies(f.cache, f.digests);
+    const [a, b] = await Promise.all([copies.get(f.imageId, f), copies.get(f.imageId, f)]);
+    expect(a).toBe(b);
+    expect(await a.read('assets/app.js')).toEqual(Buffer.from(files['assets/app.js']));
+    expect(await a.read('../index.html')).toBeUndefined();
+    expect(await a.read('assets/other.js')).toBeUndefined();
+    const after = await new ControlUiCopies(f.cache, f.digests).get(f.imageId);
+    expect(await after.read('index.html')).toEqual(Buffer.from(files['index.html']));
+    expect(f.copyControlUi).toHaveBeenCalledTimes(1);
+  });
+  it('keeps two image IDs independent and exposes no published directory while extraction is in progress', async () => {
+    const first = await imageFixture(files);
+    const second = await imageFixture({ ...files, 'index.html': 'Second console' });
+    const copies = new ControlUiCopies(first.cache, {
+      get: id => first.digests.get(id),
+      pin: (id, digest) => {
+        expect(existsSync(join(first.cache, id.slice(7)))).toBe(false);
+        first.digests.pin(id, digest);
+      },
+    });
+    await copies.get(first.imageId, first);
+    const copy = second.copyControlUi.getMockImplementation()!;
+    let arrive!: () => void, release!: () => void;
+    const reached = new Promise<void>(r => { arrive = r; });
+    const held = new Promise<void>(r => { release = r; });
+    second.copyControlUi.mockImplementation(async (id, dest) => {
+      const rows = await copy(id, dest);
+      arrive(); await held; return rows;
+    });
+    const building = copies.get(second.imageId, second);
+    await reached;
+    try {
+      const reader = new ControlUiCopies(first.cache, first.digests);
+      expect(await (await reader.get(first.imageId)).read('index.html')).toEqual(Buffer.from(files['index.html']));
+      await expect(lstat(join(first.cache, second.imageId.slice(7)))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(reader.get(second.imageId)).rejects.toThrow();
+    } finally { release(); }
+    expect(await (await building).read('index.html')).toEqual(Buffer.from('Second console'));
+    expect(await (await copies.get(first.imageId)).read('index.html')).toEqual(Buffer.from(files['index.html']));
+  });
+  it('compares a consistent replacement cache to the image digest in the reopened database', async () => {
+    const f = await imageFixture(files);
+    const dbPath = join(f.root, 'fixture.sqlite');
+    const db = new Database(dbPath);
+    await new ControlUiCopies(f.cache, new Store(db).consoleImageDigests).get(f.imageId, f);
+    db.close();
+    const dest = join(f.cache, f.imageId.slice(7));
+    const replacement = await imageFixture({ ...files, 'index.html': 'Different image fixture' });
+    await rm(join(dest, 'ui'), { recursive: true });
+    await writeFile(join(dest, 'inventory.json'), await replacement.copyControlUi(replacement.imageId, join(dest, 'ui')));
+    const reopened = new Database(dbPath);
+    onTestFinished(() => { reopened.close(); });
+    await expect(new ControlUiCopies(f.cache, new Store(reopened).consoleImageDigests).get(f.imageId)).rejects.toThrow(/digest/);
+  });
+  it.each(['missing manifest', 'wrong hash', 'wrong size', 'unlisted asset', 'changed index', 'missing index', 'symlink', 'wrong generation'])(
+    'discards the whole staging directory on %s', async problem => {
+      const f = await imageFixture(files);
+      const manifest = join(f.image, 'asset-manifest.json');
+      if (problem === 'missing manifest') await rm(manifest);
+      if (problem === 'changed index') await writeFile(join(f.image, 'index.html'), 'other');
+      if (problem === 'missing index') await rm(join(f.image, 'index.html'));
+      if (problem === 'symlink') {
+        const sameBytes = join(f.root, 'matching-index');
+        await writeFile(sameBytes, files['index.html']);
+        await rm(join(f.image, 'index.html'));
+        await symlink(sameBytes, join(f.image, 'index.html'));
+      }
+      if (['wrong hash', 'wrong size', 'unlisted asset', 'wrong generation'].includes(problem)) {
+        const data = JSON.parse(await readFile(manifest, 'utf8'));
+        if (problem === 'wrong hash') data.assets[0].sha256 = 'a'.repeat(64);
+        if (problem === 'wrong size') data.assets[0].size++;
+        if (problem === 'unlisted asset') data.assets.pop();
+        data.generation = createHash('sha256').update(data.assets.map((asset: { path: string; size: number; sha256: string }) =>
+          asset.path + '\0' + asset.size + '\0' + asset.sha256 + '\n').join('')).digest('hex');
+        if (problem === 'wrong generation') data.generation = '0'.repeat(64);
+        const body = JSON.stringify(data);
+        await writeFile(manifest, body);
+        // Both reads of the immutable image agree on this manifest. Its
+        // claims about the bundled files must still be checked independently.
+        const copy = f.copyControlUi.getMockImplementation()!;
+        f.copyControlUi.mockImplementationOnce(async (id, dest) => {
+          const entries = JSON.parse(await copy(id, dest)) as Array<{ path: string; size: number; sha256: string }>;
+          const entry = entries.find(e => e.path === 'asset-manifest.json')!;
+          entry.size = Buffer.byteLength(body);
+          entry.sha256 = createHash('sha256').update(body).digest('hex');
+          return JSON.stringify(entries);
+        });
+      }
+      await expect(new ControlUiCopies(f.cache, f.digests).get(f.imageId, f)).rejects.toThrow();
+      expect(await readdir(f.cache)).toEqual([]);
+    });
+  it('reclaims an interrupted copy while leaving another live staging tree alone', async () => {
+    const f = await imageFixture(files);
+    const live = `.copy-${process.pid}-ABC123`;
+    await mkdir(join(f.cache, live), { recursive: true });
+    await mkdir(join(f.cache, '.copy-2147483647-ABC123'));
+    await new ControlUiCopies(f.cache, f.digests).get(f.imageId, f);
+    expect((await readdir(f.cache)).sort()).toEqual([live, f.imageId.slice(7)].sort());
+  });
+  it('retries the same image after a failed copy without a published partial result', async () => {
+    const f = await imageFixture(files);
+    const copies = new ControlUiCopies(f.cache, f.digests);
+    f.copyControlUi.mockRejectedValueOnce(new Error('Fixture image unavailable'));
+    await expect(copies.get(f.imageId, f)).rejects.toThrow();
+    expect(await readdir(f.cache)).toEqual([]);
+    expect(await (await copies.get(f.imageId, f)).read('index.html')).toEqual(Buffer.from(files['index.html']));
+  });
+  it('rechecks kept bytes when read and the whole inventory after restart', async () => {
+    const f = await imageFixture(files);
+    const copies = new ControlUiCopies(f.cache, f.digests);
+    const copy = await copies.get(f.imageId, f);
+    const file = join(f.cache, f.imageId.slice(7), 'ui', 'assets/app.js');
+    expect((await lstat(file)).isFile()).toBe(true);
+    await writeFile(file, '/* changed */');
+    await expect(copy.read('assets/app.js')).rejects.toThrow();
+    await expect(copies.get(f.imageId, f)).rejects.toThrow();
+    await expect(new ControlUiCopies(f.cache, f.digests).get(f.imageId, f)).rejects.toThrow();
+  });
+});

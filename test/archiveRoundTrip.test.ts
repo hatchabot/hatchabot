@@ -7,24 +7,18 @@ import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { seedRunningAgent } from './support/world.js';
 import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { rmSync } from 'node:fs';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The whole point, end to end: two agents, one bot. Agent A holds the only bot
  * in the pool; archiving A lets B have it, and restoring A later gets A a
  * different bot — never B's, which B is still using.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`missing ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const okFetch = (async () => new Response('{"ok":true}', {
   headers: { 'content-type': 'application/json' },
@@ -41,7 +35,7 @@ describe('one bot, two agents, taking turns', () => {
     const log = () => {};
     // sleep is injected so the readiness gate's poll interval doesn't put real
     // seconds into the suite.
-    const deps = { store, secrets, provider, channel, log, sleep: async () => {} };
+    const deps = { store, operations: quietOperations(store), secrets, provider, channel, log, sleep: async () => {} };
 
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-5', secretRef: 'ai/p1', createdAt: 'now' });
@@ -117,7 +111,7 @@ describe('archiving a pasted bot keeps a lease another agent took meanwhile (aud
       between = await pool.provision({ agentId: 'garden', agentName: 'Garden', slug: 'garden', ownerId: w.owner }).then((c) => c.accountId, (err: Error) => err.name);
     };
     const channel = { pool, release: (accountId: string, opts?: never) => pool.release(accountId, opts) };
-    await archiveAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: channel as never, log: () => {} }, id);
+    await archiveAgent({ store: w.store, operations: quietOperations(w.store), secrets: w.secrets, provider: w.provider, channel: channel as never, log: () => {} }, id);
     expect(between).toBe('PoolExhaustedError');
     expect(w.store.getAgent(id)?.state).toBe('ARCHIVED');
     // Archived, its row gone: a spare now, its token kept.

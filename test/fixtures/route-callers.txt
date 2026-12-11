@@ -1,7 +1,7 @@
 # Who may call each route (test/otherAccountSweep.test.ts, which says what each kind means), a line each: kind, method, route.
 # The test asks every route as an account that owns nothing here, as a member of the agent and as the owner, and holds the
 # app to this file. A new route fails there until its line is here: read its kind, and if it is not the one meant, the
-# handler is missing its check (HB-1686). "untold" is not "open": the test's world lacks what the id would name.
+# handler is missing its check (HB-1686).
 account DELETE /v1/account/discord
 account DELETE /v1/account/telegram
 account GET /healthz
@@ -161,18 +161,25 @@ machine-owner PUT /v1/rebuild-policy
 machine-owner PUT /v1/search-key
 machine-owner PUT /v1/spend-alert/machine
 machine-owner PUT /v1/web-search
+member DELETE /v1/agents/:id/console-ui/*
 member DELETE /v1/agents/:id/ui/*
 member GET /v1/agents/:id
 member GET /v1/agents/:id/chat
+member GET /v1/agents/:id/console-ui/*
+member GET /v1/agents/:id/console-ui/__hatchabot/guest-view.js
 member GET /v1/agents/:id/console/access
 member GET /v1/agents/:id/ui/*
-member GET /v1/agents/:id/ui/__hatchabot/guest-view.js
+member PATCH /v1/agents/:id/console-ui/*
 member PATCH /v1/agents/:id/ui/*
 member POST /v1/agents/:id/chat
+member POST /v1/agents/:id/console-ui/*
 member POST /v1/agents/:id/seen
 member POST /v1/agents/:id/ui/*
+member PUT /v1/agents/:id/console-ui/*
 member PUT /v1/agents/:id/ui/*
+member QUERY /v1/agents/:id/console-ui/*
 member QUERY /v1/agents/:id/ui/*
+member TRACE /v1/agents/:id/console-ui/*
 member TRACE /v1/agents/:id/ui/*
 owner DELETE /v1/agent-classes/:id
 owner DELETE /v1/agent-todos/:id
@@ -191,8 +198,10 @@ owner DELETE /v1/agents/:id/telegram
 owner DELETE /v1/ai-profiles/:id
 owner DELETE /v1/cli-tokens/:id
 owner DELETE /v1/connections/:id
+owner DELETE /v1/connections/ending/:id
 owner DELETE /v1/discord-bots/:id
 owner DELETE /v1/peers/:id
+owner DELETE /v1/pool/:username
 owner DELETE /v1/problem-reports/:id
 owner DELETE /v1/slack-apps/:id
 owner GET /v1/agents/:id/access
@@ -200,6 +209,7 @@ owner GET /v1/agents/:id/app
 owner GET /v1/agents/:id/backup
 owner GET /v1/agents/:id/bot-token
 owner GET /v1/agents/:id/browser
+owner GET /v1/agents/:id/browser/panel/:panel/stream
 owner GET /v1/agents/:id/channels
 owner GET /v1/agents/:id/connections
 owner GET /v1/agents/:id/console/pending
@@ -255,6 +265,7 @@ owner POST /v1/agents/:id/archive
 owner POST /v1/agents/:id/ask
 owner POST /v1/agents/:id/bot-name/sync
 owner POST /v1/agents/:id/browser/panel
+owner POST /v1/agents/:id/browser/panel/:panel/input
 owner POST /v1/agents/:id/channel-token
 owner POST /v1/agents/:id/channel/swap
 owner POST /v1/agents/:id/channels/:kind
@@ -291,6 +302,7 @@ owner POST /v1/agents/:id/proposals/:pid/resolve
 owner POST /v1/agents/:id/provision
 owner POST /v1/agents/:id/push-definition
 owner POST /v1/agents/:id/rebuild
+owner POST /v1/agents/:id/rebuild-empty
 owner POST /v1/agents/:id/recover-context
 owner POST /v1/agents/:id/rehost
 owner POST /v1/agents/:id/resources/clear
@@ -314,9 +326,11 @@ owner POST /v1/discord-bots/:id/recheck
 owner POST /v1/inbox/:id/accept
 owner POST /v1/inbox/:id/dismiss
 owner POST /v1/operations/:id/recover
+owner POST /v1/pool/:username/recheck
 owner POST /v1/problem-reports/:id/sent
 owner POST /v1/proposals/:id/:verb
 owner POST /v1/proposals/:id/again
+owner POST /v1/recommendations/:id/dismiss
 owner POST /v1/slack-apps/:id/recheck
 owner PUT /v1/agent-classes/:id
 owner PUT /v1/agents/:id/browser/logins
@@ -333,17 +347,18 @@ owner PUT /v1/agents/:id/spend-alert
 same-200 GET /v1/invites/:code
 same-200 GET /v1/moves/:id
 same-204 DELETE /v1/agents/:id/browser/panel/:panel
+same-302 DELETE /v1/agents/:id/console-ui
 same-302 DELETE /v1/agents/:id/ui
+same-302 GET /v1/agents/:id/console-ui
 same-302 GET /v1/agents/:id/ui
+same-302 PATCH /v1/agents/:id/console-ui
 same-302 PATCH /v1/agents/:id/ui
+same-302 POST /v1/agents/:id/console-ui
 same-302 POST /v1/agents/:id/ui
+same-302 PUT /v1/agents/:id/console-ui
 same-302 PUT /v1/agents/:id/ui
+same-302 QUERY /v1/agents/:id/console-ui
 same-302 QUERY /v1/agents/:id/ui
+same-302 TRACE /v1/agents/:id/console-ui
 same-302 TRACE /v1/agents/:id/ui
 same-401 POST /v1/agents/:id/message
-same-500 DELETE /v1/pool/:username
-same-500 POST /v1/pool/:username/recheck
-untold DELETE /v1/connections/ending/:id
-untold GET /v1/agents/:id/browser/panel/:panel/stream
-untold POST /v1/agents/:id/browser/panel/:panel/input
-untold POST /v1/recommendations/:id/dismiss

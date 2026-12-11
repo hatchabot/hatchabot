@@ -1,10 +1,7 @@
-import type { Agent } from '../../domain/types.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
-import type { SecretStore } from '../../secrets/secretStore.js';
-import type { Store } from '../../store/store.js';
-import type { ConsoleAccess } from '../console/consoleAccess.js';
-import { createInvitations, type Invitations } from './invitations.js';
-import { createRoster, type Roster } from './roster.js';
+import { createInvitations, type Invitations, type InvitationsDeps } from './invitations.js';
+import { createRoster, type Roster, type RosterDeps } from './roster.js';
+
+export type { MemberRefusal } from './memberServiceTypes.js';
 
 /**
  * The members, invites and web chat service (HB-0808): who
@@ -37,52 +34,7 @@ export interface MembersAndInvites {
   roster: Roster;
 }
 
-/**
- * Why not: `invalid` (400), `not-found` (404), `conflict` (409, with a `code`
- * the page acts on), `expired` (410), `failed` (502), each with its words; `ops-alone`, the
- * management agent, worded by the route (OPS_ALONE).
- */
-export type MemberRefusal =
-  | { refused: 'invalid' | 'not-found' | 'expired'; error: string }
-  | { refused: 'conflict'; error: string; code?: string }
-  /** Something on the agent's machine did not happen (a write in its container): try again. */
-  | { refused: 'failed'; error: string }
-  | { refused: 'ops-alone' };
-
-/** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export interface MembersDeps {
-  store: Store;
-  /** The bots' tokens: a known invitee's Telegram handle is asked of a bot of the owner's. */
-  secrets: SecretStore;
-  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
-  providerFor: (hostId: string) => RuntimeProvider;
-  /** A line to the log AND to the agent's timeline. */
-  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
-  /** How this Hatchabot signs people in (read at each call). */
-  authMode: () => 'password' | 'accounts' | 'identity' | undefined;
-  /** Password accounts sign in here. */
-  localAccountsOn: () => boolean;
-  /**
-   * The gateway's list of people (the console service's one ConsoleAccess):
-   * kept in step after a member changes, and a removed guest's consoles closed.
-   */
-  consoleAccess: Pick<ConsoleAccess, 'ensureReady' | 'dropGuests'>;
-  /** The channels service's door: back to its resting policy, and the knock cache forgotten. */
-  restDoor: (agent: Agent) => Promise<void>;
-  forgetKnocks: (agentId: string) => void;
-  /** Told on the owner's phone: an invite redeemed and never messaged. */
-  opsPush: { waiting: (ownerId: string, headline: string, detail?: string) => Promise<boolean> };
-  /** Wake a sleeping agent (the routes' ensureAwake): someone joined it (HB-0992). */
-  wake: (agent: Agent, why: string) => Promise<unknown>;
-  /** The first-message window's waits between looks; tests hand their own clock. */
-  sleep?: (ms: number) => Promise<void>;
-  /** Telegram's getChat, for a known invitee's handle (tests hand a fake). */
-  telegramFetch: (url: string, init: { signal: AbortSignal }) => Promise<Response>;
-  /** Tests: a shorter limit on that look than the 10 seconds a join takes for it. */
-  handleLookMs?: number;
-  /** A line to the server's log for a failure the person is not told of. */
-  logError: (detail: Record<string, unknown>, msg: string) => void;
-}
+export type MembersDeps = InvitationsDeps & RosterDeps;
 
 export function createMembersAndInvites(deps: MembersDeps): MembersAndInvites {
   return { invites: createInvitations(deps), roster: createRoster(deps) };

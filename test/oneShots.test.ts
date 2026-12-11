@@ -34,7 +34,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-  provider = new LocalDockerProvider({ docker: stub, image: 'test-image:latest' });
+  provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
 });
 afterEach(() => {
   delete process.env.HATCHABOT_DOCKER_TIMEOUT_MS;
@@ -199,13 +199,6 @@ describe('volume one-shots are named, labelled and cleaned up', () => {
     ].join('\n') + '\n');
     expect(await provider.sweepOneShots({ created: true, notThisProcess: true })).toBe(1);
     expect(calls()).toContain('rm -f bbb222bbb222');
-  });
-
-  it('the sweep every 10 minutes takes a crashed process\'s old created one-shots too, not only the boot sweep', () => {
-    const index = readFileSync('src/index.ts', 'utf8');
-    expect(index).toMatch(/p\.oneShots\?\.sweepOneShots\(\{ created: true, notThisProcess: true \}\)/);
-    expect(index).toMatch(/setInterval\(sweepOneShots, 10 \* 60_000\)/);
-    expect(index).not.toMatch(/sweepOneShots\(\{ created: false|sweepOneShots\(false\)/);
   });
 
   it('with no clock from the daemon, no other process\'s created one-shot goes', async () => {

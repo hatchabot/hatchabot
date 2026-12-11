@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
 /**
  * Apps in agents (docs/apps-in-agents.md): a codebase with a `hatchabot.json`
  * manifest, installed into an agent as a release, with its config, its tests run
@@ -127,7 +128,7 @@ export type Git = (args: string[], cwd?: string) => Promise<GitResult>;
 export function gitOnHost(timeoutMs = 120_000): Git {
   return (args, cwd) => new Promise((done) => {
     execFile('git', args, { cwd, encoding: 'buffer', maxBuffer: MAX_TAR_BYTES + 1024 * 1024, timeout: timeoutMs,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_ATTR_NOSYSTEM: '1' } }, (err, stdout, stderr) => {
+      env: { ...serviceEnvironment(), GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_ATTR_NOSYSTEM: '1' } }, (err, stdout, stderr) => {
       const e = err as { code?: number | string | null; signal?: string | null; killed?: boolean } | null;
       const exited = !e || (typeof e.code === 'number' && !e.signal);
       // Stopped by this call, with no code of its own: the timeout (output over the buffer has one).

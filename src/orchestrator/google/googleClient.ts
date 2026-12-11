@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import type { SecretStore } from '../../secrets/secretStore.js';
+import type { ConnectionStore } from '../../store/connectionStore.js';
+import type { Trace } from '../coordination/trace.js';
 import { COPY_NOT_DELETED, exchangeGoogleCode, GOOGLE_CLIENT_REF, grantedServices, OAuthStateJar, revokeGoogleToken, sameGoogleGrant, withGoogleGrantTurn, withVaultTurn, type OAuthClient } from './googleConnections.js';
 import type { ClientSecretDelivery } from './clientSecretDelivery.js';
-import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
 
 /**
  * The installation's Google OAuth client and the consent round-trip (HB-0808,
@@ -36,7 +38,21 @@ export interface GoogleClient {
   link(claim: { ownerId: string; services: string[] }, client: OAuthClient, redirectUri: string, code: string): Promise<{ email: string; granted: string[]; refused: string[] }>;
 }
 
-export function createGoogleClient(deps: GoogleDeps, helpers: GoogleHelpers, delivery: ClientSecretDelivery): GoogleClient {
+interface GoogleClientDeps {
+  store: Pick<ConnectionStore, 'adoptConnectionClient' | 'countConnectionsFromOtherClient' | 'findConnection'
+    | 'getConnection' | 'recordConnectionCleanup' | 'settleConnectionCleanup'
+    | 'insertConnection' | 'connectionCleanupFailed' | 'connectionClientsOf'>;
+  secrets: SecretStore;
+  trace: Trace;
+  oauthFetch: typeof fetch;
+  warn: (detail: Record<string, unknown>, msg: string) => void;
+}
+
+export function createGoogleClient(
+  deps: GoogleClientDeps,
+  helpers: { getOAuthClient: () => Promise<OAuthClient | null> },
+  delivery: Pick<ClientSecretDelivery, 'pushClientSecret' | 'deliverClientSecretNow'>,
+): GoogleClient {
   const { store, secrets, trace, oauthFetch } = deps;
   const { getOAuthClient } = helpers;
   const { pushClientSecret, deliverClientSecretNow } = delivery;

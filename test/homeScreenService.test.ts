@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { registerModelChangeRoutes } from '../src/api/usage/modelChangeRoutes.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -260,7 +262,7 @@ describe('planned agents', () => {
 });
 
 describe('the model steward\'s reads', () => {
-  it('lists the owner\'s changes and token actions with the notes, and seeds the ledger at start-up without throwing', () => {
+  it('lists the owner\'s changes and token actions with the notes, and seeds the ledger at start-up without throwing', async () => {
     const store = new Store(new Database(':memory:'));
     const logged: string[] = [];
     const unused = () => { throw new Error('not asked by the reads'); };
@@ -271,6 +273,22 @@ describe('the model steward\'s reads', () => {
     expect(r).toMatchObject({ changes: [], tokenActions: [] });
     expect(r.notes).toHaveLength(3);
     expect(m.changes(OWNER, 30, 'nobody')).toMatchObject({ changes: [] });
-    expect(m.options(OWNER)).toBeTruthy();
+    const app = Fastify();
+    try {
+      const readOptions = vi.fn(m.options), readChanges = vi.fn(m.changes);
+      let signedInOwner = OWNER;
+      app.addHook('onRequest', async req => { req.principal = { via: 'identity', ownerId: signedInOwner }; });
+      registerModelChangeRoutes(app, { options: readOptions, changes: readChanges });
+      const headers = { 'x-hatchabot-owner': 'header-owner' };
+      const options = await app.inject({ url: '/v1/model-options', headers });
+      signedInOwner = 'other-owner';
+      const changes = await app.inject({ url: '/v1/model-changes?agent=fixture-agent&limit=7', headers });
+      expect(readOptions).toHaveBeenCalledExactlyOnceWith(OWNER);
+      expect(readChanges).toHaveBeenCalledExactlyOnceWith('other-owner', 7, 'fixture-agent');
+      expect(options.statusCode).toBe(200);
+      expect(options.json()).toEqual(m.options(OWNER));
+      expect(changes.statusCode).toBe(200);
+      expect(changes.json()).toEqual(m.changes('other-owner', 7, 'fixture-agent'));
+    } finally { await app.close(); }
   });
 });

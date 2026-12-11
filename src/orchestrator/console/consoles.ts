@@ -1,3 +1,8 @@
+import { dirname, join } from 'node:path';
+import { databasePath } from '../../envCompat.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import { ControlUiCopies } from './controlUiCopies.js';
+import { stopEach } from '../../util/appShutdown.js';
 import { createAgentBrowsers, type AgentBrowsers, type AgentBrowsersDeps } from './agentBrowsers.js';
 import { createConsoleGate, type ConsoleGate, type ConsoleGateDeps } from './consoleGate.js';
 import { createSignInPanels, type SignInPanels, type SignInPanelsDeps } from './signInPanels.js';
@@ -25,6 +30,7 @@ import { createSignInPanels, type SignInPanels, type SignInPanelsDeps } from './
  * Nothing here knows about HTTP. `stop()` ends the three sweeps.
  */
 export interface Consoles {
+  copies: ControlUiCopies;
   gateway: ConsoleGate;
   browsers: AgentBrowsers;
   panels: SignInPanels;
@@ -33,14 +39,26 @@ export interface Consoles {
 }
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export type ConsolesDeps = ConsoleGateDeps & AgentBrowsersDeps & SignInPanelsDeps;
+export type ConsolesDeps = ConsoleGateDeps & AgentBrowsersDeps & SignInPanelsDeps & {
+  consoleImageCacheRoot?: string;
+  /** The process's providers, read when a check runs: the local one's images inspect the agents' mounts. */
+  providers?: ReadonlyMap<string, RuntimeProvider>;
+};
 
-export function createConsoles(deps: ConsolesDeps): Consoles {
+export function createConsoles(deps: ConsolesDeps, sweep?: Pick<AgentBrowsers, 'browsersNow'>): Consoles {
   const gateway = createConsoleGate(deps);
-  const browsers = createAgentBrowsers(deps);
+  const browsers = createAgentBrowsers(deps, sweep);
   const panels = createSignInPanels(deps);
+  const database = databasePath();
+  const cacheRoot = deps.consoleImageCacheRoot ?? join(dirname(database), 'console-images');
+  const copies = new ControlUiCopies(cacheRoot, deps.store.consoleImageDigests, async () => {
+    const localImages = deps.providers?.get('local-docker')?.images;
+    if (!localImages?.checkConsoleMounts) return;
+    const refs = deps.store.listAllActiveAgents().filter(a => a.runtimeRef && deps.store.getHost(a.hostId)?.kind === 'local');
+    await localImages.checkConsoleMounts(refs.map(a => a.runtimeRef!), database, cacheRoot);
+  });
   return {
-    gateway, browsers, panels,
-    stop: () => { gateway.stop(); browsers.stop(); panels.stop(); },
+    gateway, browsers, panels, copies,
+    stop: () => { stopEach(() => gateway.stop(), () => browsers.stop(), () => panels.stop()); },
   };
 }

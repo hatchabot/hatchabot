@@ -1,3 +1,4 @@
+import { trackedWork } from '../../util/appShutdown.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -333,7 +334,7 @@ export class ConsoleAccess {
     // For another list: after the one under way, and the agent's run from now.
     const before = running ? running.catch(() => undefined) : Promise.resolve(undefined);
     this.#inflight.forget(agent.id);
-    return this.#inflight.run(agent.id, () => before.then(() => this.#ensure(agent, why)), key);
+    return this.#inflight.run(agent.id, () => trackedWork(() => before.then(() => this.#ensure(agent, why))), key);
   }
 
   /** What a run is for: the agent's container and the names its gateway must admit now. */
@@ -487,7 +488,11 @@ export class ConsoleAccess {
    * (best-effort; the names are only shown to the owner — a guest's view of
    * other people is scrubbed and the people-listing calls are refused).
    */
-  async nameGuests(agent: Agent, force = false): Promise<void> {
+  nameGuests(agent: Agent, force = false): Promise<void> {
+    return trackedWork(() => this.#nameGuests(agent, force));
+  }
+
+  async #nameGuests(agent: Agent, force: boolean): Promise<void> {
     if (!agent.gatewayToken) return;
     // At most every few minutes per agent, unless someone new just arrived.
     const last = this.#named.get(agent.id) ?? 0;
@@ -745,6 +750,13 @@ export class ConsoleAccess {
       if (!set.size) this.#sockets.delete(agentId);
     }
     return n;
+  }
+
+  stop(): void {
+    if (this.#sweep) clearInterval(this.#sweep);
+    this.#sweep = undefined;
+    for (const id of this.#sockets.keys()) this.dropGuests(id);
+    this.#sockets.clear();
   }
 
   #ensureSweep(): void {

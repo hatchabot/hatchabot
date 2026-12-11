@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Console cache upgrade fixture</title>
+<body>
+<script>
+  async function visit(path) {
+    const frame = document.createElement('iframe');
+    const loaded = new Promise(resolve => { frame.onload = resolve; });
+    frame.src = path;
+    document.body.append(frame);
+    await loaded;
+    const page = frame.contentDocument.body.textContent.trim();
+    frame.remove();
+    return page;
+  }
+  (async () => {
+    const { old, launches } = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+    for (const path of old) {
+      if (await visit(path) !== 'Previous plugin page') throw new Error('Could not prime the old console document.');
+    }
+    if (await visit('/upgrade') !== 'Upgrade complete') throw new Error('Fixture upgrade failed.');
+    for (const path of old) {
+      if (await visit(path) !== 'Previous plugin page') throw new Error('The browser did not reuse the fresh pre-upgrade document.');
+    }
+    for (const path of launches) {
+      if (await visit(path) !== 'Verified console fixture') throw new Error('The console launch missed the upgraded page.');
+    }
+    parent.postMessage({ passed: true }, '*');
+  })().catch(error => parent.postMessage({ error: error.message }, '*'));
+</script>

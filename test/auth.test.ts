@@ -1,29 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { _resetLoginThrottle, authModeFromEnv, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle, authModeFromEnv } from '../src/api/signIn/auth.js';
 import { LOCAL_OWNER, ownerIdOf, principalOf } from '../src/api/principal.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 const SECRET = Buffer.alloc(32, 7);
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 async function appWith(password: string | undefined) {
   const app = Fastify();
-  await registerAuth(app, { password, secret: SECRET, mode: 'password' });
+  await registerInstallSignIn(app, { password, secret: SECRET, mode: 'password' });
   app.get('/v1/whoami', async (req) => principalOf(req));
   return app;
 }
@@ -48,7 +36,7 @@ describe('auth mode switch', () => {
     const saved = process.env.HATCHABOT_GCP_PROJECT;
     delete process.env.HATCHABOT_GCP_PROJECT;
     await expect(
-      registerAuth(app, { password: 'pw', secret: SECRET, mode: 'identity' }),
+      registerInstallSignIn(app, { password: 'pw', secret: SECRET, mode: 'identity' }),
     ).rejects.toThrow(/HATCHABOT_GCP_PROJECT/);
     if (saved) process.env.HATCHABOT_GCP_PROJECT = saved;
   });
@@ -134,7 +122,7 @@ describe('CLI tokens', () => {
     const store = new Store(new Database(':memory:'));
     const { token } = store.createCliToken('user-abc', 'laptop');
     const app = Fastify();
-    await registerAuth(app, {
+    await registerInstallSignIn(app, {
       password: 'pw', secret: SECRET, mode: 'password',
       cliTokenOwner: (t) => store.ownerForCliToken(t),
     });
@@ -184,17 +172,13 @@ describe('principalOf', () => {
 
 describe('owner scoping on by-id routes', () => {
   it("hides another owner's agent from every by-id route", async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f: app, register } = testWorld();
     store.insertAgent({
       id: 'a1', ownerId: 'owner-a', name: 'Theirs', slug: 'theirs', state: 'RUNNING',
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
-    const app = Fastify();
-    await registerRoutes(app, {
-      store,
-      secrets: new MemSecrets(),
-      providers: new Map([['mock', new MockProvider()]]),
+    await register({
       channel: { pool: { availableCount: () => 0 } } as any,
     });
 

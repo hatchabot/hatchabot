@@ -108,15 +108,20 @@ export function sessionValue(req: RequestLike, env: NodeJS.ProcessEnv = process.
 
 const baseOpts = { httpOnly: true, sameSite: 'strict' as const, path: '/' };
 
+export interface SessionCookieEvents {
+  sessionMinted(req: FastifyRequest, reply: FastifyReply, value: string): void;
+  sessionCleared(req: FastifyRequest, reply: FastifyReply, anyway: boolean): boolean;
+}
+
 /** Hand out a session: `__Host-` over HTTPS, the plain name over HTTP. */
-export function setSessionCookie(reply: FastifyReply, req: FastifyRequest, value: string, maxAgeS: number): void {
+export function setSessionCookie(events: SessionCookieEvents, reply: FastifyReply, req: FastifyRequest, value: string, maxAgeS: number): void {
   const https = requestIsHttps(req);
   reply.setCookie(https ? HOST_SESSION_COOKIE : SESSION_COOKIE, value, { ...baseOpts, secure: https, maxAge: Math.max(0, Math.floor(maxAgeS)) });
   // A plain one left from before would only confuse whoever looks at the jar.
   if (https && cookieFromHeader(req.headers.cookie, SESSION_COOKIE) !== undefined) reply.clearCookie(SESSION_COOKIE, { path: '/' });
   // A sign-in at the public address also gets the public pass (publicAccess.ts):
   // every place a session is handed out comes through here, so none can forget it.
-  req.server.publicAccess?.sessionMinted(req, reply, value);
+  events.sessionMinted(req, reply, value);
 }
 
 /**
@@ -143,8 +148,8 @@ export const SIGN_OUT_NOT_SAVED = 'Hatchabot could not save the sign-out, so a c
  * when that could not be saved (HB-0957). `anyway`: cleared all the same
  * (sign out everywhere, which has ended every session already).
  */
-export function clearSessionCookies(reply: FastifyReply, req: FastifyRequest, anyway = false): boolean {
-  const saved = req.server.publicAccess?.sessionCleared(req, reply, anyway) ?? true;
+export function clearSessionCookies(events: SessionCookieEvents, reply: FastifyReply, req: FastifyRequest, anyway = false): boolean {
+  const saved = events.sessionCleared(req, reply, anyway);
   if (!saved && !anyway) return false;
   reply.clearCookie(SESSION_COOKIE, { path: '/' });
   reply.clearCookie(LEGACY_RENAME_COOKIE, { path: '/' });

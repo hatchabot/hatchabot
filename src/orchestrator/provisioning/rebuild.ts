@@ -7,6 +7,7 @@ import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { sampleAgentUsage } from '../usage/sourceUsage.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { noteFilesReplacing, rethrowIfCrash } from '../coordination/operations.js';
+import { DockerHeldError, dockerHoldLeft, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 import { notifyAgentChat } from '../../channels/notify.js';
 import { autoSnapshot } from '../files/snapshots.js';
 import { syncModelReviewCron } from '../usage/modelReview.js';
@@ -46,6 +47,23 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string): Promise<
   if (!agent?.runtimeRef) throw new Error(`Agent ${agentId} has no runtime to rebuild`);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new Error(`Cannot rebuild from state ${agent.state}`);
+  }
+  // Held while this machine's Docker has none of its agents (HB-1733), or
+  // its own volume is not there (HB-1739, asked here once): its provision
+  // would make an empty volume under its name there. Nothing is done, and it
+  // shows the words (a Rebuild, one at a start or a wake, the rebuild
+  // policy's sweep, the boot's resumed rebuild). A Docker that did not answer
+  // leaves it as it is: its container may run on.
+  {
+    const held = await volumeHoldLeft(store, provider, agentId);
+    if (held) {
+      if (held.why !== 'unanswered' && store.getAgent(agentId)?.stateReason !== held.words) store.markNotStarted(agentId, held.words);
+      log('rebuild.held', { agentId, why: held.why });
+      // Its operation a failure with the words, not "Rebuilt"; the rebuild policy's sweep waits, as for a refusal at render.
+      // Not for a Docker that did not answer, which may answer at once: the sweep and a start go on (review 1 #6).
+      noteRenderRefused(agentId, held.words, { transient: held.why === 'unanswered' });
+      return store.getAgent(agentId)!;
+    }
   }
   let checkpointResult: { ok: boolean; detail?: string } | undefined;
   // Cheap insurance before we replace the container. This runs HERE (inside the
@@ -123,7 +141,10 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string): Promise<
     // Each step says what it is, so a card that reads REBUILDING for minutes
     // can be asked what it is doing (the Setup log; Chris, 2026-09-24).
     log('runtime.seeding', { agentId, migrating: needsPortHeal(spec.workspace.configPatch.openclawVersion) });
+    // Held since this rebuild began: no volume made (HB-1733).
+    { const held = await dockerHoldLeft(store, provider, agentId); if (held) throw new DockerHeldError(held.words); }
     const { runtimeRef } = await provider.provision(spec);
+    volumeMade(store, agentId); // an empty-here hold goes once the volume is made (HB-1733)
     forgetDmPolicy(agentId); // the seed wrote the channel config afresh
     log('runtime.provisioned', { agentId, runtimeRef });
     recordApplied(store, agentId, spec);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -15,12 +15,13 @@ import { NAME_TAKEN_WHY, waitsForItsOwner } from '../src/orchestrator/schedules/
 import { ChannelSetupRequired, type ChannelProvisioner } from '../src/channels/channel.js';
 import { embedKeyHash } from '../src/embedder/embedder.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
-import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
-import { MACHINE, runBudgets, type BudgetDeps } from '../src/orchestrator/usage/budgets.js';
+import { as, crashWorld, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { wakeSweep } from '../src/orchestrator/lifecycle/hibernate.js';
+import { dayKey, machineTz, monthKey, MACHINE, ownCheaperSwitches, runBudgets, startedOverCutOffPause, type BudgetDeps } from '../src/orchestrator/usage/budgets.js';
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { HOUR_FIELDS, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { Agent } from '../src/domain/types.js';
-import { beginOperation, handleFor, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
+import { beginOperation, createOperationRecorder, handleFor, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
 import { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
 import { startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
@@ -30,7 +31,11 @@ import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { testWorld } from './helpers/testWorld.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * What a restart may not lose (HB-0809; HB-0820, HB-0830).
@@ -81,8 +86,7 @@ afterEach(async () => {
   for (const c of closers.splice(0)) await c();
 });
 
-function house(): House {
-  const db = new Database(':memory:');
+function house(db = new Database(':memory:')): House {
   const provider = new MockProvider();
   const events: House['events'] = [];
   const boot = (): Life => {
@@ -108,7 +112,18 @@ function house(): House {
     provider, events,
     pause: async () => {},
     now: undefined as never,
-    restart() { h.now.settings.stop(); h.now = boot(); return h.now; },
+    restart() {
+      h.now.settings.stop();
+      if (!db.memory) {
+        const path = db.name;
+        db.close();
+        db = new Database(path);
+        const reopened = db;
+        closers.push(async () => { if (reopened.open) reopened.close(); });
+      }
+      h.now = boot();
+      return h.now;
+    },
     async agent(id, name = 'Kitchen', owner = OWNER) {
       const { store } = h.now;
       store.insertAgent({ id, ownerId: owner, name, slug: name.toLowerCase(), state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'helps cook', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -125,6 +140,38 @@ function house(): House {
   h.now.store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   h.now.store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, models: [OTHER], secretRef: 'ai/p1', createdAt: 'now' });
   return h;
+}
+
+/** Two independent connections to the same WAL database. */
+function budgetConnections() {
+  const dir = mkdtempSync(join(tmpdir(), 'hb-budget-recovery-'));
+  const path = join(dir, 'budget.sqlite');
+  const db = new Database(path);
+  const writer = new Database(path, { timeout: 0 });
+  closers.push(async () => { writer.close(); if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { db, writer };
+}
+
+/** Try an unrelated Activity insert after the budget SELECT has established its snapshot. */
+function competeAfterBudgetRead(store: Store, writer: Database.Database, id: string) {
+  const other = new Store(writer);
+  const write = () => other.recordEvent(id, 'agent.checked');
+  let outcome: string | undefined;
+  const read = store.getBudgetPause.bind(store);
+  vi.spyOn(store, 'getBudgetPause').mockImplementationOnce((...args) => {
+    const row = read(...args);
+    try { write(); outcome = 'committed'; }
+    catch (err) {
+      if (!(err instanceof Database.SqliteError)) throw err;
+      outcome = err.code;
+    }
+    return row;
+  });
+  return () => {
+    expect(outcome).toBe('SQLITE_BUSY');
+    write();
+    expect(other.listEvents([id]).filter(e => e.event === 'agent.checked')).toHaveLength(1);
+  };
 }
 
 /** A promise a test settles by hand, to hold a step where it is. */
@@ -431,6 +478,35 @@ describe("a source's new default applied to the ticked agents, cut off by a rest
     detachClassIfDrifted: (id) => life.settings.classes.detachClassIfDrifted(id),
     withSourceHold: life.settings.sourceHolds.withSourceHold,
     kickRebuild: () => false, oweRebuild: () => '', recoverAfterRebuild: () => {},
+  });
+
+  it('keeps a drifted member and its runtime limits when Apply aborts during a class edit', async () => {
+    const h = house();
+    await h.agent('a1');
+    await h.agent('a2', 'Garden');
+    const { store, settings } = h.now;
+    const [first, later] = store.listAgents(OWNER);
+    for (const [a, cls] of [[first!, 'editing'], [later!, 'later']] as const) {
+      store.upsertAgentClass({ id: cls, name: cls, ownerId: OWNER, model: OTHER, memoryCap: '4g' });
+      store.setAgentClassIf(a.id, null, cls);
+    }
+    // The first member already drifted before Apply. A stray waiter would detach it even after rollback.
+    await h.provider.updateMemory(first!.runtimeRef!, '4g', undefined);
+    h.provider.memoryUpdates.length = 0;
+    store.rawDb().exec(`CREATE TEMP TRIGGER refuse_later BEFORE UPDATE OF class_id ON agents
+      WHEN OLD.class_id = 'later' AND EXISTS (SELECT 1 FROM agent_holds WHERE kind = 'class-detach')
+      BEGIN SELECT RAISE(ABORT, 'later detach failed'); END`);
+    settings.classes.classEditBegun('editing');
+    try {
+      await expect(sourcesOf(h, h.now).applyDefaultModel(store.getAIProfile('p1')!, OWNER,
+        { model: 'new default', apply: [first!.id, later!.id] }, () => {})).rejects.toThrow('later detach failed');
+    } finally { settings.classes.classEditEnded('editing'); }
+    await new Promise(resolve => setImmediate(resolve));
+    await settings.classes.inClassQueue(['editing'], async () => {});
+    expect(store.getAgent(first!.id)?.classId).toBe('editing');
+    expect(store.agentHold(first!.id, 'class-detach')).toBeUndefined();
+    expect(h.provider.memoryUpdates).toEqual([]);
+    expect(h.provider.cgroupLimits.get(first!.runtimeRef!)?.memoryMax).toBe(4 * 1024 ** 3);
   });
 
   it('each ticked agent that follows the default is asked for it with the writes: the next start puts it on those the route had not reached', async () => {
@@ -820,7 +896,7 @@ describe('through the routes, as src/index.ts starts them', () => {
 
     w.provider.exec = exec;
     // The old app's request never answers, so it is left as it is rather than closed.
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     expect((await send(w, 'GET', '/v1/agents')).json()[0]).toMatchObject({ pendingModel: OTHER });
     await w.routes!.resumeOperations();
@@ -967,7 +1043,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     await settle(() => w.store.getAgent(id)?.state === 'STOPPED');
     expect((await w.provider.status(ref)).phase).toBe('stopped');
     w.provider.exportState = take;
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     clearBusy(id); // the first process's hold on it went with it
     await w.routes!.resumeOperations();
@@ -1002,7 +1078,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     for (const id of [a, b]) void send(w, 'GET', `/v1/agents/${id}/backup`).catch(() => undefined);
     await settle(() => [a, b].every((id) => w.store.getAgent(id)?.state === 'STOPPED'));
     w.provider.exportState = take;
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     for (const id of [a, b]) clearBusy(id);
     // Kitchen's start is slow (its machine is slow to answer).
@@ -1058,7 +1134,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     void send(w, 'POST', `/v1/agents/${id}/stop`).catch(() => undefined);
     await reached.held;
     w.provider.stop = stop;
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     clearBusy(id); // the first process's hold on it went with it
     // What src/index.ts does first: the record judged by its container.
@@ -1088,7 +1164,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     void send(w, 'POST', '/v1/hosts/h1/drain').catch(() => undefined);
     await reached.held;
     w.provider.stop = stop;
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     clearBusy(id); // the first process's hold on it went with it
     await reconcileAgents(w.store, w.providers, () => {});
@@ -1108,7 +1184,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
     // An adopt finished, owing its start, in the last process's boot; the agent stopped.
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1142,7 +1218,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1176,7 +1252,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.store.setAgentState(id, 'REBUILDING');
     recordApplied(w.store, id);
     expect(w.store.getAgent(id)).toMatchObject({ aiProfileId: 'p2', appliedProfileId: 'p2' });
-    const op = beginOperation(w.store, 'rebuild', id, { checkpoint: false, was: {}, recoverOn: 'p2' });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { checkpoint: false, was: {}, recoverOn: 'p2' });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     w = await restartWorld(w);
     closers.push(() => w.f.close());
@@ -1198,14 +1274,14 @@ describe('through the routes, as src/index.ts starts them', () => {
     // Switched back to p1 after its rebuild for p2 began.
     const back = await seedRunningAgent(w);
     w.store.setAgentState(back, 'REBUILDING');
-    const op = beginOperation(w.store, 'rebuild', back, { checkpoint: false, was: {}, recoverOn: 'p2' });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', back, { checkpoint: false, was: {}, recoverOn: 'p2' });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     // Its container not up: the rebuild is not finished here.
     const down = await seedRunningAgent(w, { id: 'a2', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
     w.store.setAgentAIProfile(down, 'p2');
     w.store.setAgentState(down, 'REBUILDING');
     await w.provider.stop(w.store.getAgent(down)!.runtimeRef!);
-    const op2 = beginOperation(w.store, 'rebuild', down, { checkpoint: false, was: {}, recoverOn: 'p2' });
+    const op2 = beginOperation(quietOperations(w.store), 'rebuild', down, { checkpoint: false, was: {}, recoverOn: 'p2' });
     w.store.updateOperation(op2.id, { bootId: 'an-earlier-boot' });
     w = await restartWorld(w);
     closers.push(() => w.f.close());
@@ -1245,7 +1321,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const [op] = w.store.listOperations([id]);
     expect(op).toMatchObject({ kind: 'rebuild', params: { recoverOn: 'p2' } });
     w.store.updateOperation(op!.id, { bootId: 'an-earlier-boot' }); // its process ended
-    w = await restartWorld(w);
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     // The first process's hold on the agent (in its memory) went with it.
     clearBusy(id);
@@ -1333,7 +1409,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     // Its owner chooses, and the restore is over. A snapshot restore never
     // starts it, so what the boot left for it is done now. Was: never, and
     // its deploy key stayed on its volume until its next start.
-    handleFor(w.store, 'op_shed').done('Restored its files from "before the trip".');
+    handleFor(quietOperations(w.store), 'op_shed').done('Restored its files from "before the trip".');
     await settle(() => w.store.dataSourceRemovals(held).length === 0);
     expect(scrubbed).toContain(refOf(held));
     expect(w.store.dataSourceRemovals(held)).toEqual([]);
@@ -1343,7 +1419,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1381,7 +1457,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1412,7 +1488,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1454,7 +1530,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.updateOperation(op.id, { params: { ...w.store.getOperation(op.id)!.params, startOwed: 'boot_an-earlier-one' } });
@@ -1570,11 +1646,11 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(ids.map((id) => w.store.getPendingSchedules(id))).toEqual(ids.map(() => []));
   });
 
-  it("HB-0835 review: a budget's stop cut off before its record, its agent owed a start by an adopt: the boot records the pause first, and starts nothing", async () => {
-    let w = await makeWorld();
+  async function bootAfterBudgetStop(openPause = false) {
+    const w = await makeWorld(OWNER, 0, { closeDatabase: true });
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     // Owed in the last process's boot, not this one's (every process here runs in one Node).
@@ -1582,20 +1658,404 @@ describe('through the routes, as src/index.ts starts them', () => {
     // The budget's stop: its hold, then the container stopped and the record
     // STOPPED; the process ends before the pause is recorded.
     const month = new Date().toISOString().slice(0, 7);
-    w.store.setAgentHold(id, 'budget-pause', JSON.stringify({ month, scope: 'agent', at: new Date().toISOString() }));
-    await w.provider.stop(w.store.getAgent(id)!.runtimeRef!);
+    if (openPause) w.store.addBudgetPause(id, month, id, 'earlier');
+    w.store.setAgentHold(id, 'budget-pause', JSON.stringify({ month, scope: id, at: new Date().toISOString() }));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
     w.store.setAgentState(id, 'STOPPED');
-    w = await restartWorld(w);
-    closers.push(() => w.f.close());
+    const next = await restartWorld(w);
+    closers.push(() => next.f.close());
+    return { w: next, id, ref, op, month };
+  }
+
+  it("HB-0835 review: a budget's stop cut off before its record, its agent owed a start by an adopt: the boot records the pause first, and starts nothing", async () => {
+    const { w, id, op, month } = await bootAfterBudgetStop();
     await w.routes!.resumeOperations();
     for (let i = 0; i < 20; i++) await tick();
     // Was: started by the boot's pass for the adopt's owed start, for the first budget pass to stop again.
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause' });
+    expect(w.store.listEvents([id]).filter(e => e.event === 'budget.paused')).toMatchObject([
+      { detail: { agentId: id, scope: 'agent', afterRestart: true } },
+    ]);
     expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
     const after = w.store.getOperation(op.id)!;
     expect(startOwedIn(after)).toBeUndefined();
     expect(after.outcome).toBe('Adopted the workspace again. Its budget has paused it since, so it stays stopped.');
+  });
+
+  it('HB-1705 defers automatic starts if cancelling an owed start fails, then settles both on retry', async () => {
+    const { w, id, ref, op, month } = await bootAfterBudgetStop();
+    w.store.setAgentHold(id, 'download-stop', 'unfinished download');
+    const other = await seedRunningAgent(w, { id: 'garden', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
+    const otherRef = w.store.getAgent(other)!.runtimeRef!;
+    await w.provider.stop(otherRef);
+    w.store.setAgentState(other, 'STOPPED');
+    w.store.setAgentHold(other, 'download-stop', 'another download');
+    const start = vi.spyOn(w.provider, 'start');
+    w.db!.exec(`CREATE TEMP TRIGGER fail_cancel BEFORE UPDATE ON operations
+      WHEN OLD.kind = 'adopt-workspace' BEGIN SELECT RAISE(ABORT, 'cancel interrupted'); END`);
+    await w.routes!.resumeOperations();
+    expect(await w.provider.status(ref)).toEqual({ phase: 'stopped' });
+    expect(start.mock.calls.map(([started]) => started)).toEqual([otherRef]);
+    expect(w.store.agentHold(id, 'budget-pause')).toBeDefined();
+    expect(w.store.agentHold(id, 'download-stop')).toBe('unfinished download');
+    expect(startOwedIn(w.store.getOperation(op.id)!)).toBeDefined();
+    expect(w.store.getBudgetPause(id, month)).toBeUndefined();
+    w.db!.exec('DROP TRIGGER fail_cancel');
+    await w.routes!.resumeOperations();
+    expect(startOwedIn(w.store.getOperation(op.id)!)).toBeUndefined();
+    expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
+    expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
+    expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause' });
+    expect(start.mock.calls.map(([started]) => started)).toEqual([otherRef]);
+  });
+
+  it('keeps a sleeping agent stopped through boot, incoming mail and confirmation of its budget pause', async () => {
+    // The test machine is already in January while UTC is still in December.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-31T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const { db } = budgetConnections(), h = house(db);
+    const { id, ref } = await h.agent('kitchen');
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    const first = h.now.store;
+    first.setBudget(id, OWNER, 1, 'pause', at);
+    first.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    first.setAgentState(id, 'STOPPED');
+    first.setHibernated(id, at, 7);
+    first.setRebuildOnStart(id, at);
+    first.insertChannel({ id: 'kitchen-mail', agentId: id, kind: 'telegram', accountId: 'kitchenbot',
+      secretRef: 'chan/kitchen', deepLink: 'https://t.me/kitchenbot', createdAt: at });
+    first.setAgentHold(id, 'budget-pause', JSON.stringify({ month, scope: id, at }));
+    await h.provider.stop(ref);
+    expect((await h.provider.status(ref)).phase).toBe('stopped');
+
+    const { store } = h.restart();
+    expect(db.open).toBe(false);
+    const w = testWorld({ store, provider: h.provider });
+    await w.secrets.put('chan/kitchen', 'made-up-mail');
+    const checkingMail = gate(), reply = gate();
+    const routes = await w.register({ oauthFetch: async () => {
+      checkingMail.open();
+      await reply.held;
+      return Response.json({ ok: true, result: [{ update_id: 8 }] });
+    } });
+    closers.push(async () => { await routes.stop(); await w.f.close(); });
+    const start = vi.spyOn(h.provider, 'start'), stop = vi.spyOn(h.provider, 'stop');
+    const wake = () => routes.services.lifecycle.power.wake(store.getAgent(id)!, 'a message');
+    await routes.resumeOperations();
+    expect(start).not.toHaveBeenCalled();
+    await wake();
+    expect(start).not.toHaveBeenCalled();
+
+    store.rawDb().exec(`CREATE TEMP TRIGGER fail_pause BEFORE INSERT ON budget_pauses
+      BEGIN SELECT RAISE(ABORT, 'pause interrupted'); END`);
+    await routes.services.usage.budgets.runPass({ record: false });
+    expect(store.getAgent(id)?.hibernatedAt).toBe(at);
+    expect(store.agentHold(id, 'budget-pause')).toBeDefined();
+    const sweep = wakeSweep(routes.services.hibernation.deps);
+    await checkingMail.held;
+    store.rawDb().exec('DROP TRIGGER fail_pause');
+    await routes.services.usage.budgets.runPass({ record: false });
+    reply.open();
+    await sweep;
+    await routes.services.lifecycle.queue.inFlight(id);
+    expect(stop).not.toHaveBeenCalled();
+    expect(store.openBudgetPauses(id)).toMatchObject([{ month, kind: 'pause' }]);
+    expect(store.getAgent(id)?.hibernatedAt).toBeUndefined();
+    expect(store.agentHold(id, 'budget-pause')).toBeUndefined();
+    expect(store.listOperations([id]).filter(op => op.kind === 'rebuild')).toHaveLength(0);
+    expect(start).not.toHaveBeenCalled();
+    expect((await h.provider.status(ref)).phase).toBe('stopped');
+  });
+
+  it('dispatches no rebuild when the owner Start transaction rolls back', async () => {
+    const { w, id, ref, month } = await bootAfterBudgetStop(true);
+    w.store.setRebuildOnStart(id, new Date().toISOString());
+    w.db!.exec(`CREATE TEMP TRIGGER fail_cancel BEFORE UPDATE ON operations
+      WHEN OLD.kind = 'adopt-workspace' BEGIN SELECT RAISE(ABORT, 'cancel interrupted'); END`);
+    const start = vi.spyOn(w.provider, 'start');
+    const life = w.routes!.services.lifecycle;
+    await expect(life.power.startStopped(w.store.getAgent(id)!, { ownerAsked: true })).rejects.toThrow('cancel interrupted');
+    await life.queue.inFlight(id);
+    expect(start).not.toHaveBeenCalled();
+    expect((await w.provider.status(ref)).phase).toBe('stopped');
+    expect(w.store.openBudgetPauses(id)).toMatchObject([{ month, kind: 'pause' }]);
+    expect(w.store.listOperations([id]).filter(op => op.kind === 'rebuild')).toEqual([]);
+  });
+
+  // HB-1709 (1): its owner's Start of a budget-paused agent. Docker started
+  // the container, and the process ended before the Start was recorded. The
+  // next process's reconcile finds it running with its pause still open;
+  // the next pass stopped it again. Its Start is kept before the runtime is
+  // asked, and that pass settles it against the runtime first.
+  it.each(['running', 'not seen'] as const)('keeps an owner Start whose container started before the process ended, its runtime %s at the next pass', async seen => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    const start = w.provider.start.bind(w.provider);
+    vi.spyOn(w.provider, 'start').mockImplementationOnce(async (r) => {
+      await start(r);
+      throw new Error('the process ended here');
+    });
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    expect(res.statusCode).not.toBe(200);
+    expect((await w.provider.status(ref)).phase).toBe('running');
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
+    await reconcileAgents(next.store, next.providers, () => {});
+    expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+    await next.routes!.resumeOperations();
+    const stop = vi.spyOn(next.provider, 'stop');
+    if (seen === 'not seen') vi.spyOn(next.provider, 'status').mockResolvedValue({ phase: 'unknown' });
+    await next.routes!.services.usage.budgets.runPass({ record: false });
+    expect(stop).not.toHaveBeenCalled();
+    if (seen === 'running') {
+      expect(next.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', resumedBy: 'owner' });
+      expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+      await next.routes!.services.usage.budgets.runPass({ record: false });
+      expect(stop).not.toHaveBeenCalled();
+    } else {
+      // Not seen: kept, and the budget waits for it.
+      expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
+      expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    }
+    expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+  });
+
+  // Review 2, finding 2: a snapshot restored after the boot and before the
+  // first pass writes files into the same container on the same host and
+  // starts nothing: the container its owner's Start started is still that
+  // Start's. The hold is judged (up: the Start took), not let go unjudged,
+  // and the pass does not stop the agent its owner started.
+  it('judges an owner Start cut off by a restart though a snapshot was restored before the first pass', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    const start = w.provider.start.bind(w.provider);
+    vi.spyOn(w.provider, 'start').mockImplementationOnce(async (r) => {
+      await start(r);
+      throw new Error('the process ended here');
+    });
+    await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    expect((await w.provider.status(ref)).phase).toBe('running');
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    await reconcileAgents(next.store, next.providers, () => {});
+    await next.routes!.resumeOperations();
+    // Its owner restores a snapshot into the running container (as snapshots.ts records one).
+    const op = beginOperation(createOperationRecorder(next.store, () => {}), 'restore-snapshot', id, { snapshotId: 'snap-1', label: 'Before the trip' });
+    op.done('Restored the snapshot.');
+    expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
+    const stop = vi.spyOn(next.provider, 'stop');
+    await next.routes!.services.usage.budgets.runPass({ record: false });
+    expect(stop).not.toHaveBeenCalled();
+    expect(next.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', resumedBy: 'owner' });
+    expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+    expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+  });
+
+  // Review 1, finding 1: the moment HB-1709 (1) names. Docker answered the
+  // start; the process ended before the RUNNING record committed (a trigger
+  // refuses it on this connection only). The Start's hold was kept before the
+  // runtime was asked, so the next process's pass records the Start.
+  it('keeps an owner Start whose runtime started and whose record was cut off before it committed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    w.db!.exec(`CREATE TEMP TRIGGER cut_off_start BEFORE UPDATE OF state ON agents
+      WHEN NEW.state = 'RUNNING' BEGIN SELECT RAISE(ABORT, 'cut off'); END`);
+    const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    expect(res.statusCode).not.toBe(200);
+    expect((await w.provider.status(ref)).phase).toBe('running');
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    expect(next.store.getAgent(id)?.state).toBe('STOPPED');
+    await reconcileAgents(next.store, next.providers, () => {});
+    await next.routes!.resumeOperations();
+    const stop = vi.spyOn(next.provider, 'stop');
+    await next.routes!.services.usage.budgets.runPass({ record: false });
+    expect(stop).not.toHaveBeenCalled();
+    expect(next.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', resumedBy: 'owner' });
+    expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+    expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+  });
+
+  // Review 1, finding 3: the hold names the runtime and host the Start asked,
+  // and when. That Start failed while its runner did not answer; its owner
+  // rebuilt the agent since (the same runtime name: previousRef), and the
+  // rebuilt container runs. That is not the Start's doing: the hold goes
+  // unjudged, and the pause, still over, stops it again.
+  it.each(['rebuilt', 'moved to another machine'] as const)('lets go unjudged of a failed owner Start whose agent was %s since, and its pause holds', async (since) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    vi.spyOn(w.provider, 'start').mockRejectedValueOnce(new Error('the runner did not answer'));
+    await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    expect(JSON.parse(w.store.agentHold(id, 'owner-start')!)).toMatchObject({ ref, host: 'h1' });
+    const status = vi.spyOn(w.provider, 'status').mockResolvedValueOnce({ phase: 'unknown' });
+    const budgets = w.routes!.services.usage.budgets;
+    await budgets.runPass({ record: false });
+    expect(w.store.agentHold(id, 'owner-start')).toBeDefined();
+    status.mockRestore();
+    if (since === 'rebuilt') {
+      // Rebuilt by its owner: its container made again, and running.
+      const rebuild = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as() });
+      expect(rebuild.statusCode, rebuild.body).toBeLessThan(300);
+      await w.routes!.services.lifecycle.queue.inFlight(id);
+    } else {
+      // Its record moved to a runner, where it runs (as a move ends; its operation aside).
+      w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'runner', settings: {}, createdAt: 'now' });
+      w.store.setAgentHost(id, 'h2');
+      await w.provider.start(ref);
+      w.store.setAgentState(id, 'RUNNING');
+    }
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', runtimeRef: ref });
+    expect(w.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    const stop = vi.spyOn(w.provider, 'stop');
+    await budgets.runPass({ record: false });
+    expect(w.store.agentHold(id, 'owner-start')).toBeUndefined();
+    expect(stop).toHaveBeenCalledWith(ref);
+    expect(w.store.getBudgetPause(id, month)?.resumedBy).toBeUndefined();
+    expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause' });
+  });
+
+  it('lets go of an owner Start whose container did not stay up, and the pause holds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    vi.spyOn(w.provider, 'start').mockRejectedValueOnce(new Error('the process ended here'));
+    await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    await next.routes!.services.usage.budgets.runPass({ record: false });
+    expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+    expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    expect(next.store.getAgent(id)?.state).toBe('STOPPED');
+  });
+
+  // HB-1709 (8): the owner's override and the rebuild it queues commit
+  // together. The rebuild's row refused, the Start fails whole: after a
+  // restart the pause, the start owed on the agent and the budget's stop
+  // are all still there, and nothing started it.
+  it('leaves the pause and the owed start when the rebuild an owner Start queues cannot be written, across a restart', async () => {
+    const { w, id, ref, op, month } = await bootAfterBudgetStop(true);
+    w.store.setRebuildOnStart(id, new Date().toISOString());
+    w.db!.exec(`CREATE TEMP TRIGGER fail_rebuild_row BEFORE INSERT ON operations
+      WHEN NEW.kind = 'rebuild' BEGIN SELECT RAISE(ABORT, 'rebuild row refused'); END`);
+    const start = vi.spyOn(w.provider, 'start');
+    const life = w.routes!.services.lifecycle;
+    await expect(life.power.startStopped(w.store.getAgent(id)!, { ownerAsked: true })).rejects.toThrow('rebuild row refused');
+    await life.queue.inFlight(id);
+    const next = await restartWorld(w);
+    closers.push(() => next.f.close());
+    expect(start).not.toHaveBeenCalled();
+    expect((await next.provider.status(ref)).phase).toBe('stopped');
+    expect(next.store.openBudgetPauses(id)).toMatchObject([{ month, kind: 'pause', pausedAt: 'earlier' }]);
+    expect(next.store.agentHold(id, 'budget-pause')).toBeDefined();
+    expect(startOwedIn(next.store.getOperation(op.id)!)).toBeDefined();
+    expect(next.store.listOperations([id]).filter(o => o.kind === 'rebuild')).toEqual([]);
+    expect(next.store.getAgent(id)?.rebuildOnStart).toBeTruthy();
+  });
+
+  it('HB-1705 records an owner Start even if the process ends before the route returns', async () => {
+    const { w, id, month } = await bootAfterBudgetStop(true);
+    const result = await w.routes!.services.lifecycle.power.startStopped(w.store.getAgent(id)!, { ownerAsked: true });
+    expect(result.ok).toBe(true);
+    const next = await restartWorld(w);
+    closers.push(() => next.f.close());
+    await next.routes!.resumeOperations();
+    expect(next.store.getBudgetPause(id, month)).toMatchObject({ resumedBy: 'owner' });
+    expect(next.store.agentHold(id, 'budget-pause')).toBeUndefined();
+    expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+  });
+
+  it('HB-1705 settles the owed start when the stopped agent already has a pause', async () => {
+    const { w, id, ref, op, month } = await bootAfterBudgetStop(true);
+    const start = vi.spyOn(w.provider, 'start');
+    await w.routes!.resumeOperations();
+    expect(start).not.toHaveBeenCalled();
+    expect(await w.provider.status(ref)).toEqual({ phase: 'stopped' });
+    expect(w.store.getBudgetPause(id, month)?.pausedAt).toBe('earlier');
+    expect(w.store.getOperation(op.id)?.outcome).toContain('Its budget has paused it since');
+    expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
+  });
+
+  it('keeps the runtime stopped when the recovered pause Activity insert fails', async () => {
+    const { w, id, ref, op, month } = await bootAfterBudgetStop();
+    const start = vi.spyOn(w.provider, 'start');
+    const warn = vi.spyOn(w.f.log, 'warn');
+    // AFTER + FAIL leaves the inserted row in the transaction until a savepoint rolls it back.
+    w.db!.exec(`CREATE TEMP TRIGGER fail_pause_event AFTER INSERT ON agent_events
+      WHEN NEW.event = 'budget.paused' BEGIN SELECT RAISE(FAIL, 'pause Activity interrupted'); END`);
+    const checkRecovery = async () => {
+      expect(await w.provider.status(ref)).toEqual({ phase: 'stopped' });
+      expect(start).not.toHaveBeenCalled();
+      expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+      expect(w.store.openBudgetPauses(id)).toMatchObject([{ kind: 'pause', month }]);
+      expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
+      const after = w.store.getOperation(op.id)!;
+      expect(startOwedIn(after)).toBeUndefined();
+      expect(after.outcome).toContain('Its budget has paused it since');
+      expect(w.store.listEvents([id]).filter(e => e.event === 'budget.paused')).toEqual([]);
+    };
+
+    await w.routes!.resumeOperations();
+    await checkRecovery();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: id, err: expect.stringContaining('pause Activity interrupted') }),
+      'budget.pause_activity_failed',
+    );
+    w.db!.exec('DROP TRIGGER fail_pause_event');
+    await w.routes!.resumeOperations();
+    await checkRecovery();
   });
 
   it('HB-0834 review: shutdown while a template task waits for its busy agent: nothing is added after it', async () => {
@@ -1640,7 +2100,7 @@ describe('through the routes, as src/index.ts starts them', () => {
 
     w.provider.execShell = shell;
     clearBusy(reached === kitchenRef ? id : other); // the busy flags are the module's; a new process has none
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     const synced: string[] = [];
     w.provider.execShell = async (ref, script, opts) => { if (SYNC_READ.test(script)) synced.push(ref); return shell(ref, script, opts); };
@@ -1798,7 +2258,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.provider.execShellOnVolume = onVolume;
     w.channel.release = release;
     clearBusy(id); // the busy flags are the module's; a new process has none
-    w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    w = await crashWorld(w);
     closers.push(() => w.f.close());
     await w.routes!.resumeOperations();
     const started = await send(w, 'POST', `/v1/agents/${id}/start`);
@@ -1845,7 +2305,7 @@ describe('a new agent whose owner declined a pool bot', () => {
     w = await restartWorld(w);
     closers.push(() => w.f.close());
     w.store.setAgentState(id, 'FAILED', 'Setup was interrupted — tap Retry.'); // what reconcile makes of it
-    const again = await runProvisionSteps({ store: w.store, secrets: w.secrets, provider: w.provider, channel: withSpare(), sleep: async () => {} }, id);
+    const again = await runProvisionSteps({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: withSpare(), sleep: async () => {} }, id);
     expect(again.setupRequired).toBeDefined(); // asked for its own bot's token
     expect(w.store.getChannelForAgent(id)).toBeUndefined(); // not given the spare pool bot it had declined
     expect(w.store.getAgent(id)?.pendingAction?.type).toBe('bot_token');
@@ -1912,7 +2372,7 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     store.setBudget('a1', OWNER, 20, 'pause', iso(NOW));
     store.setModelProfile('a1', { since: NOW - 30 * 86_400_000, models: { 'claude-opus-4-8': spentOver() }, promptErrors: 0, crons: 0, firstCall: NOW - 60 * 86_400_000, hourly: true } as never, iso(NOW));
     // An adopt of its workspace that owes the agent a start (a restart had cut it off).
-    const op = beginOperation(store, 'adopt-workspace', 'a1', { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(store), 'adopt-workspace', 'a1', { from: '/made/up/workspace', wasRunning: true });
     oweStart(store, op.id);
     op.done('Adopted the workspace again.');
     // The budget's stop, and the process ends before the pause is recorded (or the owed start settled).
@@ -1958,6 +2418,111 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     secretOf: async () => '', inFlight: () => false,
     startStopped: async (a) => { started.push(a.id); store.setAgentState(a.id, 'RUNNING'); return { ok: true }; },
     applyModelToRuntime: async () => 'none', subscriptionRuntimeProblem: async () => undefined, warn: () => {}, pausedReplyEveryMs: 0,
+  });
+
+  it('HB-1705 an owner Start committed after recovery listed its hold survives', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db), { id } = await h.agent('a1');
+    const store = h.now.store, owner = new Store(writer);
+    store.setAgentState(id, 'STOPPED');
+    store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: '2026-10', scope: id }));
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce(<T>(work: () => T, mode?: 'deferred' | 'immediate') => {
+      owner.transact(() => {
+        owner.setAgentState(id, 'RUNNING');
+        startedOverCutOffPause(owner, id, iso(NOW));
+      }, 'immediate');
+      return transact(work, mode);
+    });
+    service(store, h.provider, []).recordCutOffPauses();
+    expect(store.getBudgetPause(id, '2026-10')).toMatchObject({ resumedBy: 'owner' });
+    expect(store.getAgent(id)?.state).toBe('RUNNING');
+    expect(store.agentHold(id, 'budget-pause')).toBeUndefined();
+  });
+
+  it('HB-1705 keeps a replacement hold when its agent is still stopped', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db), { id } = await h.agent('a1');
+    const store = h.now.store, owner = new Store(writer);
+    store.setAgentState(id, 'STOPPED');
+    store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: '2026-10', scope: id }));
+    const newer = JSON.stringify({ month: '2026-11', scope: MACHINE });
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce(<T>(work: () => T, mode?: 'deferred' | 'immediate') => {
+      owner.setAgentHold(id, 'budget-pause', newer);
+      return transact(work, mode);
+    });
+    service(store, h.provider, []).recordCutOffPauses();
+    expect(store.getBudgetPause(id, '2026-10')).toBeUndefined();
+    expect(store.agentHold(id, 'budget-pause')).toBe(newer);
+  });
+
+  it('HB-1705 rereads the state when Start has brought the agent up with the original hold', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db), { id } = await h.agent('a1');
+    const store = h.now.store, owner = new Store(writer);
+    store.setAgentState(id, 'STOPPED');
+    const hold = JSON.stringify({ month: '2026-10', scope: id });
+    store.setAgentHold(id, 'budget-pause', hold);
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce(<T>(work: () => T, mode?: 'deferred' | 'immediate') => {
+      owner.setAgentState(id, 'RUNNING');
+      return transact(work, mode);
+    });
+    service(store, h.provider, []).recordCutOffPauses();
+    expect(store.getBudgetPause(id, '2026-10')).toBeUndefined();
+    expect(store.agentHold(id, 'budget-pause')).toBe(hold);
+    expect(startedOverCutOffPause(owner, id, iso(NOW))).toBe('2026-10');
+  });
+
+  it('HB-1705 owner Start locks its cut-off pause before deciding to resume it', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db), { id } = await h.agent('a1');
+    const store = h.now.store;
+    store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: '2026-10', scope: id }));
+    const retryWriter = competeAfterBudgetRead(store, writer, id);
+    expect(startedOverCutOffPause(store, id, iso(NOW))).toBe('2026-10');
+    retryWriter();
+    expect(store.getBudgetPause(id, '2026-10')).toMatchObject({ resumedBy: 'owner' });
+  });
+
+  it('HB-1705 a live stop returning after its owner has started the agent cannot reopen the pause', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db), { id } = await h.agent('a1');
+    const store = h.now.store, owner = new Store(writer);
+    store.setCostDays(id, new Map([['2026-10-01', 25]]));
+    store.setBudget(id, OWNER, 20, 'pause', iso(NOW));
+    const deps = budgetDeps(store, async () => {
+      store.setAgentState(id, 'STOPPED');
+      owner.transact(() => {
+        owner.setAgentState(id, 'RUNNING');
+        startedOverCutOffPause(owner, id, iso(NOW));
+      }, 'immediate');
+      return true;
+    }, []);
+    const result = await runBudgets(deps, NOW, { record: false });
+    expect(store.getBudgetPause(id, '2026-10')?.resumedBy).toBe('owner');
+    expect(result.paused).toEqual([]);
+  });
+
+  it('recovers the pause and cancels the owed start while an unrelated Activity writer competes', async () => {
+    const { db, writer } = budgetConnections();
+    const h = house(db);
+    const { id } = await h.agent('a1');
+    const store = h.now.store;
+    store.setAgentState(id, 'STOPPED');
+    store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: '2026-10', scope: id, at: iso(NOW) }));
+    const op = beginOperation(quietOperations(store), 'adopt-workspace', id, { wasRunning: true });
+    oweStart(store, op.id);
+    op.done('Adopted the workspace.');
+    const budgets = service(store, h.provider, []);
+    const retryWriter = competeAfterBudgetRead(store, writer, id);
+    budgets.recordCutOffPauses();
+    budgets.stop();
+    expect(store.getBudgetPause(id, '2026-10')).toMatchObject({ kind: 'pause', pausedAt: iso(NOW) });
+    expect(store.agentHold(id, 'budget-pause')).toBeUndefined();
+    expect(startOwedIn(store.getOperation(op.id)!)).toBeUndefined();
+    retryWriter();
   });
 
   it("HB-0835 review: the record still says RUNNING at the boot (its first reconcile not done) and STOPPED by the first pass: the pause is the budget's", async () => {
@@ -2096,7 +2661,7 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     // runtime nor the stop the pass tries itself, its budget still over.
     store = new Store(db);
     const asleep = async (): Promise<never> => { throw new Error('the machine did not answer'); };
-    await runBudgets({ ...budgetDeps(store, asleep, []), runtimeUp: asleep }, NOW + 90_000);
+    await runBudgets({ ...budgetDeps(store, asleep, []), runtimePhase: asleep }, NOW + 90_000);
     // Was: replaced by the pass's own hold, and let go when that stop failed.
     expect(store.agentHold('a1', 'budget-pause')).toBe(kept);
     expect(store.getBudgetPause('a1', '2026-10')).toBeUndefined();
@@ -2148,6 +2713,40 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     }
   });
 
+  // HB-1709 (3): the stronger budget's stop of an agent on a cheaper model
+  // another budget chose. Until the stop is recorded the month's row is that
+  // open switch: an owner's Start in between let the hold go and recorded no
+  // takeover, so the next pass stopped the agent again.
+  it("its owner's Start over a pause budget's stop of an agent on a cheaper model is recorded: the next pass leaves it running", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    try {
+      const w = await makeWorld();
+      closers.push(() => w.f.close());
+      const id = await seedRunningAgent(w);
+      w.store.setBudget(id, OWNER, 20, 'cheaper', iso(NOW));
+      w.store.setBudget(MACHINE, OWNER, 20, 'pause', iso(NOW));
+      w.store.setModelProfile(id, { since: NOW - 30 * 86_400_000, models: { 'claude-opus-4-8': spentOver() }, promptErrors: 0, crons: 0, firstCall: NOW - 60 * 86_400_000, hourly: true } as never, iso(NOW));
+      // Its own budget's switch, its own model put back for the machine's
+      // pause with the receipt, and Docker stopped it; the status was lost.
+      w.store.addBudgetPause(id, '2026-10', id, iso(NOW - 60_000), { fromModel: null, toModel: 'claude-haiku-4-5' });
+      w.store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: '2026-10', scope: MACHINE, at: iso(NOW),
+        restoration: { scope: id, pausedAt: iso(NOW - 60_000), from: null, to: 'claude-haiku-4-5', source: 'p1', pin: null } }));
+      await w.provider.stop(w.store.getAgent(id)!.runtimeRef!);
+      w.store.setAgentState(id, 'STOPPED');
+      const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+      expect(w.store.getBudgetPause(id, '2026-10')).toMatchObject({ kind: 'pause', scope: MACHINE, resumedBy: 'owner' });
+      const stops: string[] = [];
+      await runBudgets(budgetDeps(w.store, async (a) => { stops.push(a.id); return true; }, []), NOW + 90_000);
+      expect(stops).toEqual([]);
+      expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('HB-1416: a stop the pass makes over an earlier hold that takes is recorded, and the hold goes with it', async () => {
     const db = new Database(':memory:');
     const store = new Store(db);
@@ -2159,7 +2758,7 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     store.setAgentHold('a1', 'budget-pause', JSON.stringify({ month: '2026-10', scope: 'a1', at: iso(NOW - 60_000) }));
     const stops: string[] = [];
     // Its runtime not seen (the look failed), and the stop takes.
-    await runBudgets({ ...budgetDeps(store, async (a) => { stops.push(a.id); store.setAgentState(a.id, 'STOPPED'); return true; }, []), runtimeUp: async () => false }, NOW + 90_000);
+    await runBudgets({ ...budgetDeps(store, async (a) => { stops.push(a.id); store.setAgentState(a.id, 'STOPPED'); return true; }, []), runtimePhase: async () => 'unknown' }, NOW + 90_000);
     expect(stops).toEqual(['a1']);
     expect(store.getBudgetPause('a1', '2026-10')).toMatchObject({ kind: 'pause' });
     expect(store.getBudgetPause('a1', '2026-10')!.alreadyStopped).toBeUndefined();
@@ -2185,8 +2784,8 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
     warn: () => {}, pausedReplyEveryMs: 0,
   });
   /** One agent over its $20 "cheaper" budget, and the first process's pass cut off while its runtime is told the cheaper model. */
-  async function cutOffSwitch() {
-    const h = house(), a = await h.agent('a1');
+  async function cutOffSwitch(db?: Database.Database) {
+    const h = house(db), a = await h.agent('a1');
     h.now.store.setBudget(a.id, OWNER, 20, 'cheaper', new Date(NOW).toISOString());
     h.now.store.setModelProfile(a.id, { since: NOW - 30 * 86_400_000, models: { [DEFAULT]: spentOver() }, promptErrors: 0, crons: 0, firstCall: NOW - 60 * 86_400_000, hourly: true } as never, new Date(NOW).toISOString());
     const exec = h.provider.exec.bind(h.provider);
@@ -2229,6 +2828,95 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
     await budgets.runPass();
     expect(next.store.getAgent(a.id)).toMatchObject({ model: OTHER, appliedModel: OTHER });
     expect(next.store.openCheaperPause(a.id)).toMatchObject({ toModel: OTHER });
+    budgets.stop();
+  });
+
+  it.each([
+    { winner: 'machine switch', model: OTHER, pending: true },
+    { winner: 'machine switch', model: OTHER, pending: false },
+    { winner: 'owner model change', model: DEFAULT, pending: true },
+    { winner: 'owner model change', model: DEFAULT, pending: false },
+    { winner: 'owner request for the same model', model: OTHER, pending: true },
+    { winner: 'owner request for the same model', model: OTHER, pending: false },
+  ])('a refused switch preserves a concurrent $winner (pending request: $pending)', async ({ winner, model, pending }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, writer } = budgetConnections();
+    const { h, a } = await cutOffSwitch(db);
+    const store = h.now.store;
+    const ask = store.agentHold(a.id, 'model-apply')!;
+    const previous = store.openCheaperPause(a.id)!;
+    const other = new Store(writer);
+    const budgets = budgetsOf(h, h.now);
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce(<T>(work: () => T, mode?: 'deferred' | 'immediate') => {
+      // Commit after any reads outside the refusal transaction, before its first read inside.
+      other.transact(() => {
+        if (winner === 'machine switch') {
+          other.addBudgetPause(a.id, previous.month, MACHINE, previous.pausedAt, { fromModel: DEFAULT, toModel: model });
+        }
+        other.setAgentModel(a.id, model, { hatchabot: winner === 'machine switch', apply: 'replacement-ask' });
+        if (!pending) {
+          other.setAgentApplied(a.id, 'p1', model);
+          other.clearAgentHold(a.id, 'model-apply', 'replacement-ask');
+        }
+      });
+      return transact(work, mode);
+    });
+    budgets.cheaperRefused(a.id, ask);
+    budgets.stop();
+
+    expect(store.getBudgetPause(a.id, previous.month)).toEqual(winner === 'machine switch'
+      ? { ...previous, scope: MACHINE, fromModel: DEFAULT } : previous);
+    expect(store.getAgent(a.id)?.model).toBe(model);
+    expect(store.agentHold(a.id, 'model-apply')).toBe(pending ? 'replacement-ask' : undefined);
+    expect(h.events.filter((e) => e.event === 'budget.downgrade_failed')).toEqual([]);
+  });
+
+  it('reopens the model request on disk after its refusal transaction fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, writer } = budgetConnections();
+    const { h, a } = await cutOffSwitch(db);
+    const ask = h.now.store.agentHold(a.id, 'model-apply');
+    db.exec(`CREATE TRIGGER interrupt_refusal BEFORE DELETE ON budget_pauses
+      BEGIN SELECT RAISE(ABORT, 'switch deletion interrupted'); END`);
+    h.provider.execResponses.set('models set', { code: 1, stdout: '', stderr: 'model refused' });
+    const first = nextProcess(h);
+    await first.next.settings.resume();
+    expect(first.next.store.agentHold(a.id, 'model-apply')).toBe(ask);
+    expect(first.next.store.openCheaperPause(a.id)).toMatchObject({ toModel: OTHER });
+    first.budgets.stop();
+    writer.exec('DROP TRIGGER interrupt_refusal');
+    const retry = nextProcess(h);
+    await retry.next.settings.resume();
+    expect(retry.next.store.agentHold(a.id, 'model-apply')).toBeUndefined();
+    expect(retry.next.store.openCheaperPause(a.id)).toBeUndefined();
+    expect(retry.next.store.getAgent(a.id)?.model).toBeUndefined();
+    retry.budgets.stop();
+  });
+
+  it('a saved edit choosing the same model before restart takes ownership of its pending apply, and of the switch through a raise', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { db, writer } = budgetConnections();
+    const { h, a } = await cutOffSwitch(db);
+    const w = testWorld({ store: new Store(writer), provider: h.provider });
+    const routes = await w.register();
+    try {
+      const response = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${a.id}`, headers: as(), payload: { model: OTHER } });
+      expect(response.statusCode, response.body).toBe(200);
+    } finally { await routes.stop(); await w.f.close(); }
+    h.provider.execResponses.set('models set', { code: 1, stdout: '', stderr: 'model refused' });
+    const { next, budgets } = nextProcess(h);
+    await next.settings.resume();
+    expect(next.store.getAgent(a.id)?.model).toBe(OTHER);
+    // The switch is the owner's choice now (HB-1709): its budget raised past the
+    // month's spend, the next pass leaves their model; it put back the old one before.
+    expect(next.store.getBudgetPause(a.id, '2026-10')).toMatchObject({ kind: 'cheaper', toModel: OTHER, resumedBy: 'owner' });
+    next.store.setBudget(a.id, OWNER, 100, 'cheaper', new Date(NOW).toISOString());
+    await budgets.runPass({ record: false });
+    expect(next.store.getAgent(a.id)?.model).toBe(OTHER);
     budgets.stop();
   });
 
@@ -2286,20 +2974,36 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
     budgets.stop();
   });
 
-  it('on a source switched since, the cheaper model stands, as in the pass: only the switch\'s record goes', async () => {
+  it('on a source switched since, refusal clears the switch while an unrelated Activity writer competes', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(NOW);
-    const { h, a } = await cutOffSwitch();
+    const { db, writer } = budgetConnections();
+    const { h, a } = await cutOffSwitch(db);
     // Switched to another source that offers the same model, before the restart; its rebuild has not run.
     h.now.store.insertAIProfile({ id: 'p2', ownerId: OWNER, name: 'Claude 2', vendor: 'anthropic', kind: 'api_key', model: SONNET, models: [OTHER], secretRef: 'ai/p2', createdAt: 'now' });
     expect(h.now.store.setAgentAIProfile(a.id, 'p2')).toBe('ok');
     h.now.store.setAgentHold(a.id, 'model-waits-image', OTHER);
     const { next, budgets } = nextProcess(h);
+    const retryWriter = competeAfterBudgetRead(next.store, writer, a.id);
+    const replacement = () => other.addBudgetPause(a.id, '2026-10', a.id, 'later', { fromModel: SONNET, toModel: OTHER });
+    const other = new Store(writer);
+    const drop = next.store.budgets.dropCheaperPause.bind(next.store.budgets);
+    let deleteLock: string | undefined;
+    vi.spyOn(next.store.budgets, 'dropCheaperPause').mockImplementationOnce((...args) => {
+      try { replacement(); deleteLock = 'committed'; }
+      catch (err) { if (!(err instanceof Database.SqliteError)) throw err; deleteLock = err.code; }
+      drop(...args);
+    });
     await next.settings.resume();
     // Was: put back to null, so on the new source it followed that source's default.
     expect(next.store.getAgent(a.id)).toMatchObject({ aiProfileId: 'p2', model: OTHER });
     expect(next.store.openCheaperPause(a.id)).toBeUndefined();
     expect(failed(h, a.id)).toHaveLength(1);
+    expect(next.store.agentHold(a.id, 'model-apply')).toBeUndefined();
+    expect(deleteLock).toBe('SQLITE_BUSY');
+    retryWriter();
+    replacement();
+    expect(next.store.openCheaperPause(a.id)).toMatchObject({ pausedAt: 'later', fromModel: SONNET });
     budgets.stop();
   });
 
@@ -2365,6 +3069,110 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
     expect(next.store.openCheaperPause(a.id)).toMatchObject({ toModel: OTHER });
     expect(failed(h, a.id)).toEqual([]);
     budgets.stop();
+  });
+
+  it('recovers a budget model restored for a stop whose status was lost, after SQLite reopens', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(NOW);
+      const { db } = budgetConnections();
+      const h = house(db), { id, ref } = await h.agent('kitchen');
+      const store = h.now.store, at = new Date(NOW).toISOString();
+      store.setBudget(id, OWNER, 20, 'cheaper', at);
+      store.setBudget(MACHINE, OWNER, 20, 'pause', at);
+      store.setCostDays(id, new Map([['2026-10-19', 25]]));
+      store.setAgentModel(id, OTHER, { hatchabot: true });
+      store.setAgentApplied(id, 'p1', OTHER);
+      store.addBudgetPause(id, '2026-10', id, at, { fromModel: null, toModel: OTHER });
+      const stop = vi.spyOn(h.provider, 'stop').mockImplementation(async () => {
+        vi.spyOn(h.provider, 'status').mockRejectedValueOnce(new Error('status lost'));
+      });
+      const first = budgetsOf(h, h.now);
+      await first.runPass({ record: false });
+      first.stop();
+      expect(stop).toHaveBeenCalledWith(ref);
+      expect(store.agentHold(id, 'budget-pause')).toBeDefined();
+      expect(store.getAgent(id)?.model).toBeUndefined();
+
+      const next = h.restart(), budgets = budgetsOf(h, next);
+      expect(db.open).toBe(false);
+      next.store.setBudget(MACHINE, OWNER, 100, 'pause', at);
+      budgets.recordCutOffPauses();
+      vi.spyOn(h.provider, 'status').mockResolvedValueOnce({ phase: 'unknown' });
+      await budgets.runPass({ record: false });
+      expect(next.store.openCheaperPause(id)?.toModel).toBe(OTHER);
+      expect(next.store.agentHold(id, 'budget-pause')).toBeDefined();
+      await budgets.runPass({ record: false });
+      expect((await h.provider.status(ref)).phase).toBe('running');
+      expect(next.store.getAgent(id)).toMatchObject({ model: OTHER, appliedModel: OTHER });
+      expect(next.store.openCheaperPause(id)?.scope).toBe(id);
+      expect(next.store.agentHold(id, 'budget-pause')).toBeUndefined();
+      budgets.stop();
+    } finally { vi.useRealTimers(); }
+  });
+
+  // HB-1709 (7): its owner chose the very pin the budget had put back, between
+  // the passes, from another connection, as the model routes write it: the
+  // switch closes as theirs in the write (ownCheaperSwitches, point 5), so
+  // recovery's receipt finds it closed and does not close it as the budget's
+  // own, and the cheaper budget leaves their choice. Review 2, finding 1: its
+  // class writing that same pin again (a class edit writes its model to every
+  // member) is not its owner's choice: the receipt still closes the
+  // restoration as the budget's, and the cheaper budget switches it down again.
+  it.each(['its owner', 'its class'] as const)('keeps an explicit write of the restored pin by %s made between passes after SQLite reopens, as that writer\'s', async (by) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(NOW);
+      const { db, writer } = budgetConnections();
+      const h = house(db), { id, ref } = await h.agent('kitchen');
+      const store = h.now.store, at = new Date(NOW).toISOString();
+      store.setBudget(id, OWNER, 20, 'cheaper', at);
+      store.setBudget(MACHINE, OWNER, 20, 'pause', at);
+      store.setCostDays(id, new Map([['2026-10-19', 25]]));
+      store.setAgentModel(id, OTHER, { hatchabot: true });
+      store.setAgentApplied(id, 'p1', OTHER);
+      store.addBudgetPause(id, '2026-10', id, at, { fromModel: null, toModel: OTHER });
+      vi.spyOn(h.provider, 'stop').mockImplementation(async () => {
+        vi.spyOn(h.provider, 'status').mockRejectedValueOnce(new Error('status lost'));
+      });
+      const first = budgetsOf(h, h.now);
+      await first.runPass({ record: false });
+      first.stop();
+      expect(store.agentHold(id, 'budget-pause')).toBeDefined();
+
+      const next = h.restart(), budgets = budgetsOf(h, next);
+      expect(db.open).toBe(false);
+      next.store.setBudget(MACHINE, OWNER, 100, 'pause', at);
+      budgets.recordCutOffPauses();
+      vi.spyOn(h.provider, 'status').mockResolvedValueOnce({ phase: 'unknown' });
+      await budgets.runPass({ record: false });
+      expect(next.store.agentHold(id, 'budget-pause')).toBeDefined();
+      const others = new Store(writer);
+      if (by === 'its owner') {
+        // The very pin the budget put back, chosen by its owner (POST /v1/agents/:id/model and PATCH write so).
+        others.transact(() => { ownCheaperSwitches(others, id); others.setAgentModel(id, null, { apply: true }); }, 'immediate');
+      } else {
+        // Its class's model, the same pin, written again by a class edit (classChanges.ts applyClassToAgent).
+        others.setAgentModel(id, null, { apply: true });
+      }
+      await budgets.runPass({ record: false });
+      expect((await h.provider.status(ref)).phase).toBe('running');
+      expect(next.store.agentHold(id, 'budget-pause')).toBeUndefined();
+      if (by === 'its owner') {
+        expect(next.store.getAgent(id)?.model).toBeUndefined();
+        expect(next.store.getBudgetPause(id, '2026-10')).toMatchObject({ kind: 'cheaper', resumedBy: 'owner' });
+      } else {
+        expect(next.store.getBudgetPause(id, '2026-10')?.resumedBy).not.toBe('owner');
+      }
+      await budgets.runPass({ record: false });
+      if (by === 'its owner') expect(next.store.getAgent(id)?.model).toBeUndefined();
+      else {
+        expect(next.store.getAgent(id)?.model).toBe(OTHER);
+        expect(next.store.getBudgetPause(id, '2026-10')).toMatchObject({ kind: 'cheaper', toModel: OTHER, fromModel: null });
+        expect(next.store.getBudgetPause(id, '2026-10')?.resumedAt).toBeUndefined();
+      }
+      budgets.stop();
+    } finally { vi.useRealTimers(); }
   });
 
   // What HB-1404 left (HB-1444).
@@ -2502,12 +3310,6 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
 
 // Last in the file: these load the provisioning modules afresh (vi.resetModules), as a new process does.
 describe('the memory index to rebuild after a build that changed its engine', () => {
-  class MemSecrets {
-    map = new Map<string, string>();
-    async put(ref: string, v: string) { this.map.set(ref, v); }
-    async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-    async delete(ref: string) { this.map.delete(ref); }
-  }
   /** An agent switched to the shared memory search service, about to be rebuilt onto it. */
   async function switched() {
     const db = new Database(':memory:');
@@ -2526,7 +3328,7 @@ describe('the memory index to rebuild after a build that changed its engine', ()
       return exec(ref, argv, opts);
     };
     const depsOver = (s: Store): ProvisionDeps => ({
-      store: s, secrets, provider, channel: { kind: 'telegram', pool: { owns: () => false } } as never, log: () => {}, sleep: async () => {},
+      store: s, operations: quietOperations(s), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram', pool: { owns: () => false } } as never, log: () => {}, sleep: async () => {},
       embedder: { async credentialsFor(id) { const t = `key-for-${id}`; s.setEmbedToken(id, embedKeyHash(t)); return { baseUrl: 'http://172.17.0.1:8093/v1', token: t, model: 'embeddinggemma' }; } },
     });
     return { db, store, provider, calls, depsOver };
@@ -2593,6 +3395,78 @@ describe('the memory index to rebuild after a build that changed its engine', ()
   });
 });
 
+describe('agents held while this machine\'s Docker has none of them (HB-1733)', () => {
+  const send = (w: World, method: 'GET' | 'POST', url: string, payload?: unknown) =>
+    w.f.inject({ method, url, headers: as(), ...(payload !== undefined ? { payload: payload as object } : {}) });
+
+  it('a restart keeps the hold: the next process refuses Retry and Start with its words and makes no volume, and its own sweep keeps them held until their volumes are there', async () => {
+    let w = await makeWorld();
+    closers.push(() => w.f.close());
+    const kitchen = await seedRunningAgent(w, { id: 'kitchen', slug: 'kitchen', accountId: 'kitchenbot', memory: 'pancakes on sundays' });
+    const porch = await seedRunningAgent(w, { id: 'porch', slug: 'porch', accountId: 'porchbot', memory: 'the porch light' });
+    w.store.setAgentState(porch, 'FAILED', 'The agent runtime is missing — tap Retry to rebuild it.');
+    const refs = [kitchen, porch].map((id) => w.store.getAgent(id)!.runtimeRef!);
+    // The Docker this Hatchabot runs on has none of them (Docker Desktop opened on Linux).
+    for (const ref of refs) await w.provider.destroy(ref, { purge: true });
+    await reconcileAgents(w.store, w.providers, () => {}, { dockerContext: () => 'desktop-linux' });
+    const words = w.store.getAgent(kitchen)!.stateReason!;
+    expect(words).toMatch(/^Held: Hatchabot's Docker \(the docker context "desktop-linux"\)/);
+    // Hatchabot restarts (the auto-upgrade timer, a reboot) before anything else changes.
+    w = await restartWorld(w);
+    closers.push(() => w.f.close());
+    expect(w.store.agentHold(kitchen, 'docker-elsewhere')).toBeDefined();
+    const made = vi.spyOn(w.provider, 'provision');
+    // The next process's boot: its reconcile, before it serves a request, then its resumed work.
+    await reconcileAgents(w.store, w.providers, () => {});
+    await w.routes!.resumeOperations();
+    expect(w.store.getAgent(kitchen)).toMatchObject({ state: 'STOPPED', stateReason: words });
+    expect(w.store.getAgent(porch)).toMatchObject({ state: 'FAILED', stateReason: words });
+    for (const [id, action] of [[porch, 'provision'], [kitchen, 'start'], [kitchen, 'rebuild']] as const) {
+      const r = await send(w, 'POST', `/v1/agents/${id}/${action}`, {});
+      expect(r.statusCode, `${action}`).toBe(409);
+      expect(r.json()).toEqual({ error: words, held: 'docker' });
+    }
+    for (let i = 0; i < 10; i++) await tick();
+    expect(made).not.toHaveBeenCalled();
+    expect(await w.provider.volumesThere(refs)).toEqual(new Set());
+    // The move, or the volumes restored: the next sweep lets them go, and Retry brings each back on its memory.
+    await w.provider.importState(refs[0]!, Buffer.from('pancakes on sundays'));
+    await w.provider.importState(refs[1]!, Buffer.from('the porch light'));
+    await reconcileAgents(w.store, w.providers, () => {});
+    expect(w.store.agentHold(kitchen, 'docker-elsewhere')).toBeUndefined();
+    expect(w.store.getAgent(kitchen)?.state).toBe('FAILED');
+    expect(w.store.getAgent(porch)).toMatchObject({ state: 'FAILED', stateReason: 'The agent runtime is missing — tap Retry to rebuild it.' });
+    expect((await send(w, 'POST', `/v1/agents/${kitchen}/provision`, {})).statusCode).toBe(202);
+    await settle(() => w.store.getAgent(kitchen)?.state === 'RUNNING');
+    expect((await w.provider.exportState(refs[0]!)).toString()).toBe('pancakes on sundays');
+  });
+
+  it('a rollback keeps it: an older release that does not know the hold leaves its row, and this one holds them again (HOLDS_AFTER_ROLLBACK)', () => {
+    const h = house(), { store } = h.now;
+    store.setAgentHold('kitchen', 'docker-elsewhere', JSON.stringify({ was: 'RUNNING', at: '2026-12-10T03:00:00.000Z' }));
+    const dir = mkdtempSync(join(tmpdir(), 'hb-hold-rollback-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, 'fixture.sqlite');
+    // Rolled back after the hold was kept: a kind whose fate is `drop` would go here.
+    writeFileSync(rollbackMarkPath(dbPath), `${new Date(Date.now() + 60_000).toISOString()}\n`);
+    takeRollbackMark(store, dbPath);
+    expect(store.agentHold('kitchen', 'docker-elsewhere')).toBeDefined();
+  });
+
+  it('a rollback drops the mark of a first setup\'s purge (review 2): an older release\'s Retry may have made its volume since, and the agent\'s state decides again', () => {
+    const h = house(), { store } = h.now;
+    store.setAgentHold('porch', 'setup-purged', '2026-12-10T03:00:00.000Z');
+    store.setAgentHold('kitchen', 'docker-elsewhere', JSON.stringify({ was: 'RUNNING', at: '2026-12-10T03:00:00.000Z' }));
+    const dir = mkdtempSync(join(tmpdir(), 'hb-purge-rollback-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, 'fixture.sqlite');
+    writeFileSync(rollbackMarkPath(dbPath), `${new Date(Date.now() + 60_000).toISOString()}\n`);
+    takeRollbackMark(store, dbPath);
+    expect(store.agentHold('porch', 'setup-purged')).toBeUndefined();
+    expect(store.agentHold('kitchen', 'docker-elsewhere')).toBeDefined();
+  });
+});
+
 describe('the shutdown, as src/index.ts runs it (HB-1171 review)', () => {
   it("a service whose stop throws keeps none after it from stopping, and a merge the shutdown cuts off is waiting again", async () => {
     const w = await makeWorld();
@@ -2604,7 +3478,9 @@ describe('the shutdown, as src/index.ts runs it (HB-1171 review)', () => {
     // One stop throws: the routes' own, which every request in flight hears.
     const errors = vi.spyOn(w.f.log, 'error');
     const abort = vi.spyOn(AbortController.prototype, 'abort').mockImplementation(() => { throw new Error('made-up stop failure'); });
-    try { expect(() => w.routes!.stop()).not.toThrow(); } finally { abort.mockRestore(); }
+    let stopped: Promise<void>;
+    try { stopped = w.routes!.stop(); } finally { abort.mockRestore(); }
+    await stopped; // interrupted merges are recovered after admitted writes have drained
     expect(errors).toHaveBeenCalledWith(expect.objectContaining({ service: 'routes', err: 'made-up stop failure' }), 'shutdown: a service did not stop');
     // The stops after it were still run: those that end an abort of their own say so too.
     const failed = errors.mock.calls.map((c) => (c[0] as { service?: string }).service);

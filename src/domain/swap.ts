@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 /**
  * Compressed swap for agents: a swap allowance per agent, on top of its
  * memory cap, given only where the machine compresses what is swapped.
@@ -49,8 +50,8 @@ export function describeSwapAllowance(bytes: number): string {
 }
 
 /** The fleet setting (HATCHABOT_AGENT_SWAP); unset or bad = off. */
-export function defaultSwapAllowance(env: NodeJS.ProcessEnv = process.env): string {
-  const b = parseSwapAllowance(env.HATCHABOT_AGENT_SWAP ?? '');
+export function defaultSwapAllowance(env?: NodeJS.ProcessEnv): string {
+  const b = parseSwapAllowance(readSetting('HATCHABOT_AGENT_SWAP', env) ?? '');
   return formatSwapAllowance(b ?? 0);
 }
 
@@ -62,10 +63,10 @@ export function defaultSwapAllowance(env: NodeJS.ProcessEnv = process.env): stri
 export function effectiveSwapAllowance(
   agent: Pick<Agent, 'swapAllowance' | 'memoryCap'>,
   cls: Pick<AgentClass, 'swapAllowance' | 'memoryCap'> | undefined,
-  env: NodeJS.ProcessEnv = process.env,
+  env?: NodeJS.ProcessEnv,
 ): number {
   let bytes = 0;
-  for (const v of [agent.swapAllowance, cls?.swapAllowance, env.HATCHABOT_AGENT_SWAP]) {
+  for (const v of [agent.swapAllowance, cls?.swapAllowance, readSetting('HATCHABOT_AGENT_SWAP', env)]) {
     const b = parseSwapAllowance(v);
     if (b !== undefined) { bytes = b; break; }
   }
@@ -83,7 +84,7 @@ const parseMemoryCapBytes = (cap: string): number => {
 export function agentMemoryLimits(
   store: { getAgentClass(id: string): AgentClass | undefined },
   agent: Agent,
-  env: NodeJS.ProcessEnv = process.env,
+  env?: NodeJS.ProcessEnv,
 ): { memory: string; swap?: string } {
   const cls = agent.classId ? store.getAgentClass(agent.classId) : undefined;
   const memory = effectiveMemoryCap(agent, cls, env);

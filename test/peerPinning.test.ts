@@ -1,13 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { allowedPeerIp, pinnedPeerFetch } from '../src/util/peerAddress.js';
-import { registerRoutes } from '../src/api/routes.js';
 import { migrateAgent } from '../src/orchestrator/transfer/migrate.js';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { MemSecrets, OWNER, as, makeWorld, seedRunningAgent } from './support/world.js';
+import { OWNER, as, makeWorld, seedRunningAgent } from './support/world.js';
+import { APP_DEFAULT, testWorld } from './helpers/testWorld.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Calls to another Hatchabot server (issues #200, #201): the address a NAME
@@ -92,19 +90,16 @@ describe('every call to a peer uses it by default', () => {
     await w.secrets.put('peer/tok', 'fixture-credential');
     const elsewhere = await serve((_q, r) => json(r, 200, { ok: true, reasons: [] }));
     const peer = await serve((q, r) => { r.writeHead(308, { location: `${elsewhere.url}${q.url}` }).end(); });
-    await expect(migrateAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, id,
+    await expect(migrateAgent({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, id,
       { id: 'p1', name: 'Desktop', url: peer.url, secretRef: 'peer/tok' })).rejects.toThrow(/Couldn't reach Desktop/);
     expect(elsewhere.hits).toEqual([]);
     expect(w.store.getAgent(id)!.state).toBe('RUNNING'); // refused at preflight: nothing stopped
   });
 
   it('the consolidated bot census does not follow a peer\'s redirect (#201)', async () => {
-    const store = new Store(new Database(':memory:'));
-    const secrets = new MemSecrets();
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-    const f = Fastify();
-    const channel = { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } };
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel } as never);
+    const { store, secrets, f, register } = testWorld({ localOwner: OWNER });
+    // The census asks each peer with the app's own default, as an install does (src/index.ts gives none): the peer is this test's own listener.
+    await register({ peerFetch: APP_DEFAULT });
     const elsewhere = await serve((_q, r) => json(r, 200, { hosts: [{ host: 'x', bots: [] }] }));
     const peer = await serve((q, r) => { r.writeHead(302, { location: `${elsewhere.url}${q.url}` }).end(); });
     await secrets.put('peer/tok', 'fixture-credential');

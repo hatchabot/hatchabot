@@ -1,5 +1,6 @@
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 /**
  * The environment for a test that runs one of the real shell scripts, built
@@ -22,6 +23,24 @@ export function scriptEnv(home: string, path: string, extra: Record<string, stri
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com',
     ...extra,
   };
+}
+
+/** Run container commands in the fixture home, with only its named tools on PATH. */
+export function fixtureShell(home: string, tools: string[], systemRoot = '/') {
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  for (const tool of tools) {
+    const candidates = tool === 'node' ? [process.execPath] : [join(systemRoot, 'bin', tool), join(systemRoot, 'usr/bin', tool)];
+    const executable = candidates.find((path) => {
+      try {
+        accessSync(path, constants.X_OK);
+        return statSync(path).isFile();
+      } catch { return false; }
+    });
+    if (!executable) throw new Error(`Missing executable for fixture tool ${tool}: tried ${candidates.join(', ')}`);
+    symlinkSync(executable, join(bin, tool));
+  }
+  return { cwd: home, env: scriptEnv(home, bin, { TMPDIR: home }), timeout: 10_000 };
 }
 
 /**
@@ -76,4 +95,14 @@ for d in /usr/bin/date /bin/date; do [ -x "$d" ] && exec "$d" "$@"; done
 exit 127
 `, { mode: 0o755 });
   return d;
+}
+
+/** Reader inputs and outputs keep the same paths after the child changes cwd. */
+export function readerHome(prefix: string): string {
+  return mkdtempSync(resolve(tmpdir(), prefix));
+}
+
+/** Options for in-container Node readers run directly against a temporary fixture. */
+export function readerOptions(home: string, inputs: Record<string, string> = {}) {
+  return { cwd: home, env: scriptEnv(home, '', { TMPDIR: home, ...inputs, NODE_V8_COVERAGE: '' }), encoding: 'utf8' as const };
 }

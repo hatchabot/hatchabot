@@ -21,7 +21,7 @@ async function importScript(): Promise<string> {
   const stub = join(d, 'docker');
   // The script is run's last argument; stdin is drained so the write does not race.
   writeFileSync(stub, `#!/usr/bin/env bash\n[ "$1" = run ] && { printf '%s' "\${@: -1}" > ${JSON.stringify(join(d, 'script'))}; cat > /dev/null; }\nexit 0\n`, { mode: 0o755 });
-  await new LocalDockerProvider({ docker: stub, image: 'test-image:latest' }).importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from('x'));
+  await new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' }).importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from('x'));
   return readFileSync(join(d, 'script'), 'utf8');
 }
 
@@ -65,7 +65,7 @@ describe('an import checks the whole archive before emptying the volume (#213)',
     dirs.push(d);
     const stub = join(d, 'docker');
     writeFileSync(stub, '#!/usr/bin/env bash\n[ "$1" = run ] && { cat > /dev/null; exit 4; }\nexit 0\n', { mode: 0o755 });
-    await expect(new LocalDockerProvider({ docker: stub, image: 'test-image:latest' }).importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from('x')))
+    await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' }).importState('docker://hatchabot-kitchen-helper-df918a55', Buffer.from('x')))
       .rejects.toMatchObject({ userMessage: expect.stringMatching(/not a valid agent archive.*left as it was/) });
   });
 });

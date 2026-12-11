@@ -1,13 +1,11 @@
+import { runReader, usageReaderFixture } from './helpers/usageReader.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { READER_FLOORS, USAGE_READER_SCRIPT, type TokenHealthRaw } from '../src/orchestrator/usage/usage.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { buildTokenHealth, incidentWords, injectedSize, loopSignals, promptFiles, THRESHOLDS } from '../src/orchestrator/usage/tokenHealth.js';
@@ -27,19 +25,12 @@ import { riskOf } from '../src/mgmt/broker.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { publicClassFor } from '../src/api/publicRoutes.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * The token steward (docs/features.md, "Token steward"). Every figure, name
  * and id here is made up; the log lines follow OpenClaw 2026.9.6's formats.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const OWNER = 'user-owner';
 const OTHER = 'user-other';
 const H = { 'x-hatchabot-owner': OWNER };
@@ -50,16 +41,6 @@ const T = THRESHOLDS;
 // The reader's health part
 // ---------------------------------------------------------------------------
 
-function runReader(build: (root: string) => void): any {
-  const base = mkdtempSync(join(tmpdir(), 'hb-token-'));
-  const root = join(base, 'agents');
-  mkdirSync(root, { recursive: true });
-  build(root);
-  const script = USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
-  const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-  expect(r.status, r.stderr).toBe(0);
-  return JSON.parse(r.stdout);
-}
 const u = (input: number, output = 10, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite });
 const call = (model: string, usage: object, stopReason = 'stop', extra: object = {}) => ({ role: 'assistant', model, stopReason, usage, content: [{ type: 'text', text: 'x' }], ...extra });
 const person = () => ({ role: 'user', content: 'hi' });
@@ -68,7 +49,7 @@ const followup = () => ({ role: 'user', content: 'done', provenance: { kind: 'in
 describe('the usage reader reads token health on its existing pass', () => {
   it('conversation size, cache by position, cost classes, thinking, compactions, loops, scheduled runs, retried messages, files and settings', () => {
     const now = Date.now();
-    const out = runReader((root) => {
+    const { out, code, stderr } = runReader((root) => {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
       db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
@@ -133,6 +114,7 @@ describe('the usage reader reads token health on its existing pass', () => {
       ing.run('q', '000124', 'telegram', 'kitchenbot', 'completed', 'telegram:9', '{}', now - HOUR, now - HOUR, 1, null, null, null);
       st.close();
     });
+    expect(code, stderr).toBe(0);
     const h = out.health as TokenHealthRaw;
     expect(h.v).toBe(1);
     // Context per call, conversations only (the cron call is not one): main 4 calls + group 3 calls with tokens.
@@ -171,30 +153,29 @@ describe('the usage reader reads token health on its existing pass', () => {
   });
 
   it('instruction files are measured in characters, as OpenClaw limits them, not bytes (HB-0601)', () => {
-    const out = runReader((root) => {
+    const { out, code, stderr } = runReader((root) => {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       writeFileSync(join(root, 'kitchen', 'agent', 'AGENTS.md'), '漢'.repeat(7000));
       writeFileSync(join(root, 'kitchen', 'agent', 'SOUL.md'), 'é'.repeat(100));
     });
+    expect(code, stderr).toBe(0);
     expect(out.health.files.kitchen).toEqual({ 'AGENTS.md': 7000, 'SOUL.md': 100 });
     expect(injectedSize(out.health.files.kitchen)).toEqual({ chars: 7100, truncated: [] });
   });
 
   it('an instruction file is read again only once its size or time changed, not at every pass (HB-0601, seventh review)', () => {
-    const base = mkdtempSync(join(tmpdir(), 'hb-token-'));
-    const root = join(base, 'agents');
+    const { home: base, root, read } = usageReaderFixture();
     const agent = join(root, 'kitchen', 'agent');
     mkdirSync(agent, { recursive: true });
     writeFileSync(join(agent, 'MEMORY.md'), '漢'.repeat(7000));
     writeFileSync(join(agent, 'USER.md'), 'é'.repeat(100));
     // Each read of an instruction file is said on stderr. MEMORY.md and USER.md: the Purpose excerpt reads only SOUL.md and AGENTS.md.
-    const script = 'const __fs = require("fs"); const __read = __fs.readFileSync;\n'
-      + '__fs.readFileSync = (p, ...a) => { if (/\\.md$/.test(String(p))) process.stderr.write("READ " + require("path").basename(String(p)) + "\\n"); return __read(p, ...a); };\n'
-      + USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
+    const before = 'const __fs = require("fs"); const __read = __fs.readFileSync;\n'
+      + '__fs.readFileSync = (p, ...a) => { if (/\\.md$/.test(String(p))) process.stderr.write("READ " + require("path").basename(String(p)) + "\\n"); return __read(p, ...a); };\n';
     const pass = () => {
-      const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-      expect(r.status, r.stderr).toBe(0);
-      return { files: JSON.parse(r.stdout).health.files.kitchen, read: r.stderr.split('\n').filter((l) => /^READ (MEMORY|USER)\.md$/.test(l)).map((l) => l.slice(5)).sort() };
+      const r = read({ before });
+      expect(r.code, r.stderr).toBe(0);
+      return { files: r.out.health.files.kitchen, read: r.stderr.split('\n').filter((l) => /^READ (MEMORY|USER)\.md$/.test(l)).map((l) => l.slice(5)).sort() };
     };
     expect(pass()).toEqual({ files: { 'MEMORY.md': 7000, 'USER.md': 100 }, read: ['MEMORY.md', 'USER.md'] });
     // Unchanged: the counts are the same, and nothing is read.
@@ -207,19 +188,16 @@ describe('the usage reader reads token health on its existing pass', () => {
   });
 
   it("names the OpenClaw it runs, and TOOLS.md counts only where that OpenClaw puts it in the prompt (HB-0516)", () => {
-    const base = mkdtempSync(join(tmpdir(), 'hb-token-'));
+    const { home: base, root, read } = usageReaderFixture();
     const pkg = join(base, 'package.json');
     writeFileSync(pkg, JSON.stringify({ name: 'openclaw', version: '2026.9.8' }));
-    const root = join(base, 'agents');
     mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
     writeFileSync(join(root, 'kitchen', 'agent', 'AGENTS.md'), 'a'.repeat(1000));
     writeFileSync(join(root, 'kitchen', 'agent', 'TOOLS.md'), 't'.repeat(3000));
-    const script = USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root))
-      .replace(/const OC_PACKAGE = \[[^\]]*\];/, `const OC_PACKAGE = [${JSON.stringify(pkg)}];`);
-    expect(script).toContain(`const OC_PACKAGE = [${JSON.stringify(pkg)}];`);
-    const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-    expect(r.status, r.stderr).toBe(0);
-    const h = JSON.parse(r.stdout).health;
+    expect(read().out.health.ocv).toBeUndefined();
+    const { out, code, stderr } = read({ fixturePackage: true });
+    expect(code, stderr).toBe(0);
+    const h = out.health;
     expect(h.ocv).toBe('2026.9.8');
     expect(h.files.kitchen['TOOLS.md']).toBe(3000);
     expect(injectedSize(promptFiles(h.files.kitchen, h.ocv)).chars).toBe(1000);
@@ -233,7 +211,8 @@ describe('the usage reader reads token health on its existing pass', () => {
   });
 
   it('an agent with none of the new tables still reads (health has empty parts)', () => {
-    const out = runReader((root) => { mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true }); });
+    const { out, code, stderr } = runReader((root) => { mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true }); });
+    expect(code, stderr).toBe(0);
     expect(out.health).toMatchObject({ v: 1, conv: { calls: 0 }, jobs: null, ingress: null, big: [], guard: [], streaks: [] });
   });
 
@@ -401,8 +380,7 @@ describe('loop signals', () => {
 // ---------------------------------------------------------------------------
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', models: ['claude-haiku-4-5'], secretRef: 'ai/p1', createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p2', ownerId: OTHER, name: 'Theirs', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-5', secretRef: 'ai/p2', createdAt: 'now' } as never);
@@ -415,8 +393,7 @@ async function world() {
   await add('a1', OWNER, 'Stock');
   await add('a2', OWNER, 'Kitchen');
   await add('b1', OTHER, 'Theirs');
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   return { store, provider, f };
 }
 

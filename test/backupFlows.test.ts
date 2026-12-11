@@ -5,11 +5,16 @@
  * HATCHABOT_BACKUP_DIR; the tarball name matches MockProvider's volume archive.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { accessSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeWorld, seedRunningAgent, as, OWNER, type World } from './support/world.js';
-import { agentArchiveName } from '../src/orchestrator/backups/backupFiles.js';
+import { agentArchiveName, BACKUP_LOCK } from '../src/orchestrator/backups/backupFiles.js';
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, accessSync: vi.fn(fs.accessSync) };
+});
 
 const base = mkdtempSync(join(tmpdir(), 'acl-bkflow-'));
 const prevEnv = process.env.HATCHABOT_BACKUP_DIR;
@@ -127,6 +132,62 @@ describe('Backups restore — POST /v1/backups/restore', () => {
     expect(res.json()).toMatchObject({ date: '2026-08-20', running: true });
     expect(w.provider.stateStore.get(ref)!.toString()).toBe('backup-of-a2');
     expect(w.store.getAgent('a2')!.state).toBe('RUNNING');
+  });
+
+  it.each([
+    ['no_runtime', /provision.*retry/i],
+    ['not_restorable_state', /retry.*running, stopped or failed/i],
+  ] as const)('gives an actionable %s refusal for another account before any restore operation', async (code, message) => {
+    const w = await makeWorld();
+    w.store.insertAgent({ id: 'garden', slug: 'garden', name: 'Garden', ownerId: 'keeper', state: 'PROVISIONING',
+      runtimeRef: code === 'no_runtime' ? undefined : 'docker://garden', aiProfileId: 'p1', hostId: 'h1',
+      persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
+    const res = await w.f.inject({ method: 'POST', url: '/v1/backups/restore', headers: as(),
+      payload: { agentId: 'garden', date: '2026-08-20' } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ code, error: expect.stringMatching(message) });
+    expect(w.store.listOperations(['garden'])).toEqual([]);
+  });
+
+  it('gives the machine owner a private, actionable unreadable archive refusal', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1', owner: 'keeper' });
+    const date = '2026-08-20';
+    writeSet(date, w, ['a1'], { key: false });
+    const { accessSync: realAccess } = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const archive = join(base, date, agentArchiveName(w.store.getAgent('a1')!.runtimeRef!));
+    vi.mocked(accessSync).mockImplementation((path, mode) => {
+      if (path === archive) throw new Error('EACCES on ' + archive);
+      realAccess(path, mode);
+    });
+    try {
+      const res = await w.f.inject({ method: 'POST', url: '/v1/backups/restore', headers: as(),
+        payload: { agentId: 'a1', date, otherKey: true } });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ code: 'archive_unreadable', error: expect.stringMatching(/read.*choose another/i) });
+      expect(res.body).not.toContain(archive);
+      expect(res.body).not.toContain('EACCES');
+      expect(w.store.listOperations(['a1'])).toEqual([]);
+    } finally { vi.mocked(accessSync).mockImplementation(realAccess); }
+  });
+
+  it.each(['agent_missing', 'backup_running'])('gives the machine owner an actionable %s refusal before starting a foreign restore', async code => {
+    const w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1', owner: 'keeper' });
+    const date = '2026-08-20';
+    const running = code === 'backup_running';
+    writeSet(date, w, running ? ['a1'] : [], { key: false });
+    const now = new Date();
+    const today = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
+    const lockSet = join(base, today);
+    try {
+      if (running) mkdirSync(join(lockSet, BACKUP_LOCK), { recursive: true });
+      const res = await w.f.inject({ method: 'POST', url: '/v1/backups/restore', headers: as(),
+        payload: { agentId: 'a1', date, otherKey: true } });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ code, error: expect.stringMatching(running ? /try again once it finishes/i : /choose another backup/i) });
+      expect(w.store.listOperations(['a1'])).toEqual([]);
+    } finally { if (running) rmSync(lockSet, { recursive: true, force: true }); }
   });
 
   it('a re-apply that fails leaves no build decision for a later model change to stamp (2026-10-09)', async () => {

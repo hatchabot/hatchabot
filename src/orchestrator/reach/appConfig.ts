@@ -1,4 +1,5 @@
 import { claudePlanAllowed } from '../../config/claudePlan.js';
+import { envSettings } from '../../config/envCatalog.js';
 
 /**
  * The app's config (HB-0808 step 15 part B): what the sign-in screen and the
@@ -42,6 +43,12 @@ export const publicConfigView = <T extends Record<string, unknown>>(fromPublic: 
   return rest as Partial<T>;
 };
 
+/** Who runs a hosted install, and their support link, or undefined at home. */
+function managedBy(): { by: string; supportUrl: string | undefined } | undefined {
+  const by = envSettings.managedBy.read();
+  return by ? { by, supportUrl: envSettings.supportUrl.read() } : undefined;
+}
+
 export function createAppConfig(deps: AppConfigDeps): AppConfig {
   return {
     view: (fromPublic) => publicConfigView(fromPublic, {
@@ -52,13 +59,11 @@ export function createAppConfig(deps: AppConfigDeps): AppConfig {
       // Managed mode (a hosted Hatchabot): who runs it, where to get help, and a
       // notice to show everyone. The app hides the machine chores that are not
       // the customer's (HTTPS, backups, OpenClaw upgrades) when `managed` is set.
-      managed: process.env.HATCHABOT_MANAGED_BY?.trim()
-        ? { by: process.env.HATCHABOT_MANAGED_BY.trim(), supportUrl: process.env.HATCHABOT_SUPPORT_URL?.trim() || undefined }
-        : undefined,
+      managed: managedBy(),
       // May a Claude plan (setup token / machine login) be added as a source?
       // Not on a hosted Hatchabot unless the provider turned it back on.
       claudePlan: claudePlanAllowed(),
-      notice: process.env.HATCHABOT_NOTICE?.trim() || undefined,
+      notice: envSettings.notice.read(),
       // Accounts mode with an empty roster: the login screen offers to create
       // account #1 instead of asking for credentials nobody has yet.
       needsSetup: deps.authMode() === 'accounts' && deps.countLocalAccounts() === 0,
@@ -71,7 +76,10 @@ export function createAppConfig(deps: AppConfigDeps): AppConfig {
       setupCodeRequired: deps.loopbackIsRemote(),
       // Surfaced so the UI can show "N of M agents" instead of only revealing the
       // ceiling as a 429 at create time. 0 = no limit. Archived agents don't count.
-      maxAgentsPerAccount: Number(process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT ?? 0),
+      // The text as Number reads it, as it always was here (a negative cap
+      // reaches the page, which no claim enforces); the claims and the
+      // security check parse it as a positive number.
+      maxAgentsPerAccount: Number(envSettings.maxAgentsPerAccount.raw()),
       /** How many rebuilds run at once, so the app can estimate a fleet-wide one. */
       rebuildConcurrency: deps.rebuildsAtOnce(),
       /** The address /app-qr.svg encodes, so the app can name it beside the code. */
@@ -88,9 +96,9 @@ export function createAppConfig(deps: AppConfigDeps): AppConfig {
       identity:
         deps.authMode() === 'identity'
           ? {
-              projectId: process.env.HATCHABOT_GCP_PROJECT,
-              apiKey: process.env.HATCHABOT_IDENTITY_API_KEY,
-              googleClientId: process.env.HATCHABOT_GOOGLE_CLIENT_ID,
+              projectId: envSettings.gcpProject.read(),
+              apiKey: envSettings.identityApiKey.read(),
+              googleClientId: envSettings.googleClientId.read(),
             }
           : undefined,
     }),

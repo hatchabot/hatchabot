@@ -532,6 +532,8 @@ const archiveBotLeftToCopy = (a, state) => !!a?.botUsername && !!a.exportedAt &&
 function archiveBotWords(a, state) {
   if (!a?.botUsername) return '';
   const restore = 'When you restore it, it gets a DIFFERENT bot with a new link to send to members; the current link stops working.';
+  // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): the server leaves its bot out of the pool.
+  if (a.dockerHold) return `Its container may still run on the other Docker, so its Telegram bot @${a.botUsername} is NOT put back in the pool: that container may still answer on it. Stop it there first (docker --context <it> stop <its container>). ${restore}`;
   return archiveBotLeftToCopy(a, state)
     ? `A copy of it was downloaded, so its Telegram bot @${a.botUsername} is NOT put back in the pool: it is left to the copy, which may be talking on it. ${restore}`
     : `Its Telegram bot goes back in the pool for another agent to use, and members are told in the chat. ${restore}`;
@@ -562,9 +564,11 @@ async function confirmArchive() {
   const { id, name } = archivePending;
   const was = agents.find(a => a.id === id);
   const botLeft = (b) => !b ? '' : b.outcome === 'left-to-copy' ? ` — bot @${b.username} was left to the downloaded copy, not put back in the pool`
+    // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): its container may still run on the other Docker.
+    : b.outcome === 'left-to-other-docker' ? ` — bot @${b.username} was not put back in the pool: its container may still answer on it from the other Docker; stop it there (docker --context <it> stop <its container>) before giving the bot to another agent`
     : b.outcome === 'not-parked' ? ` — its bot @${b.username} could not be put back in the pool; to use it again, paste its token into an agent` : ' — its bot is back in the pool';
   // What the server says happened to the bot (HB-0476); a server too old to say: what should have.
-  const predicted = !was?.botUsername ? '' : botLeft({ username: was.botUsername, outcome: archiveBotLeftToCopy(was, was.state) ? 'left-to-copy' : 'pool' });
+  const predicted = !was?.botUsername ? '' : botLeft({ username: was.botUsername, outcome: was.dockerHold ? 'left-to-other-docker' : archiveBotLeftToCopy(was, was.state) ? 'left-to-copy' : 'pool' });
   const checkpoint = $('archiveCheckpointRow').style.display !== 'none' && $('archiveCheckpoint').checked;
   // Closed at once: the tile carries the progress from here.
   archivePending = null;

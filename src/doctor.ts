@@ -1,7 +1,9 @@
+import { readSetting, serviceEnvironment } from './config/liveSettings.js';
 // `hatchabot doctor`: one command that says what's wrong with an installation
 // and how to fix it. The probes gather facts (docker, node, service, disk…);
 // `doctorReport` turns them into ✓/⚠/✗ lines — pure, so it's tested without
 // a machine.
+import { envSettings } from './config/envCatalog.js';
 import { execFileSync } from 'node:child_process';
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -21,17 +23,46 @@ import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
 import { funnelOff, funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
 import { proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
-import { envFilePath, publicIntentIsStale, readPublicIntent } from './ops/publicIntent.js';
+import { envFilePath, publicIntentIsStale, readCleanupRecord, readPublicIntent, switchErrorCode } from './ops/publicIntent.js';
+import { PublicCleanupStore } from './store/publicCleanupStore.js';
 import { adminAccounts, evaluateSafeguards, hostOf, publicConfig, type SafeguardCheck } from './api/safeguards.js';
 import { autoUpgradeStatus } from './ops/autoUpgrade.js';
 import { browserImage, browserRefreshDate } from './orchestrator/console/browser.js';
 import { schemaInstallAdvice, schemaStanding, stepsText, type SchemaStanding } from './store/schemaVersion.js';
 import { COMPRESSED_SWAP_FIX, type LimitsCheckSummary, describeCompressedSwap, effectiveSwapAllowance, formatSwapAllowance, parseSwapAllowance, parseSwapProbe, SWAP_PROBE_SCRIPT, type CompressedSwap } from './domain/swap.js';
+import { CURRENT_CONTEXT_ARGS, serviceContextEnv, type ServiceContext } from './providers/dockerContext.js';
+import { RUNTIME_MISSING_REASON } from './orchestrator/lifecycle/reconcile.js';
 
 export interface DoctorFacts {
   nodeVersion: string;
   dockerCli: boolean;
   dockerDaemon: { ok: boolean; arch?: string; version?: string; error?: string; rootless?: boolean };
+  /**
+   * The docker context the service's last start pinned, which every docker call here went to (HB-1728), with
+   * the docker CLI's current one when that is another, and `unchecked` when the client did not confirm it
+   * (killed, not run: the calls here went to it all the same); or the start's record not used
+   * (`unusable`), when the calls here followed the current context, named as `current` when the client
+   * said it lacks the recorded one now.
+   */
+  dockerContext?: { pinned: string; current?: string; unchecked?: NonNullable<ServiceContext['unchecked']> }
+    | { unusable: NonNullable<ServiceContext['unusable']>; current?: string };
+  /**
+   * This machine's live agents (not deleted, not on a runner), and how many of them have no volume on the
+   * context the service is pinned to (HB-1732 review): the record says where the service stays, and this
+   * says whether the agents are there. Read only on a pinned context whose Docker answered.
+   */
+  agentVolumes?: {
+    agents: number;
+    missing: number;
+    /** Some of them missing, not all: the missing ones, by name (HB-1739), each held by itself, its Retry refused. */
+    names?: string[];
+  };
+  /**
+   * No record of the service's docker context yet, none set in .env, and the docker CLI's current context, where
+   * the service runs then, has a volume for none of this machine's live agents (HB-1733): the service's start
+   * writes down no record there, and reconcile holds the agents. `agents`: how many are looked for.
+   */
+  contextUnrecorded?: { agents: number; current?: string };
   runtimeImage?: { openclawVersion?: string; sizeGb?: number };
   envFile: { present: boolean; secretKey: boolean; password: boolean; authMode: string; publicUrl?: string;
     /** Settings in force with a ` # note` after the value, which systemd keeps and a shell drops (HB-0634). */
@@ -125,7 +156,12 @@ export interface DoctorFacts {
     /** HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL is set to something other than 1: ignored, not a way to weaken. */
     forAllIgnored?: string;
     /** A switch to "on" that began and has not finished (publicIntent.ts). `stale`: it died; a restart takes it back. */
-    pending?: { at?: string; stale: boolean };
+    pending?: { at?: string; stale: boolean } | { readErrorCode: string; stale?: never };
+    /**
+     * Public access was turned off and its cleanup has not finished: the store beside the data keeps the decision
+     * (HB-1707). `unreadable`: that record cannot be read, and nothing in Hatchabot clears it.
+     */
+    offHeld?: 'held' | 'unreadable';
     /** Off, and Funnel pointed at the public port: what happened when the doctor took the entry out. */
     leftover?: { removed: boolean; error?: string; command?: string };
   };
@@ -133,15 +169,94 @@ export interface DoctorFacts {
 
 export interface DoctorLine { level: 'ok' | 'warn' | 'fail'; text: string; fix?: string }
 
+/**
+ * The service's docker context, when the doctor has something to say of it
+ * (HB-1728): a record it could not use (this report then followed the docker
+ * CLI's current context), or a current context other than the one the
+ * service pinned. That one is no failure: the service stays on its context
+ * across restarts (HB-1732), and the line says how to move it on purpose.
+ */
+export function dockerContextLines(c: DoctorFacts['dockerContext'], agents?: DoctorFacts['agentVolumes']): DoctorLine[] {
+  if (!c) return [];
+  if ('unusable' in c) {
+    const u = c.unusable;
+    // Gone for now: a start of the service runs on the current one while it is missing, and keeps the record (HB-1732 review).
+    if (u.gone) {
+      const now = c.current ? `the docker CLI's current context "${c.current}"` : "the docker CLI's current context";
+      return [{ level: 'warn', text: `The docker context "${u.context}" Hatchabot's service recorded for its agents is not in the docker client now (${u.why}): a start of the service while it is missing runs on ${now}, and so does this report`,
+        fix: `If "${u.context}" comes back (a Docker app not started yet), restart Hatchabot (./scripts/restart.sh) once it is, and it goes back there. If it is gone for good: DOCKER_CONTEXT=${c.current ?? '<the context to use>'} in .env, then restart Hatchabot. The record: ${u.record}` }];
+    }
+    const what = u.context ? `The record of the docker context Hatchabot's service runs on names "${u.context}", which is no docker context name`
+      : `The record of the docker context Hatchabot's service runs on cannot be read (${u.why})`;
+    return [{ level: 'warn', text: `${what}: this report is on the docker CLI's current context instead`,
+      fix: `Restart Hatchabot (./scripts/restart.sh): its next start pins the docker CLI's current context and writes it down in place of this record. Or set DOCKER_CONTEXT in .env. The record: ${u.record}` }];
+  }
+  const out: DoctorLine[] = [];
+  if (c.unchecked) out.push({ level: 'warn', text: `The docker client did not confirm the docker context "${c.pinned}" Hatchabot's service runs on (${c.unchecked.why}): this report is on it all the same, as the service is`, fix: 'docker context ls, as the user Hatchabot runs as, says whether the client has it' });
+  const move = (to?: string) => `DOCKER_CONTEXT=${to ?? '<a context that has them>'} in .env, then restart it (./scripts/restart.sh)`;
+  const current = c.current ? `; the docker CLI's current context is "${c.current}"` : '';
+  // The record says where the service stays, not where the agents are: looked for there (HB-1732 review).
+  if (agents?.missing) {
+    // None of them there: Hatchabot holds them, and Retry, Start and Rebuild wait (HB-1733). Some: each not there is held by itself, named (HB-1739).
+    const some = agents.missing < agents.agents;
+    const until = !some
+      ? `Until then Hatchabot holds them: Retry, Start and Rebuild wait, so that no empty volume is made under their names here, and the nightly backup goes to "${c.pinned}" too, counts their volumes missing and removes no older set`
+      : `Until then Hatchabot holds each of them: its Retry, Start and Rebuild are refused, saying its volume is not on "${c.pinned}", as a Retry here would start it empty. "Rebuild here, empty" on its page is for one whose data is gone on purpose. The nightly backup goes to "${c.pinned}" too`;
+    out.push({ level: 'warn', text: `${agents.missing} of this machine's ${agents.agents} agents have no volume on the docker context "${c.pinned}", where Hatchabot's service stays across restarts${current}${some && agents.names?.length ? `: ${namedList(agents.names)}` : ''}`,
+      fix: `Their data is on another Docker: docker --context <name> volume ls, for each context docker context ls lists, finds the one with their volumes. Then ${move()}. ${until}` });
+    return out;
+  }
+  // Names only: an empty volume a Retry made here is one too (HB-1732 review 2).
+  const where = agents?.agents ? `, which has ${agents.agents === 1 ? 'a volume by its agent\'s name' : `volumes by its ${agents.agents} agents' names`},` : '';
+  if (!c.current && !agents?.agents) return out;
+  out.push({ level: 'ok', text: `Hatchabot's service stays on the docker context "${c.pinned}"${where} across restarts too, and this report is on it${current}`,
+    ...(c.current ? { fix: `To move Hatchabot to "${c.current}": ${move(c.current)}. Its agents' containers and volumes stay on the Docker they were made on` } : {}) });
+  return out;
+}
+
+/** Agents' names for a line: each quoted, the first eight, then how many more. */
+function namedList(names: string[]): string {
+  const shown = names.slice(0, 8).map((n) => JSON.stringify(n)).join(', ');
+  return names.length > 8 ? `${shown} and ${names.length - 8} more` : shown;
+}
+
+/**
+ * No record of the service's docker context, and the context it runs on
+ * (the docker CLI's current one) has none of this machine's agents (HB-1733):
+ * its start writes down no record while that is so, and holds the agents.
+ */
+export function unrecordedContextLines(u: DoctorFacts['contextUnrecorded']): DoctorLine[] {
+  if (!u) return [];
+  const where = u.current ? `the docker context "${u.current}", the docker CLI's current one,` : "the docker CLI's current context,";
+  return [{ level: 'warn',
+    text: `None of this machine's ${u.agents} agents has a volume on ${where} where Hatchabot's service runs with no docker context written down: its start writes down none while that is so, and Hatchabot holds the agents`,
+    fix: 'Their data is on another Docker: docker --context <name> volume ls, for each context docker context ls lists, finds the one with their volumes. Then DOCKER_CONTEXT=<that context> in .env, then restart Hatchabot (./scripts/restart.sh), which writes it down. Until then Retry, Start and Rebuild wait, so that no empty volume is made under their names here. "Rebuild here, empty" on an agent is for one whose data is gone on purpose' }];
+}
+
+/**
+ * Docker not answering, on the context the service is pinned to when the
+ * doctor knows it (HB-1732): the service stays there across restarts, so the
+ * ways on are to start that Docker, or to move Hatchabot on purpose.
+ */
+function dockerUnreachedLine(f: DoctorFacts): DoctorLine {
+  const said = f.dockerDaemon.error ? ` (${f.dockerDaemon.error})` : '';
+  const c = f.dockerContext && 'pinned' in f.dockerContext ? f.dockerContext : undefined;
+  if (!c) return { level: 'fail', text: `Docker is installed but not reachable${said}`, fix: 'Start Docker; on Linux add yourself to the docker group: sudo usermod -aG docker $USER, then log out and in' };
+  return { level: 'fail', text: `Docker does not answer on the docker context "${c.pinned}", the one Hatchabot's service runs its agents on${said}`,
+    fix: `Start that Docker: Hatchabot stays on "${c.pinned}", across restarts too, and carries on once it answers. Or, to move Hatchabot to another Docker: DOCKER_CONTEXT=${c.current ?? '<its context>'} in .env, then restart it (./scripts/restart.sh); its agents' containers and volumes stay on the Docker they were made on. (On Linux, a docker group this user is not in reads the same: sudo usermod -aG docker $USER, then log out and in.)` };
+}
+
 export function doctorReport(f: DoctorFacts): DoctorLine[] {
   const out: DoctorLine[] = [];
   const major = Number(f.nodeVersion.replace(/^v/, '').split('.')[0]);
   out.push(major >= 22 ? { level: 'ok', text: `Node ${f.nodeVersion}` } : { level: 'fail', text: `Node ${f.nodeVersion} — 22+ required`, fix: 'Install Node 22 (https://nodejs.org) and re-run ./scripts/restart.sh' });
   if (!f.dockerCli) out.push({ level: 'fail', text: 'Docker is not installed', fix: 'https://docs.docker.com/engine/install/ (Linux) or Docker Desktop (macOS)' });
-  else if (!f.dockerDaemon.ok) out.push({ level: 'fail', text: `Docker is installed but not reachable${f.dockerDaemon.error ? ` (${f.dockerDaemon.error})` : ''}`, fix: 'Start Docker; on Linux add yourself to the docker group: sudo usermod -aG docker $USER, then log out and in' });
-  else out.push({ level: 'ok', text: `Docker ${f.dockerDaemon.version ?? ''} (${f.dockerDaemon.arch ?? '?'})${f.dockerDaemon.rootless ? ' — rootless: agents reach this machine at 10.0.2.2; the doors listen on loopback' : ''}` });
+  else if (!f.dockerDaemon.ok) out.push(dockerUnreachedLine(f));
+  else out.push({ level: 'ok', text: `Docker ${f.dockerDaemon.version ?? ''} (${f.dockerDaemon.arch ?? '?'})${f.dockerContext && 'pinned' in f.dockerContext ? ` · docker context "${f.dockerContext.pinned}", the service's` : ''}${f.dockerDaemon.rootless ? ' — rootless: agents reach this machine at 10.0.2.2; the doors listen on loopback' : ''}` });
+  out.push(...dockerContextLines(f.dockerContext, f.agentVolumes));
+  if (f.dockerDaemon.ok) out.push(...unrecordedContextLines(f.contextUnrecorded));
   if (f.dockerDaemon.ok) {
-    if (!f.runtimeImage) out.push({ level: 'fail', text: 'Runtime image hatchabot-runtime:latest is missing — agents cannot start', fix: './scripts/build-runtime-image.sh (pulls the published image, builds only if that fails)' });
+    if (!f.runtimeImage) out.push({ level: 'fail', text: 'Runtime image hatchabot-runtime:latest is missing — agents cannot start', fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
     else out.push({ level: 'ok', text: `Runtime image: OpenClaw ${f.runtimeImage.openclawVersion ?? '?'}${f.runtimeImage.sizeGb ? ` · ${f.runtimeImage.sizeGb.toFixed(1)} GB` : ''}` });
     if (f.containers) out.push({ level: 'ok', text: `Agent containers: ${f.containers.running} running of ${f.containers.total}` });
     if (f.browsers?.running) out.push(...browserLines(f.browsers));
@@ -423,14 +538,13 @@ export function limitsCheckLine(c: LimitsCheckSummary): DoctorLine {
 }
 
 /** The machine's swap and who is set to use it; best-effort, never throws. */
-export async function swapFacts(env: Record<string, string>, dbPath: string, prefix: string, dockerOk: boolean): Promise<DoctorFacts['swap']> {
+export async function swapFacts(env: Record<string, string>, dbPath: string, prefix: string, dockerOk: boolean, dockerEnv: NodeJS.ProcessEnv = serviceDockerEnv(env)): Promise<DoctorFacts['swap']> {
   let out: string | undefined;
-  const dockerEnv = serviceDockerEnv(env);
   if (process.platform === 'linux') out = sh('sh', ['-c', SWAP_PROBE_SCRIPT]);
   else if (dockerOk) out = sh('docker', ['run', '--rm', '--network', 'none', 'alpine', 'sh', '-c', SWAP_PROBE_SCRIPT], 60_000, dockerEnv);
   const state = parseSwapProbe(out);
   // The service's setting, from its .env: the shell's is not the service's.
-  const fb = parseSwapAllowance(env.HATCHABOT_AGENT_SWAP ?? '');
+  const fb = parseSwapAllowance(readSetting('HATCHABOT_AGENT_SWAP', env) ?? '');
   const fleet = fb ? formatSwapAllowance(fb) : 'off';
   let agentsWithAllowance: number | undefined;
   if (existsSync(dbPath)) {
@@ -470,7 +584,7 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   const out: DoctorLine[] = [];
   const off = p.safeguards.filter((c) => !c.ok);
   if (p.funnel?.toPrivatePort) {
-    out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: 'tailscale funnel reset   (then, if you want a public address: hatchabot reach on)' });
+    out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: 'tailscale funnel reset' });
   }
   const settings: DoctorLine[] = [];
   if (p.forAllIgnored !== undefined) {
@@ -479,15 +593,25 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   if (p.guestsExempt) {
     settings.push({ level: 'warn', text: 'Chat-only guests use the public address without a second factor (HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=1): a guest\'s password alone opens their chats from the internet', fix: 'Your choice; to undo it: Settings → You → Reach it from anywhere' });
   }
-  if (p.pending) {
-    settings.push(p.pending.stale
-      ? { level: 'fail', text: `Turning public access on began${p.pending.at ? ` at ${p.pending.at}` : ''} and never finished (the process stopped part-way)`, fix: 'Restart Hatchabot: at start it takes the unfinished switch back (Funnel\'s entry, the setting, the address). Then: hatchabot reach on' }
-      : { level: 'warn', text: 'Public access is being turned on right now (or the switch stopped moments ago): run the doctor again in a few minutes' });
+  const pending = p.pending;
+  const pendingUnreadable = pending && 'readErrorCode' in pending;
+  if (pendingUnreadable) {
+    settings.push({ level: 'fail', text: `Could not read the pending public switch marker (${pending.readErrorCode})`, fix: 'Check the contents and permissions of the pending-switch file beside the settings file, then run hatchabot reach off.' });
+  } else if (pending) {
+    settings.push(pending.stale
+      ? { level: 'fail', text: `Turning public access on began${pending.at ? ` at ${pending.at}` : ''} and never finished (the process stopped part-way)`, fix: 'Run hatchabot reach off to finish cleanup.' }
+      : { level: 'warn', text: 'A public switch began recently. If it has stopped, run hatchabot reach off.' });
   }
+  if (p.offHeld === 'unreadable') {
+    settings.push({ level: 'fail', text: 'Turning public access off has not finished, and its record in the database cannot be read: Hatchabot keeps the public listener closed and refuses to turn it on', fix: `Run tailscale funnel status and turn off every entry that lands on port ${p.port} (tailscale funnel --https=<its port> off). Then stop Hatchabot, delete the record (sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup", or the database HATCHABOT_DB names) and start it again.` });
+  } else if (p.offHeld) {
+    settings.push({ level: 'fail', text: 'Turning public access off has not finished: Hatchabot keeps the public listener closed until hatchabot reach off completes', fix: 'Run hatchabot reach off: its answer names the step that stops it. If the settings file is missing, create an empty one first.' });
+  }
+  if (pending || p.offHeld) return [...out, ...settings];
   if (!p.on) {
     out.push({ level: 'ok', text: `Public access: off (private only)${off.length ? ` — not ready to turn on: ${off.map((c) => c.title).join('; ')}` : ' — every safeguard is in place'}` });
     if (p.leftover?.removed) out.push({ level: 'warn', text: `Tailscale Funnel pointed at the public listener's port ${p.port} while public access is off (a switch that did not finish): the entry has been removed` });
-    else if (p.funnel?.toPublicPort) out.push({ level: 'warn', text: `Tailscale Funnel still points at the public listener's port ${p.port}, which is closed${p.leftover?.error ? ` (removing it failed: ${p.leftover.error})` : ''}`, fix: p.leftover?.command ?? 'hatchabot reach off' });
+    else if (p.funnel?.toPublicPort) out.push({ level: 'warn', text: `Tailscale Funnel still points at the closed public listener${p.leftover?.error ? ` (removing it failed: ${p.leftover.error})` : ''}`, fix: p.leftover?.command ?? 'hatchabot reach off' });
     out.push(...settings);
     return out;
   }
@@ -496,12 +620,13 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   }
   out.push(off.length
     ? { level: 'fail', text: `Public access is ON${p.url ? ` at ${p.url}` : ''}, but ${off.length} safeguard${off.length === 1 ? ' is' : 's are'} off: the public address answers 503`, fix: 'Fix each line below, or: hatchabot reach off' }
-    : { level: 'ok', text: `Public access is ON${p.url ? ` at ${p.url}` : ''}: the sign-in page is reachable from the internet` });
+    : { level: 'ok', text: `Public access is ON${p.url ? ` at ${p.url}` : ''}. Check the listener with hatchabot reach status.` });
   for (const c of p.safeguards) {
     out.push({ level: c.ok ? 'ok' : 'fail', text: `  ${c.letter}. ${c.title}${c.builtIn ? ' (built in)' : ''}: ${c.detail}`, ...(c.ok || !c.fix ? {} : { fix: c.fix }) });
   }
   if (p.funnel && !p.funnel.toPublicPort) {
-    out.push({ level: 'warn', text: `Public access is on, but Tailscale Funnel is not pointed at the public listener (port ${p.port}): nobody can reach it`, fix: 'hatchabot reach on' });
+    // An Off nothing could keep leaves the setting on and Funnel off; the service refuses On meanwhile (HB-1722).
+    out.push({ level: 'warn', text: `Public access is on, but Tailscale Funnel is not pointed at the public listener (port ${p.port}): nobody can reach it`, fix: 'hatchabot reach on; or, if Off answered "Nothing could keep this decision", free space and run hatchabot reach off' });
   }
   out.push(...settings);
   return out;
@@ -517,11 +642,17 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   const cfg = publicConfig(env as NodeJS.ProcessEnv);
   const authMode = (env.HATCHABOT_AUTH ?? 'password').toLowerCase();
   let admins: ReturnType<typeof adminAccounts> = [];
+  let offHeld: 'held' | 'unreadable' | undefined;
   if (existsSync(dbPath)) {
     try {
       const { default: Database } = await import('better-sqlite3');
       const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-      try { admins = adminAccounts(db, authMode); } finally { db.close(); }
+      try {
+        // Content it cannot read is held too; a database from before HB-1707 has no such table, and holds nothing.
+        try { offHeld = readCleanupRecord(new PublicCleanupStore(db)) ? 'held' : undefined; }
+        catch (err) { offHeld = (err as NodeJS.ErrnoException).code === 'EINVAL' ? 'unreadable' : undefined; }
+        admins = adminAccounts(db, authMode);
+      } finally { db.close(); }
     } catch { /* unreadable: nobody is known to have a second factor, which fails the safeguard */ }
   }
   const fs = await (probe.funnel ?? funnelStatus)().catch(() => ({ readable: false, entries: [] }));
@@ -533,12 +664,18 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   // Funnel entry on the public port with public access off is a leftover,
   // and is taken out here (the port is closed; the entry must not wait for
   // whatever opens that port next).
-  const intent = readPublicIntent(probe.envPath ?? envFilePath());
-  const pending = intent ? { at: typeof intent.at === 'string' ? intent.at : undefined, stale: publicIntentIsStale(intent) } : undefined;
+  let pending: NonNullable<DoctorFacts['publicAccess']>['pending'];
+  try {
+    const intent = readPublicIntent(probe.envPath ?? envFilePath());
+    if (intent) pending = { at: typeof intent.at === 'string' ? intent.at : undefined, stale: publicIntentIsStale(intent) };
+  } catch (error) {
+    pending = { readErrorCode: switchErrorCode(error) };
+  }
   let leftover: { removed: boolean; error?: string; command?: string } | undefined;
   if (!cfg.on && funnel?.toPublicPort && (!pending || pending.stale)) {
-    const r = await (probe.funnelOff ?? funnelOff)(cfg.port, cfg.funnelPort).catch((err: unknown) => ({ ok: false, error: String((err as Error)?.message ?? err), command: undefined }));
-    leftover = r.ok ? { removed: true } : { removed: false, error: r.error, command: r.command };
+    // Only what lands on the public listener: another service at the HTTPS port stays (HB-1723).
+    const r = await (probe.funnelOff ?? funnelOff)(cfg.port, cfg.funnelPort, { onlyTargeting: true }).catch(() => ({ ok: false, command: undefined }));
+    leftover = r.ok ? { removed: true } : { removed: false, error: 'Remove Funnel entry (EIO)', command: r.command ?? 'hatchabot reach off' };
     if (r.ok) funnel = { ...funnel, toPublicPort: false };
   }
   const publicHost = hostOf(cfg.url) ?? hostOf(env.HATCHABOT_PUBLIC_URL);
@@ -560,7 +697,7 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     on: cfg.on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel,
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
-    ...(pending ? { pending } : {}), ...(leftover ? { leftover } : {}),
+    ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(leftover ? { leftover } : {}),
   };
 }
 
@@ -620,7 +757,7 @@ export function checkoutFacts(dir = process.cwd(), home = homedir()): DoctorFact
 }
 
 function sh(cmd: string, args: string[], timeout = 8000, env?: NodeJS.ProcessEnv): string | undefined {
-  try { return execFileSync(cmd, args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'], ...(env ? { env } : {}) }).trim(); } catch { return undefined; }
+  try { return execFileSync(cmd, args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'], env: env ?? serviceEnvironment() }).trim(); } catch { return undefined; }
 }
 
 /**
@@ -630,7 +767,7 @@ function sh(cmd: string, args: string[], timeout = 8000, env?: NodeJS.ProcessEnv
  * DOCKER_TLS_VERIFY set only in the shell steered doctor to another daemon
  * (HB-0550).
  */
-export function serviceDockerEnv(env: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function serviceDockerEnv(env: Record<string, string>, base: NodeJS.ProcessEnv = serviceEnvironment()): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) if (!k.startsWith('DOCKER_')) out[k] = v;
   for (const [k, v] of Object.entries(env)) if (k.startsWith('DOCKER_')) out[k] = v;
@@ -656,7 +793,7 @@ export function serviceUrl(env: Record<string, string | undefined>): string {
 
 /** The port the service listens on, as the server reads it from its .env. */
 export function servicePort(env: Record<string, string | undefined>): number {
-  return Number(env.PORT) || 8080;
+  return envSettings.appPort.read(env);
 }
 
 /** This machine's own names and addresses: loopback, its interfaces, its host name. */
@@ -957,6 +1094,48 @@ function treeBytes(dir: string, depth = 0): number | undefined {
 const shellPath = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
 const sizeWords = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes < 1e6 ? 'under 1 MB' : `${Math.round(bytes / 1e6)} MB`);
 
+/** An agent's volume by its runtime ref, as the nightly backup names it. */
+const volumeOf = (ref: unknown, prefix: string) => {
+  const r = String(ref);
+  return r.startsWith('docker://') ? dockerNames(r, prefix).volume : `${r.replace(/^\w+:\/\//, '')}-vol`;
+};
+
+/**
+ * The volumes of this machine's live agents in the database at `dbPath`: not
+ * deleted, not on a runner (a host whose settings name a dockerHost), as
+ * scripts/uninstall.sh's `agent_names local` reads them; undefined when it
+ * cannot be read. `failed`: an agent whose first setup failed, whose volume
+ * that setup purged, as the nightly backup's `failed` rule knows; not one
+ * reconcile found missing (HB-1732 review 2), nor one it holds while the
+ * Docker has none of this machine's agents (HB-1733), which the backup
+ * expects too. One marked as purged by that setup (`setup-purged`) is such an
+ * agent whatever its state since: its Retry waiting on its bot, or cut off by
+ * a restart (HB-1733 review 1). `name`: the agent's, for the warning that
+ * names the ones missing (HB-1739).
+ */
+export async function localAgentVolumes(dbPath: string, prefix: string): Promise<Array<{ name?: string; volume: string; failed: boolean }> | undefined> {
+  if (!existsSync(dbPath)) return undefined;
+  try {
+    const { default: Database } = await import('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      const has = (t: string, c: string) => !!db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(t, c);
+      const hosts = new Map(has('agents', 'host_id') && has('hosts', 'settings')
+        ? (db.prepare('SELECT id, settings FROM hosts').all() as Array<{ id: unknown; settings: unknown }>).map((h) => [h.id, h.settings] as const) : []);
+      const rows = db.prepare('SELECT * FROM agents WHERE runtime_ref IS NOT NULL').all() as Array<{ id?: unknown; name?: unknown; runtime_ref: unknown; state?: unknown; state_reason?: unknown; host_id?: unknown }>;
+      const holds = (kind: string) => new Set(has('agent_holds', 'kind')
+        ? (db.prepare('SELECT agent_id FROM agent_holds WHERE kind = ?').all(kind) as Array<{ agent_id: unknown }>).map((h) => String(h.agent_id)) : []);
+      const held = holds('docker-elsewhere'), purged = holds('setup-purged');
+      return rows.filter((r) => {
+        if (r.state === 'DELETED') return false;
+        let set: { dockerHost?: unknown } = {};
+        try { set = (JSON.parse(String(hosts.get(r.host_id))) as typeof set | null) ?? {}; } catch { /* no host, or no settings: this machine's */ }
+        return !(typeof set.dockerHost === 'string' && set.dockerHost.trim());
+      }).map((r) => ({ ...(typeof r.name === 'string' && r.name ? { name: r.name } : {}), volume: volumeOf(r.runtime_ref, prefix), failed: ((r.state === 'FAILED' && r.state_reason !== RUNTIME_MISSING_REASON) || purged.has(String(r.id))) && !held.has(String(r.id)) }));
+    } finally { db.close(); }
+  } catch { return undefined; /* not a database, or one with no agents table */ }
+}
+
 /**
  * The volumes the database at `dbPath` names, an agent's here or a deleted
  * one's, as the nightly backup reads them (backup-volumes.sh's registry, by
@@ -969,10 +1148,7 @@ export async function registryVolumes(dbPath: string, prefix: string): Promise<S
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
     try {
       const refs = db.prepare('SELECT runtime_ref ref FROM agents WHERE runtime_ref IS NOT NULL').all() as Array<{ ref: unknown }>;
-      return new Set(refs.map(({ ref }) => {
-        const r = String(ref);
-        return r.startsWith('docker://') ? dockerNames(r, prefix).volume : `${r.replace(/^\w+:\/\//, '')}-vol`;
-      }));
+      return new Set(refs.map(({ ref }) => volumeOf(ref, prefix)));
     } finally { db.close(); }
   } catch { return undefined; /* not a database, or one with no agents table */ }
 }
@@ -1057,9 +1233,24 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   let url = urlIn ?? serviceUrl(env);
   // A TLS install answers on https; a chosen local URL may say plain http.
   if (env.HATCHABOT_TLS_CERT && /^http:\/\/(localhost|127\.0\.0\.1)/.test(url)) url = url.replace(/^http:/, 'https:');
-  const dockerEnv = serviceDockerEnv(env);
+  const dbPath = env.HATCHABOT_DB ?? defaultDbPath();
+  // The service's Docker: the .env's settings, and the context the service's
+  // start pinned (HB-1728), which the docker CLI's current one was not after
+  // Docker Desktop opened on Linux.
+  const serviceContext = serviceContextEnv(serviceDockerEnv(env), dbPath);
+  const dockerEnv = serviceContext.env;
   const docker = (args: string[]) => sh('docker', args, 8000, dockerEnv);
   const dockerCli = !!docker(['--version']);
+  let dockerContext: DoctorFacts['dockerContext'];
+  const currentContext = () => sh('docker', [...CURRENT_CONTEXT_ARGS], 8000, serviceDockerEnv(env));
+  if (serviceContext.unusable) {
+    const current = serviceContext.unusable.gone ? currentContext() : undefined;
+    dockerContext = { unusable: serviceContext.unusable, ...(current ? { current } : {}) };
+  } else if (serviceContext.context) {
+    const current = currentContext();
+    dockerContext = { pinned: serviceContext.context, ...(current && current !== serviceContext.context ? { current } : {}),
+      ...(serviceContext.unchecked ? { unchecked: serviceContext.unchecked } : {}) };
+  }
   const info = dockerCli ? docker(['version', '--format', '{{.Server.Version}}|{{.Server.Arch}}']) : undefined;
   const secopts = info ? docker(['info', '--format', '{{.SecurityOptions}}']) : undefined;
   const dockerDaemon = info
@@ -1071,6 +1262,30 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     if (img) runtimeImage = { openclawVersion: img.split('|')[0] || undefined, sizeGb: Number(img.split('|')[1]) / 1e9 };
   }
   const prefix = env.HATCHABOT_PREFIX ?? 'hatchabot';
+  // Whether this machine's agents are on the context the service stays on (HB-1732 review).
+  let agentVolumes: DoctorFacts['agentVolumes'];
+  let contextUnrecorded: DoctorFacts['contextUnrecorded'];
+  // No record and none set: the service runs on the current context, and its start writes it down only where the agents are (HB-1733).
+  const pinnedBy = serviceDockerEnv(env);
+  const unrecorded = !dockerContext && !pinnedBy.DOCKER_HOST?.trim() && !pinnedBy.DOCKER_CONTEXT?.trim();
+  if (dockerDaemon.ok && ((dockerContext && 'pinned' in dockerContext) || unrecorded)) {
+    const mine = await localAgentVolumes(dbPath, prefix);
+    const there = mine?.length ? docker(['volume', 'ls', '--format', '{{.Name}}']) : undefined;
+    if (mine && (there !== undefined || !mine.length)) {
+      const have = new Set((there ?? '').split('\n').map((v) => v.trim()).filter(Boolean));
+      // A first setup that failed purged its volume: counted only when it is there, as the nightly backup counts it.
+      const counted = mine.filter((a) => !a.failed || have.has(a.volume));
+      const gone = counted.filter((a) => !have.has(a.volume));
+      // Some there, some not: the ones not there, by name, as each is held by itself (HB-1739).
+      const names = gone.length && gone.length < counted.length ? { names: gone.map((a) => a.name ?? a.volume) } : {};
+      const looked = { agents: counted.length, missing: gone.length, ...names };
+      if (!unrecorded) agentVolumes = looked;
+      else if (looked.agents && looked.missing === looked.agents) {
+        const current = currentContext();
+        contextUnrecorded = { agents: looked.agents, ...(current ? { current } : {}) };
+      }
+    }
+  }
   const ps = dockerDaemon.ok ? docker(['ps', '-a', '--format', '{{.Names}}|{{.Networks}}|{{.State}}']) : undefined;
   const rows = (ps ?? '').split('\n').filter((l) => l.startsWith(`${prefix}-`) || l.startsWith('agentclaw-'));
   const agentNet = (env.HATCHABOT_AGENT_NETWORK ?? 'hatchabot-agents').trim();
@@ -1079,7 +1294,6 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     // an archived agent's, which is made anew when restored.
     ? rows.filter((l) => l.split('|')[1] === 'bridge' && l.endsWith('|running')).length
     : 0;
-  const dbPath = env.HATCHABOT_DB ?? defaultDbPath();
   const service: DoctorFacts['service'] = process.platform === 'darwin'
     ? { manager: existsSync(join(homedir(), 'Library/LaunchAgents/com.hatchabot.control-plane.plist')) || existsSync(join(homedir(), 'Library/LaunchAgents/com.agentclaw.control-plane.plist')) ? 'launchd' : 'none', active: !!sh('launchctl', ['list', 'com.hatchabot.control-plane']) || !!sh('launchctl', ['list', 'com.agentclaw.control-plane']) }
     : sh('systemctl', ['--user', 'cat', 'hatchabot.service']) ? { manager: 'systemd', active: sh('systemctl', ['--user', 'is-active', 'hatchabot']) === 'active', enabled: sh('systemctl', ['--user', 'is-enabled', 'hatchabot']) === 'enabled', dockerDenied: serviceDockerDenied() } : { manager: 'none' };
@@ -1109,7 +1323,7 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const tailscaleUser = ti.serving && own !== undefined && !process.env.VITEST
     ? { own, trusted: trustedUids(env), procs: await tailscaleProcesses().catch(() => []), ...(process.platform === 'darwin' ? { mac: true as const } : {}) } : undefined;
   return {
-    nodeVersion: process.version, dockerCli, dockerDaemon, runtimeImage,
+    nodeVersion: process.version, dockerCli, dockerDaemon, ...(dockerContext ? { dockerContext } : {}), ...(agentVolumes ? { agentVolumes } : {}), ...(contextUnrecorded ? { contextUnrecorded } : {}), runtimeImage,
     envFile: { present: existsSync('.env'), secretKey: !!env.HATCHABOT_SECRET_KEY, password: !!env.HATCHABOT_PASSWORD, authMode: env.HATCHABOT_AUTH ?? 'password', publicUrl: env.HATCHABOT_PUBLIC_URL || undefined,
       inlineComments: (() => { try { return inlineComments(readFileSync('.env', 'utf8')); } catch { return []; } })(),
       carriageReturns: (() => { try { return carriageReturnLines(readFileSync('.env', 'utf8')); } catch { return 0; } })() },
@@ -1120,7 +1334,7 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     // A doctor that cannot read the image file still reports the rest.
     browsers: dockerDaemon.ok ? (() => { try { return browserFacts(docker, prefix); } catch { return undefined; } })() : undefined,
     checkout: checkoutFacts(),
-    swap: await swapFacts(env, dbPath, prefix, dockerDaemon.ok).catch(() => undefined),
+    swap: await swapFacts(env, dbPath, prefix, dockerDaemon.ok, dockerEnv).catch(() => undefined),
     publicAccess: await publicAccessFacts(env, dbPath, port).catch(() => undefined),
   };
 }

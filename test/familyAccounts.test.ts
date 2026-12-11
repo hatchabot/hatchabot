@@ -1,12 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /** What the store held each time the .env was written (HB-0063). */
 const envWrites = vi.hoisted(() => ({ store: undefined as undefined | { countLocalAccounts(): number }, accountsSeen: [] as number[] }));
@@ -31,20 +28,17 @@ async function world(authMode: 'password' | 'accounts' = 'password') {
   writeFileSync(join(dir, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_PASSWORD=shared\nPORT=8080\n', { mode: 0o600 });
   const cwd = process.cwd();
   process.chdir(dir);
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: 'dev-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: 'dev-owner', name: 'My Claude', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   store.insertAgent({
     id: 'a1', ownerId: 'dev-owner', name: 'October', slug: 'october', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
     persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
   } as never);
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-    providers: new Map([['mock', new MockProvider()]]),
+  await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
     authMode,
-  } as never);
+  });
   envWrites.store = store; envWrites.accountsSeen = [];
   const post = (body: object) => f.inject({ method: 'POST', url: '/v1/auth/family-accounts', headers: { 'x-hatchabot-owner': 'dev-owner' }, payload: body as never });
   return { store, post, env: () => readFileSync(join(dir, '.env'), 'utf8'), restore: () => process.chdir(cwd) };

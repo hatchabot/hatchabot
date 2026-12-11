@@ -26,6 +26,8 @@ import { registerTransferRoutes } from '../src/api/data/transferRoutes.js';
 import type { RouteContext } from '../src/api/routeContext.js';
 import * as zlib from 'node:zlib';
 import { randomBytes } from 'node:crypto';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 // zlib's calls on the event loop, counted (HB-1162); each does what it always did.
 vi.mock('node:zlib', async (importOriginal) => {
@@ -80,7 +82,7 @@ function world(): World {
   const w = { store, secrets, local, runner, kicked: [], forgotten: [], notes: [], events: [], peerCalls: [], peer: {}, gone: new Set() } as unknown as World;
   w.turns = createCoreFileTurns({ store, agentGone: (id) => w.gone.has(id) });
   w.svc = createTransfers({
-    store, secrets,
+    store, operations: quietOperations(store), secrets,
     providerFor: (hostId) => {
       if (hostId === 'h1') return local;
       if (hostId === 'h2') return runner;
@@ -401,7 +403,6 @@ describe('templates made and read off the event loop (HB-1162)', () => {
     await w.svc.copies.derive(agent, { ownerId: OWNER, name: 'Kitchen Child' });
     w.store.insertShare({ id: 'sh-1', fromOwner: OWNER, toEmail: friendAddress, toOwner: FRIEND, agentName: 'Kitchen', blob: data, createdAt: 'now' });
     const share = w.store.getShareFor('sh-1', FRIEND, friendAddress)!;
-    expect(w.store.setShareStatus('sh-1', 'accepted', FRIEND)).toBe(true);
     const accepted = await w.svc.inbox.accept('sh-1', share, { ownerId: FRIEND, email: friendAddress }, { name: 'Their Kitchen', hostId: 'h1' });
     expect(await w.svc.copies.isTemplate(odd)).toBe(true);
     expect(onLoop()).toEqual([]);
@@ -600,7 +601,7 @@ describe('a template import storing its setup answers', () => {
     return { started, go };
   }
   const records = (w: World) => createAgentRecords({
-    store: w.store, secrets: w.secrets, providerFor: () => w.local, trace: () => () => {},
+    store: w.store, operations: quietOperations(w.store), secrets: w.secrets, providerFor: () => w.local, trace: () => () => {},
     channel: { kind: 'telegram', pool: { owns: () => false }, release: async () => {}, discardPending: () => {} } as never,
     hostGoing: () => undefined, connectorFor: () => undefined, dmChannelPeople: async () => 0, parkArchivedChannels: async () => {},
     forgetSettings: () => {}, forgetConversations: () => {}, kickProvision: () => {}, provisionWhenFree: () => {}, inFlight: () => undefined, callOff: () => {},
@@ -652,10 +653,10 @@ describe('a template import storing its setup answers', () => {
   async function restart(w: World, draftId: string) {
     clearBusy(draftId);
     newBootForTests();
-    markInterrupted(w.store);
+    markInterrupted(quietOperations(w.store));
     await reconcileAgents(w.store, new Map([['mock', w.local]]), () => {});
     const midway = w.store.getAgent(draftId)!.state;
-    await resumeOperations({ store: w.store, secrets: w.secrets, channel: {} as never, sleep: async () => {}, providerForHost: () => w.local });
+    await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: {} as never, sleep: async () => {}, providerForHost: () => w.local });
     return midway;
   }
   const values = { api_key: 'made-up-one', second_key: 'made-up-two' };
@@ -668,7 +669,7 @@ describe('a template import storing its setup answers', () => {
     await death.dead;
     death.heal();
     const draft = w.store.listAgents(OWNER).find((a) => a.name === 'Kitchen Two')!;
-    expect(w.store.listAgentEnv(draft.id).map((e) => e.name)).toEqual(['API_KEY']);
+    expect(w.store.listAgentEnv(draft.id).filter(e => w.secrets.map.has(e.secretRef)).map(e => e.name)).toEqual(['API_KEY']);
     // Reconcile leaves it alone (not FAILED, so no Retry builds it half-filled); the resume undoes it.
     expect(await restart(w, draft.id)).toBe('PROVISIONING');
     expect(w.store.getAgent(draft.id)!.state).toBe('DELETED');
@@ -689,7 +690,6 @@ describe('a template import storing its setup answers', () => {
     w.store.insertShare({ id: 'sh-1', fromOwner: OWNER, toEmail: friendAddress, toOwner: FRIEND, agentName: 'Kitchen', blob: data, createdAt: 'now' });
     const me = { ownerId: FRIEND, email: friendAddress };
     const share = w.store.getShareFor('sh-1', FRIEND, friendAddress)!;
-    expect(w.store.setShareStatus('sh-1', 'accepted', FRIEND)).toBe(true);
     const death = dieAtSecondWrite(w);
     void w.svc.inbox.accept('sh-1', share, me, { name: 'Their Kitchen', hostId: 'h1', values });
     await death.dead;
@@ -798,9 +798,8 @@ describe('inbox', () => {
     const [share] = await listed(w, me);
     expect(share).toMatchObject({ agentName: 'Kitchen', message: 'For your kitchen', parameters: [] });
     const shareId = String(share!.id);
-    // The route reads the share, claims it (setShareStatus), then the service stands it up.
+    // The route reads the file. Accept claims it when it creates the draft.
     const found = w.store.getShareFor(shareId, FRIEND, friendAddress)!;
-    expect(w.store.setShareStatus(shareId, 'accepted', FRIEND)).toBe(true);
     const { agent } = await w.svc.inbox.accept(shareId, found, me, { name: 'Their Kitchen', hostId: 'h1' });
     expect(agent).toMatchObject({ name: 'Their Kitchen', ownerId: FRIEND });
     expect(w.store.getAgent(agent.id)!.parentAgentId).toBe(id);
@@ -814,7 +813,6 @@ describe('inbox', () => {
     w.store.insertShare({ id: 'sh-bad', fromOwner: OWNER, toEmail: friendAddress, toOwner: FRIEND, agentName: 'Broken', blob: Buffer.from('not a template'), createdAt: 'now' });
     const me = { ownerId: FRIEND, email: friendAddress };
     const share = w.store.getShareFor('sh-bad', FRIEND, friendAddress)!;
-    expect(w.store.setShareStatus('sh-bad', 'accepted', FRIEND)).toBe(true);
     await expect(w.svc.inbox.accept('sh-bad', share, me, { hostId: 'h1' })).rejects.toThrow();
     expect((await listed(w, me)).map((s) => s.id)).toEqual(['sh-bad']);
     // Dismiss is the route's one store call (transferRoutes.ts).

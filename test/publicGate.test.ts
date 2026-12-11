@@ -15,11 +15,11 @@ describe('the public listener: fail closed', () => {
   it('serves while every safeguard holds, and answers 503 to everyone the minute one does not', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect((await h.pub('/')).status).toBe(200);
     // The owner's only second factor goes (reset at the private address): safeguard b is off.
     h.store.deleteSecondFactors(h.store.listLocalAccounts()[0]!.id);
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const r = await h.pub('/');
     expect(r.status).toBe(503);
     expect((await h.pub('/v1/config')).status).toBe(503);
@@ -29,15 +29,15 @@ describe('the public listener: fail closed', () => {
 
   it('a fresh machine (no owner yet) serves nothing publicly, and can not be claimed there', async () => {
     h = await publicApp();
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().failing.map((c) => c.id)).toContain('second-factor');
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().failing.map((c) => c.id)).toContain('second-factor');
     expect((await h.pub('/v1/local-accounts/bootstrap', { body: { username: 'thief', password: 'long-enough-pw' } })).status).toBe(503);
     expect(h.store.countLocalAccounts()).toBe(0);
   });
 
   it('password mode never serves the public address', async () => {
     h = await publicApp({ mode: 'password' });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect((await h.pub('/')).status).toBe(503);
     expect((await h.pub('/v1/login', { body: { password: 'shared-pw' } })).status).toBe(503);
   });
@@ -60,7 +60,7 @@ describe('the public listener: who gets what', () => {
   it('open routes need no sign-in; everything else does; never-routes and unclassified routes are refused whoever asks', async () => {
     h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect((await h.pub('/')).status).toBe(200);
     expect((await h.pub('/v1/config')).status).toBe(200);
     expect((await h.pub('/v1/agents')).status).toBe(401);
@@ -77,7 +77,7 @@ describe('the public listener: who gets what', () => {
   it('an owner is asked for the second factor: until then only the second-factor screen works', async () => {
     h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = new Jar();
     expect((await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar })).status).toBe(200);
     const blocked = await h.pub('/v1/agents', { jar });
@@ -96,7 +96,7 @@ describe('the public listener: who gets what', () => {
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
     const m2 = await h.addAccount('careful', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password);
     const stopped = await h.pub('/v1/agents', { jar });
     expect(stopped.status).toBe(403);
@@ -114,7 +114,7 @@ describe('the public listener: who gets what', () => {
     h = await publicApp({ env: { HATCHABOT_PUBLIC_STEPUP_MINUTES: '1' } });
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', o.password, { totpSecret: o.totpSecret });
     expect((await h.pub('/v1/hosts', { jar, body: {} })).status).toBe(200);
     expect((await h.pub('/v1/cli-tokens', { jar, body: {} })).status).toBe(200);
@@ -138,7 +138,7 @@ describe('the public listener: who gets what', () => {
   it('a session from the private address does not carry over: the public address wants its own sign-in', async () => {
     h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const login = await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'owner', password: o.password }, headers: { 'x-forwarded-proto': 'https' } });
     const jar = new Jar();
     const pair = String(login.headers['set-cookie']).split(';')[0]!;
@@ -153,7 +153,7 @@ describe('the public listener: who gets what', () => {
     h = await publicApp({ env: { HATCHABOT_PUBLIC_IDLE_MINUTES: '5' } });
     const m = await h.addAccount('member', { totp: true });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password, { totpSecret: m.totpSecret });
     expect((await h.pub('/v1/agents', { jar })).status).toBe(200);
     const realNow = Date.now;
@@ -167,7 +167,7 @@ describe('the public listener: who gets what', () => {
     h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const ownerJar = await h.signIn('owner', o.password, { totpSecret: o.totpSecret });
     const memberJar = await h.signIn('member', m.password);
     // The attack the binding is for: someone with an account of their own and
@@ -201,7 +201,7 @@ describe('the public listener: who gets what', () => {
     h = await publicApp();
     const m = await h.addAccount('member');
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // No X-Forwarded-Proto at all: a plain-http cookie would be handed out if the header decided.
     const r = await h.pub('/v1/login', { body: { username: 'member', password: m.password }, headers: { 'x-forwarded-proto': '' } });
     const cookies = r.res.headers.getSetCookie();
@@ -217,7 +217,7 @@ describe('the public listener: who gets what', () => {
   it('answers carry HSTS, a content security policy, no-sniff, no referrer, and frame-ancestors', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const r = await h.pub('/');
     expect(r.res.headers.get('strict-transport-security')).toMatch(/max-age=\d+/);
     const csp = r.res.headers.get('content-security-policy')!;
@@ -240,7 +240,7 @@ describe('the public listener: the visitor\'s address (HB-0057)', () => {
   it('says once, in the log, when requests come without X-Forwarded-For', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const warned: string[] = [];
     const real = h.app.log.warn.bind(h.app.log);
     h.app.log.warn = ((o: unknown, msg?: string) => { warned.push(String(msg ?? o)); return real(o as never, msg as never); }) as never;
@@ -265,7 +265,7 @@ describe('before sign-in, the public address reads almost nothing', () => {
   it('a large body is refused by its declared length, whatever its content type; a body with no length is refused', async () => {
     h = await publicApp({ fullRoutes: true });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const post = (headers: Record<string, string>, body: Buffer | string) => fetch(`http://127.0.0.1:${h!.port}/v1/login`, { method: 'POST', headers: { 'x-forwarded-for': '203.0.113.9', ...headers }, body });
     // Stricter than the private address, which reads a megabyte on a route that takes no file (HB-1688).
     expect((await post({ 'content-type': 'application/octet-stream' }, Buffer.alloc(300 * 1024, 0x41))).status).toBe(413);
@@ -289,7 +289,7 @@ describe('before sign-in, the public address reads almost nothing', () => {
   it('an address the router cannot decode gets a bare 400 and never reaches the app', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const bad = await raw(h.port, `GET /%zz HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\n\r\n`);
     expect(bad).toMatch(/^HTTP\/1\.1 400/);
     expect(bad).not.toContain('FST_ERR');
@@ -298,7 +298,7 @@ describe('before sign-in, the public address reads almost nothing', () => {
   it('/v1/config tells a stranger what the sign-in screen needs and no more', async () => {
     h = await publicApp({ fullRoutes: true, env: { HATCHABOT_PUBLIC_URL: 'https://box.example.com', HATCHABOT_NOTICE: 'Maintenance on Sunday' } });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const pub = (await h.pub('/v1/config')).json;
     expect(pub).toMatchObject({ authMode: 'accounts', publicAddress: true, needsSetup: false });
     for (const k of ['appUrl', 'notice', 'maxAgentsPerAccount', 'rebuildConcurrency', 'setupCodeRequired']) expect(pub, k).not.toHaveProperty(k);
@@ -333,13 +333,13 @@ describe('open sockets do not outlive public access', () => {
   it('a console socket is dropped the moment a safeguard goes off', async () => {
     h = await publicApp({ extra: echo });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const { s, state } = await open(h.port);
     expect(state.got).toContain('101');
     s.write('ping');
     await until('the console socket to echo ping', () => state.got.includes('ping'));
-    h.app.publicAccess!.setProbes({ autoUpgrade: async () => ({ ok: false, why: 'the timer was removed' }) });
-    await h.app.publicAccess!.evaluate();
+    h.sessions.publicAccess.setProbes({ autoUpgrade: async () => ({ ok: false, why: 'the timer was removed' }) });
+    await h.sessions.publicAccess.evaluate();
     // Dropped by the evaluation itself, not later: its end is destroyed when evaluate() answers.
     expect(ends.map((e) => e.destroyed)).toEqual([true]);
     await until('the browser to see the console socket close', () => state.closed);
@@ -348,10 +348,10 @@ describe('open sockets do not outlive public access', () => {
   it('turning public access off finishes at once with a socket open, and closes it', async () => {
     h = await publicApp({ extra: echo });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const { state } = await open(h.port);
     expect(state.got).toContain('101');
-    const done = await Promise.race([h.app.publicAccess!.stopListener().then(() => 'stopped'), sleep(3000).then(() => 'hung')]);
+    const done = await Promise.race([h.sessions.publicAccess.stopListener().then(() => 'stopped'), sleep(3000).then(() => 'hung')]);
     expect(done).toBe('stopped');
     // Nothing answers on its port. Asked at once: the listener held the port until now, and once it is
     // free another test file's app can choose it and answer there (HB-1495).
@@ -362,16 +362,16 @@ describe('open sockets do not outlive public access', () => {
 
   it('a sign-in used only for a socket is recorded and announced like any other', async () => {
     const sent: string[] = [];
-    h = await publicApp({ probes: { telegram: async (to) => { sent.push(to); return true; } }, extra: (app) => {
+    h = await publicApp({ probes: { telegram: async (to) => { sent.push(to); return true; } }, extra: (app, _store, sessions) => {
       app.server.on('upgrade', (req, socket) => {
-        const p = app.principalFromCookieHeader!(req.headers.cookie, true);
-        if (!p || app.publicAccess!.refuseSession(req, p.ownerId)) { socket.destroy(); return; }
+        const p = sessions.principalFromCookieHeader(req.headers.cookie, true);
+        if (!p || sessions.publicAccess.refuseSession(req, p.ownerId)) { socket.destroy(); return; }
         socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
       });
     } });
     const owner = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // Who can use a sign-in for a socket and nothing else: a chat-only guest the owner lets in without a second factor.
     process.env.HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR = '1';
     h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'host-local', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);

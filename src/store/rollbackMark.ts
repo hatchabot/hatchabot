@@ -76,6 +76,9 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'knock-door': { fate: 'drop', why: 'served, it writes the agent\'s door open on its runtime: after a rollback it is left to the next build, which writes the door from the setting' },
   'bot-handover': { fate: 'keep', why: 'a note that a running agent was stopped to hand its bot on: served, it only says so on the agent when a restart cut that off, and its next start or rebuild clears it' },
   'ops-tools-restart': { fate: 'drop', why: 'served, it starts the manager: an older release may have accepted a deliberate Stop without knowing this hold' },
+  'docker-elsewhere': { fate: 'keep', why: 'a guard: served, it only refuses what would make an empty volume under the agent\'s name on a Docker that has none of this machine\'s agents, and it goes once the agent\'s volume is there' },
+  'setup-purged': { fate: 'drop', why: 'served late, it hides a volume an older release\'s Retry made from the hold, the doctor and the nightly backup; dropped, the agent\'s state decides again, and a false hold "Rebuild here, empty" gets past is the worst (HB-1733 review 2)' },
+  'owner-start': { fate: 'drop', why: 'served, it ends the agent\'s budget pause as its owner\'s Start: an older release may have paused it again since, or its owner stopped it' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */
 export const ROLLBACK_DROPS: readonly AgentHoldKind[] = (Object.keys(HOLDS_AFTER_ROLLBACK) as AgentHoldKind[]).filter((k) => HOLDS_AFTER_ROLLBACK[k].fate === 'drop');

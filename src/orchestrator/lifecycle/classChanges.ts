@@ -298,18 +298,22 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     if (c && !driftedFrom(a, c)) return { detached: false };
     if (c && classEditsUnderWay.has(classId)) {
       store.setAgentHold(agentId, 'class-detach', classId);
-      const waits = detachKey(agentId, classId);
-      const waiting = detachWaits.enter(waits);
-      void classEditsDone(classId).then(() => inClassQueue([classId], async () => {
-        waiting();
-        // Still in that class, and still not what it asks for, once its change is written.
-        return decideDetach(agentId, classId, 'once the class change under way was done', !detachWaits.has(waits));
-      })).then((limits) => (limits ? limitsAfterDetach(agentId) : undefined))
-        .catch((err) => trace(agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) }));
+      store.afterCommit(() => {
+        const waits = detachKey(agentId, classId);
+        const waiting = detachWaits.enter(waits);
+        void classEditsDone(classId).then(() => inClassQueue([classId], async () => {
+          waiting();
+          // Still in that class, and still not what it asks for, once its change is written.
+          return decideDetach(agentId, classId, 'once the class change under way was done', !detachWaits.has(waits));
+        })).then((limits) => (limits ? limitsAfterDetach(agentId) : undefined))
+          .catch((err) => trace(agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) }));
+      });
       return { detached: 'pending' };
     }
     if (!store.setAgentClassIf(agentId, classId, null)) return { detached: false };
-    return { detached: true, ...(setsLimits(c) ? { limits: Promise.resolve().then(() => limitsAfterDetach(agentId)) } : {}) };
+    if (!setsLimits(c)) return { detached: true };
+    const committed = new Promise<void>(resolve => store.afterCommit(resolve));
+    return { detached: true, limits: committed.then(() => limitsAfterDetach(agentId)) };
   };
   /**
    * Whether it runs something its class does not (a source, a model, an
@@ -567,7 +571,8 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     if (wrote === 'changed') return { rebuild: false, changed: true };
     if (wrote === 'moved') return { rebuild: false, moved: true };
     if (wrote !== 'wrote') return { rebuild: false, error: wrote === 'runner' ? CLASS_RUNNER : wrote === 'no-agent' ? 'it was deleted' : wrote === 'unshared' ? 'class source unavailable' : "the class's source was deleted meanwhile" };
-    classWrote.set(agent.id, sinceOf(store.getAgent(agent.id) ?? agent));
+    // A class edit commits all members together. Its model generation advances at that commit.
+    store.afterCommit(() => { classWrote.set(agent.id, sinceOf(store.getAgent(agent.id) ?? agent)); });
     opts.ledger?.(before);
     // A source change is applied by a rebuild (auth/env are provision-time);
     // a model-only change applies now (live, or staged on the stopped volume).

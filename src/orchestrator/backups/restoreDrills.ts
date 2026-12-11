@@ -1,10 +1,11 @@
+import { setLiveSetting } from '../../config/liveSettings.js';
 import { join } from 'node:path';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { backupRunState, backupsDir, listBackups } from './backupFiles.js';
 import { DRILL_HOURS, drillDue, drillEvery, drillRunState, listDrills, startDrill, type DrillEvery, type DrillRecord, type DrillRunState } from './drills.js';
-import { beginOperation, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { computeReadiness, type HostView } from './recoveryReadiness.js';
 
 /**
@@ -43,6 +44,8 @@ export interface RestoreDrills {
 /** What the drills need from the process they run in. Functions only, so a test hands them fakes. */
 export interface RestoreDrillsDeps {
   store: Store;
+  /** Who records a drill's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -113,7 +116,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
     });
     const local = store.localHostId();
     if (!already && local) {
-      op = beginOperation(store, 'restore-drill', null, { trigger }, { hostId: local, ...(requestedBy ? { requestedBy } : {}) });
+      op = beginOperation(deps.operations, 'restore-drill', null, { trigger }, { hostId: local, ...(requestedBy ? { requestedBy } : {}) });
       if (run.status === 'error') op.fail(run.summary || 'The restore drill could not start.');
     }
     return run;
@@ -126,7 +129,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
       'Written by Hatchabot: automatic restore drills (Settings → Backups).')
       .catch((err: unknown) => ({ ok: false, error: String(err) }));
     if (!wrote.ok) return wrote;
-    process.env.HATCHABOT_DRILL_EVERY = every; // live: the sweep reads it each time
+    setLiveSetting('HATCHABOT_DRILL_EVERY', every); // live: the sweep reads it each time
     trace()('backup.drill_schedule_set', { every });
     return wrote;
   };

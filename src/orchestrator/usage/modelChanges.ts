@@ -1,8 +1,7 @@
 import type { CapOutcome } from '../../domain/capOutcome.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import type { Store } from '../../store/store.js';
-import { backfillModelLedger, evaluateModelChanges, recordChanges, rightSizeSavings, snapshotModels, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ChangeMeta, type ModelFigures } from './modelLedger.js';
+import { backfillModelLedger, evaluateModelChanges, recordChanges, rightSizeSavings, snapshotModels, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ChangeMeta, type LedgerStorage, type ModelFigures } from './modelLedger.js';
 import { modelOptionsFor } from '../../domain/modelOptions.js';
 
 /** A line to the server's log: its detail, then its words. */
@@ -34,12 +33,32 @@ export interface ModelChanges {
    * once on a running agent. Never fails the change it follows.
    */
   recordSince(before: Map<string, string | undefined>, meta: () => ChangeMeta): void;
+  /** Write ledger rows as part of the caller's change. Storage errors abort it and notifications follow commit. */
+  recordSinceOrThrow(before: Map<string, string | undefined>, meta: ChangeMeta): void;
   /** Snapshot these agents' models, run the change, and record each agent whose model moved. */
   ledgered<T>(agentIds: Iterable<string>, change: () => T | Promise<T>, meta: () => ChangeMeta): Promise<T>;
 }
 
-export interface ModelChangesDeps {
-  store: Store;
+/**
+ * What the model changes service reads and writes: the ledger's operations
+ * (ModelLedgerStore) and the shared reads its views and its context-cap
+ * follow-up need. Nothing else of the Store is within its reach.
+ */
+export type ModelChangesStore = LedgerStorage<
+  'listModelChanges' | 'nextModelChange' | 'setModelChangeBefore' | 'setModelChangeOutcome' | 'pruneModelChanges'
+  | 'modelChangeForProposal' | 'getModelChange' | 'addModelChange',
+  'listAIProfiles' | 'listAgents' | 'listAllActiveAgents' | 'listTokenActions' | 'getAgent' | 'getAIProfile' | 'modelProfiles'
+  | 'getContextCap' | 'afterCommit' | 'confirmedModelProposals'
+>;
+
+/**
+ * `S`: the store as the caller has it (the whole Store, in registerRoutes).
+ * The service itself reaches only ModelChangesStore's operations; it hands the
+ * store on unopened to the context-cap writer, which is the memory folder's
+ * and takes it whole (memory/compaction.ts syncContextCap).
+ */
+export interface ModelChangesDeps<S extends ModelChangesStore = ModelChangesStore> {
+  store: S;
   /** The server's log. */
   log: { info: LogLine; warn: LogLine };
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
@@ -47,10 +66,10 @@ export interface ModelChangesDeps {
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** The context cap written for the agent's model now (memory/compaction.ts, handed in: the memory folder imports this one). */
-  syncContextCap: (deps: { store: Store; provider: RuntimeProvider; log?(e: string, d: Record<string, unknown>): void }, agent: Agent, runtimeRef: string) => Promise<CapOutcome>;
+  syncContextCap: (deps: { store: S; provider: RuntimeProvider; log?(e: string, d: Record<string, unknown>): void }, agent: Agent, runtimeRef: string) => Promise<CapOutcome>;
 }
 
-export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
+export function createModelChanges<S extends ModelChangesStore>(deps: ModelChangesDeps<S>): ModelChanges {
   const { store, log, providerFor, trace, syncContextCap } = deps;
   const options: ModelChanges['options'] = (ownerId) => modelOptionsFor(store.listAIProfiles(ownerId));
 
@@ -69,7 +88,7 @@ export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
       model: f.model, days: f.days, turns: f.turns, turnsPerDay: f.turnsPerDay, callsPerDay: f.callsPerDay, toolsPerTurn: f.toolsPerTurn, toolTurnShare: f.toolTurnShare,
       badTurns: f.badTurns, malformed: f.malformed, toolFailed: f.toolFailed, rates: f.rates, ...(f.ctxK ? { ctxK: f.ctxK } : {}), ...(f.monthlyUSD !== undefined ? { monthlyUSD: f.monthlyUSD } : {}),
     };
-    const changes = store.listModelChanges({ ownerId, agentId, limit }).map((c) => ({
+    const changes = store.modelLedger.listModelChanges({ ownerId, agentId, limit }).map((c) => ({
       id: c.id, agent: names.get(c.agentId) ?? '(deleted agent)', agentId: c.agentId,
       from: c.from ?? null, to: c.to, at: c.at, ...(c.approx ? { approx: true } : {}),
       by: c.by, via: c.via, source: c.source, ...(c.why ? { why: c.why } : {}),
@@ -101,19 +120,23 @@ export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
     try {
       const seeded = backfillModelLedger(store);
       if (seeded) log.info({ seeded }, 'model.ledger_backfilled');
-      store.pruneModelChanges(new Date(Date.now() - 400 * 86_400_000).toISOString());
+      store.modelLedger.pruneModelChanges(new Date(Date.now() - 400 * 86_400_000).toISOString());
     } catch (err) { log.warn({ err: String(err) }, 'model.ledger_backfill_failed'); }
   };
 
-  const recordSince: ModelChanges['recordSince'] = (before, meta) => {
-    try {
-      for (const row of recordChanges(store, before, meta())) {
+  const recordSinceOrThrow: ModelChanges['recordSinceOrThrow'] = (before, meta) => {
+    for (const row of recordChanges(store, before, meta)) {
+      store.afterCommit(() => {
         trace(row.agentId)('model.changed', { from: row.from ?? null, to: row.to, by: row.by, via: row.via, source: row.source });
         // A context cap follows the model: written for the new one at once on a running agent.
         const a = store.getContextCap(row.agentId) ? store.getAgent(row.agentId) : undefined;
         if (a?.state === 'RUNNING' && a.runtimeRef) void syncContextCap({ store, provider: providerFor(a.hostId), log: (e, d) => trace(a.id)(e, d) }, a, a.runtimeRef).catch(() => undefined);
-      }
-    } catch (err) { log.warn({ err: String(err) }, 'model.ledger_failed'); }
+      });
+    }
+  };
+  const recordSince: ModelChanges['recordSince'] = (before, meta) => {
+    try { recordSinceOrThrow(before, meta()); }
+    catch (err) { log.warn({ err: String(err) }, 'model.ledger_failed'); }
   };
   const ledgered: ModelChanges['ledgered'] = async (agentIds, change, meta) => {
     const before = snapshotModels(store, agentIds);
@@ -122,5 +145,5 @@ export function createModelChanges(deps: ModelChangesDeps): ModelChanges {
     return out;
   };
 
-  return { options, changes, atStart, recordSince, ledgered };
+  return { options, changes, atStart, recordSince, recordSinceOrThrow, ledgered };
 }

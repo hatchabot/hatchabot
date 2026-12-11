@@ -1,7 +1,9 @@
+import type { ConnectionStore } from '../../store/connectionStore.js';
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Store } from '../../store/store.js';
+import type { Trace } from '../coordination/trace.js';
 import { isBusy } from '../coordination/busy.js';
-import { materializeConnections, offAgainIfDetached, withConnectionLock } from './googleConnections.js';
-import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import { materializeConnections, offAgainIfDetached, withConnectionLock, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -28,10 +30,24 @@ export interface ClientSecretDelivery {
   stop(): void;
 }
 
-export type OwedSecret = ReturnType<Store['connectionsOwedClientSecret']>[number];
+export type OwedSecret = ReturnType<ConnectionStore['connectionsOwedClientSecret']>[number];
 
-export function createClientSecretDelivery(deps: GoogleDeps, helpers: GoogleHelpers): ClientSecretDelivery {
-  const { store, trace } = deps;
+interface ClientSecretDeliveryDeps {
+  shutdown?: AppShutdown;
+  store: Pick<ConnectionStore, 'markClientSecretChanged' | 'connectionsOwedClientSecret' | 'connectionOwedClientSecret'
+    | 'getConnection'>;
+  getAgent: Store['getAgent'];
+  trace: Trace;
+  warn: (detail: Record<string, unknown>, msg: string) => void;
+  sweepEveryMs: number;
+}
+
+export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpers: {
+  getOAuthClient: () => Promise<OAuthClient | null>;
+  connSyncDeps: (hostId: string) => ConnectionSyncDeps;
+  syncGoogleDocs: (agentId: string) => Promise<void>;
+}): ClientSecretDelivery {
+  const { store, getAgent, trace } = deps;
   const { getOAuthClient, connSyncDeps, syncGoogleDocs } = helpers;
   /**
    * A client secret reaches an agent only when an account is imported, so a new
@@ -71,7 +87,7 @@ export function createClientSecretDelivery(deps: GoogleDeps, helpers: GoogleHelp
    */
   const deliverSecretTo = async (agentId: string, connectionIds: string[], clientId: string, passAt = Date.now()): Promise<void> => {
     const first = await withConnectionLock(agentId, async (): Promise<boolean> => {
-      const a = store.getAgent(agentId);
+      const a = getAgent(agentId);
       if (!a || a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id) || a.migratedTo) return false;
       // Each address before the import, as an attach takes it: a connection
       // deleted meanwhile has none to read after, and its account stayed.
@@ -160,9 +176,8 @@ export function createClientSecretDelivery(deps: GoogleDeps, helpers: GoogleHelp
   // passes 0 there, as before).
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   if (deps.sweepEveryMs > 0) {
-    sweepTimer = setInterval(() => {
-      void clientSecretSweep().catch((err: unknown) => deps.warn({ err: String(err) }, 'client secret sweep failed'));
-    }, deps.sweepEveryMs);
+    sweepTimer = setInterval(servicePass(deps.shutdown, () =>
+      clientSecretSweep().catch((err: unknown) => deps.warn({ err: String(err) }, 'client secret sweep failed'))), deps.sweepEveryMs);
     sweepTimer.unref();
   }
 

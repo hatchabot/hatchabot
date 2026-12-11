@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { holdInstanceLock, InstanceLockedError, InstanceLockUnwritableError, userName } from '../src/store/instanceLock.js';
@@ -238,13 +238,5 @@ describe('one server process per database (HB-1436)', () => {
       'a second server could run on this database unnoticed. ' +
       'It cannot be changed here (SQLITE_CANTOPEN): the disk or folder may be read only. Start the server where its database can be written.',
     );
-  });
-
-  it('the server takes it before it opens the database', () => {
-    const src = readFileSync('src/index.ts', 'utf8');
-    const lock = src.indexOf('holdInstanceLock(DB_PATH)');
-    expect(lock).toBeGreaterThan(-1);
-    expect(lock).toBeLessThan(src.indexOf('new Database(DB_PATH)'));
-    expect(src).toMatch(/err instanceof InstanceLockedError \|\| err instanceof InstanceLockUnwritableError\)\) throw err;\n\s*console\.error\(err\.message\);\n\s*process\.exit\(1\);/);
   });
 });

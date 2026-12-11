@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { ownerIdOf } from '../principal.js';
-import { queryLimit, type RouteContext } from '../routeContext.js';
+import type { ModelChanges } from '../../orchestrator/usage/modelChanges.js';
+import { queryLimit } from '../routeContext.js';
 
 /**
  * The model steward's two reads: the routes (HB-0808 step 15, part C;
@@ -11,9 +12,7 @@ import { queryLimit, type RouteContext } from '../routeContext.js';
  * service's (`ctx.modelChanges`, src/orchestrator/usage/modelChanges.ts).
  * No hook.
  */
-export function registerModelChangeRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { options, changes } = ctx.modelChanges;
-
+export function registerModelChangeRoutes(app: FastifyInstance, { options, changes }: Pick<ModelChanges, 'options' | 'changes'>): void {
   app.get('/v1/model-options', async (req) => options(ownerIdOf(req)));
   /**
    * The model-change ledger (modelLedger.ts): the caller's changes, newest

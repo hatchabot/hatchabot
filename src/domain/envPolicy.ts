@@ -26,7 +26,56 @@ export const MAX_IMPORTED_ENV_VARS = 256;
  */
 export function envValueProblem(name: string, value: string): string | undefined {
   if (value.includes('\0')) return `The value of "${name}" contains a NUL character, which can't be passed to the agent.`;
-  return undefined;
+  return clientEnvProblem(name, value);
+}
+
+/**
+ * The names the side that builds an agent reads from its own environment
+ * (HB-1727). A value with a line break cannot go in the env file the docker
+ * client hands the container, so it goes as a bare `-e NAME`, which the
+ * client fills from its own environment: under one of these names it would
+ * be the client's own setting too. A one-line value goes in the env file,
+ * which only the container reads: under any of these names it is ordinary.
+ * - `DOCKER_*`: which Docker the container is made on, and how it is reached;
+ * - GODEBUG, GOMAXPROCS, GOGC, GOMEMLIMIT, GOTRACEBACK: the Go runtime's own
+ *   settings, as the docker client is a Go program (by name, so an agent's
+ *   GOOD_NOTES is ordinary);
+ * - LOCALDOMAIN, RES_OPTIONS, HOSTALIASES, GLIBC_TUNABLES: how its C library
+ *   resolves names and runs;
+ * - `SSH_*`, DISPLAY: the ssh it starts to reach a runner (its agent, askpass).
+ * Matched exactly, as the client and its C library read them.
+ */
+export const CLIENT_READ_ENV = {
+  prefixes: ['DOCKER_', 'SSH_'],
+  names: ['GODEBUG', 'GOMAXPROCS', 'GOGC', 'GOMEMLIMIT', 'GOTRACEBACK', 'LOCALDOMAIN', 'RES_OPTIONS', 'HOSTALIASES', 'GLIBC_TUNABLES', 'DISPLAY'],
+} as const;
+
+/** A value that goes to the docker client as a bare `-e NAME` (#withEnvFile): one with a line break. */
+export function hasLineBreak(value: string): boolean {
+  return /[\r\n]/.test(value);
+}
+
+export function clientReadsEnv(name: string): boolean {
+  return CLIENT_READ_ENV.prefixes.some((p) => name.startsWith(p)) || (CLIENT_READ_ENV.names as readonly string[]).includes(name);
+}
+
+/** A value with a line break under a name the docker client reads (CLIENT_READ_ENV): refused at add and at a template's materialise, left out at import. */
+export function clientEnvProblem(name: string, value: string): string | undefined {
+  if (!hasLineBreak(value) || !clientReadsEnv(name)) return undefined;
+  const prefix = CLIENT_READ_ENV.prefixes.find((p) => name.startsWith(p));
+  return `The value of "${name}" can't have a line break: under that name the docker client that builds the agent would take it as its own setting. ` +
+    `Put it on one line, or give it a name that ${prefix ? `does not start with ${prefix}` : `is not ${name}`}.`;
+}
+
+/**
+ * Whether a value sent as a bare `-e NAME` stays out of the docker client's
+ * environment `clientEnv` (HB-1727): a name not of the usual shape, one the
+ * client side reads (CLIENT_READ_ENV), or one it has already, which the value
+ * would replace for the client itself (HOME, PATH, LD_PRELOAD). An agent's
+ * own rows are held to reservedEnvProblem as well (runtimeSpec.ts).
+ */
+export function keptFromClient(name: string, clientEnv: Record<string, string | undefined>): boolean {
+  return !ENV_NAME_RE.test(name) || clientReadsEnv(name) || Object.hasOwn(clientEnv, name);
 }
 
 const RESERVED_ENV_EXACT = new Set([

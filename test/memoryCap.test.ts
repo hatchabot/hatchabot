@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { ProviderError } from '../src/providers/provider.js';
 import {
   bumpMemoryCap, defaultMemoryCap, describeMemoryCap, effectiveMemoryCap, formatMemoryCap, memberMemoryMax,
@@ -63,8 +59,7 @@ const OWNER = 'user-owner';
 const MEMBER = 'user-member';
 const as = (o: string) => ({ 'x-hatchabot-owner': o });
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now', shared: true } as never);
   const mk = async (id: string, ownerId: string) => {
@@ -74,8 +69,7 @@ async function world() {
     return runtimeRef;
   };
   const refs = { own: await mk('own', OWNER), mem: await mk('mem', MEMBER) };
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
   process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
   const done = () => { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; };

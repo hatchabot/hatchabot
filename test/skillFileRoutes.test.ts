@@ -7,6 +7,7 @@ import { readSkillFile, mutateSkillFile, SkillFileError, type SkillFileView } fr
 import { runSkillTrial, SKILL_TRIAL_LIMITS, type SkillTrialResult } from '../src/orchestrator/skills/skillTrials.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 vi.mock('../src/orchestrator/skills/skillFiles.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/orchestrator/skills/skillFiles.js')>(),
@@ -113,7 +114,7 @@ describe('private skill previews and explicit file actions', () => {
   it.each(['PROVISIONING', 'REBUILDING', 'lock', 'operation'] as const)('refuses preview and action while %s', async (kind) => {
     const w = await ready();
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
     else state(w, kind);
     expect((await read(w)).statusCode).toBe(409); expect((await write(w)).statusCode).toBe(409);
     expect(readSkillFile).not.toHaveBeenCalled(); expect(mutateSkillFile).not.toHaveBeenCalled();
@@ -229,7 +230,7 @@ describe('opt-in isolated skill practice routes', () => {
       const w = await ready();
       if (kind === 'no runtime') db(w).prepare('UPDATE agents SET runtime_ref = NULL WHERE id = ?').run('a1');
       else if (kind === 'lock') markBusy('a1');
-      else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+      else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
       else state(w, kind);
       const before = w.store.getAgent('a1');
       expect((await practice(w)).statusCode).toBe(409);
@@ -262,7 +263,7 @@ describe('opt-in isolated skill practice routes', () => {
 
   it.each(['owner', 'logout', 'runtime', 'STOPPED'] as const)('rechecks %s after reading instructions and before starting a paid task', async (kind) => {
     const w = await ready(); let signedIn = true;
-    if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     let release!: () => void, entered!: () => void;
     const barrier = new Promise<void>((resolve) => { release = resolve; }), entering = new Promise<void>((resolve) => { entered = resolve; });
     releases.push(release); vi.mocked(readSkillFile).mockImplementationOnce(async () => { entered(); await barrier; return view(); });
@@ -278,7 +279,7 @@ describe('opt-in isolated skill practice routes', () => {
   it.each(['none', 'owner', 'logout', 'runtime', 'provider', 'STOPPED', 'DELETED'] as const)
     ('holds one execution and discards its result after %s changes', async (kind) => {
       const w = await ready(); let signedIn = true;
-      if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+      if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
       let release!: () => void, entered!: () => void;
       const barrier = new Promise<void>((resolve) => { release = resolve; }), entering = new Promise<void>((resolve) => { entered = resolve; });
       releases.push(release); vi.mocked(runSkillTrial).mockImplementationOnce(async () => { entered(); await barrier; return trial(); });
@@ -301,7 +302,7 @@ describe('opt-in isolated skill practice routes', () => {
 describe('delayed skill file results', () => {
   it.each([false, true])('discards %s mutation results after logout without touching the new context', async (mutation) => {
     const w = await ready(); let signedIn = true;
-    w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     const pending = await hold(w, mutation), before = w.store.getAgent('a1'); signedIn = false;
     pending.release(); expect((await pending.response).statusCode).toBe(404);
     expect(w.store.getAgent('a1')).toEqual(before); expect(isBusy('a1')).toBe(false);

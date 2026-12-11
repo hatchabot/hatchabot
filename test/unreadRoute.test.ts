@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /** The unread mark on an agent's icon, and how opening its console clears it. */
 
@@ -11,15 +7,13 @@ const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function setup(sessions: () => unknown, opts: { webOnly?: boolean; tasks?: unknown[] } = {}) {
-  const store = new Store(new Database(':memory:'));
+  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} };
+  const { store, provider, f, register } = testWorld({ secrets });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
-  const provider = new MockProvider();
   vi.spyOn(provider, 'execShell').mockImplementation(async (_ref: string, script: string) =>
     ({ code: 0, stdout: script.includes('sessions.json') ? JSON.stringify(sessions()) : script.includes('cron_jobs') && opts.tasks ? JSON.stringify({ jobs: opts.tasks }) : '', stderr: '' }) as never);
-  const f = Fastify();
-  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} };
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
   store.insertAgent({
     id: 'unread-a1', ownerId: OWNER, name: 'Notes', slug: 'notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'mock://unread-a1',
     persona: '', sharedMemory: true, webOnly: opts.webOnly ?? true, createdAt: 'now', updatedAt: 'now',

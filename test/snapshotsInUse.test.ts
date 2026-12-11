@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { captureSnapshot, recoverSnapshotRestore, restoreSnapshot, resumeSnapshotRestore } from '../src/orchestrator/files/snapshots.js';
 import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 afterEach(() => setStepHookForTests(undefined));
 
@@ -23,7 +24,7 @@ describe('DELETE /v1/agents/:id/snapshots/:snapId', () => {
       else files[name] = Buffer.from(script.match(/echo "([^"]*)"/)?.[1] ?? '', 'base64').toString('utf8');
       return { code: 0, stdout: '', stderr: '' };
     };
-    const deps = { store: w.store, provider: w.provider };
+    const deps = { store: w.store, operations: quietOperations(w.store), provider: w.provider };
     try {
       const target = await captureSnapshot(deps, id, { label: 'earlier' });
       const unrelated = await captureSnapshot(deps, id, { label: 'another day' });

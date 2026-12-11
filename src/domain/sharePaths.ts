@@ -5,7 +5,26 @@
  */
 import { homedir } from 'node:os';
 import { lstatSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { databasePath } from '../envCompat.js';
+
+// Resolve the nearest existing parent too. A folder proposed before it is
+// created may already be below a symlink to a protected location.
+function canonical(path: string): string {
+  try { return realpathSync(path); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || path === '/') throw err;
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw err;
+    return resolve(canonical(dirname(path)), basename(path));
+  }
+}
+
+export function overlapsConsoleStorage(source: string, database: string, cacheDir: string): boolean {
+  const overlaps = (a: string, b: string) => a === '/' || b === '/' || a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+  const real = canonical(source);
+  const directories = [dirname(database), dirname(canonical(database)), cacheDir];
+  return directories.some(path => overlaps(source, path) || overlaps(real, canonical(path)));
+}
 
 /**
  * Paths that must never be handed to an agent: they would give it the keys to
@@ -26,7 +45,12 @@ export function sharePathProblem(p: string, opts: { home?: string } = {}): strin
     norm = realpathSync(norm);
   } catch { /* not there yet — lexical check below */ }
   if (norm === home) return 'Sharing your whole home folder is not allowed — pick a folder inside it.';
-  const dataDir = dirname(resolve(process.env.HATCHABOT_DB ?? 'data/hatchabot.sqlite'));
+  try {
+    const database = databasePath();
+    if (overlapsConsoleStorage(resolve(p), database, resolve(dirname(database), 'console-images'))) {
+      return `Refusing ${norm}: the Hatchabot database or console files.`;
+    }
+  } catch { return `Refusing ${norm}: the folder's real location could not be checked.`; }
   // A backup folder of the owner's choosing (a NAS, say) holds the database and
   // the key that opens every credential in it, as the default one does: the
   // folder named and where it really is (review, 2026-10-22).
@@ -50,7 +74,6 @@ export function sharePathProblem(p: string, opts: { home?: string } = {}): strin
     ['/sys', 'kernel state'],
     ['/var/run/docker.sock', 'the Docker socket — root on this machine'],
     ['/run/docker.sock', 'the Docker socket — root on this machine'],
-    [dataDir, 'the Hatchabot database and secret store'],
     [resolve(home, 'hatchabot-prod'), 'the Hatchabot installation (.env holds the secret key)'],
     [resolve(home, 'agentclaw-prod'), 'the Hatchabot installation (.env holds the secret key)'],
     [resolve(home, 'hatchabot-backups'), 'every backup, including other agents'],

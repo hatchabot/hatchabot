@@ -1,4 +1,5 @@
-import { envNumber } from '../../config/envNumber.js';
+import { stopEach } from '../../util/appShutdown.js';
+import { envSettings } from '../../config/envCatalog.js';
 import { createContextRecovery, type ContextRecovery, type ContextRecoveryDeps } from './contextRecovery.js';
 import { createMemoryTurns, type MemoryTurns, type MemoryTurnsDeps } from './memoryTurns.js';
 import { createProposals, type Proposals, type ProposalsDeps } from './proposals.js';
@@ -44,9 +45,7 @@ export type AgentMemoryDeps = MemoryTurnsDeps & ContextRecoveryDeps & TokenStewa
  * (research, a report): longer than a consult, and under the 300 s a
  * client's fetch waits for response headers. At least ten seconds.
  */
-export function askTimeoutFromEnv(env: NodeJS.ProcessEnv = process.env): number {
-  return Math.max(10_000, envNumber('HATCHABOT_ASK_TIMEOUT_MS', 280_000, env));
-}
+export const askTimeoutFromEnv = envSettings.askTimeoutMs.read;
 
 export function createAgentMemory(deps: AgentMemoryDeps): AgentMemory {
   const turns = createMemoryTurns(deps);
@@ -55,6 +54,6 @@ export function createAgentMemory(deps: AgentMemoryDeps): AgentMemory {
   const proposals = createProposals(deps);
   return {
     turns, history, steward, proposals,
-    stop: () => { history.stop(); proposals.stop(); },
+    stop: () => { stopEach(() => history.stop(), () => proposals.stop()); },
   };
 }

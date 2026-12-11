@@ -8,6 +8,9 @@ import { Store } from '../src/store/store.js';
 import { createRuntimeImages, type RuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { until } from './helpers/until.js';
+import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
+import { envSettings } from '../src/config/envCatalog.js';
+import { setLiveSetting } from '../src/config/liveSettings.js';
 
 /**
  * The base build's log (HB-0878). It could not be opened (a directory at its
@@ -69,7 +72,7 @@ beforeEach(() => {
   process.env.PATH = join(dir, 'bin');
   told = [];
   images = createRuntimeImages({
-    store: new Store(new Database(':memory:')),
+    ...withQuietOperations(new Store(new Database(':memory:'))),
     providerFor: () => { throw new Error('no machine in this test'); },
     defaultBase: 'hatchabot-runtime:latest',
     dataDir: join(dir, 'data'),
@@ -208,6 +211,47 @@ describe('the base build log (HB-0878)', () => {
     }
   });
 
+  it.runIf(existsSync(tool('sleep')))('the time limit is HATCHABOT_BASE_BUILD_TIMEOUT_MS as each build starts: 90 minutes unset, the number as written otherwise (HB-1650)', async () => {
+    const started = join(dir, 'started');
+    // The script says it started, then waits for ever: only the limit ends it.
+    shim(`echo $$ > "${started}"; exec ${tool('sleep')} 7200`);
+    const was = envSettings.baseBuildTimeoutMs.default;
+    /** A build started now runs until its limit: still at `limit - 1` ms, stopped at `limit`. */
+    const stopsAt = async (limit: number, said: string, what: string) => {
+      rmSync(started, { force: true });
+      images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
+      await pidIn(started);
+      if (limit > 0) {
+        await vi.advanceTimersByTimeAsync(limit - 1);
+        expect(images.baseBuildNow().running, `still running at ${limit - 1} ms (${what})`).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(await settled(STOPPED_MS), what).toMatchObject({ ok: false, error: `The build ran past its time limit${said} and was stopped.` });
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      for (const [raw, limit, said] of [[undefined, 90 * 60_000, ' of 90 minutes'], ['700', 700, ''], [' 300 ', 300, ''], ['', 0, '']] as const) {
+        // Set while the service runs, between one build and the next.
+        vi.stubEnv('HATCHABOT_BASE_BUILD_TIMEOUT_MS', raw);
+        await stopsAt(limit, said, JSON.stringify(raw));
+      }
+      // From the catalogue when missing, and a live value over the inherited one.
+      vi.stubEnv('HATCHABOT_BASE_BUILD_TIMEOUT_MS', undefined);
+      envSettings.baseBuildTimeoutMs.default = '400';
+      await stopsAt(400, '', 'the catalogue default');
+      envSettings.baseBuildTimeoutMs.default = was;
+      vi.stubEnv('HATCHABOT_BASE_BUILD_TIMEOUT_MS', '700');
+      setLiveSetting('HATCHABOT_BASE_BUILD_TIMEOUT_MS', '250');
+      await stopsAt(250, '', 'a live value');
+    } finally {
+      envSettings.baseBuildTimeoutMs.default = was;
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.runIf(existsSync(tool('sleep')))('the service stopping stops the build with it: the script and what it started are ended (HB-0883)', async () => {
     // A build of its own process group outlived the service: launchd ends a
     // job's group and Ctrl-C reaches the foreground one, so the script ran on,
@@ -244,7 +288,7 @@ describe('the base build log (HB-0878)', () => {
     const pids: number[] = [];
     const file = join(dir, 'hatchabot.db');
     const deps = (store: Store) => ({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
       notify: async () => {}, log: { info: () => {}, error: () => {} },
     });
     const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.9.8', latest: 'hatchabot-runtime:latest', version: '2026.9.8' };
@@ -276,7 +320,7 @@ describe('the base build log (HB-0878)', () => {
       await until('the build left running and its part to be ended at the start', () => pids.every(gone), { ms: STOPPED_MS });
       // A record whose pid is now another process's (not the build script, or not started then) stops nothing: said as cut off, as before.
       for (const [pid, pidAt] of [[stray.pid!, new Date().toISOString()], [process.pid, new Date().toISOString()], [lookalike.pid!, '2026-01-01T00:00:00.000Z']] as const) {
-        beginOperation(second, 'base-build', null, { version: '2026.9.8', tag: makeDefault.tag, latest: makeDefault.latest, pid, pidAt }, { hostId: 'h1', requestedBy: 'owner-a' });
+        beginOperation(quietOperations(second), 'base-build', null, { version: '2026.9.8', tag: makeDefault.tag, latest: makeDefault.latest, pid, pidAt }, { hostId: 'h1', requestedBy: 'owner-a' });
         newBootForTests();
         again?.stop();
         again = createRuntimeImages(deps(second));
@@ -368,7 +412,7 @@ describe('the repository the base build writes to (HB-1352)', () => {
       process.env.HATCHABOT_IMAGE_REPO = 'elsewhere.example/other-runtime';
       images.stop();
       images = createRuntimeImages({
-        store: new Store(new Database(':memory:')),
+        ...withQuietOperations(new Store(new Database(':memory:'))),
         providerFor: () => { throw new Error('no machine in this test'); },
         defaultBase: 'registry.example:5000/family/runtime:2026.9.8',
         dataDir: join(dir, 'data'),

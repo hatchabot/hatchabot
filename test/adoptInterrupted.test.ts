@@ -19,8 +19,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation, newBootForTests, operationRefusal, setStepHookForTests, settleStartsOwedOn, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
-import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { as, crashWorld, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'hb-adopt-cut-'));
 const prev = { cfg: process.env.OPENCLAW_CONFIG, db: process.env.OPENCLAW_STATE_DB };
@@ -76,7 +77,7 @@ async function restart(w: World, id: string): Promise<World> {
   setStepHookForTests(undefined);
   clearBusy(id);
   newBootForTests();
-  const next = await restartWorld(w);
+  const next = await crashWorld(w);
   await next.routes!.resumeOperations();
   return next;
 }
@@ -336,7 +337,7 @@ describe('a held adopt is never a dead end: Delete goes through it (HB-0980 revi
 
   it('a hold of another kind still refuses Delete', async () => {
     const r = await world();
-    const held = beginOperation(r.w.store, 'restore-backup', r.id, { set: 'fixture-set' });
+    const held = beginOperation(quietOperations(r.w.store), 'restore-backup', r.id, { set: 'fixture-set' });
     held.hold('The restore was cut off part way.', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const refused = await del(r.w, r.id);
     expect(refused.statusCode).toBe(409);
@@ -702,7 +703,7 @@ describe('the start an adopt owes is on its record until it has run, so a restar
     setStepHookForTests(undefined);
     clearBusy(id);
     newBootForTests();
-    return restartWorld(w);
+    return crashWorld(w);
   }
 
   it('a restart leaves its start owed, and its owner starts it and stops it again before the boot pass: it stays stopped, owed nothing', async () => {

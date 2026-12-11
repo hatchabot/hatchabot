@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { tailnetInfo, type TailnetInfo } from '../../ops/tailnet.js';
 
 /**
@@ -45,6 +46,7 @@ export interface AppAddress {
 }
 
 export interface AppAddressDeps {
+  shutdown?: AppShutdown;
   /** `HATCHABOT_PUBLIC_URL` as the server was started with (read at each call). */
   publicUrl: () => string | undefined;
   /** The port Hatchabot listens on (`PORT`, read at each call). */
@@ -100,8 +102,8 @@ export function createAppAddress(deps: AppAddressDeps): AppAddress {
   };
   const timers: NodeJS.Timeout[] = [];
   if (deps.refreshOn) {
-    timers.push(setTimeout(() => { void refreshDetectedUrl(); }, 4_000).unref());
-    timers.push(setInterval(() => { void refreshDetectedUrl(); }, 10 * 60_000).unref());
+    timers.push(setTimeout(servicePass(deps.shutdown, () => refreshDetectedUrl()), 4_000).unref());
+    timers.push(setInterval(servicePass(deps.shutdown, () => refreshDetectedUrl()), 10 * 60_000).unref());
   }
   return {
     appUrl: appUrlFor,

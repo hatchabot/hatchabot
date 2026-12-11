@@ -13,6 +13,8 @@ import { beginOperation, operationSummary, operationTitles, runInBackground, spa
 import { followOperation } from '../src/mgmt/broker.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -84,22 +86,23 @@ describe('a move answers 202 with its operation and goes on in the background', 
 });
 
 describe('a move to another Hatchabot', () => {
-  function peer(w: World, preflight: unknown) {
+  async function peerWorld(preflight: unknown) {
+    const w = await makeWorld(undefined, 0, { peerFetch });
     w.store.insertPeer({ id: 'peer1', ownerId: w.owner, name: 'Test Peer', url: 'http://peer.example.org', secretRef: 'peer/tok', createdAt: 'now' });
-    void w.secrets.put('peer/tok', 'made-up-peer-credential');
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    await w.secrets.put('peer/tok', 'made-up-peer-credential');
+    return w;
+    async function peerFetch(url: string) {
       const u = String(url);
       if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify(preflight), { status: 200 });
       if (u.includes('/v1/agents/restore')) return new Response(JSON.stringify({ id: 'remote-1', name: 'Test Agent', slug: 'kitchen', state: 'RUNNING' }), { status: 201 });
       if (u.endsWith('/v1/agents')) return new Response(JSON.stringify([{ slug: 'kitchen', state: 'RUNNING' }]), { status: 200 });
       throw new Error(`unexpected fetch ${u}`);
-    });
+    }
   }
 
   it('answers 202 after the other server said yes, and tells its id there when done', async () => {
-    const w = await makeWorld();
+    const w = await peerWorld({ ok: true, reasons: [] });
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
-    peer(w, { ok: true, reasons: [] });
     const r = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rehost`, headers: as(), payload: { peerId: 'peer1' } });
     expect(r.statusCode).toBe(202);
     expect(r.json().operation).toMatchObject({ kind: 'migrate', title: 'Moving to Test Peer' });
@@ -109,9 +112,8 @@ describe('a move to another Hatchabot', () => {
   });
 
   it("the other server's refusal at the preflight is still a 400, and the agent keeps running", async () => {
-    const w = await makeWorld();
+    const w = await peerWorld({ ok: false, reasons: ['Its bot is already wired to an agent there.'] });
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
-    peer(w, { ok: false, reasons: ['Its bot is already wired to an agent there.'] });
     const r = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rehost`, headers: as(), payload: { peerId: 'peer1' } });
     expect(r.statusCode).toBe(400);
     expect(r.json().error).toMatch(/already wired/);
@@ -184,9 +186,9 @@ describe('importing a full copy', () => {
   it("a file's own refusals come before anything is made — a bot token Telegram rejects leaves no record behind", async () => {
     const src = await makeWorld();
     await seedRunningAgent(src, { name: 'Test Agent' });
-    const { data } = await exportAgent({ store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel }, 'a1');
+    const { data } = await exportAgent({ opsDoor: NO_OPS_DOOR, store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel }, 'a1');
     const dst = await makeWorld('owner-b');
-    const deps = { store: dst.store, secrets: dst.secrets, provider: dst.provider, channel: dst.channel, sleep: async () => {} };
+    const deps = { store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, provider: dst.provider, channel: dst.channel, sleep: async () => {} };
     let begun = false;
     await expect(importAgent(deps, data, { ownerId: 'owner-b', verifyToken: async () => { throw new Error('401'); }, onOperation: () => { begun = true; } }))
       .rejects.toThrow(/Telegram rejected the bot token/);
@@ -248,7 +250,7 @@ describe('Activity: one row per operation', () => {
   it('a held operation reads as waiting; another owner sharing the agent sees what, not where or why', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w, { name: 'Test Agent', members: [{ userId: 'user-member', displayName: 'Test Member' }] });
-    const op = beginOperation(w.store, 'move-host', id, { toName: 'Test Runner' });
+    const op = beginOperation(quietOperations(w.store), 'move-host', id, { toName: 'Test Runner' });
     op.step('checked');
     op.hold('The move to Test Runner was interrupted.', { actions: [{ action: 'put-back', label: 'Put it back' }] });
     const mine = (await w.f.inject({ method: 'GET', url: '/v1/events', headers: as() })).json() as Array<Record<string, any>>;
@@ -274,10 +276,10 @@ describe('the words', () => {
 
   it('runInBackground: a refusal thrown before the operation begins rejects; one begun answers started', async () => {
     const w = await makeWorld();
-    await expect(runInBackground(w.store, async () => { throw new Error('refused'); })).rejects.toThrow('refused');
+    await expect(runInBackground(quietOperations(w.store), async () => { throw new Error('refused'); })).rejects.toThrow('refused');
     let release!: () => void;
-    const bg = await runInBackground(w.store, async (onOp) => {
-      const op = beginOperation(w.store, 'import', null, {});
+    const bg = await runInBackground(quietOperations(w.store), async (onOp) => {
+      const op = beginOperation(quietOperations(w.store), 'import', null, {});
       onOp(op.id);
       await new Promise<void>((r) => { release = r; });
       op.done('Imported.');

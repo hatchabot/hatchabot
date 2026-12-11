@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { claimFirstContact, resumeFirstContacts } from '../src/orchestrator/members/claim.js';
-import { makeWorld, restartWorld, seedRunningAgent } from './support/world.js';
+import { crashWorld, makeWorld, seedRunningAgent } from './support/world.js';
 
 /**
  * A watch for a first message under way when Hatchabot restarts (HB-0838):
@@ -51,7 +51,6 @@ async function machine() {
   vi.useFakeTimers({ toFake: ['Date'] });
   const db = new Database(':memory:');
   const provider = new MockProvider();
-  provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
   let knocks: Knock[] = [];
   let looks = 0;
   const shell = provider.execShell.bind(provider);
@@ -219,7 +218,7 @@ describe('through the routes, as src/index.ts starts them (HB-0838)', () => {
       await settle(() => looks > 0);
       // While Hatchabot restarts, the earlier chatter writes, and then the person it waits for.
       knocks = [{ id: EARLIER, code: 'CODE0007' }, { id: GUEST_TG, code: 'CODE0002' }];
-      w = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+      w = await crashWorld(w);
       await w.routes!.resumeOperations();
       // Was: nothing watched the window; their message showed as a knock to approve.
       await settle(() => w.store.getMembership(id, GUEST)?.channelUserId === GUEST_TG);

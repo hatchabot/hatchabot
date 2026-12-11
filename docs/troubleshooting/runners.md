@@ -452,3 +452,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade to the fix and drain again. Drain cancels owed starts on non-busy agents on that machine, including ones already stopped. Retry skipped agents once their work finishes.
 - **Fixed in:** `v2.200.0`.
 - **Code:** `src/orchestrator/machines/hosts.ts` — `drain`; `src/orchestrator/coordination/operations.ts` — `settleStartsOwedOn`; `test/machinesService.test.ts`
+
+### An SSH console forward to a runner's previous endpoint stays open
+
+- **Symptom:** after a runner changes endpoint, Hatchabot uses its new address but an SSH forward to its previous address remains.
+- **Check:** close consoles using the old endpoint, let their requests finish and compare the remaining SSH forward's destination with the runner's current address.
+- **Cause:** earlier releases cached both providers. The old provider still owned the forward.
+- **Fix:** restarting an older control plane releases its forwards. With the fix, resolving the replacement removes the previous provider from the cache and its last user releases its tunnels.
+- **Fixed in:** — pending release (HB-1695).
+- **Code:** `src/providers/resolveProvider.ts` — `resolveProvider`; `src/orchestrator/machines/hostProviders.ts` — `createHostProviders`; `src/providers/localDockerProvider.ts` — `dispose`; `test/appShutdown.test.ts`

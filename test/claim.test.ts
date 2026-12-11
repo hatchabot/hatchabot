@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { parsePairingList, claimFirstContact } from '../src/orchestrator/members/claim.js';
@@ -7,6 +8,7 @@ import { canTransition } from '../src/domain/stateMachine.js';
 import { DISCORD_ID } from './support/fixtures.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 describe('parsePairingList', () => {
   it('parses the 2026.6.11 pairing file shape', () => {
@@ -35,7 +37,7 @@ describe('claimFirstContact', () => {
     const db = new Database(':memory:');
     const store = new Store(db);
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1',
       slug: 'a1',
       workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } },
@@ -51,7 +53,7 @@ describe('claimFirstContact', () => {
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
 
-    provider.execResponses.set('sh', {
+    provider.shellAnswers.set('pairingRequests', {
       code: 0,
       stdout: JSON.stringify({ requests: [{ id: '999', code: 'ZZZZ' }] }),
       stderr: '',
@@ -72,7 +74,7 @@ describe('claimFirstContact', () => {
     const db = new Database(':memory:');
     const store = new Store(db);
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'a1',
       workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } },
       env: {},
@@ -87,7 +89,7 @@ describe('claimFirstContact', () => {
     // invitee — that swap is the two-identities race.
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', channelUserId: '999', status: 'active' });
     store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'invitee', role: 'user', status: 'active' });
-    provider.execResponses.set('sh', {
+    provider.shellAnswers.set('pairingRequests', {
       code: 0, stdout: JSON.stringify({ requests: [{ id: '999', code: 'ZZZZ' }] }), stderr: '',
     });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
@@ -106,7 +108,7 @@ describe('claimFirstContact', () => {
   async function approvalRace(during: (store: Store) => void) {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'a1',
       workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } },
       env: {},
@@ -118,7 +120,7 @@ describe('claimFirstContact', () => {
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'invitee', role: 'user', status: 'active' });
-    provider.execResponses.set('sh', {
+    provider.shellAnswers.set('pairingRequests', {
       code: 0, stdout: JSON.stringify({ requests: [{ id: '4242', code: 'RACE' }] }), stderr: '',
     });
     const exec = provider.exec.bind(provider);
@@ -165,7 +167,7 @@ describe('claimFirstContact', () => {
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
-    provider.execResponses.set('sh', {
+    provider.shellAnswers.set('pairingRequests', {
       code: 0, stdout: JSON.stringify({ requests: [{ id: '777', code: 'AAAA' }] }), stderr: '',
     });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
@@ -174,7 +176,12 @@ describe('claimFirstContact', () => {
     // and the claim completes — a routine rebuild mid-window must not strand.
     let polls = 0;
     const claimed = await claimFirstContact(
-      { store, provider, sleep: async () => { if (++polls === 1) store.setAgentState('a1', 'RUNNING'); } },
+      { store, provider, sleep: async () => {
+        if (++polls === 1) {
+          await provider.start(runtimeRef);
+          store.setAgentState('a1', 'RUNNING');
+        }
+      } },
       { agentId: 'a1', runtimeRef, accountId: 'bot', forUserId: 'u1', timeoutMs: 50, pollIntervalMs: 1 },
     );
     expect(claimed).toBe('777');
@@ -191,7 +198,7 @@ describe('claimFirstContact', () => {
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: '555', code: 'BBBB' }] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [{ id: '555', code: 'BBBB' }] }), stderr: '' });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
     const real = Date.now;
     let clock = real();
@@ -211,6 +218,7 @@ describe('claimFirstContact', () => {
           if (clock - start >= 2 * 60 * MIN && store.getAgent('a1')!.state === 'STOPPED') {
             windowWhileDown = store.pairingWindow('a1', new Date(clock))?.until;
             openedWhileDown = opened();
+            await provider.start(runtimeRef);
             store.setAgentState('a1', 'RUNNING');
           }
         },
@@ -282,7 +290,7 @@ describe('claimFirstContact', () => {
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
     const real = Date.now;
     let clock = real();
     Date.now = () => clock;
@@ -298,7 +306,10 @@ describe('claimFirstContact', () => {
           clock += ms;
           if (store.getAgent('a1')!.state === 'RUNNING') looks.push({ at: clock, listed: store.pairingWindows('a1', new Date(clock)).length > 0 });
           // Down 10 minutes and a bit (a stretch the minute-by-minute renewal falls behind), then up.
-          else if (clock - start >= 10 * MIN + 20_000) store.setAgentState('a1', 'RUNNING');
+          else if (clock - start >= 10 * MIN + 20_000) {
+            await provider.start(runtimeRef);
+            store.setAgentState('a1', 'RUNNING');
+          }
         },
       }, { agentId: 'a1', runtimeRef, accountId: 'bot', forUserId: 'u1', timeoutMs: 30 * MIN, pollIntervalMs: 3000 });
       expect(r).toBeNull();
@@ -335,6 +346,7 @@ describe('claimFirstContact', () => {
           // Ten minutes down, then moved: up on another machine.
           if (clock - start >= 10 * MIN && atMove < 0) {
             store.setAgentHost('a1', 'h2');
+            await provider.start(runtimeRef);
             store.setAgentState('a1', 'RUNNING');
             atMove = provider.execLog.length;
           }
@@ -363,9 +375,11 @@ describe('claimFirstContact', () => {
     const store = new Store(new Database(':memory:'));
     const [oldMachine, newMachine] = [new MockProvider(), new MockProvider()];
     const spec = { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' as const } }, env: {} };
-    const { runtimeRef } = await oldMachine.provision(spec);
+    const { runtimeRef } = await provisionRunning(oldMachine, spec);
     await newMachine.provision(spec);
-    for (const m of [oldMachine, newMachine]) m.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
+    const oldShell = vi.spyOn(oldMachine, 'execShell');
+    const newShell = vi.spyOn(newMachine, 'execShell');
+    for (const m of [oldMachine, newMachine]) m.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING', runtimeRef,
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
@@ -396,28 +410,35 @@ describe('claimFirstContact', () => {
             store.openPairingWindow('a1', new Date(clock + 45 * MIN).toISOString(), 'u1', { expect: '@pat_example', kind: 'telegram' });
           }
           if (at >= 1 * MIN && !op) {
-            op = beginOperation(store, 'move-host', 'a1', { from: 'h', to: 'h2' }, { hostId: 'h2' });
+            op = beginOperation(quietOperations(store), 'move-host', 'a1', { from: 'h', to: 'h2' }, { hostId: 'h2' });
+            await oldMachine.stop(runtimeRef);
             store.setAgentState('a1', 'STOPPED');
             atMove = oldMachine.execLog.length;
+            oldShell.mockClear();
           }
           if (at >= 2 * MIN && op && store.getAgent('a1')!.hostId === 'h' && !upThere && outcome === 'done') store.setAgentHost('a1', 'h2');
           if (outcome === 'undone') {
             if (at >= 2 * MIN && at < 3 * MIN) store.setAgentHost('a1', 'h2');
             if (at >= 3 * MIN && store.getAgent('a1')!.state === 'STOPPED') {
               store.setAgentHost('a1', 'h');
+              await oldMachine.start(runtimeRef);
               store.setAgentState('a1', 'RUNNING');
               op!.rolledBack('The move failed and was undone.');
             }
           } else {
             // Up on the new machine while the move still finishes there.
-            if (at >= 3 * MIN && !upThere) { store.setAgentState('a1', 'RUNNING'); upThere = true; }
+            if (at >= 3 * MIN && !upThere) {
+              await newMachine.start(runtimeRef);
+              store.setAgentState('a1', 'RUNNING');
+              upThere = true;
+            }
             if (at >= 4 * MIN && op && store.activeOperationFor('a1')) op.done('Moved.');
           }
         },
       }, { agentId: 'a1', runtimeRef, accountId: 'bot', forUserId: 'u1', expect: '@pat_example', timeoutMs: 30 * MIN, pollIntervalMs: 3000 });
       expect(r).toBeNull();
     } finally { Date.now = real; }
-    return { store, oldMachine, newMachine, events, atMove, ended, windowAt, MIN };
+    return { store, oldMachine, newMachine, oldShell, newShell, events, atMove, ended, windowAt, MIN };
   }
   const door = (p: MockProvider) => p.execLog.filter((c) => c[0] === 'sh-volume' && c[1]!.includes('"policy":')).map((c) => /"policy":"(\w+)"/.exec(c[1]!)![1]);
 
@@ -428,6 +449,7 @@ describe('claimFirstContact', () => {
     // Open all through the move, and long after it.
     expect(w.windowAt.filter((l) => l.min > 1 && l.min < 20 && !l.open)).toEqual([]);
     // Nothing on the new machine; back on the old one, the door is opened again for the person still awaited.
+    expect(w.newShell).not.toHaveBeenCalled();
     expect(w.newMachine.execLog).toEqual([]);
     expect(door(w.oldMachine).slice(-2)).toEqual(['pairing', 'allowlist']);
   });
@@ -442,6 +464,7 @@ describe('claimFirstContact', () => {
     expect(door(w.newMachine)).toEqual(['allowlist']);
     // Nothing more on the old machine once the move began: no knocks read, no door.
     expect(w.atMove).toBeGreaterThan(0);
+    expect(w.oldShell).not.toHaveBeenCalled();
     expect(w.oldMachine.execLog.slice(w.atMove)).toEqual([]);
   });
 
@@ -466,7 +489,7 @@ describe('claimFirstContact', () => {
     // Someone already let in: the door's rest is the allowlist.
     store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'u2', role: 'user', status: 'active', channelUserId: '4242' });
     // A stranger is first to write once it is up.
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: '777', code: 'CCCC' }] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [{ id: '777', code: 'CCCC' }] }), stderr: '' });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
     const real = Date.now;
     let clock = real();
@@ -481,7 +504,10 @@ describe('claimFirstContact', () => {
         sleep: async (ms) => {
           clock += ms;
           // Two hours down, then it starts.
-          if (clock - start >= 2 * 60 * MIN && store.getAgent('a1')!.state === 'STOPPED') store.setAgentState('a1', 'RUNNING');
+          if (clock - start >= 2 * 60 * MIN && store.getAgent('a1')!.state === 'STOPPED') {
+            await provider.start(runtimeRef);
+            store.setAgentState('a1', 'RUNNING');
+          }
         },
       }, { agentId: 'a1', runtimeRef, accountId: 'bot', forUserId: 'u1', timeoutMs: 30 * MIN, pollIntervalMs: 3000 });
       expect(r).toBeNull();
@@ -536,7 +562,7 @@ describe('claimFirstContact', () => {
   it('a rebuild with 10 s of the window left: the stored window never lapses while it is down, and the door is open again once it is up (HB-0468 review)', async () => {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {},
     });
     store.insertAgent({
@@ -544,7 +570,7 @@ describe('claimFirstContact', () => {
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
     const real = Date.now;
     let clock = real();
     Date.now = () => clock;
@@ -568,10 +594,12 @@ describe('claimFirstContact', () => {
             if (clock - rebuildAt! >= 47_000) {
               listedWhenUp = store.pairingWindows('a1', new Date(clock)).length > 0;
               openedBeforeUp = opened();
+              await provider.start(runtimeRef);
               store.setAgentState('a1', 'RUNNING');
               upAt = clock;
             }
           } else if (rebuildAt === undefined && clock - start >= 30 * MIN - 10_000) {
+            await provider.stop(runtimeRef);
             store.setAgentState('a1', 'REBUILDING');
             rebuildAt = clock;
           }
@@ -646,7 +674,7 @@ describe('claimFirstContact', () => {
   async function owner() {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'a1',
       workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } },
       env: {},
@@ -657,7 +685,7 @@ describe('claimFirstContact', () => {
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: '999', code: 'ZZZZ' }] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [{ id: '999', code: 'ZZZZ' }] }), stderr: '' });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
     return { store, provider, runtimeRef };
   }
@@ -722,7 +750,7 @@ describe('claimFirstContact', () => {
     const db = new Database(':memory:');
     const store = new Store(db);
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a2',
       slug: 'a2',
       workspace: { files: {}, configPatch: { agentId: 'a2', authMode: 'api-key' } },
@@ -754,7 +782,7 @@ describe('claimFirstContact', () => {
     const db = new Database(':memory:');
     const store = new Store(db);
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a4', slug: 'a4',
       workspace: { files: {}, configPatch: { agentId: 'a4', authMode: 'api-key' } },
       env: {},
@@ -767,7 +795,7 @@ describe('claimFirstContact', () => {
     // The owner is in already, so a window that closes shuts the door (allowlist).
     store.insertMembership({ id: 'm1', agentId: 'a4', userId: 'u1', role: 'owner', channelUserId: '31337', status: 'active' });
     store.insertMembership({ id: 'm2', agentId: 'a4', userId: 'guest', role: 'user', status: 'active' });
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
     return { db, store, provider, runtimeRef };
   }
   const guestWindow = (store: Store) => store.pairingWindows('a4', new Date(0)).find((w) => w.seat === Store.pairingSeat('telegram', 'guest'));
@@ -945,12 +973,12 @@ describe('the owner claim never takes a known person (2026-09-25)', () => {
   async function world(kind: 'telegram' | 'discord', requests: Array<{ id: string; code: string }>) {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
     for (const [id, owner] of [['a1', 'u1'], ['b1', 'u2']] as const) {
       store.insertAgent({ id, ownerId: owner, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
       store.insertMembership({ id: `m-${id}`, agentId: id, userId: owner, role: 'owner', status: 'active' });
     }
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests }), stderr: '' });
+    provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests }), stderr: '' });
     provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
     const claim = (extra: Record<string, unknown> = {}) => claimFirstContact(
       { store, provider, sleep: async () => {} },

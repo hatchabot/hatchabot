@@ -1,21 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerAuth, _resetLoginThrottle } from '../src/api/signIn/auth.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
+import { testWorld } from './helpers/testWorld.js';
 import { IdentityVerifier } from '../src/api/signIn/identity.js';
 import { createInvite, checkInvite } from '../src/orchestrator/members/invite.js';
-import { MemSecrets } from './support/world.js';
 
 describe('invites use the same identity admission as sign-in (HB-0689)', () => {
   afterEach(() => { vi.unstubAllEnvs(); _resetLoginThrottle(); });
 
   for (const webChat of [true, false]) {
     it.each(['unverified email', 'excluded email'])(`preserves a ${webChat ? 'web-chat' : 'chat-app'} invitation for a refused %s`, async (why) => {
-      const store = new Store(new Database(':memory:'));
-      const provider = new MockProvider();
+      const { store, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       store.insertAgent({ id: 'a1', ownerId: 'user-owner', name: 'Garden', slug: 'garden', state: 'STOPPED', hostId: 'h1', aiProfileId: 'p1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
       // Asleep: an invite that names nobody may be used on it (stopped by its owner, it is refused: HB-0992).
@@ -23,9 +18,8 @@ describe('invites use the same identity admission as sign-in (HB-0689)', () => {
       let emailVerified = why !== 'unverified email';
       vi.stubEnv('HATCHABOT_ALLOWED_EMAILS', why === 'excluded email' ? 'owner@example.com' : '');
       const verifier = { verify: async () => ({ sub: 'guest', email: 'guest@example.com', emailVerified, expMs: Date.now() + 60_000 }) } as unknown as IdentityVerifier;
-      const f = Fastify();
-      await registerAuth(f, { store, secret: Buffer.alloc(32, 7), mode: 'identity', verifier });
-      await registerRoutes(f, { store, authMode: 'identity', verifier, providers: new Map([['mock', provider]]), secrets: new MemSecrets(), channel: { kind: 'telegram', pool: { availableCount: () => 0, list: () => [] }, release: async () => {} } as never });
+      const signIn = await registerInstallSignIn(f, { store, secret: Buffer.alloc(32, 7), mode: 'identity', verifier });
+      await register({ ...signIn, authMode: 'identity', verifier, channel: { kind: 'telegram', pool: { availableCount: () => 0, list: () => [] }, release: async () => {} } as never });
       const { code } = createInvite(store, 'a1', 'user-owner', undefined, { webChat });
       const session = () => f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'synthetic-identity' } });
       const join = () => f.inject({ method: 'POST', url: '/v1/join', payload: { code, name: 'Guest', idToken: 'synthetic-identity' } });

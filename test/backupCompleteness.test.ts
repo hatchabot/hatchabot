@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,8 @@ import { usableFor } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { backupFacts, doctorReport, type DoctorFacts } from '../src/doctor.js';
 import { FILES_REPLACED_BY } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { withServiceSettings } from '../src/config/liveSettings.js';
+import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
 import { pinDay, systemPathWithout } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
@@ -677,6 +679,38 @@ describe('scripts/backup-volumes.sh: every agent on this machine is in the set, 
     expect(existsSync(old)).toBe(false);
   });
 
+  it('an agent held because its Docker had none of this machine\'s agents (HB-1733) is expected, FAILED or not: its volume missing holds the set incomplete, and the older sets that have its data are kept', () => {
+    const w = scriptWorld(['hatchabot-present-1-vol'], ['docker://hatchabot-present-1', 'docker://hatchabot-held-2']);
+    w.setState('docker://hatchabot-held-2', 'FAILED');
+    const db = new Database(join(w.repo, 'data', 'hatchabot.sqlite'));
+    const id = (db.prepare('SELECT id FROM agents WHERE runtime_ref = ?').get('docker://hatchabot-held-2') as { id: string }).id;
+    db.exec('CREATE TABLE agent_holds (agent_id TEXT, kind TEXT, value TEXT)');
+    db.prepare('INSERT INTO agent_holds VALUES (?, ?, ?)').run(id, 'docker-elsewhere', '{"was":"FAILED","at":"2026-12-10T03:00:00.000Z"}');
+    db.close();
+    const old = w.oldSet(['hatchabot.sqlite', 'hatchabot-held-2-vol.tgz']);
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).not.toMatch(/hatchabot-held-2-vol: its agent failed to start/);
+    expect(w.record()).toMatchObject({ state: 'incomplete', missing: ['hatchabot-held-2-vol'] });
+    expect(existsSync(join(old, 'hatchabot-held-2-vol.tgz'))).toBe(true);
+  });
+
+  it('an agent whose own failed first setup purged its volume (HB-1733 review 1) does not hold every set back through its Retry (PROVISIONING, waiting for its bot)', () => {
+    const w = scriptWorld(['hatchabot-present-1-vol'], ['docker://hatchabot-present-1', 'docker://hatchabot-never-2']);
+    w.setState('docker://hatchabot-never-2', 'PROVISIONING');
+    const db = new Database(join(w.repo, 'data', 'hatchabot.sqlite'));
+    const id = (db.prepare('SELECT id FROM agents WHERE runtime_ref = ?').get('docker://hatchabot-never-2') as { id: string }).id;
+    db.exec('CREATE TABLE IF NOT EXISTS agent_holds (agent_id TEXT, kind TEXT, value TEXT)');
+    db.prepare('INSERT INTO agent_holds VALUES (?, ?, ?)').run(id, 'setup-purged', '2026-12-10T03:00:00.000Z');
+    db.close();
+    const old = w.oldSet(['hatchabot.sqlite']);
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/hatchabot-never-2-vol: its agent failed to start and has no volume/);
+    expect(w.record()).toMatchObject({ state: 'complete', missing: [] });
+    expect(existsSync(old)).toBe(false);
+  });
+
   it('a local agent without its volume, the rest on runners: the runner is still archived, the set is incomplete', () => {
     const w = scriptWorld([], ['docker://hatchabot-kitchen-1']);
     w.onRunners([['ssh://laptop.test', 'docker://hatchabot-notes-3']]);
@@ -686,6 +720,151 @@ describe('scripts/backup-volumes.sh: every agent on this machine is in the set, 
     expect(existsSync(join(w.setDir(), 'hatchabot-notes-3-vol.tgz'))).toBe(true);
     expect(w.record()).toMatchObject({ state: 'incomplete', volumes: 1, missing: ['hatchabot-kitchen-1-vol'] });
     expect(existsSync(old)).toBe(true);
+  });
+});
+
+/**
+ * Docker Engine and Docker Desktop on one Linux machine, in front of a
+ * world's docker (HB-1728): the client picks a daemon as the docker CLI does
+ * (`-H`, DOCKER_HOST, DOCKER_CONTEXT, then the current context, the file
+ * `current-context`). `default`, or an address, is the Engine, where the
+ * agents' volumes are (the world's docker answers); `desktop-linux` is
+ * Docker Desktop, which has none. Any other context the client does not
+ * have. `calls`: the daemon each call went to.
+ */
+function twoDaemons(w: ReturnType<typeof scriptWorld>) {
+  const current = join(w.root, 'current-context'), log = join(w.root, 'contexts.log');
+  writeFileSync(current, 'default\n');
+  const world = join(w.bin, 'docker-world');
+  writeFileSync(world, readFileSync(join(w.bin, 'docker')), { mode: 0o755 });
+  writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
+if [ "$1" = -H ]; then to=$2
+elif [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST
+elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT
+else read -r to < '${current}'; fi
+echo "$to|$*" >> '${log}'
+if [ "$1 $2" = 'context inspect' ]; then
+  name="\${5:-$to}"
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+case "$to" in
+  default|*://*) exec '${world}' "$@" ;;
+  desktop-linux) case "$1 $2" in "image inspect") exit 0 ;; "info --format") echo '[name=seccomp name=cgroupns]' ;; esac; exit 0 ;;
+  *) echo "context \\"$to\\": context not found: fixture" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  return {
+    switchTo: (name: string) => writeFileSync(current, `${name}\n`),
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
+      .map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) })),
+    /** The service's start, as it pins the current context: the same writer, on this machine's client. */
+    started: () => withServiceSettings(() => pinDockerContext({ PATH: `${w.bin}:/usr/bin:/bin`, HOME: w.root }, { info() {}, warn() {} },
+      { record: contextRecordPath(join(w.repo, 'data', 'hatchabot.sqlite')) })),
+  };
+}
+
+describe('scripts/backup-volumes.sh goes to the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+  const VOLS = ['hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol'];
+  const REFS = ['docker://hatchabot-kitchen-1', 'docker://hatchabot-garden-2'];
+
+  it('after Docker Desktop made its context current, the nightly set still takes every agent\'s volume from Docker Engine, complete', async () => {
+    const w = scriptWorld(VOLS, REFS);
+    const d = twoDaemons(w);
+    expect((await d.started()).context()).toBe('default');
+    // Docker Desktop opens on this Linux machine, and makes its context the current one.
+    d.switchTo('desktop-linux');
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.record()).toMatchObject({ state: 'complete', volumes: 2, missing: [] });
+    for (const v of VOLS) expect(existsSync(join(w.setDir(), `${v}.tgz`)), v).toBe(true);
+    // The record's context checked (the client's config only), then every call to the Engine.
+    const after = d.calls().filter((c) => c.args !== 'context inspect --format {{.Name}}');
+    expect(after[0]).toEqual({ to: 'desktop-linux', args: 'context inspect --format {{.Name}} default' });
+    expect(after.slice(1).filter((c) => c.to !== 'default')).toEqual([]);
+    expect(after.slice(1).map((c) => c.args)).toEqual(expect.arrayContaining(['volume ls -q']));
+    expect(r.stderr).not.toMatch(/docker context/);
+  });
+
+  it('a restart after Docker Desktop made its context current stays on Docker Engine, and the next set is complete from there; a set never holds the record, so a restore elsewhere brings no context with it (HB-1732)', async () => {
+    const w = scriptWorld(VOLS, REFS);
+    const d = twoDaemons(w);
+    await d.started();
+    d.switchTo('desktop-linux');
+    // The restart (an upgrade, a reboot): the same writer and reader as the service's start.
+    expect((await d.started()).context()).toBe('default');
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.record()).toMatchObject({ state: 'complete', volumes: 2, missing: [] });
+    expect(d.calls().filter((c) => !c.args.startsWith('context ') && c.to !== 'default')).toEqual([]);
+    // The set holds the database and the volumes, never the record beside the database: this machine's Docker
+    // is this machine's, and a database restored from the set on another starts on the context current there.
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite.docker-context'))).toBe(true);
+    expect(readdirSync(w.setDir()).filter((f) => f.includes('docker-context'))).toEqual([]);
+  });
+
+  it.each([
+    ['DOCKER_CONTEXT=desktop-linux in .env', { env: 'DOCKER_CONTEXT=desktop-linux\n' }, 'desktop-linux'],
+    ['DOCKER_HOST in the environment', { run: { DOCKER_HOST: 'unix:///made-up/engine.sock' } }, 'unix:///made-up/engine.sock'],
+  ] as const)('%s wins over the record, as it does for the service', async (_, set, to) => {
+    const w = scriptWorld(VOLS, REFS);
+    const d = twoDaemons(w);
+    await d.started();
+    d.switchTo('desktop-linux');
+    if ('env' in set) writeFileSync(join(w.repo, '.env'), `${readFileSync(join(w.repo, '.env'), 'utf8')}${set.env}`);
+    const r = w.run('run' in set ? set.run : {});
+    expect(new Set(d.calls().filter((c) => !c.args.startsWith('context ')).map((c) => c.to))).toEqual(new Set([to]));
+    expect(d.calls().filter((c) => c.args.startsWith('context inspect --format {{.Name}} '))).toEqual([]);
+    // Docker Desktop has none of the agents' volumes: a set from it is incomplete, as before.
+    if (to === 'desktop-linux') expect(w.record()).toMatchObject({ state: 'incomplete', missing: VOLS });
+    else expect(r.status, r.stdout + r.stderr).toBe(0);
+  });
+
+  it('a record naming a context the client no longer has leaves the run on the current one, and it says so', () => {
+    const w = scriptWorld(VOLS, REFS);
+    const d = twoDaemons(w);
+    const record = join(w.repo, 'data', 'hatchabot.sqlite.docker-context');
+    writeFileSync(record, 'made-up-gone\n');
+    d.switchTo('desktop-linux');
+    const r = w.run();
+    expect(r.stderr).toContain(`  ⚠ The docker context "made-up-gone" Hatchabot's service runs its agents on (data/hatchabot.sqlite.docker-context) is not in the docker client now (context "made-up-gone": context not found: fixture): this run goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept, for when it is back. If it is gone for good, set DOCKER_CONTEXT=<the context to use> in .env, then restart Hatchabot.`);
+    expect(new Set(d.calls().filter((c) => !c.args.startsWith('context ')).map((c) => c.to))).toEqual(new Set(['desktop-linux']));
+    expect(w.record()).toMatchObject({ state: 'incomplete', missing: VOLS });
+    // A first line that is no name is never handed to the client.
+    writeFileSync(record, '--host=tcp://fixture.invalid\n');
+    const again = w.run();
+    expect(again.stderr).toContain(`  ⚠ The record of the docker context Hatchabot's service runs its agents on (data/hatchabot.sqlite.docker-context) names "--host=tcp://fixture.invalid", which is no docker context name: this run goes to the docker CLI's current context instead, as the service's next start does, which writes down the context it pins in its place. Or set DOCKER_CONTEXT in .env.`);
+    expect(d.calls().filter((c) => c.args.includes('fixture.invalid'))).toEqual([]);
+    // Read only from a regular file of at most 4096 bytes, as the app reads it: a FIFO is never waited on (HB-1728 review).
+    for (const [made, why] of [[() => execFileSync('mkfifo', [record]), 'not a regular file'], [() => writeFileSync(record, `default\n${'#'.repeat(4096)}\n`), 'larger than 4096 bytes']] as const) {
+      rmSync(record, { force: true });
+      made();
+      const r3 = w.run();
+      expect(r3.stderr).toContain(`  ⚠ The record of the docker context Hatchabot's service runs its agents on (data/hatchabot.sqlite.docker-context) cannot be read (${why}): this run goes to the docker CLI's current context instead`);
+    }
+  });
+
+  it.each([
+    ['killed at its time limit', 'exec sleep 30', 'docker context inspect did not answer in 10 s'],
+    ['its own words that are not that it lacks the context', "echo 'made-up: config.json: resource temporarily unavailable' >&2; exit 1", 'made-up: config.json: resource temporarily unavailable'],
+    ['an older client\'s words that it lacks another context', "echo 'context \"desktop-linux\": context not found: fixture' >&2; exit 1", 'context "desktop-linux": context not found: fixture'],
+    ['an answer that is not the name', 'echo made-up-other; exit 0', 'made-up-other'],
+  ] as const)('a record whose context the client does not confirm (%s) keeps the run on it, as the service is, and it says so; only the client\'s word that it lacks that context moves the run (HB-1732 review)', (_, ask, why) => {
+    const w = scriptWorld(VOLS, REFS);
+    const d = twoDaemons(w);
+    writeFileSync(join(w.repo, 'data', 'hatchabot.sqlite.docker-context'), 'default\n');
+    d.switchTo('desktop-linux');
+    // The named ask fails this way; every other call as before.
+    const docker = join(w.bin, 'docker');
+    writeFileSync(docker, readFileSync(docker, 'utf8').replace('if [ "$1 $2" = \'context inspect\' ]; then\n', `if [ "$1 $2" = 'context inspect' ] && [ $# -ge 5 ]; then ${ask}; fi\nif [ "$1 $2" = 'context inspect' ]; then\n`));
+    // A time limit of a second, as the shell's timeout is asked for ten.
+    const real = execFileSync('sh', ['-c', 'command -v timeout'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(w.bin, 'timeout'), `#!/usr/bin/env bash\no=(); while :; do case "$1" in -k) o=(-k 1); shift 2 ;; *) break ;; esac; done\nd="$1"; shift; [ "$d" != 10 ] || d=1\nexec "${real}" "\${o[@]}" "$d" "$@"\n`, { mode: 0o755 });
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain(`  ⚠ The docker client did not confirm the docker context "default" Hatchabot's service runs its agents on (data/hatchabot.sqlite.docker-context) (${why}): this run goes to it all the same, as the service does.`);
+    expect(new Set(d.calls().filter((c) => !c.args.startsWith('context ')).map((c) => c.to))).toEqual(new Set(['default']));
+    expect(w.record()).toMatchObject({ state: 'complete', missing: [] });
   });
 });
 

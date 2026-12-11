@@ -1,15 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { join, resolve } from 'node:path';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { testWorld } from './helpers/testWorld.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { PUBLIC_RULES, publicClassFor, publicClassTable, publicRuleFor, type PublicClass } from '../src/api/publicRoutes.js';
 import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 
@@ -31,13 +28,10 @@ beforeAll(async () => {
   process.env.HATCHABOT_PUBLIC_URL = 'https://box.example.com';
   try {
     for (const mode of ['accounts', 'identity', 'password'] as const) {
-      const store = new Store(new Database(':memory:'));
-      const app = Fastify();
+      const { store, f: app, register } = testWorld({ secrets: { put: async () => {}, get: async () => '', delete: async () => {} } });
       app.addHook('onRoute', (r) => { for (const m of [r.method].flat()) routes.add(`${m} ${r.url}`); });
-      await registerAuth(app, { password: 'x', secret: Buffer.alloc(32, 1), mode, store, verifier: { verify: async () => { throw new Error('unused'); } } as never });
-      await registerRoutes(app, {
-        store, secrets: { put: async () => {}, get: async () => '', delete: async () => {} } as never,
-        providers: new Map([['mock', new MockProvider()]]),
+      const signIn = await registerInstallSignIn(app, { password: 'x', secret: Buffer.alloc(32, 1), mode, store, verifier: { verify: async () => { throw new Error('unused'); } } as never });
+      await register({ ...signIn,
         channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
         authMode: mode,
         webIndexPath: resolve(import.meta.dirname, '../web/index.html'),
@@ -61,7 +55,7 @@ const all = () => [...routes].sort();
 describe('public route classification', () => {
   it('found the app (a sweep over nothing proves nothing)', () => {
     expect(routes.size).toBeGreaterThan(300);
-    for (const must of ['GET /', 'GET /join/:code', 'GET /signin/link', 'POST /v1/login', 'POST /v1/session', 'POST /v1/second-factor/verify', 'POST /v1/public-access/on', 'GET /v1/agents/:id/ui/*']) {
+    for (const must of ['GET /', 'GET /join/:code', 'GET /signin/link', 'POST /v1/login', 'POST /v1/session', 'POST /v1/second-factor/verify', 'POST /v1/public-access/on', 'GET /v1/agents/:id/console-ui/*']) {
       expect(routes.has(must), must).toBe(true);
     }
   });

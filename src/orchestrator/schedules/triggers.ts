@@ -1,6 +1,8 @@
+import type { RuntimeProvider } from '../../providers/provider.js';
+import type { Store } from '../../store/store.js';
 import { keyedLock } from '../../util/queues.js';
 import { isBusy } from '../coordination/busy.js';
-import type { SchedulesDeps } from './schedules.js';
+import type { Trace } from '../coordination/trace.js';
 
 /**
  * Event-triggered tasks: the agent's permission to run them, saved on its
@@ -17,7 +19,20 @@ export interface CronTriggers {
   applyCronTriggers(agentId: string, ownObligation?: string): Promise<string | undefined>;
 }
 
-export function createCronTriggers(deps: SchedulesDeps): CronTriggers {
+/** What the permission's write takes of the store: the agent, and its rebuild mark; nothing else (test/cronMarkStore.test.ts). */
+export type TriggersStore = Pick<Store, 'getAgent' | 'setRebuildOnStart'>;
+
+export interface CronTriggersDeps {
+  store: TriggersStore;
+  providerFor: (hostId: string) => RuntimeProvider;
+  trace: Trace;
+  /** The agent is deleted or being deleted, so nothing more is stored for it. */
+  agentGone: (id: string) => boolean;
+  /** Mark a rebuild for the agent's next start or wake and return the stamp. */
+  oweRebuild: (agentId: string) => string;
+}
+
+export function createCronTriggers(deps: CronTriggersDeps): CronTriggers {
   const { store, providerFor, trace, agentGone, oweRebuild } = deps;
 
   /** Concurrent toggles apply the latest saved permission in order. A failed

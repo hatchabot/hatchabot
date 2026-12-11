@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
@@ -23,6 +23,41 @@ function load(names: string[]) {
 }
 
 const ORIGIN = 'http://localhost:8080';
+function launchCheck(serviceWorker: object) {
+  return runInNewContext(readFileSync('web/app/console-workers.js', 'utf8') + '\nconsoleWorkerProblem', {
+    URL, location: new URL('/', ORIGIN), navigator: { serviceWorker },
+  }) as (id: string) => Promise<string | undefined>;
+}
+
+describe('the console launch after a browser upgrade', () => {
+  it('removes overlapping legacy registrations and requires a new page before launching', async () => {
+    const worker = (path: string) => ({ scriptURL: ORIGIN + path });
+    const registration = (scope: string, script: string, state: string) => ({
+      scope: ORIGIN + scope, [state]: worker(script), unregister: vi.fn(async () => true),
+    });
+    const shell = registration('/', '/sw.js', 'active');
+    const sibling = registration('/v1/agents/b/', '/v1/agents/b/ui/sw.js', 'active');
+    const parent = registration('/v1/agents/a/', '/v1/agents/a/ui/older-worker.js?v=2', 'active');
+    const nested = registration('/v1/agents/a/console-ui/assets/', '/v1/agents/b/ui/jobs.js', 'waiting');
+    const broad = registration('/v1/', '/v1/agents/b/ui/worker.js', 'installing');
+    let registrations = [shell, sibling, parent, nested, broad];
+    const workers = { controller: worker('/sw.js'), getRegistrations: async () => registrations };
+    const check = launchCheck(workers);
+    expect(await check('a')).toMatch(/close.*reopen/i);
+    for (const r of [parent, nested, broad]) expect(r.unregister).toHaveBeenCalledOnce();
+    for (const r of [shell, sibling]) expect(r.unregister).not.toHaveBeenCalled();
+    registrations = [shell, sibling];
+    expect(await check('a')).toMatch(/close.*reopen/i);
+    expect(await launchCheck(workers)('a')).toBeUndefined();
+  });
+
+  it('blocks a page still controlled by a legacy worker and a failed registration check', async () => {
+    const controller = { scriptURL: ORIGIN + '/v1/agents/a/ui/old.js' };
+    expect(await launchCheck({ controller, getRegistrations: async () => [] })('a')).toMatch(/close.*reopen/i);
+    expect(await launchCheck({ getRegistrations: async () => { throw new Error('unavailable'); } })('a')).toMatch(/browser/i);
+  });
+});
+
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 type Net = { ok: boolean; redirected?: boolean; body: string; cacheControl?: string } | 'offline';
 type Answer = { body?: string; cached?: boolean } | undefined;

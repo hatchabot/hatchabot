@@ -1,30 +1,20 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
+import { describe, expect, it } from 'vitest';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { createAgentRecord, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Telegram is optional: an agent can be web-only (talked to in Hatchabot's own
  * console), gain a bot later, or give its bot back.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
-afterEach(() => { vi.restoreAllMocks(); });
 
 function channel(opts: { empty?: boolean } = {}) {
   const released: Array<{ id: string; reason?: string }> = [];
@@ -64,13 +54,13 @@ function channel(opts: { empty?: boolean } = {}) {
 }
 
 function base() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const world = testWorld();
+  const { store, secrets } = world;
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   void secrets.put('ai/p1', 'sk-test');
   void secrets.put('chan/pool', '1:pooltoken');
-  return { store, secrets };
+  return world;
 }
 
 describe('provisioning a web-only agent', () => {
@@ -78,7 +68,7 @@ describe('provisioning a web-only agent', () => {
     const { store, secrets } = base();
     const chan = channel();
     const provider = new MockProvider();
-    const deps = { store, secrets, provider, channel: chan as unknown as ChannelProvisioner, sleep: async () => {} };
+    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: chan as unknown as ChannelProvisioner, sleep: async () => {} };
     const agent = createAgentRecord(store, { ownerId: OWNER, name: 'Notes', aiProfileId: 'p1', hostId: 'h1' });
     store.setAgentWebOnly(agent.id, true);
     const res = await runProvisionSteps(deps, agent.id);
@@ -91,17 +81,16 @@ describe('provisioning a web-only agent', () => {
 
   it('an agent that is NOT web-only still refuses to build without a bot', async () => {
     const { store, secrets } = base();
-    const deps = { store, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {} };
+    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {} };
     const agent = createAgentRecord(store, { ownerId: OWNER, name: 'Notes', aiProfileId: 'p1', hostId: 'h1' });
     await expect(buildRuntimeSpec(deps, agent.id)).rejects.toThrow(/no channel/);
   });
 });
 
-async function api(opts: { empty?: boolean } = {}) {
-  const { store, secrets } = base();
+async function api(opts: { empty?: boolean; oauthFetch?: typeof fetch } = {}) {
+  const { store, secrets, f, register } = base();
   const chan = channel(opts);
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: chan as any });
+  await register({ channel: chan as any, oauthFetch: opts.oauthFetch });
   const add = (id: string, webOnly: boolean) => store.insertAgent({
     id, ownerId: OWNER, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'mock://' + id,
     persona: '', sharedMemory: true, webOnly, createdAt: 'now', updatedAt: 'now',
@@ -152,7 +141,13 @@ describe('create, add and remove Telegram', () => {
   });
 
   it('with an empty pool, asks for a token — then takes one', async () => {
-    const { store, f, add } = await api({ empty: true });
+    // The route asks Telegram before it holds the token.
+    const fetchCalls: string[] = [];
+    const oauthFetch: typeof fetch = async (input) => {
+      fetchCalls.push(String(input));
+      return new Response(JSON.stringify({ ok: true, result: { username: 'mybot' } }));
+    };
+    const { store, f, add } = await api({ empty: true, oauthFetch });
     add('b1', true);
     let r = await f.inject({ method: 'POST', url: '/v1/agents/b1/telegram', headers: H, payload: {} });
     expect(r.statusCode).toBe(409);
@@ -160,10 +155,10 @@ describe('create, add and remove Telegram', () => {
     expect(store.getChannelForAgent('b1')).toBeUndefined();
     r = await f.inject({ method: 'POST', url: '/v1/agents/b1/telegram', headers: H, payload: { token: 'nope' } });
     expect(r.statusCode).toBe(400);
-    // The route asks Telegram itself before the token is held (twelfth review of fix/r3-cli).
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { username: 'mybot' } })));
+    expect(fetchCalls).toEqual([]);
     r = await f.inject({ method: 'POST', url: '/v1/agents/b1/telegram', headers: H, payload: { token: '123:abc' } });
     expect(r.statusCode).toBe(202);
+    expect(fetchCalls).toEqual(['https://api.telegram.org/bot123:abc/getMe']);
     expect(store.getChannelForAgent('b1')?.accountId).toBe('mybot');
   });
 

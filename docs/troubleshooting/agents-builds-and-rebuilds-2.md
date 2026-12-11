@@ -556,7 +556,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a one-shot whose call had ended (a timeout, a restart) went on writing the agent's files. Before the fix, edits, config writes and an adopt's copy wrote alongside it, so the two could interleave; only a restore looked for one first.
 - **Fix:** upgrade. A write now removes such a one-shot first. Only one Docker says writes there is removed: readers (the nightly backup, a copy being taken, a Download) are left alone, and so are this service's own writes under way. A one-shot Docker does not say how it mounts the volume is left alone too: when the look at the mounts fails or runs out of time, the write goes ahead as for a listing that failed (below, "how … mount its files could not be read"); when Docker answers without it, see "couldn't check what else is writing to its files" below. It looks the first time it writes to an agent after the service starts, and again only after a write there timed out, was cut off, or ended in an error with its one-shot still there (a dropped link to a runner exits 255), so most writes cost no extra docker call. When the one-shot cannot be removed, nothing is written and the message names it: wait a few minutes and try again, or remove it with `docker rm -f <name>`. When the list of containers cannot be read, the write goes ahead, the agent's activity says "the copies that might still be writing there could not be listed; written anyway", and writes there go ahead without asking for five minutes (or until a write there is given up), then ask again (said once until a listing works).
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/providers/localDockerProvider.ts` — `#clearVolumeWriters`, `#everydayWrite`, `#runOneShot`, `#runStdin`, `#oneShotExit`, `#track`, `#gaveUpOn`, `#endedBadly`, `setVolumeEventSink`, `execShellOnVolume`, `writeToVolume`, `importWorkspace`, `#seed`; `src/orchestrator/coordination/operations.ts` — `runtimeEventLog`
+- **Code:** `src/providers/localDockerProvider.ts` — `#clearVolumeWriters`, `#everydayWrite`, `#runOneShot`, `#runStdin`, `#oneShotExit`, `#track`, `#gaveUpOn`, `#endedBadly`, `execShellOnVolume`, `writeToVolume`, `importWorkspace`, `#seed`; `src/orchestrator/machines/hostProviders.ts` — `createRuntimeEventLog`
+
+### A volume writer warning is missing from Activity or appears on another agent
+- **Check:** Find `volume.writers_unlisted` in the service journal. Compare its runtime ref and time with the first provision of the agent, or check whether two agents have that container name on different Docker hosts. For an embedded route mount, check whether the Files upload reused a runner provider built for another mount.
+- **Cause:** The service looked for an active agent by container name alone. First provision checked for writers before saving the ref. A name used on two hosts could match the other agent first. A runner reused from another mount could send the warning to that mount’s journal and database.
+- **Fix:** Upgrade to a release containing the fix. New provisioning warnings use the agent ID already known to setup. Later warnings use both the host and the runtime ref. If you supply a runner cache to a standalone mount, pass a factory as its remoteProviders option. Construct each cached Docker provider with the callback the factory receives for that host.
+- **Fixed in:** — (unreleased, HB-1654)
+- **Code:** `src/providers/localDockerProvider.ts` — `provision`, `#clearVolumeWriters`; `src/orchestrator/machines/hostProviders.ts` — `createRuntimeEventLog`
 
 ### A Files edit, a setting or an adopt fails with "a restore is running on this agent's files; try again when it ends"
 - **Check:** the agent is being restored from a snapshot or a backup, or brought in by a move or an import, right now: its activity shows the restore under way.
@@ -688,7 +695,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the start's pass waited for every agent's operations to be settled before putting on any owed model.
 - **Fix:** before upgrading, wait, or rebuild the agent. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0839).
-- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/lifecycle/operationsResume.ts` — `startResumeOperations`, `settledFor`; `src/orchestrator/lifecycle/agentSettings.ts` — `resume`
+- **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`; `src/orchestrator/lifecycle/operationsResume.ts` — `startResumeOperations`, `settledFor`; `src/orchestrator/lifecycle/agentSettings.ts` — `resume`
 
 ### An agent started just before a restart still has a removed account
 - **Symptom:** an agent started just before a restart still uses a Google account or repo source removed while it was stopped, and Access overview says the removal has been pending for over a day.
@@ -696,7 +703,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** what follows a Start ran only in memory.
 - **Fix:** before upgrading, stop and start the agent. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0833).
-- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/lifecycle/afterStart.ts` — `owedAfterStart`, `clearPinsWhenUp`
+- **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`; `src/orchestrator/lifecycle/afterStart.ts` — `owedAfterStart`, `clearPinsWhenUp`
 
 ### An agent will not start after a docker network prune
 - **Symptom:** waking or starting an agent fails with "The agent could not start. Try again?", and the detail says "network <long id> not found", often after `docker network prune` or `docker system prune`; or a management agent will not start with "The management agent is on no network (its network was removed, a docker network prune?), and it could not be put back on its own. Rebuild it."
@@ -720,7 +727,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** your Stop, and a drain's stop of each agent, made the stop yours (so the end of the budget's pause starts nothing) only after Docker had stopped the container. A restart in that stop left the pause the budget's, and the next budget pass started what you had stopped.
 - **Fix:** before upgrading, stop the agent again; with no restart during that stop, it stays stopped. After upgrading, the stop is yours before Docker is asked, so a restart in the middle changes nothing.
 - **Fixed in:** `v2.193.0` (HB-1480; a runner's drain, HB-1517).
-- **Code:** `src/orchestrator/lifecycle/power.ts` — `stopRunning`; `src/orchestrator/machines/hosts.ts` — `createHosts`, `drain`; `src/orchestrator/usage/monthlyBudgets.ts` — `disownPauseOnStop`; `src/store/store.ts` — `disownBudgetPause`
+- **Code:** `src/orchestrator/lifecycle/power.ts` — `stopRunning`; `src/orchestrator/machines/hosts.ts` — `createHosts`, `drain`; `src/orchestrator/usage/monthlyBudgets.ts` — `disownPauseOnStop`; `src/store/budgetStore.ts` — `disownBudgetPause`
 
 ### An agent starts again by itself right after you stopped it, just after Hatchabot restarted, or its timeline says "Cannot start while RUNNING"
 - **Symptom:** soon after Hatchabot started (an upgrade, a reboot), you pressed Start on an agent and then Stop, and a moment later it started again by itself. Or you pressed Start only, and its timeline shows a failed start just after your own, "Cannot start while RUNNING" or "Another operation is already running on this agent.", and the operation's outcome says it was not started though it is running.
@@ -809,3 +816,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade to the fix. Access is rechecked just before dispatch and the instructions use current action permission. A refusal releases the pending hourly slot. A consult already dispatched cannot be recalled by this check.
 - **Fixed in:** `v2.200.0`.
 - **Code:** `src/orchestrator/consult/consults.ts` — `consultHeld`; `test/consultService.test.ts`; `scripts/public-access-mutants.mjs`
+
+### An Extra credential with a line break is refused, an import leaves one out, or the agent's activity says "built without its variable …"
+- **Check:** Advanced → Extra credentials refuses a value with "The value of "DOCKER_…" can't have a line break: under that name the docker client that builds the agent would take it as its own setting"; an import's answer lists the variable under `envNotImported` and the agent's activity says "imported without its variable …"; or the agent's activity after a build says "built without its variable …". The names are those that start with `DOCKER_`, `GO` or `SSH_`, and `LOCALDOMAIN`, `RES_OPTIONS`, `HOSTALIASES`, `GLIBC_TUNABLES` and `DISPLAY` (in capitals, as the client reads them).
+- **Cause:** a value with a line break (a PEM, a pretty-printed JSON key) cannot go in the env file Docker hands the container, so it reaches the agent through the docker client's own environment, which the client also reads (HB-1727). Under one of those names it would be a setting of the client that builds the agent (`DOCKER_HOST` choosing the Docker it is made on), not only the agent's. A one-line value goes in the env file, which only the container reads: under any name it is the agent's alone, `DOCKER_PASSWORD` included. A value an older release stored under such a name, or under one Hatchabot manages (`HOME`, `LD_PRELOAD`) or the service has already, is left out when the agent is built; an import (a Download, a Rehost) takes the agent in without it.
+- **Fix:** put the value on one line (a JSON key compacted, a PEM base64-encoded), or give it a name that does not start with `DOCKER_`, `GO` or `SSH_` (and is not one of the names above), under Advanced → Extra credentials; then rebuild the agent. For an imported agent, add the variable again that way.
+- **Fixed in:** — (HB-1727, pending release)
+- **Code:** `src/domain/envPolicy.ts` — `CLIENT_READ_ENV`, `clientEnvProblem`, `keptFromClient`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/providers/localDockerProvider.ts` — `#withEnvFile`

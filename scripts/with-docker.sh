@@ -25,11 +25,34 @@ if [ "${HATCHABOT_IN_DOCKER_GROUP:-}" = 1 ] || ! command -v sg >/dev/null 2>&1; 
 # runs in the background, and a watcher ends it after 5 s (TERM, 143), then
 # 2 s on (KILL, 137). The watcher has no output of its own: one left sleeping
 # holds no pipe open.
-RC=0
+# The probe asks the Docker the service runs its agents on (HB-1732 review):
+# the docker context its start wrote down beside its database
+# (service_docker_context, scripts/service-env.sh), unless DOCKER_HOST or
+# DOCKER_CONTEXT is set (the units' EnvironmentFile gives .env's). It asked
+# the docker CLI's current context: after Docker Desktop opened on Linux,
+# Desktop's socket (this user's own) let the probe in, the command started
+# without the docker group, and every call to Docker Engine, where the
+# service stays, was refused. Only the probe: the command is started with
+# the environment as it was, and the service pins the context itself. The
+# database is the one the environment names (the units read .env), else the
+# default; the record's words are the service's to say, not the probe's.
+# The ask has the probe's own 5 s, and with neither timeout nor gtimeout the
+# record is not read: the ask would have no deadline, and could hold the
+# service's start for good (HB-1732 review 2).
 TIMEOUT="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
-if [ -n "$TIMEOUT" ]; then "$TIMEOUT" -k 2 5 docker info >/dev/null 2>&1 || RC=$?
+PROBE_CMD=(docker info)
+if [ -n "$TIMEOUT" ] && [ -r "$(dirname "$0")/service-env.sh" ]; then
+  PROBE_CONTEXT="$( . "$(dirname "$0")/service-env.sh" >/dev/null 2>&1 && declare -F service_env_end >/dev/null || exit 0
+    db="${HATCHABOT_DB:-${AGENTCLAW_DB:-data/hatchabot.sqlite}}"
+    [ -n "${HATCHABOT_DB:-}${AGENTCLAW_DB:-}" ] || [ -f "$db" ] || [ ! -f data/agentclaw.sqlite ] || db=data/agentclaw.sqlite
+    service_docker_context "$db" "" 5 2>/dev/null || true
+    printf '%s' "${DOCKER_CONTEXT:-}" )" || PROBE_CONTEXT=""
+  [ -z "$PROBE_CONTEXT" ] || [ "$PROBE_CONTEXT" = "${DOCKER_CONTEXT:-}" ] || PROBE_CMD=(env "DOCKER_CONTEXT=$PROBE_CONTEXT" docker info)
+fi
+RC=0
+if [ -n "$TIMEOUT" ]; then "$TIMEOUT" -k 2 5 "${PROBE_CMD[@]}" >/dev/null 2>&1 || RC=$?
 else
-  docker info >/dev/null 2>&1 &
+  "${PROBE_CMD[@]}" >/dev/null 2>&1 &
   PROBE=$!
   # Ended, it ends every sleep it started and is waited for: killed alone, it
   # left its sleep running, and itself a zombie under the command exec'd

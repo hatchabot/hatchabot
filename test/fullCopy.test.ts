@@ -17,6 +17,8 @@ import { ranOnAnEarlierSource } from '../src/orchestrator/usage/usageReadings.js
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 async function installation(owner: string, sourceId = 'p1') {
   const store = new Store(new Database(':memory:'));
@@ -25,7 +27,7 @@ async function installation(owner: string, sourceId = 'p1') {
   store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'Family box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: sourceId, ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: `ai/${sourceId}`, createdAt: 'now' });
   await secrets.put(`ai/${sourceId}`, 'fixture-value');
-  return { store, secrets, provider, deps: { store, secrets, provider, channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} } };
+  return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} } };
 }
 
 const APP = parseManifest(JSON.stringify({ app: 'garden-log', name: 'Garden log', tasks: [{ name: 'daily', every: '1d', command: ['garden-log', 'run'] }] }));
@@ -124,7 +126,7 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
 afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
 
 describe('a downloaded copy keeps its bot when the stopped original is deleted or archived (audit #099)', () => {
-  const deps = (w: World) => ({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+  const deps = (w: World) => ({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
   /** The real pool behind the world's channel; every call to Telegram is recorded, none is made. */
   function realPool(w: World) {
     const calls: string[] = [];

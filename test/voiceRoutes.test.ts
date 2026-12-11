@@ -6,6 +6,7 @@ import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { voiceNetworkReady } from '../src/orchestrator/voice/voiceNetwork.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const opened: World[] = [];
 const releasePending: Array<() => void> = [];
@@ -141,7 +142,7 @@ describe('GET /v1/agents/:id/voice', () => {
   it.each(['PROVISIONING', 'REBUILDING', 'lock', 'operation'] as const)('reports %s as busy without contacting the runtime', async (kind) => {
     const w = await ready();
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true }).hold('private recovery detail', { actions: [] });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true }).hold('private recovery detail', { actions: [] });
     else state(w, kind);
     const response = await read(w);
     expect(response.statusCode, response.body).toBe(200);
@@ -190,7 +191,7 @@ describe('GET /v1/agents/:id/voice', () => {
     const w = await ready();
     const pending = await pendingRead(w);
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
     else state(w, kind);
     pending.release();
     const response = await pending.response;
@@ -291,7 +292,7 @@ describe('POST /v1/agents/:id/voice', () => {
   it.each(['STOPPED', 'FAILED', 'ARCHIVED', 'PROVISIONING', 'REBUILDING', 'lock', 'operation', 'no runtime'] as const)('refuses %s before any runtime write', async (kind) => {
     const w = await ready(false);
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
     else if (kind === 'no runtime') db(w).prepare('UPDATE agents SET runtime_ref = NULL WHERE id = ?').run('a1');
     else state(w, kind);
     const response = await setup(w);
@@ -333,7 +334,7 @@ describe('POST /v1/agents/:id/voice', () => {
   it.each(['owner', 'logout', 'runtime', 'slug', 'host', 'host settings', 'host removed', 'profile', 'profile settings', 'profile removed', 'applied source', 'applied settings', 'provider', 'provider removed', 'STOPPED', 'operation'] as const)
     ('rechecks %s after the configuration read and before writing', async (kind) => {
       const w = await ready(false); let signedIn = true;
-      if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+      if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
       w.store.insertHost({ ...w.store.getHost('h1')!, id: 'h2', name: 'Other fixture host' });
       w.store.insertAIProfile({ ...w.store.getAIProfile('p1')!, id: 'p2', name: 'Other fixture source' });
       w.store.setAgentApplied('a1', 'p2', 'fixture-model');
@@ -354,7 +355,7 @@ describe('POST /v1/agents/:id/voice', () => {
         case 'provider': w.providers.set('mock', new MockProvider()); break;
         case 'provider removed': w.providers.delete('mock'); break;
         case 'STOPPED': state(w, kind); break;
-        case 'operation': beginOperation(w.store, 'move-host', 'a1', {}, { queued: true }); break;
+        case 'operation': beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true }); break;
       }
       pending.release();
       const response = await pending.response;
@@ -365,7 +366,7 @@ describe('POST /v1/agents/:id/voice', () => {
 
   it.each(['owner', 'logout', 'provider', 'runtime', 'STOPPED'] as const)('discards a setup response after %s changes during the write', async (kind) => {
     const w = await ready(false); let signedIn = true;
-    if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     const pending = await heldRequest(w, 'POST', 'config.patch');
     if (kind === 'owner') db(w).prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('other-owner', 'a1');
     else if (kind === 'logout') signedIn = false;
@@ -383,7 +384,7 @@ describe('POST /v1/agents/:id/voice', () => {
 describe('voice session guards', () => {
   it.each(['GET', 'POST'] as const)('discards a pending %s when its browser session stops verifying', async (method) => {
     const w = await ready(method === 'GET'); let signedIn = true;
-    w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     const pending = await heldRequest(w, method);
     signedIn = false; pending.release();
     expect((await pending.response).statusCode).toBe(404);
@@ -392,7 +393,7 @@ describe('voice session guards', () => {
 
   it.each(['GET', 'POST'] as const)('retires a pending %s on explicit logout even when the cookie still verifies', async (method) => {
     const w = await ready(method === 'GET');
-    w.f.principalFromCookieHeader = () => ({ ownerId: w.owner } as never);
+    w.sessions!.principalFromCookieHeader = () => ({ ownerId: w.owner } as never);
     w.f.post('/v1/logout', async () => ({ ok: true }));
     const cookie = 'hatchabot_session=synthetic-voice-session';
     const pending = await heldRequest(w, method, 'config.get', cookie);
@@ -434,7 +435,7 @@ describe('manager voice network permission', () => {
     const w = await ready(false); let signedIn = true;
     db(w).prepare('UPDATE agents SET ops = 1 WHERE id = ?').run('a1');
     const agent = w.store.getAgent('a1')!;
-    if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     const pending = await heldRequest(w, 'POST', 'talk.catalog');
     if (kind === 'owner') db(w).prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('other-owner', 'a1');
     else if (kind === 'logout') signedIn = false;

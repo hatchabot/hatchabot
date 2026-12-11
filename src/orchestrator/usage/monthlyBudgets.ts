@@ -1,27 +1,26 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import type { BudgetRow, Store } from '../../store/store.js';
+import type { BudgetRow } from '../../store/store.js';
 import {
   MACHINE, budgetView, machinePriceGapNote, machineTz, monthKey, monthSpend, monthUnpriced, pausedReplySweep, priceGapNote,
-  prevMonth, primeSpendAlert, recordCutOffPauses, runBudgets, stepView, type BudgetView, type StepView,
+  prevMonth, primeSpendAlert, recordCutOffPauses, runBudgets, stepView,
+  type BudgetDeps, type BudgetStorage, type BudgetView, type ReplyDeps, type StepView,
 } from './budgets.js';
-import type { AtLimit } from '../../domain/budgetRules.js';
+import { CHEAPER_ASK, type AtLimit } from '../../domain/budgetRules.js';
 import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
-import { settleStartsOwedOn } from '../coordination/operations.js';
 import { modelOverrideProblem, type ModelApplied, type OwedRefusal } from '../../domain/sourceRules.js';
-import { recordChanges, snapshotModels, type ChangeMeta } from './modelLedger.js';
+import { recordChanges, snapshotModels, type ChangeMeta, type LedgerStorage } from './modelLedger.js';
 import { LOCAL_MODEL, modelOption } from '../../domain/modelOptions.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
-import { stopAndConfirm } from '../coordination/quiesce.js';
+import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { keyedLock, underWay } from '../../util/queues.js';
 
 /** Said where an alarm is set, when no chat reaches its owner: what still works, and how to hear (HB-0403). */
 export const NO_CHAT_NOTE = 'No chat app can reach you for this, so no message will come. A limit still acts and shows under Alerts at 100%; a step shows only in the tile\'s tooltip. To be told, give your Hatchabot agent a chat app and link yourself on it.';
 
-/** The start of the model ask a budget's switch to a cheaper model makes (Store.setAgentModel's `apply`, HB-1404). */
-const CHEAPER_ASK = 'budget-cheaper:';
 /**
  * What a switch's ask carries: what the pass's own undoing judges by (the
  * source it was made on, the default a follower followed), the switch's row
@@ -94,7 +93,7 @@ export interface MonthlyBudgets {
    * value; modelRuntime.ts serveOwed). The switch did not take, as when it
    * is refused in the pass that made it: its own model goes back on the
    * record and its switch is dropped, so the next pass tries again and its
-   * 100% message waits for it (HB-1404). Any other ask is left. Never throws.
+   * 100% message waits for it (HB-1404). A storage failure leaves the request for retry.
    */
   cheaperRefused(agentId: string, ask: string, how?: OwedRefusal): void;
   /** How an agent's AI is paid for: a plan, an API key, or a local model. */
@@ -113,11 +112,14 @@ export interface MonthlyBudgets {
    * Set (or with `usd` null, remove) one agent's monthly budget: stored, in
    * the token actions as `meta` says, on its timeline, and a pass run at once
    * (a raised budget frees a paused agent; a lowered one pauses it, if
-   * quiet). `before`: its budget as the caller read it. Its budget and view after.
+   * quiet). `atLimit` left out keeps the action it has (else "warn"), read
+   * with the write under the write lock, so an amount alone never writes
+   * back an action another request set meanwhile (HB-1709). `refused`: the
+   * Hatchabot agent's budget only warns, and nothing was written. Its budget and view after.
    */
-  setAgentBudget(agent: Agent, set: { usd: number | null; atLimit: AtLimit; why?: string }, before: BudgetRow | undefined, meta: ChangeMeta): Promise<{ budget: BudgetRow | undefined; view: BudgetView | undefined; now: number }>;
-  /** Set (or remove) the whole machine's budget, then a pass at once. The machine's view after. */
-  setMachineBudget(ownerId: string, usd: number | null, atLimit: AtLimit, by: string): Promise<MachineBudgetView>;
+  setAgentBudget(agent: Agent, set: { usd: number | null; atLimit?: AtLimit; why?: string }, meta: ChangeMeta): Promise<{ refused?: 'warn-only'; budget: BudgetRow | undefined; view: BudgetView | undefined; now: number }>;
+  /** Set (or remove) the whole machine's budget, then a pass at once; `atLimit` left out keeps its action, as for an agent's. The machine's view after, and the action stored. */
+  setMachineBudget(ownerId: string, usd: number | null, atLimit: AtLimit | undefined, by: string): Promise<{ view: MachineBudgetView; atLimit: AtLimit }>;
   /** Set (or with `every` null, remove) an agent's "tell me every $X", counted from now. Its view after. */
   setAgentSpendAlert(agent: Agent, every: number | null, meta: ChangeMeta): { view: StepView | undefined; now: number };
   /** The same for the whole machine's spend. */
@@ -128,7 +130,11 @@ export interface MonthlyBudgets {
 
 /** What the budgets need from the process they run in. Functions only, so a test hands them fakes. */
 export interface MonthlyBudgetsDeps {
-  store: Store;
+  shutdown?: AppShutdown;
+  store: BudgetDeps['store'] & ReplyDeps['store'] & BudgetStorage<'disownBudgetPause' | 'dropCheaperPause',
+    'unpricedBetween' | 'getSpendAlert' | 'setSpendAlert' | 'setBudget' | 'addTokenAction'
+    | 'openCheaperPause' | 'setHibernated' | 'setAgentState' | 'modelGeneration' | 'setAgentModel'
+  > & LedgerStorage<'addModelChange'>;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -141,12 +147,17 @@ export interface MonthlyBudgetsDeps {
   secretOf: (ref: string) => Promise<string>;
   /** Is a setup or rebuild of this agent in flight (the registry's queue)? */
   inFlight: (agentId: string) => boolean;
-  /** Start a stopped agent as Start does (the registry's): a budget's resume. */
-  startStopped: (agent: Agent) => Promise<{ ok: boolean; rebuilding?: boolean }>;
+  /**
+   * Start a stopped agent as Start does (the registry's): a budget's resume.
+   * `authorized`: judged under the write lock right before the runtime starts or its rebuild is queued (HB-1709).
+   */
+  startStopped: (agent: Agent, opts: { authorized: () => boolean }) => Promise<{ ok: boolean; rebuilding?: boolean }>;
   /** Put an agent's stored model on its runtime (the agent settings service's). */
   applyModelToRuntime: (agentId: string) => Promise<ModelApplied>;
   /** Why this runtime cannot use that model, if it cannot (the agent settings service's). */
   subscriptionRuntimeProblem: (agent: Agent, profile: AIProfile, model: string | null | undefined) => Promise<string | undefined>;
+  /** Server log for committed pause recovery. */
+  log?: { info(detail: Record<string, unknown>, event: string): void };
   /** The service log. */
   warn: (detail: Record<string, unknown>, msg: string) => void;
   /** How often the paused replies' sweep runs; 0 starts no timer. */
@@ -156,6 +167,10 @@ export interface MonthlyBudgetsDeps {
 export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
   const { store, providerFor, trace, inFlight, startStopped, applyModelToRuntime, subscriptionRuntimeProblem } = deps;
   const tellUsageSpike = deps.tell;
+  const serviceLog: Pick<BudgetDeps, 'info' | 'warn'> = {
+    info: deps.log?.info,
+    warn: (event, detail) => deps.warn(detail, event),
+  };
 
   /**
    * A Stop by a person wins over a budget pause still open: one a rebuild ended
@@ -165,8 +180,11 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
    * stop is theirs now, and the next pass does not take it for the budget's.
    */
   const disownPauseOnStop = (agentId: string): void => {
-    const kept = store.clearAgentHold(agentId, 'budget-pause');
-    if (store.disownBudgetPause(agentId) || kept) trace(agentId)('budget.pause_disowned', {});
+    const disowned = store.transact(() => {
+      const kept = store.clearAgentHold(agentId, 'budget-pause');
+      return store.budgets.disownBudgetPause(agentId) || kept;
+    }, 'immediate');
+    if (disowned) trace(agentId)('budget.pause_disowned', {});
   };
   /**
    * Budgets (budgets.ts): after each usage pass, and at once when a budget
@@ -179,11 +197,11 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
       // A cheaper-model retry follows a restoration and a possibly slow
       // stop. Remember which restoration is ours across both waits, so an
       // owner edit during the stop is not overwritten before retry begins.
-      const restored = new Map<string, { generation: number; source: string }>();
+      const restored = new Map<string, { generation: number; source: string; model: string | null }>();
       return runBudgets({
         store, tell: tellUsageSpike, isBusy,
         // A machine that does not answer (a runner asleep) is not "up".
-        runtimeUp: async (a) => !!a.runtimeRef && (await providerFor(a.hostId).status(a.runtimeRef)).phase === 'running',
+        runtimePhase: async (a) => a.runtimeRef ? (await providerFor(a.hostId).status(a.runtimeRef)).phase : 'unknown',
         pause: async (a) => {
           const now = store.getAgent(a.id);
           if (!now?.runtimeRef || isBusy(a.id)) return false;
@@ -191,26 +209,32 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
           // The record changes under the lock too, judged again once it is
           // held: a Start or an Archive must not land between the two (#10).
           return whileBusy(a.id, 'budget-pause', async () => {
+            const intent = store.agentHold(a.id, 'budget-pause');
             const held = store.getAgent(a.id);
-            if (!held?.runtimeRef || (held.state !== 'RUNNING' && !(held.state === 'STOPPED' && held.hibernatedAt))) return false;
+            if (intent === undefined || !held?.runtimeRef || (held.state !== 'RUNNING' && !(held.state === 'STOPPED' && held.hibernatedAt))) return false;
             // A successful stop reply or an asleep label is not proof the
             // runtime stopped. Record a pause only after confirmation; a
             // lost reply after a successful stop is reconciled too (HB-0711).
-            await stopAndConfirm(providerFor(held.hostId), held.runtimeRef);
-            store.setHibernated(a.id, null);
-            store.setAgentState(a.id, 'STOPPED');
-            // Paused: a start a restart left owed is not to undo it (HB-0980).
-            settleStartsOwedOn(store, a.id, 'budget-pause');
-            return true;
+            try { await stopAndConfirm(providerFor(held.hostId), held.runtimeRef); }
+            catch (err) {
+              if (err instanceof UnconfirmedStop && err.phase === 'running') return false;
+              throw err; // The runtime may have stopped. Keep the intent until reconcile can tell.
+            }
+            return store.transact(() => {
+              if (store.agentHold(a.id, 'budget-pause') !== intent) return false;
+              store.setHibernated(a.id, null);
+              store.setAgentState(a.id, 'STOPPED');
+              return true;
+            }, 'immediate');
           }).catch((err) => { if (err instanceof AgentBusyError) return false; throw err; });
         },
         // Owing a rebuild, its start only queues one, and that may be refused at
         // render time and leave it STOPPED (HB-0419): the pause stays open until a
         // pass finds it up (budgets.ts). One refused is tried again when that
         // refusal has aged, as the sweep does, not every pass.
-        resume: async (a) => {
+        resume: async (a, authorized) => {
           if (inFlight(a.id) || (store.getAgent(a.id)?.rebuildOnStart && renderRefusedRecently(a.id))) return false;
-          const r = await startStopped(a);
+          const r = await startStopped(a, { authorized });
           return r.ok && !r.rebuilding;
         },
         // "Switch to a cheaper model" at the limit: the cheapest model its source
@@ -232,56 +256,45 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
           }
           if (!cheapest) return undefined;
           const from = a.model ?? null, defaultThen = profile.model;
-          const before = snapshotModels(store, [a.id]);
-          // Hatchabot's own write, not the agent's (setAgentModel's `hatchabot`):
-          // a class change checked before it still applies (changedSince).
-          // Its pause row opens with it (`hold`), before it is applied: a
-          // class's model written meanwhile becomes the one that comes back.
-          // `apply`: asked for with the write, so a restart before the
-          // runtime is told leaves it to the next start (HB-0809).
-          // The ask is the switch's own (CHEAPER_ASK), so a refusal at the next start is known as its (cheaperRefused).
-          store.transact(() => { store.setAgentModel(a.id, cheapest, { hatchabot: true, apply: cheaperAsk({ source: a.aiProfileId, defaultThen: defaultThen ?? null, scope: made.scope, month: made.month, to: cheapest }) }); hold(from, cheapest); });
-          const ours = store.modelGeneration(a.id), source = store.getAgent(a.id)?.aiProfileId;
-          // A switch the runtime refused is not a switch: the record goes back and
-          // the budget tries again next pass, its 100% message waiting (budgets.ts).
-          // Counted as made, it kept spending on the dearer model while the owner
-          // was told it had moved (review, 2026-10-22).
-          // 'rebuild' (a source switch waits for a rebuild) and 'none' (busy, mid-move,
-          // FAILED) are not switches either: the agent kept spending on the dearer
-          // model while the owner was told it had moved (audit, 2026-10-23).
+          const ask = cheaperAsk({ source: a.aiProfileId, defaultThen: defaultThen ?? null, ...made, to: cheapest });
+          // Model compatibility was checked outside SQLite. Recheck what
+          // the agent and budget chose before replacing either record.
+          const decision = store.transact(() => {
+            const current = store.getAgent(a.id);
+            const row = store.getBudgetPause(a.id, made.month);
+            const source = store.getAIProfile(a.aiProfileId);
+            if (!current || current.runtimeRef !== a.runtimeRef || current.state !== a.state || current.aiProfileId !== a.aiProfileId || current.model !== a.model ||
+                !source || source.model !== defaultThen || modelOverrideProblem(source, cheapest) ||
+                (row && (!row.resumedAt || row.resumedBy === 'owner'))) return;
+            const before = snapshotModels(store, [a.id]);
+            store.setAgentModel(a.id, cheapest, { hatchabot: true, apply: ask });
+            hold(from, cheapest);
+            return { before, generation: store.modelGeneration(a.id) };
+          }, 'immediate');
+          if (!decision) return;
           const applied = await applyModelToRuntime(a.id).catch(() => 'failed' as const);
           if (applied !== 'live' && applied !== 'staged') {
-            // Only the budget's own write goes back: a model the owner chose
-            // while it waited stands, the same model included, and its own
-            // apply (queued behind this one) puts it on. Put back
-            // unconditionally, that choice was lost (HB-0581). A write asked
-            // for it since moves the agent's model generation on; one
-            // Hatchabot made on its own does not (the default-model sweep's
-            // hold of this same model), so it goes back then too. A source
-            // switched meanwhile changes what the model means, so it stands.
-            // A follower whose source's default that sweep moved is held on
-            // the default it followed, as the sweep holds followers, while
-            // the menu offers it.
-            // A class's model written meanwhile, as the one to come back, is the one put back.
-            const now = store.getAgent(a.id);
-            if (now && store.modelGeneration(a.id) === ours && now.aiProfileId === source) {
-              const p = store.getAIProfile(source), meant = store.openCheaperPause(a.id)?.fromModel;
-              const held = meant !== undefined && meant !== from ? meant
-                : from === null && p && defaultThen && p.model !== defaultThen && !modelOverrideProblem(p, defaultThen) ? defaultThen : from;
-              store.setAgentModel(a.id, held, { hatchabot: true });
-            }
+            if (store.modelGeneration(a.id) === decision.generation) settleRefused(a.id, ask);
+            store.clearAgentHold(a.id, 'model-apply', ask);
             throw new Error(`the runtime did not take ${cheapest} (${applied})`);
           }
-          recordChanges(store, before, { by: 'hatchabot', via: 'budget', source: 'budget', why: 'Its monthly budget was reached: the cheapest model its source offers, until the 1st.' });
+          recordChanges(store, decision.before, { by: 'hatchabot', via: 'budget', source: 'budget', why: 'Its monthly budget was reached: the cheapest model its source offers, until the 1st.' });
           return { from, to: cheapest };
         },
-        restoreModel: async (a, pin) => {
-          const profile = store.getAIProfile(a.aiProfileId);
-          if (!profile) return false;
-          const back = pin && !modelOverrideProblem(profile, pin) ? pin : null;
-          const before = snapshotModels(store, [a.id]);
-          store.setAgentModel(a.id, back, { hatchabot: true, apply: true });
-          restored.set(a.id, { generation: store.modelGeneration(a.id), source: a.aiProfileId });
+        restoreModel: async (a, pin, claimForPause) => {
+          const before = store.transact(() => {
+            const current = store.getAgent(a.id), profile = store.getAIProfile(a.aiProfileId);
+            const row = store.openCheaperPause(a.id);
+            if (!profile || !current || current.state !== a.state || current.aiProfileId !== a.aiProfileId || current.model !== a.model ||
+                !row || row.toModel !== current.model || (row.fromModel ?? null) !== pin) return;
+            const back = pin && !modelOverrideProblem(profile, pin) ? pin : null;
+            if (claimForPause && !claimForPause(back)) return;
+            const snapshot = snapshotModels(store, [a.id]);
+            store.setAgentModel(a.id, back, { hatchabot: true, apply: true });
+            restored.set(a.id, { generation: store.modelGeneration(a.id), source: a.aiProfileId, model: back });
+            return snapshot;
+          }, 'immediate');
+          if (!before) return false;
           // Unlike the switch down, a runtime that refuses this keeps the record:
           // its own model is what it should run, the page shows it as waiting
           // (pendingModel), and the next rebuild puts it on. Kept cheap, a pause
@@ -294,32 +307,39 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
         // (budgets.ts putCheaperBackOrClose): the budget's switch, kept only if
         // the runtime took it, as with the switch down.
         reapplyCheaper: async (a, model, made) => {
-          const current = store.getAgent(a.id);
-          const was = restored.get(a.id);
-          if (!current || !was || current.aiProfileId !== was.source || store.modelGeneration(a.id) !== was.generation) return false;
-          const own = current.model ?? null, source = current.aiProfileId;
-          const before = snapshotModels(store, [a.id]);
-          // Its ask says it is this, and what it replaced: refused at the next
-          // start, it is undone as here (cheaperRefused). A plain ask was not,
-          // and the cheaper model stayed on the record over its own (HB-1444).
-          const ask = model ? cheaperAsk({ source, defaultThen: null, scope: made.scope, month: made.month, to: model, reapply: { own } }) : true;
-          store.setAgentModel(a.id, model, { hatchabot: true, apply: ask });
-          const ours = store.modelGeneration(a.id);
+          const decision = store.transact(() => {
+            const current = store.getAgent(a.id), was = restored.get(a.id);
+            const row = store.getBudgetPause(a.id, made.month);
+            // Any model written since its own went back, the same one included,
+            // from this process or another (the revision on its row, HB-1709):
+            // not put back, and the switch closes as the budget's, for the next
+            // pass to judge again (HB-1477). An owner's own choice closed the
+            // switch itself, as theirs, with its write (ownCheaperSwitches).
+            if (!model || !current || !was || current.aiProfileId !== was.source || (current.model ?? null) !== was.model ||
+                store.modelGeneration(a.id) !== was.generation || row?.kind !== 'cheaper' || row.resumedAt ||
+                row.scope !== made.scope || row.toModel !== model) return;
+            const before = snapshotModels(store, [a.id]);
+            const ask = cheaperAsk({ source: was.source, defaultThen: null, ...made, to: model, reapply: { own: was.model } });
+            store.setAgentModel(a.id, model, { hatchabot: true, apply: ask });
+            return { before, ask, generation: was.generation };
+          }, 'immediate');
+          if (!decision) return false;
           const applied = await applyModelToRuntime(a.id).catch(() => 'failed' as const);
           if (applied !== 'live' && applied !== 'staged') {
-            // Like the first budget downgrade: only undo our own write.
-            // A newer choice (even of this same model), or another source,
-            // belongs to the owner and its queued apply must keep it.
-            if (store.modelGeneration(a.id) === ours && store.getAgent(a.id)?.aiProfileId === source) {
-              store.setAgentModel(a.id, own, { hatchabot: true });
+            if (store.modelGeneration(a.id) === decision.generation) {
+              const change = settleRefused(a.id, decision.ask);
+              if (change) trace(a.id)(change.event, change.detail);
             }
-            return false;
+            store.clearAgentHold(a.id, 'model-apply', decision.ask);
+            // The decision has settled, or another request now owns the row.
+            // In either case the caller must leave the switch as it stands.
+            return 'settled';
           }
-          recordChanges(store, before, { by: 'hatchabot', via: 'budget', source: 'budget', why: 'Its monthly budget was reached: the cheapest model its source offers, until the 1st.' });
+          recordChanges(store, decision.before, { by: 'hatchabot', via: 'budget', source: 'budget', why: 'Its monthly budget was reached: the cheapest model its source offers, until the 1st.' });
           return true;
         },
+        ...serviceLog,
         log: (event, detail) => { trace(String(detail.agentId ?? 'admin'))(event, detail); },
-        warn: (event, detail) => { deps.warn(detail, event); },
       }, Date.now(), opts).catch((err) => { deps.warn({ err: String(err) }, 'budget.pass_failed'); });
     };
     return budgetPassing.run('', go);
@@ -335,7 +355,7 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     catch (err) { deps.warn({ err: String(err) }, 'budget.reply_failed'); }
     finally { pass(); }
   };
-  const replies = deps.pausedReplyEveryMs > 0 ? setInterval(() => { void runPausedReplies(); }, deps.pausedReplyEveryMs).unref() : undefined;
+  const replies = deps.pausedReplyEveryMs > 0 ? setInterval(servicePass(deps.shutdown, () => runPausedReplies()), deps.pausedReplyEveryMs).unref() : undefined;
 
   const billingOf = (a: Agent): 'plan' | 'api' | 'local' => {
     const p = store.getAIProfile(a.aiProfileId);
@@ -368,15 +388,31 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     return { ...(b ? { budget: budgetView(store, b, spent, now, tz) } : {}), ...(al ? { alertEvery: stepView(al, spent, now, tz) } : {}), spent, lastMonth: sum(monthSpend(store, prevMonth(month))) };
   };
 
-  const setAgentBudget: MonthlyBudgets['setAgentBudget'] = async (agent, set, before, meta) => {
-    const { usd, atLimit } = set;
+  const setAgentBudget: MonthlyBudgets['setAgentBudget'] = async (agent, set, meta) => {
+    const { usd } = set;
     const nowIso = new Date().toISOString();
-    store.setBudget(agent.id, agent.ownerId, usd, atLimit, nowIso, meta.by);
-    store.addTokenAction({
-      id: `ta_${randomBytes(8).toString('hex')}`, agentId: agent.id, ownerId: agent.ownerId, kind: 'budget', at: nowIso,
-      by: meta.by, via: meta.via, ...(meta.why || set.why ? { why: (meta.why ?? set.why)!.slice(0, 400) } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}),
-      detail: { from: before ? { usd: before.usd, atLimit: before.atLimit } : null, to: usd === null ? null : { usd, atLimit } }, outcome: 'applied',
-    });
+    // An action named that the Hatchabot agent's budget may not take is
+    // refused at once, as before, without waiting for the write lock.
+    if (agent.ops && set.atLimit !== undefined && set.atLimit !== 'warn' && usd !== null) {
+      return { refused: 'warn-only', budget: store.getBudget(agent.id), view: undefined, now: Date.now() };
+    }
+    // The action left out, judged and written with its token action under the
+    // write lock: read before it, a newer action another request set in between
+    // was written back over (HB-1709).
+    const decided = store.transact(() => {
+      const before = store.getBudget(agent.id);
+      const atLimit = set.atLimit ?? before?.atLimit ?? 'warn';
+      if (agent.ops && atLimit !== 'warn' && usd !== null) return { refused: 'warn-only' as const, before };
+      store.setBudget(agent.id, agent.ownerId, usd, atLimit, nowIso, meta.by);
+      store.addTokenAction({
+        id: `ta_${randomBytes(8).toString('hex')}`, agentId: agent.id, ownerId: agent.ownerId, kind: 'budget', at: nowIso,
+        by: meta.by, via: meta.via, ...(meta.why || set.why ? { why: (meta.why ?? set.why)!.slice(0, 400) } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}),
+        detail: { from: before ? { usd: before.usd, atLimit: before.atLimit } : null, to: usd === null ? null : { usd, atLimit } }, outcome: 'applied',
+      });
+      return { atLimit };
+    }, 'immediate');
+    if ('refused' in decided) return { refused: decided.refused, budget: decided.before, view: undefined, now: Date.now() };
+    const { atLimit } = decided;
     trace(agent.id)('budget.set', { usd, atLimit, by: meta.by, via: meta.via });
     // A raised budget frees a paused agent at once; a lowered one pauses at once (if quiet).
     await runBudgetPass({ record: false });
@@ -385,32 +421,43 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     const view = b ? budgetView(store, b, monthSpend(store, monthKey(now, tz), [agent.id]).get(agent.id) ?? 0, now, tz, agent.id) : undefined;
     return { budget: b, view, now };
   };
-  const setMachineBudget: MonthlyBudgets['setMachineBudget'] = async (ownerId, usd, atLimit, by) => {
-    store.setBudget(MACHINE, ownerId, usd, atLimit, new Date().toISOString(), by);
+  const setMachineBudget: MonthlyBudgets['setMachineBudget'] = async (ownerId, usd, asked, by) => {
+    // Its action left out: the one stored as this commits, as for an agent's (HB-1709).
+    const atLimit = store.transact(() => {
+      const kept = asked ?? store.getBudget(MACHINE)?.atLimit ?? 'warn';
+      store.setBudget(MACHINE, ownerId, usd, kept, new Date().toISOString(), by);
+      return kept;
+    }, 'immediate');
     trace('admin')('budget.machine_set', { usd, atLimit });
     await runBudgetPass({ record: false });
-    return machineBudgetView();
+    return { view: machineBudgetView(), atLimit };
   };
   const setAgentSpendAlert: MonthlyBudgets['setAgentSpendAlert'] = (agent, every, meta) => {
     const now = Date.now(), tz = machineTz(), nowIso = new Date(now).toISOString();
-    const before = store.getSpendAlert(agent.id);
-    store.setSpendAlert(agent.id, agent.ownerId, every, nowIso, meta.by);
-    const spent = monthSpend(store, monthKey(now, tz), [agent.id]).get(agent.id) ?? 0;
-    if (every !== null) primeSpendAlert(store, agent.id, every, spent, now, tz);
-    store.addTokenAction({
-      id: `ta_${randomBytes(8).toString('hex')}`, agentId: agent.id, ownerId: agent.ownerId, kind: 'budget', at: nowIso,
-      by: meta.by, via: meta.via, ...(meta.why ? { why: meta.why.slice(0, 400) } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}),
-      detail: { alertEvery: { from: before?.stepUsd ?? null, to: every } }, outcome: 'applied',
-    });
+    const spent = store.transact(() => {
+      const before = store.getSpendAlert(agent.id);
+      store.setSpendAlert(agent.id, agent.ownerId, every, nowIso, meta.by);
+      const spent = monthSpend(store, monthKey(now, tz), [agent.id]).get(agent.id) ?? 0;
+      if (every !== null) primeSpendAlert(store, agent.id, every, spent, now, tz);
+      store.addTokenAction({
+        id: `ta_${randomBytes(8).toString('hex')}`, agentId: agent.id, ownerId: agent.ownerId, kind: 'budget', at: nowIso,
+        by: meta.by, via: meta.via, ...(meta.why ? { why: meta.why.slice(0, 400) } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}),
+        detail: { alertEvery: { from: before?.stepUsd ?? null, to: every } }, outcome: 'applied',
+      });
+      return spent;
+    }, 'immediate');
     trace(agent.id)('budget.step_set', { every, by: meta.by, via: meta.via });
     const al = store.getSpendAlert(agent.id);
     return { view: al ? stepView(al, spent, now, tz) : undefined, now };
   };
   const setMachineSpendAlert: MonthlyBudgets['setMachineSpendAlert'] = (ownerId, every, by) => {
     const now = Date.now(), tz = machineTz();
-    store.setSpendAlert(MACHINE, ownerId, every, new Date(now).toISOString(), by);
-    const spent = [...monthSpend(store, monthKey(now, tz)).values()].reduce((x, y) => x + y, 0);
-    if (every !== null) primeSpendAlert(store, MACHINE, every, spent, now, tz);
+    const spent = store.transact(() => {
+      store.setSpendAlert(MACHINE, ownerId, every, new Date(now).toISOString(), by);
+      const spent = [...monthSpend(store, monthKey(now, tz)).values()].reduce((x, y) => x + y, 0);
+      if (every !== null) primeSpendAlert(store, MACHINE, every, spent, now, tz);
+      return spent;
+    }, 'immediate');
     trace('admin')('budget.machine_step_set', { every });
     const al = store.getSpendAlert(MACHINE);
     return { view: al ? stepView(al, spent, now, tz) : undefined, now };
@@ -419,18 +466,20 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
   // The switch's own ask, refused at the next start (modelRuntime.ts serveOwed,
   // which tells only of one nothing was asked or written over since): undone
   // as the pass undoes a switch its runtime refused (downgrade, above).
-  const cheaperRefused = (agentId: string, ask: string, how?: OwedRefusal): void => {
-    try {
-      const made = readCheaperAsk(ask);
-      if (!made) return;
+  const settleRefused = (agentId: string, ask: string, how?: OwedRefusal) => {
+    const made = readCheaperAsk(ask);
+    if (!made) return;
+    return store.transact(() => {
       // The switch's own row, by the budget and month its ask names: another
       // budget's open switch was undone as this one's (HB-1444). An ask made
       // before 2.193.0 names neither: the agent's open switch, as before.
       const row = made.month ? store.getBudgetPause(agentId, made.month) : store.openCheaperPause(agentId);
       const open = row && row.kind === 'cheaper' && !row.resumedAt && (!made.scope || row.scope === made.scope) && (!made.to || row.toModel === made.to) ? row : undefined;
       const a = store.getAgent(agentId);
-      // Still on the model the switch chose: nobody has chosen another since (that ask would be theirs, not this one).
+      // A newer model or a new request for the very same model belongs to its writer.
       if (!open?.toModel || !a || (a.model ?? null) !== open.toModel) return;
+      const pending = store.agentHold(agentId, 'model-apply');
+      if (pending !== ask) return;
       // Waiting for a rebuild because of a source switch made since the ask
       // (the owner's, onto a source that offers this model): that switch is
       // what waits, and its rebuild puts the model on. The model and the
@@ -438,15 +487,18 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
       if (how === 'rebuild' && a.aiProfileId !== made.source) return;
       const p = store.getAIProfile(a.aiProfileId);
       if (!p) return;
+      // Consume the refused request with its rollback. A write failure
+      // leaves both the switch and its request available after a restart.
+      store.clearAgentHold(agentId, 'model-apply', ask);
       if (made.reapply) {
         // The cheaper model put back for a pause that did not take: undone as
         // the pass undoes it (reapplyCheaper, putCheaperBackOrClose), the model
         // it replaced back (on the same source) and the switch closed as the
         // budget's doing, so the next pass judges it afresh (HB-1444).
         const back = a.aiProfileId === made.source ? made.reapply.own : undefined;
-        store.transact(() => { if (back !== undefined) store.setAgentModel(agentId, back, { hatchabot: true }); store.resumeBudgetPause(agentId, open.month, new Date().toISOString(), 'budget-changed'); });
-        trace(agentId)('budget.model_restored', { agentId, why: 'budget-changed', model: open.fromModel ?? null });
-        return;
+        if (back !== undefined) store.setAgentModel(agentId, back, { hatchabot: true });
+        store.resumeBudgetPause(agentId, open.month, new Date().toISOString(), 'budget-changed');
+        return { event: 'budget.model_restored', detail: { agentId, why: 'budget-changed', model: open.fromModel ?? null } };
       }
       // A source switched since changes what the model means, so it stands:
       // only the switch's record goes, as in the pass.
@@ -455,9 +507,16 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
         : open.fromModel ? (modelOverrideProblem(p, open.fromModel) ? null : open.fromModel)
         // A follower whose source's default moved since is held on the default it followed, while the menu offers it.
         : made.defaultThen && p.model !== made.defaultThen && !modelOverrideProblem(p, made.defaultThen) ? made.defaultThen : null;
-      store.transact(() => { if (back !== undefined) store.setAgentModel(agentId, back, { hatchabot: true }); store.dropCheaperPause(agentId, open.month, open.scope); });
-      trace(agentId)('budget.downgrade_failed', { agentId, error: `the runtime did not take ${open.toModel} when Hatchabot restarted` });
-    } catch (err) { deps.warn({ agentId, err: String((err as Error)?.message ?? err).slice(0, 200) }, 'budget.cheaper_refused_unsettled'); }
+      if (back !== undefined) store.setAgentModel(agentId, back, { hatchabot: true });
+      store.budgets.dropCheaperPause(agentId, open.month, open.scope);
+      return { event: 'budget.downgrade_failed', detail: { agentId, error: `the runtime did not take ${open.toModel} when Hatchabot restarted` } };
+    }, 'immediate');
+  };
+  const cheaperRefused = (agentId: string, ask: string, how?: OwedRefusal): void => {
+    try {
+      const change = settleRefused(agentId, ask, how);
+      if (change) trace(agentId)(change.event, change.detail);
+    } catch (err) { deps.warn({ agentId, err: String((err as Error)?.message ?? err).slice(0, 200) }, 'budget.cheaper_refused_unsettled'); throw err; }
   };
 
   return {
@@ -468,7 +527,7 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     // No runtime asked at the boot: a record that says RUNNING may be one
     // the restart cut off, which the first reconcile has not put right yet
     // (it is waited for 30 s at most), so its hold waits for a pass.
-    recordCutOffPauses: () => recordCutOffPauses(store, (event, detail) => { trace(String(detail.agentId ?? 'admin'))(event, detail); }, () => false),
+    recordCutOffPauses: () => recordCutOffPauses(store, serviceLog, () => undefined),
     billingOf, unpricedModelOf, priceNoteOf, machinePriceNote, chatNoteOf, machineBudgetView,
     setAgentBudget, setMachineBudget, setAgentSpendAlert, setMachineSpendAlert,
     stop: () => { if (replies) clearInterval(replies); },

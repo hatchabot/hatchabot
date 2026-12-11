@@ -1,10 +1,11 @@
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { AiSourceStore } from '../../store/aiSourceStore.js';
 import type { Store } from '../../store/store.js';
 import { sixAtATime } from '../../util/queues.js';
 import { isBusy } from '../coordination/busy.js';
 import { machineLoginOnly, modelOverrideProblem, type ModelApplied } from '../../domain/sourceRules.js';
-import { snapshotModels } from '../usage/modelLedger.js';
+import { effectiveModel } from '../../domain/modelRefs.js';
 import { foldDatedIds, openclawAtLeast } from '../../domain/modelOptions.js';
 import { runtimeModels } from './runtimeModels.js';
 import { localModelListed } from './warmModels.js';
@@ -67,7 +68,9 @@ type Detach = { detached: boolean | 'pending'; limits?: Promise<Kept> };
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AiSourcesDeps {
-  store: Store;
+  store: Pick<Store, 'getAgent' | 'getHost' | 'activeOperationFor' | 'transact' | 'afterCommit' | 'setAgentAIProfile' | 'setAgentModel'
+    | 'listAgents' | 'modelGeneration' | 'listAllActiveAgents' | 'getAIProfile' | 'clearStaleAgentModels'>
+    & { aiSources: Pick<AiSourceStore, 'setAIProfileModel' | 'setAIProfileModels'> };
   /** An agent's timeline: another account's agent held on its model is told why there (HB-1577). */
   trace?: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** A stored secret by its reference (an OpenAI or Google key, to list its models). */
@@ -319,6 +322,10 @@ export async function checkLocalServer(
   return { ok: true };
 }
 
+function sameRuntime(checked: Agent, current: Agent): boolean {
+  return checked.hostId === current.hostId && checked.image === current.image && checked.runtimeRef === current.runtimeRef;
+}
+
 export function createAiSources(deps: AiSourcesDeps): AiSources {
   const { store, providerFor, agentGone, detachClassIfDrifted, withSourceHold, kickRebuild, oweRebuild, recoverAfterRebuild } = deps;
   const { sourceSwitchRuntime, subscriptionRuntimeProblem, applyModelToRuntime, askToApply, pushModelList } = deps.models;
@@ -349,67 +356,47 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     if (begun.aiProfileId === target.id) return; // already here — nothing to do
     // Before the checks below, which must see the agent as it is when it is written.
     const runtime = await sourceSwitchRuntime(begun, target);
-    const a = store.getAgent(listed.id);
-    if (!a || agentGone(listed.id)) {
-      tally.skipped.push({ name: listed.name, reason: 'it was deleted' });
-      return;
-    }
-    if (a.aiProfileId === target.id) return;
-    if (runtime.problem) {
-      tally.skipped.push({ name: a.name, reason: runtime.problem });
-      return;
-    }
-    // A machine-login Max source (no secretRef) can't reach a runner-hosted
-    // agent, exactly as create/move/PATCH enforce. Refuse per agent rather
-    // than fail the whole batch.
-    if (machineLoginOnly(target) && store.getHost(a.hostId)?.kind !== 'local') {
-      tally.skipped.push({ name: a.name, reason: "machine-login Max can't run on a runner — use a setup-token source" });
-      return;
-    }
-    // The rules create and PATCH keep, per agent (night review, 2026-09-28):
-    // the manager cannot reach a local model; a machine-login Max source is
-    // its owner's ~/.claude and never runs another account's agent.
-    if (a.ops && target.vendor === 'local') {
-      tally.skipped.push({ name: a.name, reason: "the Hatchabot agent can't use a local model" });
-      return;
-    }
-    if (target.kind === 'subscription' && !target.secretRef && target.ownerId !== a.ownerId) {
-      tally.skipped.push({ name: a.name, reason: "a machine-login Max source can't run another account's agent" });
-      return;
-    }
-    // Deleted while its runtime was asked about: not switched to (HB-0570).
-    // Not under a rebuild or a move: it reads the source as it goes (HB-0063).
-    if (isBusy(a.id) || store.activeOperationFor(a.id)) {
-      tally.skipped.push({ name: a.name, reason: 'busy (a rebuild, a move or a backup) — switch it when that is done' });
-      return;
-    }
-    // The class comes off in one transaction with the source and model
-    // written (setAgentClassIf), and takes its memory limits with it
-    // (detachClassIfDrifted): after a rebuild kicked below, as nothing is
-    // awaited before it is kicked (a backup or a move could start in that
-    // gap); without one, now, and a container that kept the old ones is
-    // named (memoryPending). One whose class is still applying a change
-    // leaves it once that is done, and this does not wait for it.
-    const fresh = store.getAgent(a.id) ?? a;
-    // The source's write first: the store refuses it for an agent or a
-    // source deleted meanwhile, and then nothing is written (HB-0570).
-    const dropped = store.transact(() => {
-      const set = store.setAgentAIProfile(a.id, target.id);
-      if (set !== 'ok') return set;
-      // Drop a model pin the new source doesn't offer, so the agent falls back
-      // to the new default instead of provisioning healthy and failing on use.
-      // The pin as it is now, read here: one its owner set while the checks
-      // above ran (or while earlier agents of the batch switched) stands when
-      // the new source offers it; the runtime's refusal (dropPin) was of the
-      // pin those checks read.
-      const pin = store.getAgent(a.id)?.model;
-      if (pin && (modelOverrideProblem(target, pin) || (runtime.dropPin && pin === begun.model))) store.setAgentModel(a.id, null);
-      return detachClassIfDrifted(a.id);
-    });
-    if (typeof dropped === 'string') {
-      tally.skipped.push({ name: a.name, reason: dropped === 'no-agent' ? 'it was deleted' : 'that AI source was deleted meanwhile' });
-      return;
-    }
+    const switched = store.transact(() => {
+      const a = store.getAgent(listed.id);
+      const skip = (reason: string) => { tally.skipped.push({ name: listed.name, reason }); };
+      if (!a || agentGone(listed.id)) return skip('it was deleted');
+      if (a.ownerId !== listed.ownerId) return skip('its owner changed meanwhile');
+      if (a.aiProfileId === target.id) return;
+      if (a.aiProfileId !== listed.aiProfileId) return skip('its source changed meanwhile');
+      if (runtime.problem) return skip(runtime.problem);
+      const current = store.getAIProfile(target.id);
+      if (!current) return skip('that AI source was deleted meanwhile');
+      if (machineLoginOnly(current) && store.getHost(a.hostId)?.kind !== 'local') {
+        return skip("machine-login Max can't run on a runner — use a setup-token source");
+      }
+      if (a.ops && current.vendor === 'local') return skip("the Hatchabot agent can't use a local model");
+      if (current.ownerId !== a.ownerId) {
+        if (machineLoginOnly(current)) return skip("a machine-login Max source can't run another account's agent");
+        if (!current.shared) return skip('that AI source is no longer shared with this agent’s owner');
+      }
+      if (isBusy(a.id) || store.activeOperationFor(a.id)) {
+        return skip('busy (a rebuild, a move or a backup) — switch it when that is done');
+      }
+
+      if (!sameRuntime(begun, a) || target.kind !== current.kind || target.vendor !== current.vendor ||
+          effectiveModel(begun, target) !== effectiveModel(a, current) ||
+          (runtime.dropPin && (a.model !== begun.model || current.model !== target.model))) {
+        return skip('its model or runtime changed during the check; try the switch again');
+      }
+
+      const set = store.setAgentAIProfile(a.id, current.id);
+      if (set !== 'ok') return skip(set === 'no-agent' ? 'it was deleted' : 'that AI source was deleted meanwhile');
+      // A newer pin stands when the current menu offers it. The runtime's
+      // dropPin answer applies only to the pin it checked before the wait.
+      if (a.model && (modelOverrideProblem(current, a.model) || (runtime.dropPin && a.model === begun.model))) {
+        store.setAgentModel(a.id, null);
+      }
+      const atNextStart = opts.rebuild && a.runtimeRef && a.state === 'STOPPED';
+      if (atNextStart) oweRebuild(a.id);
+      return { a, atNextStart, dropped: detachClassIfDrifted(a.id) };
+    }, 'immediate');
+    if (!switched) return;
+    const { a, dropped } = switched;
     tally.switched++;
     if (dropped.detached === true) tally.classDetached++;
     else if (dropped.detached === 'pending') tally.classDetachPending = (tally.classDetachPending ?? 0) + 1;
@@ -421,10 +408,9 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // So with any agent no rebuild started for here (archived, still being set
     // up, a rebuild refused): a recovery only runs chained to one, below.
     let recoveryChained = false;
-    if (opts.rebuild && fresh.runtimeRef && fresh.state === 'STOPPED') {
-      oweRebuild(a.id);
+    if (switched.atNextStart) {
       tally.atNextStart++;
-    } else if (opts.rebuild && fresh.runtimeRef && fresh.state === 'RUNNING') {
+    } else if (opts.rebuild && a.runtimeRef && a.state === 'RUNNING') {
       // Checkpoint only a RUNNING agent — a stopped one has no live turn to
       // summarise. Each runs as the first step of its own background rebuild.
       const checkpoint = opts.checkpoint === true;
@@ -464,12 +450,14 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // Each one's model as asked for when this began: a model chosen for it
     // during the runtime checks below is newer than this apply, and used to
     // be cleared or written over by what was read here (HB-0889).
-    const gens = new Map(mine.map((a) => [a.id, store.modelGeneration(a.id)]));
-    const ledgerBefore = snapshotModels(store, mine.map((a) => a.id));
+    const initial = new Map(mine.map(a => [a.id, { pin: a.model, generation: store.modelGeneration(a.id) }]));
+    const pinChanged = (a: Agent) => {
+      const before = initial.get(a.id);
+      return before && (before.pin !== a.model || before.generation !== store.modelGeneration(a.id));
+    };
     // On a shared source, other accounts' followers move with the default too.
     const others = store.listAllActiveAgents().filter((a) => a.aiProfileId === profile.id && a.ownerId !== ownerId);
     const gone = (a: Agent) => a.state === 'DELETING' || a.state === 'DELETED';
-    const othersBefore = snapshotModels(store, others.map((a) => a.id));
 
     // The runtime checks come first, and are the only waits: nothing is
     // written until every one has answered, so a list that would be too long
@@ -480,13 +468,12 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // rule a class model and the model route keep, audit #069). Said per
     // agent in `notSwitched` (HB-0232). An agent with no container is judged
     // on the image it would be built on.
-    const notSwitched: Array<{ id: string; name: string; reason: string; why: NotSwitchedWhy }> = [];
-    const cannotFollow = new Set<string>(); // ticked, and too old for the new default: ticking it frees nothing
-    for (const a of mine) {
-      if (!applyIds.has(a.id)) continue;
-      const tooOld = await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null));
-      if (tooOld) { applyIds.delete(a.id); cannotFollow.add(a.id); notSwitched.push({ id: a.id, name: a.name, reason: tooOld, why: 'runtime' }); }
-    }
+    const checks = new Map<string, { agent: Agent; problem?: string }>();
+    const check = async (a: Agent) => {
+      const problem = await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null));
+      checks.set(a.id, { agent: a, problem });
+    };
+    for (const a of mine) if (applyIds.has(a.id)) await check(a);
     // Another account's agent that follows the default moves with it, so it
     // gets the same runtime check a ticked one of ours does: one whose
     // OpenClaw is too old for the new default on a subscription is pinned to
@@ -494,201 +481,186 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // not the caller's agents. Each is checked whatever its pin: its owner
     // may clear the pin while these checks wait, and it then follows the
     // new default, which only a check lets it do.
-    const othersFine = new Set<string>(), othersChecked = new Set<string>();
-    for (const a of others) {
-      if (gone(a)) continue;
-      othersChecked.add(a.id);
-      if (!(await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null)))) othersFine.add(a.id);
-    }
+    for (const a of others) if (!gone(a)) await check(a);
     // An agent that joined the source while those checks waited (moved onto
     // it, its own or another account's) is checked too before it may follow
     // the new default: a few rounds at most, as each round's checks are a
     // wait in which another may join. Before, one of the caller's followed
     // the new default unchecked, and another account's was held unchecked,
-    // a pin its owner did not choose (HB-1342). Its model as it joined goes
-    // in the ledger's snapshot, so a move to the new default is recorded.
+    // a pin its owner did not choose (HB-1342).
     const seen = new Set([...mine, ...others].map((a) => a.id));
-    const joinedMine: Agent[] = [];
-    const joinedFine = new Set<string>();
-    const joinedTooOld = new Map<string, string>();
     for (let round = 0; round < JOIN_ROUNDS; round++) {
       const joined = store.listAllActiveAgents().filter((a) => a.aiProfileId === profile.id && !gone(a) && !seen.has(a.id));
       if (!joined.length) break;
       for (const a of joined) {
         seen.add(a.id);
-        (a.ownerId === ownerId ? ledgerBefore : othersBefore).set(a.id, snapshotModels(store, [a.id]).get(a.id));
-        if (a.ownerId === ownerId) joinedMine.push(a);
-      }
-      for (const a of joined) {
-        const tooOld = await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null));
-        if (a.ownerId !== ownerId) { othersChecked.add(a.id); if (!tooOld) othersFine.add(a.id); }
-        else if (tooOld) joinedTooOld.set(a.id, tooOld);
-        else joinedFine.add(a.id);
+        await check(a);
       }
     }
-    // One of the caller's that joined during the last round's checks, too
-    // late to be checked: held below, and named. Read with the writes, as
-    // nothing waits from here on.
-    for (const a of store.listAllActiveAgents()) {
-      if (a.ownerId !== ownerId || a.aiProfileId !== profile.id || gone(a) || seen.has(a.id)) continue;
-      seen.add(a.id);
-      ledgerBefore.set(a.id, snapshotModels(store, [a.id]).get(a.id));
-      joinedMine.push(a);
-    }
-
     // One of the caller's not ticked, set back to follow the default while
     // those checks waited: that asks for the new default, so it gets a ticked
     // agent's check here; before, it was pinned to what it ran (HB-1181).
-    const setBack = (a: Agent) => !a.model && store.modelGeneration(a.id) !== gens.get(a.id);
-    const followsNow = new Map<string, string | undefined>();
+    const setBack = (a: Agent) => !a.model && pinChanged(a);
     for (const read of mine) {
-      if (applyIds.has(read.id) || cannotFollow.has(read.id)) continue;
+      if (applyIds.has(read.id)) continue;
       const a = store.getAgent(read.id);
       if (!a || a.aiProfileId !== profile.id || gone(a) || !setBack(a)) continue;
-      followsNow.set(a.id, await subscriptionRuntimeProblem(a, profile, newDefault, a.runtimeRef ? undefined : (a.image ?? null)));
+      await check(a);
     }
 
-    // From here to the writes nothing waits, so each agent is judged as it
-    // is now, after those checks, and what is counted for the list is what
-    // is pinned. So is the source: its default and its list as an edit made
-    // while the checks waited left them, which were written over from the
-    // record this was given (HB-1340).
-    const current = store.getAIProfile(profile.id);
-    // Deleted while the checks waited (no agent on it any more): nothing is written.
-    if (!current) return { refused: 'gone', error: 'This AI source was deleted while its new default was being applied: nothing was changed.' };
-    const oldDefault = current.model;
-    // On a shared source, another account's pins are held the same way: its
-    // stored pin was kept, but left off the menu effectiveModel ignored it
-    // and moved that agent onto our new default (A098). Only a pin that was
-    // valid before this call — one already stale stays stale.
-    const oldMenu = [oldDefault, ...(current.models ?? [])];
-    // Held = "runs today": its override, or for a follower the
-    // model it was last built with on this source (the page shows that one),
-    // and the OLD default only when nothing was applied yet. A default saved
-    // but not yet applied to it is not what it runs: pinned to that, the
-    // "held" agent changed model at its next rebuild (audit #098).
-    // Selected = clear the override so it follows the new default.
-    const pins: Array<[string, string | null]> = [];
-    // Each held model, and how many of the caller's agents and of other accounts' stay on it.
-    const holders = new Map<string, { mine: number; tickable: number; others: number }>();
-    const hold = (model: string, whose: 'mine' | 'others', canTick = false) => {
-      const h = holders.get(model) ?? { mine: 0, tickable: 0, others: 0 };
-      h[whose]++;
-      if (whose === 'mine' && canTick) h.tickable++;
-      holders.set(model, h);
-    };
-    let held = 0;
-    let applied = 0; // agents actually changed — NOT the ids the caller sent
-    for (const read of mine) {
-      // Moved to another source, or being deleted, meanwhile: it is not this source's to pin or switch.
-      const a = store.getAgent(read.id);
-      if (!a || a.aiProfileId !== profile.id || gone(a)) { applyIds.delete(read.id); continue; }
-      // A model of its own chosen meanwhile stands. Set back to follow the
-      // default meanwhile, it asks what this gives it: switched, and live.
-      if (applyIds.has(a.id) && a.model && store.modelGeneration(a.id) !== gens.get(a.id)) {
-        applyIds.delete(a.id);
-        notSwitched.push({ id: a.id, name: a.name, reason: 'its model was changed while this applied, and that choice stands', why: 'changed' });
-        hold(a.model, 'mine');
-        continue;
-      }
-      // Not ticked, and set back to follow the default meanwhile (HB-1181):
-      // checked and fine, it follows the new one as a ticked agent does.
-      if (!applyIds.has(a.id) && setBack(a) && followsNow.has(a.id) && !followsNow.get(a.id)) applyIds.add(a.id);
-      if (applyIds.has(a.id)) {
-        applied++;
-        if (a.model) pins.push([a.id, null]);
-      } else {
-        // Too old for it, or set back after its check could be made: held, and named with why.
-        if (setBack(a) && !cannotFollow.has(a.id)) {
-          const tooOld = followsNow.get(a.id);
-          if (tooOld) cannotFollow.add(a.id);
-          notSwitched.push({ id: a.id, name: a.name, reason: tooOld ?? 'it was set to follow the default while the new one was applied, too late to be checked, so it stays on what it runs', why: tooOld ? 'runtime' : 'late' });
+    // Runtime checks may wait. From this first read through the last write,
+    // the menu and membership come from one writer-locked snapshot.
+    const saved = store.transact(() => {
+      const current = store.getAIProfile(profile.id);
+      if (!current) return { refused: 'gone' as const, error: 'This AI source was deleted while its new default was being applied: nothing was changed.' };
+      if (current.ownerId !== ownerId) return { refused: 'gone' as const, error: 'This AI source is no longer available: nothing was changed.' };
+      const verdict = (a: Agent) => {
+        const checked = checks.get(a.id);
+        if (!checked) return undefined;
+        if (current.kind !== profile.kind || current.vendor !== profile.vendor || !sameRuntime(checked.agent, a)) {
+          return { problem: 'its runtime changed while the new model was being checked' };
         }
-        const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : undefined;
-        const runs = a.model ?? runsNow ?? oldDefault;
-        pins.push([a.id, runs]); // pin (no-op if already this override): a hold, not a change of its own
-        hold(runs, 'mine', !cannotFollow.has(a.id));
-        held++;
+        return checked;
+      };
+      const members = store.listAllActiveAgents().filter(a => a.aiProfileId === profile.id && !gone(a));
+      const own = members.filter(a => a.ownerId === ownerId);
+      const ownById = new Map(own.map(a => [a.id, a]));
+      const otherMembers = members.filter(a => a.ownerId !== ownerId);
+      const ledgerBefore = new Map(own.map(a => [a.id, effectiveModel(a, current)]));
+      const othersBefore = new Map(otherMembers.map(a => [a.id, effectiveModel(a, current)]));
+      const notSwitched: Array<{ id: string; name: string; reason: string; why: NotSwitchedWhy }> = [];
+      const oldDefault = current.model;
+      // On a shared source, another account's pins are held the same way: its
+      // stored pin was kept, but left off the menu effectiveModel ignored it
+      // and moved that agent onto our new default (A098). Only a pin that was
+      // valid before this call — one already stale stays stale.
+      const oldMenu = [oldDefault, ...(current.models ?? [])];
+      // Held = "runs today": its override, or for a follower the
+      // model it was last built with on this source (the page shows that one),
+      // and the OLD default only when nothing was applied yet. A default saved
+      // but not yet applied to it is not what it runs: pinned to that, the
+      // "held" agent changed model at its next rebuild (audit #098).
+      // Selected = clear the override so it follows the new default.
+      const pins: Array<[string, string | null]> = [];
+      // Each held model, and how many of the caller's agents and of other accounts' stay on it.
+      const holders = new Map<string, { mine: number; tickable: number; others: number }>();
+      const hold = (model: string, whose: 'mine' | 'others', canTick = false) => {
+        const h = holders.get(model) ?? { mine: 0, tickable: 0, others: 0 };
+        h[whose]++;
+        if (whose === 'mine' && canTick) h.tickable++;
+        holders.set(model, h);
+      };
+      let held = 0;
+      const selected: Agent[] = [];
+      for (const read of mine) {
+        const a = ownById.get(read.id);
+        if (!a) continue;
+        const checked = verdict(a);
+        // A model of its own chosen meanwhile stands. Set back to follow the
+        // default meanwhile, it asks what this gives it: switched, and live.
+        if (applyIds.has(a.id) && a.model && pinChanged(a)) {
+          applyIds.delete(a.id);
+          notSwitched.push({ id: a.id, name: a.name, reason: 'its model was changed while this applied, and that choice stands', why: 'changed' });
+          hold(a.model, 'mine');
+          continue;
+        }
+        // Not ticked, and set back to follow the default meanwhile (HB-1181):
+        // checked and fine, it follows the new one as a ticked agent does.
+        const wantsDefault = applyIds.has(a.id) || setBack(a);
+        if (wantsDefault && checked && !checked.problem) {
+          selected.push(a);
+          if (a.model) pins.push([a.id, null]);
+        } else {
+          if (wantsDefault) {
+            notSwitched.push({ id: a.id, name: a.name, reason: checked?.problem ?? 'it was set to follow the default while the new one was applied, too late to be checked, so it stays on what it runs', why: checked?.problem ? 'runtime' : 'late' });
+          }
+          const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : undefined;
+          const runs = a.model ?? runsNow ?? oldDefault;
+          pins.push([a.id, runs]); // pin (no-op if already this override): a hold, not a change of its own
+          hold(runs, 'mine', !checked?.problem);
+          held++;
+        }
       }
-    }
-    // One of the caller's that joined while the checks waited (HB-1342): its
-    // own pin on the list stands; following the default, it follows the new
-    // one once its check let it. Too old, or joined too late to be checked,
-    // it is held on what it runs, and named with why.
-    for (const read of joinedMine) {
-      const a = store.getAgent(read.id);
-      if (!a || a.aiProfileId !== profile.id || gone(a)) continue;
-      if (a.model && oldMenu.includes(a.model)) { hold(a.model, 'mine'); continue; }
-      if (joinedFine.has(a.id)) continue;
-      const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : oldDefault;
-      pins.push([a.id, runsNow]);
-      hold(runsNow, 'mine', !joinedTooOld.has(a.id));
-      held++;
-      const tooOld = joinedTooOld.get(a.id);
-      notSwitched.push({ id: a.id, name: a.name, reason: tooOld ?? 'it joined this source while the new default was applied, too late to be checked, so it stays on what it runs', why: tooOld ? 'runtime' : 'late' });
-    }
-    // Another account's agent, as it is now too: one whose own pin (chosen
-    // meanwhile, perhaps) is on the list keeps it; one following the default
-    // follows the new one only when its check found it can run it. Too old,
-    // or never checked (on the source only since the last round of checks
-    // began), it is held on what it runs: holding changes nothing it runs,
-    // where following unchecked could put it on a model its runtime refuses
-    // (HB-0245).
-    let othersHeld = 0, othersUnchecked = 0;
-    // Each is told on its own timeline, once the change is written: its owner is not the caller (HB-1577).
-    const othersTold: Array<{ id: string; kept: string; why: 'runtime' | 'late' }> = [];
-    for (const a of store.listAllActiveAgents()) {
-      if (a.aiProfileId !== profile.id || a.ownerId === ownerId || gone(a)) continue;
-      if (a.model && oldMenu.includes(a.model)) { hold(a.model, 'others'); continue; }
-      if (!othersFine.has(a.id)) {
+      // One of the caller's that joined while the checks waited (HB-1342): its
+      // own pin on the list stands; following the default, it follows the new
+      // one once its check let it. Too old, or joined too late to be checked,
+      // it is held on what it runs, and named with why.
+      for (const a of own) {
+        if (initial.has(a.id)) continue;
+        if (a.model && oldMenu.includes(a.model)) { hold(a.model, 'mine'); continue; }
+        const checked = verdict(a);
+        if (checked && !checked.problem) continue;
         const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : oldDefault;
         pins.push([a.id, runsNow]);
-        hold(runsNow, 'others');
-        othersHeld++;
-        if (!othersChecked.has(a.id)) othersUnchecked++;
-        othersTold.push({ id: a.id, kept: runsNow, why: othersChecked.has(a.id) ? 'runtime' : 'late' });
+        hold(runsNow, 'mine', !checked?.problem);
+        held++;
+        const tooOld = checked?.problem;
+        notSwitched.push({ id: a.id, name: a.name, reason: tooOld ?? 'it joined this source while the new default was applied, too late to be checked, so it stays on what it runs', why: tooOld ? 'runtime' : 'late' });
       }
-    }
+      // Another account's agent, as it is now too: one whose own pin (chosen
+      // meanwhile, perhaps) is on the list keeps it; one following the default
+      // follows the new one only when its check found it can run it. Too old,
+      // or never checked (on the source only since the last round of checks
+      // began), it is held on what it runs: holding changes nothing it runs,
+      // where following unchecked could put it on a model its runtime refuses
+      // (HB-0245).
+      let othersHeld = 0, othersUnchecked = 0;
+      // Each is told on its own timeline, once the change is written: its owner is not the caller (HB-1577).
+      const othersTold: Array<{ id: string; kept: string; why: 'runtime' | 'late' }> = [];
+      for (const a of otherMembers) {
+        if (a.model && oldMenu.includes(a.model)) { hold(a.model, 'others'); continue; }
+        const checked = verdict(a);
+        if (!checked || checked.problem) {
+          const runsNow = a.appliedProfileId === profile.id && a.appliedModel ? a.appliedModel : oldDefault;
+          pins.push([a.id, runsNow]);
+          hold(runsNow, 'others');
+          othersHeld++;
+          if (!checked) othersUnchecked++;
+          othersTold.push({ id: a.id, kept: runsNow, why: checked ? 'runtime' : 'late' });
+        }
+      }
 
-    // Menu must contain the new default, the owner's extras, AND every held
-    // model — otherwise effectiveModel treats a held pin as stale and the
-    // agent drifts to the new default, defeating the hold. A source holds 16,
-    // the held among them: a longer list, stored, is one the editor cannot
-    // send back (HB-0907), so it is refused here, before anything is written.
-    // The list asked for was read when Save was pressed (the app always
-    // sends one): a model added to the source or taken off it while the
-    // checks waited stays added or taken off, merged three ways against the
-    // record this was given (HB-1340 review). Asked for none: the list as it
-    // is now.
-    const was = profile.models ?? [], now = current.models ?? [];
-    const takenOff = new Set(was.filter((m) => !now.includes(m)));
-    const extras = [...new Set([...(change.models ?? now), ...now.filter((m) => !was.includes(m))])].filter((m) => !takenOff.has(m));
-    const menu = [...new Set([newDefault, ...extras, ...holders.keys()])];
-    if (menu.length > SOURCE_MODELS_MAX) return { refused: 'menu-full', error: menuFullError(newDefault, extras, holders) };
-    // The ticked agents whose class pinned another model come off it in
-    // one transaction with the new default (setAgentClassIf).
-    const drops = store.transact(() => {
+      // Menu must contain the new default, the owner's extras, AND every held
+      // model — otherwise effectiveModel treats a held pin as stale and the
+      // agent drifts to the new default, defeating the hold. A source holds 16,
+      // the held among them: a longer list, stored, is one the editor cannot
+      // send back (HB-0907), so it is refused here, before anything is written.
+      // The list asked for was read when Save was pressed (the app always
+      // sends one): a model added to the source or taken off it while the
+      // checks waited stays added or taken off, merged three ways against the
+      // record this was given (HB-1340 review). Asked for none: the list as it
+      // is now.
+      const was = profile.models ?? [], now = current.models ?? [];
+      const takenOff = new Set(was.filter((m) => !now.includes(m)));
+      const extras = [...new Set([...(change.models ?? now), ...now.filter((m) => !was.includes(m))])].filter((m) => !takenOff.has(m));
+      const menu = [...new Set([newDefault, ...extras, ...holders.keys()])];
+      if (menu.length > SOURCE_MODELS_MAX) return { refused: 'menu-full' as const, error: menuFullError(newDefault, extras, holders) };
+      // The ticked agents whose class pinned another model come off it in
+      // one transaction with the new default (setAgentClassIf).
       for (const [id, model] of pins) {
         if (model === null) store.setAgentModel(id, null);
         else store.setAgentModel(id, model, { hatchabot: true });
       }
-      store.setAIProfileModel(profile.id, newDefault);
-      store.setAIProfileModels(profile.id, menu);
-      // `menu` is built from OUR held models only, so scope the sweep to us —
-      // another owner's pin isn't ours to clear.
+      store.aiSources.setAIProfileModel(profile.id, newDefault);
+      store.aiSources.setAIProfileModels(profile.id, menu);
+      // Another owner's stale pin isn't ours to clear.
       store.clearStaleAgentModels(profile.id, menu, ownerId);
       // Each ticked agent's runtime is asked for the new default here, with it:
       // one that follows the default has no model write of its own, and the
       // loop below reaches each in turn, so a restart before its turn left it
       // waiting for its rebuild (HB-0832). The next start serves what is left.
       // The caller's own only: `apply` may name another account's agent.
-      for (const a of mine) if (applyIds.has(a.id)) askToApply(a.id);
-      return new Map(mine.filter((a) => applyIds.has(a.id)).map((a) => [a.id, detachClassIfDrifted(a.id)]));
-    });
-    // The switched agents' changes go in the ledger; the held ones did not move.
-    ledger('default-model', ledgerBefore);
-    ledger('source-default', othersBefore);
-    for (const t of othersTold) deps.trace?.(t.id)('model.held_on_default_change', { kept: t.kept, to: newDefault, why: t.why });
+      for (const a of selected) askToApply(a.id);
+      ledger('default-model', ledgerBefore);
+      ledger('source-default', othersBefore);
+      for (const t of othersTold) store.afterCommit(() => {
+        deps.trace?.(t.id)('model.held_on_default_change', { kept: t.kept, to: newDefault, why: t.why });
+      });
+      const drops = selected.map(a => ({ agent: a, dropped: detachClassIfDrifted(a.id) }));
+      return { current, menu, drops, held, notSwitched, othersHeld, othersUnchecked };
+    }, 'immediate');
+    if (saved.refused) return saved;
+    const { current, menu, drops, held, notSwitched, othersHeld, othersUnchecked } = saved;
 
     // Apply the new default LIVE to the switched agents that are RUNNING —
     // OpenClaw reads the model per turn, so `models set` takes effect on the
@@ -703,9 +675,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // its new budget; a container that kept the old ones is named. Each in
     // its own turn, waited for together at the end (limitsSaid).
     const limits: Array<Promise<KeptLine | undefined>> = [];
-    for (const a of mine) {
-      const dropped = drops.get(a.id);
-      if (!dropped) continue;
+    for (const { agent: a, dropped } of drops) {
       // A member of a class still applying a change leaves it once that is done.
       if (dropped.detached === true) classDetached++; else if (dropped.detached === 'pending') classDetachPending++;
       if (dropped.limits) limits.push(keptLine(a.name, dropped.limits));
@@ -714,7 +684,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     }
     // The list changed too (the new default, the held models): every agent
     // on the source gets it, after the switched ones took their model (HB-0668).
-    void pushModelList(profile.id).catch(() => undefined);
+    store.afterCommit(() => { void pushModelList(profile.id).catch(() => undefined); });
     const kept = await limitsSaid(limits);
 
     // Deleted since the writes (every agent moved off it meanwhile): as it was written.
@@ -723,7 +693,7 @@ export function createAiSources(deps: AiSourcesDeps): AiSources {
     // echoed applyIds.size, which over-reported when the caller passed ids
     // that aren't theirs (a shared profile's other users) — they're filtered
     // out of `mine`, so nothing happened to them.
-    return { profile: safe, applied, held, live, staged, classDetached, ...(classDetachPending ? { classDetachPending } : {}), ...(volumeGone ? { volumeGone } : {}), ...(notSwitched.length ? { notSwitched } : {}), ...(othersHeld ? { othersHeld } : {}), ...(othersUnchecked ? { othersUnchecked } : {}), ...kept };
+    return { profile: safe, applied: drops.length, held, live, staged, classDetached, ...(classDetachPending ? { classDetachPending } : {}), ...(volumeGone ? { volumeGone } : {}), ...(notSwitched.length ? { notSwitched } : {}), ...(othersHeld ? { othersHeld } : {}), ...(othersUnchecked ? { othersUnchecked } : {}), ...kept };
   };
 
   // What models this profile could switch between — so the app can offer a

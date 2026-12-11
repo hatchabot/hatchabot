@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { provisionRunning } from './helpers/provisionRunning.js';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
-import { CRON_QUICK_CHECK_MS, CronSystemOwnedError } from '../src/orchestrator/schedules/crons.js';
+import { CRON_QUICK_CHECK_MS, CUT_OFF_LOOK_MS, CronSystemOwnedError, cronStoreReadShell } from '../src/orchestrator/schedules/crons.js';
+import { NAME_TAKEN_WHY } from '../src/orchestrator/schedules/templateTasks.js';
 import { createSchedules, type Schedules, type SchedulesDeps } from '../src/orchestrator/schedules/schedules.js';
 import type { Agent } from '../src/domain/types.js';
 
@@ -23,31 +28,38 @@ interface World {
   schedules: Schedules;
   agent: Agent;
   traced: string[];
+  events: Array<{ event: string; detail: unknown }>;
   owed: string[];
   told: Array<{ ownerId: string; headline: string; tail?: string }>;
   adoptsFinished: number;
-  /** Answer the gateway's `cron …` with this. */
-  cron(verb: string, stdout: string, code?: number): void;
+  /** Answer the gateway's `<command> …` with this (`cutOff`: it timed out, as an exec that never answered does). */
+  answer(command: string, stdout: string, code?: number, cutOff?: boolean): void;
+  /** `answer` for `cron <verb>`. */
+  cron(verb: string, stdout: string, code?: number, cutOff?: boolean): void;
+  /** What a read of the agent's task store finds (readCronStore). */
+  taskStore(jobs: Array<Record<string, unknown>>): void;
   /** What the service was built with (a restart builds another from them). */
   deps: SchedulesDeps;
 }
 
-async function world(opts: { state?: Agent['state']; sweepsOn?: boolean; openclaw?: string } = {}): Promise<World> {
-  const store = new Store(new Database(':memory:'));
+/** `file`: the store on a database file (a restart opens it again), not in memory. */
+async function world(opts: { state?: Agent['state']; sweepsOn?: boolean; openclaw?: string; file?: string } = {}): Promise<World> {
+  const store = new Store(new Database(opts.file ?? ':memory:'));
   const provider = new MockProvider();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as never);
+  if ((opts.state ?? 'RUNNING') === 'RUNNING') await provider.start(runtimeRef);
   if (opts.openclaw) provider.infoOverride.set(runtimeRef, { openclawVersion: opts.openclaw });
   store.insertAgent({
     id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: opts.state ?? 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
     runtimeRef, persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
   } as never);
-  const w = { store, provider, traced: [], owed: [], told: [], adoptsFinished: 0 } as unknown as World;
+  const w = { store, provider, traced: [], events: [], owed: [], told: [], adoptsFinished: 0 } as unknown as World;
   const deps: SchedulesDeps = {
     store,
     providerFor: () => provider,
-    trace: () => (event) => { w.traced.push(event); },
+    trace: () => (event, detail) => { w.traced.push(event); w.events.push({ event, detail }); },
     agentGone: (id) => { const s = store.getAgent(id)?.state; return !s || s === 'DELETED' || s === 'DELETING'; },
     oweRebuild: (agentId) => { w.owed.push(agentId); const at = new Date().toISOString(); store.setRebuildOnStart(agentId, at); return at; },
     noteReach: (ownerId) => ownerId === OWNER,
@@ -67,7 +79,9 @@ async function world(opts: { state?: Agent['state']; sweepsOn?: boolean; opencla
   w.deps = deps;
   w.schedules = createSchedules(deps);
   w.agent = store.getAgent('a1')!;
-  w.cron = (verb, stdout, code = 0) => provider.execResponses.set(`cron ${verb}`, { code, stdout, stderr: code ? stdout : '' });
+  w.answer = (command, stdout, code = 0, cutOff = false) => provider.execResponses.set(command, { code, stdout, stderr: code ? stdout : '', ...(cutOff ? { timedOut: true } : {}) });
+  w.cron = (verb, stdout, code, cutOff) => w.answer(`cron ${verb}`, stdout, code, cutOff);
+  w.taskStore = (jobs) => provider.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
   return w;
 }
 
@@ -79,7 +93,7 @@ const LIST = JSON.stringify({
 });
 const cli = (w: World, verb: string) => w.provider.execLog.filter((a) => a[0] === 'cron' && a[1] === verb);
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe('a task added', () => {
   it('is added under the agent, quiet until the owner can be reached, and told on the phone when asked', async () => {
@@ -101,6 +115,96 @@ describe('a task added', () => {
       .toEqual({ refused: 'failed', error: 'gateway restarting' });
     expect(w.store.cronNotes('a1')).toEqual([]);
     expect(w.traced).not.toContain('cron.created');
+  });
+
+  /** A quiet "Weekly menu" for Mondays at 9, as the Tasks add below makes it. */
+  const menu = { id: 'menu-1', name: 'Weekly menu', enabled: true, schedule: { kind: 'cron', expr: '0 9 * * 1' }, delivery: { mode: 'none' }, payload: { kind: 'agentTurn', message: 'Plan the dinners' } };
+  const addMenu = (w: World, announce?: boolean) => w.schedules.tasks.add(w.agent, { name: 'Weekly menu', message: 'Plan the dinners', cron: '0 9 * * 1', announce });
+  /** A Telegram agent whose owner has not written to it yet: no one to post to, so a task is made quiet. */
+  const inTelegram = (w: World) => w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'kitchenbot', secretRef: 'channel/a1/bot-token', deepLink: 'https://t.me/kitchenbot', createdAt: 'now' });
+  const ownerWrites = (w: World) => w.store.insertMembership({ id: 'm-owner', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active', channelUserId: '4242' });
+  const storeReads = (w: World) => w.provider.execLog.filter((a) => a[0] === 'sh' && a[1] === cronStoreReadShell('kitchen'));
+
+  it('sent quiet with no one to post to yet and cut off: looked for at once in the task store under a short limit, only it marked, and pointed at the owner by the next pass once they write (HB-1660)', async () => {
+    const w = await world();
+    inTelegram(w);
+    w.cron('add', 'docker exec timed out', 124, true);
+    // Beside it, the owner's own quiet "Weekly menu"s: on Fridays, and of soups.
+    const theirs = [{ ...menu, id: 'menu-fri', schedule: { kind: 'cron', expr: '0 9 * * 5' } }, { ...menu, id: 'menu-soup', payload: { kind: 'agentTurn', message: 'Plan the soups' } }];
+    w.taskStore([menu, ...theirs]);
+    const shell = vi.spyOn(w.provider, 'execShell');
+    expect(await addMenu(w)).toEqual({ refused: 'failed', error: 'docker exec timed out' });
+    expect(cli(w, 'add')[0]).toContain('--no-deliver');
+    // One read of the store, under its own short limit; no second `cron list` under the exec's.
+    expect(shell.mock.calls.filter((c) => c[1] === cronStoreReadShell('kitchen')).map((c) => c[2])).toEqual([{ timeoutMs: CUT_OFF_LOOK_MS }]);
+    expect(cli(w, 'list')).toEqual([]);
+    expect(w.store.quietedCrons('a1')).toEqual(['menu-1']);
+    ownerWrites(w);
+    w.cron('list', JSON.stringify({ jobs: [menu, ...theirs] }));
+    w.provider.execLog.length = 0;
+    await w.schedules.sweeps.retargetCronSweep();
+    expect(cli(w, 'edit').map((a) => a.slice(2))).toEqual([['menu-1', '--announce', '--best-effort-deliver', '--channel', 'telegram', '--to', '4242']]);
+    expect(w.store.quietedCrons('a1')).toEqual([]);
+  });
+
+  it('not looked for after a refusal, a quiet one asked for, or one sent announcing (the owner reachable): a quiet twin in the store stays unmarked (HB-1660)', async () => {
+    const w = await world();
+    inTelegram(w);
+    w.taskStore([menu]);
+    w.cron('add', 'gateway restarting', 1);
+    await addMenu(w);
+    w.cron('add', 'docker exec timed out', 124, true);
+    await addMenu(w, false);
+    ownerWrites(w);
+    await addMenu(w);
+    expect(cli(w, 'add').at(-1)).toContain('--announce');
+    expect(storeReads(w)).toEqual([]);
+    expect(w.store.quietedCrons('a1')).toEqual([]);
+  });
+
+  /** "Morning brief", a template's task, and the task its add makes, quiet. */
+  const brief = { name: 'Morning brief', message: 'Post the brief.', cron: '0 7 * * *' };
+  const briefTask = { id: 'brief-1', name: 'Morning brief', enabled: true, schedule: { kind: 'cron', expr: '0 7 * * *' }, delivery: { mode: 'none' }, payload: { kind: 'agentTurn', message: 'Post the brief.' } };
+  const CUT_WHY = 'the agent refused it: exec failed';
+
+  it("a template's task sent quiet and cut off is parked so, and marked when its retry finds it there (HB-1660)", async () => {
+    const w = await world();
+    inTelegram(w);
+    w.store.setPendingSchedules('a1', [brief]);
+    w.cron('add', 'docker exec timed out', 124, true);
+    await w.schedules.tasks.retryWaiting(w.agent);
+    expect(w.store.getPendingSchedules('a1')).toEqual([{ ...brief, why: CUT_WHY, sentQuiet: true }]);
+    w.cron('list', JSON.stringify({ jobs: [briefTask] }));
+    expect((await w.schedules.tasks.retryWaiting(w.agent)).waiting).toEqual([]);
+    expect(w.store.quietedCrons('a1')).toEqual(['brief-1']);
+  });
+
+  it("a template's task found quiet is not marked unless its add was sent quiet: one sent announcing and silenced by the owner, one an older release parked, or one settled by the owner's own quiet task (HB-1660)", async () => {
+    const w = await world();
+    inTelegram(w);
+    ownerWrites(w);
+    // Sent announcing (the owner can be reached), and cut off: parked with no such mark.
+    w.store.setPendingSchedules('a1', [brief]);
+    w.cron('add', 'docker exec timed out', 124, true);
+    await w.schedules.tasks.retryWaiting(w.agent);
+    expect(w.store.getPendingSchedules('a1')).toEqual([{ ...brief, why: CUT_WHY }]);
+    // It landed; the owner asked the agent to stop posting it, so it is quiet.
+    w.cron('list', JSON.stringify({ jobs: [briefTask] }));
+    expect((await w.schedules.tasks.retryWaiting(w.agent)).waiting).toEqual([]);
+    // Parked by an older release, which kept no such mark.
+    w.store.setPendingSchedules('a1', [{ ...brief, why: CUT_WHY }]);
+    expect((await w.schedules.tasks.retryWaiting(w.agent)).waiting).toEqual([]);
+    expect(w.store.quietedCrons('a1')).toEqual([]);
+    // Sent quiet, but did not land: the owner's own task of its name is there
+    // instead, and the mark goes. The owner settles it by giving theirs the
+    // template's message, kept quiet: not marked.
+    w.store.setPendingSchedules('a1', [{ ...brief, why: CUT_WHY, sentQuiet: true }]);
+    w.cron('list', JSON.stringify({ jobs: [{ ...briefTask, id: 'theirs', payload: { kind: 'agentTurn', message: 'Something else' } }] }));
+    await w.schedules.tasks.retryWaiting(w.agent);
+    expect(w.store.getPendingSchedules('a1')).toEqual([{ ...brief, why: NAME_TAKEN_WHY }]);
+    w.cron('list', JSON.stringify({ jobs: [{ ...briefTask, id: 'theirs' }] }));
+    expect((await w.schedules.tasks.retryWaiting(w.agent)).waiting).toEqual([]);
+    expect(w.store.quietedCrons('a1')).toEqual([]);
   });
 
   it('is refused while something else holds the agent', async () => {
@@ -161,7 +265,7 @@ describe('a task edited', () => {
     // A move to another machine runs, holding the agent, and finishes meanwhile.
     w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'runner', settings: {}, createdAt: 'now' });
     markBusy('a1');
-    const { runtimeRef: moved } = await w.provider.provision({ agentId: 'a1-on-h2', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as never);
+    const { runtimeRef: moved } = await provisionRunning(w.provider, { agentId: 'a1-on-h2', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as never);
     w.store.setAgentHost('a1', 'h2');
     w.store.setAgentRuntimeRef('a1', moved);
     clearBusy('a1');
@@ -207,7 +311,6 @@ describe('a task switched, run now and deleted', () => {
 });
 
 describe('the passes', () => {
-  const storeRead = (jobs: Array<Record<string, unknown>>) => ({ code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
   const madeInChat = { id: 'j1', name: 'Market summary', enabled: true, sessionTarget: 'isolated', delivery: { mode: 'announce' }, payload: { kind: 'agentTurn', message: 'Summarise.' }, updatedAtMs: 1000 };
 
   it('one quick pass at a time: one asked while a pass runs does nothing; the next after it runs (HB-1622)', async () => {
@@ -227,7 +330,7 @@ describe('the passes', () => {
 
   it('the quick pass gives waiting adopts their turn, re-points a task made in chat once, and not again until it changes', async () => {
     const w = await world({ openclaw: '2026.9.8' });
-    w.provider.execResponses.set('sh', storeRead([madeInChat]));
+    w.taskStore([madeInChat]);
     w.cron('list', JSON.stringify({ jobs: [madeInChat] }));
     await w.schedules.sweeps.quickCronRetarget();
     expect(w.adoptsFinished).toBe(1);
@@ -236,7 +339,7 @@ describe('the passes', () => {
     w.provider.execLog.length = 0;
     await w.schedules.sweeps.quickCronRetarget();
     expect(cli(w, 'edit')).toEqual([]);
-    w.provider.execResponses.set('sh', storeRead([{ ...madeInChat, updatedAtMs: 2000 }]));
+    w.taskStore([{ ...madeInChat, updatedAtMs: 2000 }]);
     await w.schedules.sweeps.quickCronRetarget();
     expect(cli(w, 'edit')).toHaveLength(1);
   });
@@ -245,7 +348,7 @@ describe('the passes', () => {
     const w = await world();
     w.store.setCronNote('a1', 'j1', true, 0);
     const ran = { id: 'j1', name: 'Market report', enabled: true, sessionTarget: 'current', sessionKey: 'agent:kitchen:main', delivery: { mode: 'announce' }, payload: { kind: 'agentTurn', message: 'Write it.' }, updatedAtMs: 1, state: { lastRunAtMs: 5000, lastRunStatus: 'ok' } };
-    w.provider.execResponses.set('sh', storeRead([ran]));
+    w.taskStore([ran]);
     await w.schedules.sweeps.quickCronRetarget();
     expect(w.told).toHaveLength(1);
     expect(w.told[0]!.ownerId).toBe(OWNER);
@@ -257,39 +360,66 @@ describe('the passes', () => {
     expect(w.traced.filter((e) => e === 'cron.noted')).toHaveLength(1);
   });
 
-  it('the full pass sets the time zone a running agent lacks, and leaves a busy one alone', async () => {
-    const w = await world();
-    w.provider.execResponses.set('sh', { code: 0, stdout: '', stderr: '' });
-    await w.schedules.sweeps.retargetCronSweep();
-    expect(w.provider.execLog.some((a) => a[0] === 'config' && a[1] === 'set' && a[2] === 'agents.defaults.userTimezone')).toBe(true);
-    expect(w.traced).toContain('timezone.set');
-    expect(w.adoptsFinished).toBe(0);
-    w.provider.execLog.length = 0;
-    markBusy('a1');
-    await w.schedules.sweeps.retargetCronSweep();
-    expect(w.provider.execLog).toEqual([]);
-  });
+  it.each([{ read: '', was: null }, { read: 'Pacific/Honolulu', was: 'Pacific/Honolulu' }])(
+    'the full pass sets UTC when the prior timezone was $was and leaves a busy agent alone', async ({ read, was }) => {
+      vi.stubEnv('HATCHABOT_TIMEZONE', 'UTC');
+      const w = await world();
+      w.provider.shellAnswers.set('readTimezone', { code: 0, stdout: read, stderr: '' });
+      await w.schedules.sweeps.retargetCronSweep();
+      expect(w.provider.execLog).toContainEqual(['config', 'set', 'agents.defaults.userTimezone', 'UTC']);
+      expect(w.traced).toContain('timezone.set');
+      expect(w.events).toContainEqual({ event: 'timezone.set', detail: { ok: true, was, now: 'UTC' } });
+      expect(w.adoptsFinished).toBe(0);
+      w.provider.execLog.length = 0;
+      markBusy('a1');
+      await w.schedules.sweeps.retargetCronSweep();
+      expect(w.provider.execLog).toEqual([]);
+    },
+  );
 
-  it('a task made quiet as the owner first writes is remembered, and pointed at them by the next pass, restart or not (HB-1086)', async () => {
-    const w = await world();
+  it('a task made quiet as the owner first writes is remembered, and pointed at them by the next pass, after a restart too (HB-1086)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-schedules-'));
+    const file = join(dir, 'store.sqlite');
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const w = await world({ file });
     // A Telegram agent whose owner has not written to it yet: no one to post to.
     w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'kitchenbot', secretRef: 'channel/a1/bot-token', deepLink: 'https://t.me/kitchenbot', createdAt: 'now' });
     const brief = { id: 'j1', name: 'Morning brief', enabled: true, delivery: { mode: 'announce', channel: 'last' }, payload: { kind: 'agentTurn', message: 'Brief me.' } };
     w.cron('list', JSON.stringify({ jobs: [brief] }));
-    // The owner's first message lands while the quiet write is under way.
-    const exec = w.provider.exec.bind(w.provider);
-    w.provider.exec = async (ref, argv, opts) => {
-      if (argv[0] === 'cron' && argv[1] === 'edit' && argv.includes('--no-deliver')) {
+    // What a restart while the quiet write is under way leaves: the file as
+    // another connection reads it the moment `cron edit j1 --no-deliver` is
+    // sent (MockProvider logs a call before it answers).
+    const atTheWrite: unknown[] = [];
+    const log = w.provider.execLog;
+    const push = log.push.bind(log);
+    vi.spyOn(log, 'push').mockImplementation((...calls) => {
+      if (calls.some((argv) => argv.join(' ') === 'cron edit j1 --no-deliver')) {
+        const other = new Database(file);
+        try { atTheWrite.push(other.prepare(`SELECT job_id FROM cron_quieted WHERE agent_id = 'a1'`).all()); } finally { other.close(); }
+      }
+      return push(...calls);
+    });
+    // The owner's first message lands just as the quiet write is done, before
+    // the pass settles: the pass is cut off there (where results go changed),
+    // as a restart would cut it off.
+    let written = false;
+    const pass = createSchedules({ ...w.deps, providerFor: () => {
+      if (!written && cli(w, 'edit').length) {
+        written = true;
         w.store.insertMembership({ id: 'm-owner', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active', channelUserId: '4242' });
       }
-      return exec(ref, argv, opts);
-    };
-    await w.schedules.sweeps.retargetCronSweep();
+      return w.provider;
+    } });
+    await pass.sweeps.retargetCronSweep();
+    expect(written).toBe(true);
     expect(cli(w, 'edit').map((a) => a.slice(2))).toEqual([['j1', '--no-deliver']]);
+    // Marked before it was made quiet: a restart during that write leaves it remembered.
+    expect(atTheWrite).toEqual([[{ job_id: 'j1' }]]);
     expect(w.store.quietedCrons('a1')).toEqual(['j1']);
-    // Hatchabot restarts: a new store and service over the same database. The next pass points it at the owner.
-    const db = (w.store as unknown as { db: Database.Database }).db;
-    const store = new Store(db);
+    // Hatchabot restarts: the file opened again, and a new service over it. The next pass points it at the owner.
+    w.store.rawDb().close();
+    const store = new Store(new Database(file));
+    onTestFinished(() => { store.rawDb().close(); });
     const next = createSchedules({ ...w.deps, store });
     w.cron('list', JSON.stringify({ jobs: [{ ...brief, delivery: { mode: 'none' } }] }));
     w.provider.execLog.length = 0;
@@ -346,7 +476,7 @@ describe('the permission to run event-triggered tasks', () => {
 
   it('a write that fails owes a rebuild and says so; a stopped agent gets it at its next start', async () => {
     const w = await world();
-    w.provider.execResponses.set('config set cron.triggers.enabled', { code: 1, stdout: '', stderr: 'gateway down' });
+    w.answer('config set cron.triggers.enabled', 'gateway down', 1);
     expect(await w.schedules.triggers.applyCronTriggers('a1')).toMatch(/^Saved, but its running permission could not be changed\./);
     expect(w.owed).toEqual(['a1']);
     const stopped = await world({ state: 'STOPPED' });

@@ -107,7 +107,8 @@ export function createPageScripts(deps: { webIndexPath?: string; webJoinPath?: s
 }
 
 /** `/` (with a page) and `/app/:name`. Public: the static shell, no data (the auth hooks let them through; src/api/publicRoutes.ts). */
-export function registerPageRoutes(app: FastifyInstance, deps: PageDeps, scripts: ReturnType<typeof pageScripts>): void {
+export function registerPageRoutes(app: FastifyInstance, deps: PageDeps, scripts: ReturnType<typeof pageScripts> | undefined): void {
+  if (!scripts) return;
   // With no cache headers the browser was free to keep an old copy, so a
   // shipped fix could sit unused behind a stale tab — indistinguishable from
   // "the fix doesn't work". So the running version is stamped in (what's

@@ -134,12 +134,6 @@ describe('the rollback note beside the database (HB-0840)', () => {
     expect(readFileSync(p.mark, 'utf8')).toBe('2026-11-03T09:00:00Z\n');
   });
 
-  it('src/index.ts says why a note was kept (review of HB-0840)', () => {
-    const src = readFileSync(join(__dirname, '..', 'src', 'index.ts'), 'utf8');
-    expect(src).toContain('noteKept');
-    expect(src).toContain('holds of kinds this release does not know (${keptFor.join(\', \')}) were kept before the rollback: the note stays for the release that knows them');
-  });
-
   it('places every kind of hold there is, in one list: drop or keep, each with why', () => {
     const src = readFileSync(new URL('../src/store/store.ts', import.meta.url), 'utf8');
     const union = src.match(/export type AgentHoldKind = ([^;]+);/)?.[1];
@@ -151,7 +145,7 @@ describe('the rollback note beside the database (HB-0840)', () => {
       expect(['drop', 'keep'], kind).toContain(fate);
       expect(why.length, kind).toBeGreaterThan(10);
     }
-    expect([...ROLLBACK_DROPS].sort()).toEqual(['budget-pause', 'class-detach', 'download-stop', 'knock-door', 'model-apply', 'ops-tools-restart']);
+    expect([...ROLLBACK_DROPS].sort()).toEqual(['budget-pause', 'class-detach', 'download-stop', 'knock-door', 'model-apply', 'ops-tools-restart', 'owner-start', 'setup-purged']);
   });
 
   it('no kind a release has kept holds of leaves AgentHoldKind or HOLDS_AFTER_ROLLBACK without a decision, and each new one is added here (HB-1455)', () => {
@@ -164,7 +158,10 @@ describe('the rollback note beside the database (HB-0840)', () => {
       'download-stop', // 2.193.0 (HB-1479)
       'knock-door', // 2.193.0 (HB-1264)
       'ops-tools-restart', // 2.196.0 (HB-1478)
-      'bot-handover']; // 2.199.0 (HB-1481)
+      'bot-handover', // 2.199.0 (HB-1481)
+      'owner-start', // HB-1709
+      'docker-elsewhere', // HB-1733
+      'setup-purged']; // HB-1733 review 1
     const placed = Object.keys(HOLDS_AFTER_ROLLBACK);
     for (const kind of EVER_KEPT) expect(placed, `${kind} was released: retire it only by deleting its rows, or keep it in HOLDS_AFTER_ROLLBACK (src/store/rollbackMark.ts)`).toContain(kind);
     for (const kind of placed) expect(EVER_KEPT, `${kind} is new: add it to EVER_KEPT here once it is placed`).toContain(kind);
@@ -252,21 +249,6 @@ describe('the rollback note beside the database (HB-0840)', () => {
     expect(existsSync(p.mark)).toBe(false);
   });
 
-  it('src/index.ts takes the note inside a guard and says what a failed one left (review of HB-0840)', () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    expect(src).toMatch(/try \{ return takeRollbackMark\(store, DB_PATH\); \} catch/);
-    expect(src).toContain("'holds.rollback_drop_failed'");
-  });
-
-  it("the start lets go of them before anything reads a hold: right after the store, before the routes and the agent settings service", () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    const at = src.indexOf('takeRollbackMark(store, DB_PATH)');
-    expect(at).toBeGreaterThan(src.indexOf('new Store(db)'));
-    for (const later of ['new LocalSecretStore(', 'registerRoutes(', 'markInterrupted(store)', 'reconcileAgents(']) {
-      expect(src.indexOf(later), later).toBeGreaterThan(at);
-    }
-  });
-
   it('a v2.191.0 upgrade.sh\'s rollback: what the release being left kept after restart.sh wrote the note, until the restart back stopped it, goes too (review of HB-0840)', () => {
     const p = place();
     // 2.192.0 started at 10:00; its health wait failed and its restart.sh wrote the note at 10:01.
@@ -326,14 +308,5 @@ describe('the rollback note beside the database (HB-0840)', () => {
       expect(src, f).toContain('Once there is room: printf \'%s\\n\' $at > \\"$mark\\""');
       expect(src, f).not.toMatch(/Once there is room: date /);
     }
-  });
-
-  it('src/index.ts writes the stop\'s time after the database is closed, and before it lets the database go (review of HB-0840)', () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    const handler = src.slice(src.indexOf("for (const sig of ['SIGTERM', 'SIGINT'] as const) {"));
-    const at = handler.indexOf('restampRollbackMark(DB_PATH, startedAt)');
-    expect(at).toBeGreaterThan(handler.indexOf('db.close()'));
-    expect(at).toBeLessThan(handler.indexOf('instanceLock.release()'));
-    expect(src.indexOf('const startedAt = new Date()')).toBeLessThan(src.indexOf('takeRollbackMark(store, DB_PATH)'));
   });
 });

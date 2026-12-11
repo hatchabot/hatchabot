@@ -1,17 +1,16 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import Fastify from 'fastify';
+import { readerHome, readerOptions } from './helpers/scriptEnv.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, mkdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { registerAuth, _resetLoginThrottle } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
+import './support/world.js'; // Keep the fixture's fast runtime-readiness polling.
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
 import { HISTORY_SCRIPT, historyScript, stripWebChatPrefix, webChatPrefix, webChatSessionKey, webChatStoreKey } from '../src/orchestrator/conversation/webChat.js';
-import { MemSecrets } from './support/world.js';
 
 /**
  * Chat on the web (2026-09-29): invited people the owner trusts talk to an
@@ -22,14 +21,17 @@ import { MemSecrets } from './support/world.js';
  * client itself is tested against a fake gateway in webChatTurn.test.ts.
  */
 
+function historyOptions(root: string, key: string, cap: string, pending = '') {
+  return readerOptions(root, { AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: cap, PENDING: pending });
+}
+
 const OWNER = 'user-owner';
 const SAM = 'user-sam';       // a member with web chat
 const PAT = 'user-pat';       // a member without it
 const as = (who: string) => ({ 'x-hatchabot-owner': who });
 
 async function world(opts: { authMode?: 'password' | 'accounts' | 'identity' } = {}) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
@@ -38,11 +40,9 @@ async function world(opts: { authMode?: 'password' | 'accounts' | 'identity' } =
   store.insertMembership({ id: 'm0', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active' });
   store.insertMembership({ id: 'm1', agentId: 'a1', userId: SAM, role: 'user', displayName: 'Sam', status: 'active', webChat: true });
   store.insertMembership({ id: 'm2', agentId: 'a1', userId: PAT, role: 'user', displayName: 'Pat', status: 'active' });
-  const f = Fastify();
   // "good-<sub>" verifies as that Google account; anything else does not.
   const verifier = { verify: async (t: string) => { if (!t.startsWith('good-')) throw new Error('bad'); return { sub: t.slice(5), email: `${t.slice(5)}@example.com`, emailVerified: true }; } };
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
+  await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     authMode: opts.authMode ?? 'identity', verifier: verifier as never,
   });
@@ -177,6 +177,21 @@ describe('who may chat on the web', () => {
     expect((await w.chat(OWNER, 'mine')).statusCode).toBe(200);
   });
 
+  it('reads the hourly limit for each request, rounding down or using the default', async () => {
+    const w = await world();
+    try {
+      for (let i = 0; i < 60; i++) w.store.addRateHit(`webchat:a1 ${SAM}`, Date.now());
+      for (const [raw, limit] of [[undefined, 60], ['', 60], ['0', 60], ['bad', 60], ['Infinity', 60], [' 2.9 ', 2]] as const) {
+        vi.stubEnv('HATCHABOT_WEB_CHAT_PER_HOUR', raw);
+        const res = await w.chat(SAM, 'another');
+        expect(res.statusCode).toBe(429);
+        expect(res.json().error).toContain(`${limit} messages this hour`);
+      }
+      vi.stubEnv('HATCHABOT_WEB_CHAT_PER_HOUR', '61');
+      expect((await w.chat(SAM, 'one more')).statusCode).toBe(200);
+    } finally { vi.unstubAllEnvs(); await w.f.close(); }
+  });
+
   // 2026-09-30: the count lived in memory, so every restart gave a fresh hour.
   it('the hourly count survives a restart (it lives in the database)', async () => {
     process.env.HATCHABOT_WEB_CHAT_PER_HOUR = '2';
@@ -184,9 +199,8 @@ describe('who may chat on the web', () => {
     expect((await w.chat(SAM, 'one')).statusCode).toBe(200);
     expect((await w.chat(SAM, 'two')).statusCode).toBe(200);
     // A second app on the same database: what a restart is.
-    const again = Fastify();
-    await registerRoutes(again, {
-      store: w.store, secrets: new MemSecrets(), providers: new Map([['mock', w.provider]]),
+    const { f: again, register } = testWorld({ store: w.store, provider: w.provider });
+    await register({
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
       authMode: 'identity',
     });
@@ -320,7 +334,7 @@ describe('the conversation', () => {
   });
 
   it('the in-container reader: 2026.7 session files, skipping OpenClaw\'s own entries and the mirrored reply', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-'));
+    const root = readerHome('hb-webchat-');
     try {
       const sd = join(root, 'kitchen', 'sessions');
       mkdirSync(sd, { recursive: true });
@@ -337,7 +351,7 @@ describe('the conversation', () => {
         ev('e5', 'toolResult', [{ type: 'text', text: 'tool output' }], '2026-09-29T10:00:03.000Z'),
       ].join('\n'));
       writeFileSync(join(sd, 'sess-main.jsonl'), ev('m1', 'user', 'the owner\'s own chat', '2026-09-29T09:00:00.000Z'));
-      const out = execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8' });
+      const out = execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, '100'));
       expect(JSON.parse(out).messages.map((m: { role: string; text: string }) => [m.role, m.text])).toEqual([
         ['user', '[Sam via the web app]\nhello'],
         ['assistant', 'Hi Sam.'],
@@ -348,7 +362,7 @@ describe('the conversation', () => {
 
 describe('the in-container reader on 2026.7: what was missing or merged', () => {
   it('an unclassified or disappearing reset cannot prove a message absent (HB-0643)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-reset-receipts-'));
+    const root = readerHome('hb-webchat-reset-receipts-');
     const messageId = '11223344-5566-4777-8888-99aabbccddee';
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
@@ -356,7 +370,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       writeFileSync(join(sd, 'sessions.json'), JSON.stringify({ [key]: { sessionId: 'new-session' } }));
       writeFileSync(join(sd, 'new-session.jsonl'), '');
       writeFileSync(join(sd, reset), JSON.stringify({ type: 'message', id: 'sent', timestamp: '2026-09-29T01:00:00Z', message: { role: 'user', content: `[Sam via the web app; message ${messageId}]\nok` } }));
-      const read = (before = '') => JSON.parse(execFileSync(process.execPath, ['-e', before + HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100', PENDING: messageId }, encoding: 'utf8' }));
+      const read = (before = '') => JSON.parse(execFileSync(process.execPath, ['-e', before + HISTORY_SCRIPT], historyOptions(root, key, '100', messageId)));
       expect(read().delivery).toEqual({ checked: [], received: [] }); // no provenance
       writeFileSync(join(sd, 'old-session.trajectory.jsonl'), '{"unfinished":');
       expect(read().delivery).toEqual({ checked: [], received: [] });
@@ -371,7 +385,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('keeps only the newest messages as it reads: the same newest, in order, from a long history (HB-0897)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-bounded-'));
+    const root = readerHome('hb-webchat-bounded-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -388,7 +402,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       now.push(JSON.stringify({ type: 'message', id: 'c-tool', timestamp: at(900), message: { role: 'toolResult', content: 'x'.repeat(5000) } }));
       writeFileSync(join(sd, 'old.jsonl.reset.2026-09-02T00-00-00'), old.join('\n'));
       writeFileSync(join(sd, 'now.jsonl'), now.join('\n'));
-      const read = (cap: number) => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: String(cap) }, encoding: 'utf8' })).messages as Array<{ text: string; at: string }>;
+      const read = (cap: number) => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, String(cap)))).messages as Array<{ text: string; at: string }>;
       const all = read(500);
       expect(all).toHaveLength(500);
       expect(all.at(-1)).toEqual({ role: 'assistant', text: 'answer 399', at: at(799) }); // its mirror is not a second one
@@ -398,7 +412,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('reads a long, tool-heavy history in bounded memory (HB-0897)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-memory-'));
+    const root = readerHome('hb-webchat-memory-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -412,7 +426,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
           : JSON.stringify({ type: 'message', id: `m${n}`, timestamp: ts, message: { role: n % 3 ? 'assistant' : 'user', content: (n % 3 ? '' : '[Sam via the web app]\n') + `message ${n} ${pad}` } }));
       }
       writeFileSync(join(sd, 'big.jsonl'), rows.join('\n'));
-      const r = spawnSync(process.execPath, ['--max-old-space-size=40', '-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      const r = spawnSync(process.execPath, ['--max-old-space-size=40', '-e', HISTORY_SCRIPT], { ...historyOptions(root, key, '100'), maxBuffer: 16 * 1024 * 1024 });
       expect(r.status).toBe(0);
       const out = JSON.parse(r.stdout).messages as Array<{ text: string }>;
       expect(out).toHaveLength(100);
@@ -421,7 +435,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('reads a long chat from its end: what is older than the newest it shows is not read (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-tail-'));
+    const root = readerHome('hb-webchat-tail-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -435,7 +449,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       writeFileSync(file, '');
       truncateSync(file, 1 << 30);
       appendFileSync(file, '\n' + rows.join('\n'));
-      const r = spawnSync(process.execPath, ['--max-old-space-size=40', '-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8', timeout: 60_000 });
+      const r = spawnSync(process.execPath, ['--max-old-space-size=40', '-e', HISTORY_SCRIPT], { ...historyOptions(root, key, '100'), timeout: 60_000 });
       expect(r.status, r.stderr).toBe(0);
       const out = JSON.parse(r.stdout).messages as Array<{ text: string }>;
       expect(out).toHaveLength(100);
@@ -445,7 +459,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('stopping where nothing older can show shows what reading all of it does (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-same-'));
+    const root = readerHome('hb-webchat-same-');
     const found = '11223344-5566-4777-8888-99aabbccddee', missing = '22334455-6677-4888-9999-aabbccddeeff';
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
@@ -477,7 +491,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       writeFileSync(join(sd, 'r1.jsonl.reset.2026-09-02T00-00-00'), r1.join('\n'));
       writeFileSync(join(sd, 'r2.jsonl.reset.2026-09-03T00-00-00'), r2.join('\n'));
       writeFileSync(join(sd, 'now.jsonl'), talk('now', 60, 300).join('\n'));
-      const read = (cap: number, pending = '') => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: String(cap), PENDING: pending }, encoding: 'utf8' }));
+      const read = (cap: number, pending = '') => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, String(cap), pending)));
       const all = read(100_000);
       expect(all.messages.length).toBeGreaterThan(1500);
       const copy = new Date(t0 + 200 * min + 12_000).toISOString();
@@ -491,7 +505,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('one event far out of place does not end a source: the messages behind it still show (HB-1358)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-outlier-'));
+    const root = readerHome('hb-webchat-outlier-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -502,7 +516,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       const newest = [ev('y1', 'user', '[Sam via the web app]\nis the shed locked?', 200 * min), ev('y2', 'assistant', 'Yes, since nine.', 200 * min + 2000)];
       // The clock steps back forty minutes, and then: z1–z3.
       const after = [ev('z1', 'user', '[Sam via the web app]\nand the gate?', 161 * min), ev('z2', 'assistant', 'Open.', 161 * min + 2000), ev('z3', 'assistant', 'Closing it now.', 162 * min)];
-      const read = (script: string, cap: number) => JSON.parse(execFileSync(process.execPath, ['-e', script], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: String(cap) }, encoding: 'utf8' })).messages;
+      const read = (script: string, cap: number) => JSON.parse(execFileSync(process.execPath, ['-e', script], historyOptions(root, key, String(cap)))).messages;
       const allOfIt = HISTORY_SCRIPT.replace('let fwd = false, stop = false;', 'let fwd = true, stop = false;');
       expect(allOfIt).not.toBe(HISTORY_SCRIPT);
       const outliers = {
@@ -527,7 +541,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('a source still ends a few messages past where nothing older can show, tool output and all, and tool calls with no time (HB-1358)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-ends-'));
+    const root = readerHome('hb-webchat-ends-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -552,7 +566,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
         // ten events each; an hour further back is six turns more; then three
         // messages of the turns before, and what is between them (with no
         // time, a tool call does not count: the turn's question does).
-        const r = spawnSync(process.execPath, ['-e', counted], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '20' }, encoding: 'utf8' });
+        const r = spawnSync(process.execPath, ['-e', counted], historyOptions(root, key, '20'));
         expect(JSON.parse(r.stdout).messages).toHaveLength(20);
         const takes = Number(/TAKES=(\d+)/.exec(r.stderr)?.[1]);
         expect(takes, `tool calls ${callsTimed ? 'with' : 'with no'} time`).toBeGreaterThan(10 * 16);
@@ -562,7 +576,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('a later copy of an event, with a later time, shows only where its first copy did, once that is read (HB-1367)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-later-'));
+    const root = readerHome('hb-webchat-later-');
     const pending = '33445566-7788-4999-aaaa-bbccddeeff00';
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
@@ -574,7 +588,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       // e4 recorded again near the end, stamped then.
       rows.splice(298, 0, ev('e4', 'user', '[Sam via the web app]\nq 4', 298 * min));
       writeFileSync(join(sd, 'now.jsonl'), rows.join('\n'));
-      const read = (script: string, cap: number, wanted = '') => JSON.parse(execFileSync(process.execPath, ['-e', script], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: String(cap), PENDING: wanted }, encoding: 'utf8' }));
+      const read = (script: string, cap: number, wanted = '') => JSON.parse(execFileSync(process.execPath, ['-e', script], historyOptions(root, key, String(cap), wanted)));
       const allOfIt = HISTORY_SCRIPT.replace('let fwd = false, stop = false;', 'let fwd = true, stop = false;');
       expect(allOfIt).not.toBe(HISTORY_SCRIPT);
       // A delivery looked for reads to its first copy: shown as reading all of it shows it.
@@ -590,7 +604,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('a time out of range is shown as no time, not a read that failed (HB-1367)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-range-'));
+    const root = readerHome('hb-webchat-range-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -600,7 +614,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
         JSON.stringify({ type: 'message', id: 'a1', timestamp: 1e20, message: { role: 'assistant', content: 'The bins go out.' } }),
         JSON.stringify({ type: 'message', id: 'a2', message: { role: 'assistant', content: 'And the shed is locked.', timestamp: -9e15 } }),
       ].join('\n'));
-      const r = spawnSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8' });
+      const r = spawnSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, '100'));
       expect(r.status, r.stderr).toBe(0);
       const out = JSON.parse(r.stdout).messages;
       expect(out).toEqual([
@@ -612,7 +626,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('a long run of the agent\'s own replies is read only as far back as the newest need, not to the person\'s last message (HB-1359)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-agent-only-'));
+    const root = readerHome('hb-webchat-agent-only-');
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
       const key = webChatStoreKey('kitchen', SAM);
@@ -623,7 +637,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       const allOfIt = HISTORY_SCRIPT.replace('let fwd = false, stop = false;', 'let fwd = true, stop = false;');
       expect(counted).not.toBe(HISTORY_SCRIPT);
       expect(allOfIt).not.toBe(HISTORY_SCRIPT);
-      const read = (script: string, cap: number) => spawnSync(process.execPath, ['-e', script], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: String(cap) }, encoding: 'utf8' });
+      const read = (script: string, cap: number) => spawnSync(process.execPath, ['-e', script], historyOptions(root, key, String(cap)));
       // The person asked once; then a scheduled task's notice every fifteen
       // minutes for three weeks: in other words, and in the same words.
       for (const same of [false, true]) {
@@ -655,7 +669,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('an event recorded twice keeps the place of its first copy, as reading oldest first did (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-copy-'));
+    const root = readerHome('hb-webchat-copy-');
     try {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
@@ -675,7 +689,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       db.prepare('INSERT INTO session_transcript_archives VALUES (?, ?, ?, ?)').run('w0', key, 'identity', Buffer.from([rows[1], ev('a3', 'assistant', 'Later.', '2026-09-29T10:05:00Z')].join('\n')));
       db.close();
       for (const cap of ['2', '100']) {
-        const out = JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: cap }, encoding: 'utf8' }));
+        const out = JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, cap)));
         // Its first copy, between the two replies, keeps them two.
         expect(out.messages.map((m: { text: string }) => m.text)).toEqual(['Done.', '[Sam via the web app]\nand the shed?', 'Done.', 'Later.'].slice(-Number(cap)));
       }
@@ -683,7 +697,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('read again for a copy, a long history takes the memory the old reader took, no more (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-copymem-'));
+    const root = readerHome('hb-webchat-copymem-');
     try {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
@@ -707,7 +721,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
       db.close();
       // The old reader, oldest first, held one set of the ids in 24 MB; the
       // copies counted, with a place for each id, did not fit.
-      const r = spawnSync(process.execPath, ['--max-old-space-size=24', '-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      const r = spawnSync(process.execPath, ['--max-old-space-size=24', '-e', HISTORY_SCRIPT], { ...historyOptions(root, key, '100'), maxBuffer: 16 * 1024 * 1024 });
       expect(r.status, r.stderr.slice(0, 300)).toBe(0);
       const out = JSON.parse(r.stdout).messages as Array<{ text: string }>;
       expect(out).toHaveLength(100);
@@ -717,7 +731,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
   });
 
   it('finds delivery ids before the display cap, and an incomplete transcript cannot prove absence (HB-0643)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-receipts-'));
+    const root = readerHome('hb-webchat-receipts-');
     const messageId = '11223344-5566-4777-8888-99aabbccddee', missing = '22334455-6677-4888-9999-aabbccddeeff';
     try {
       const sd = join(root, 'kitchen', 'sessions'); mkdirSync(sd, { recursive: true });
@@ -727,17 +741,17 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
         JSON.stringify({ type: 'message', id: 'sent', timestamp: '2026-09-29T01:00:00Z', message: { role: 'user', content: `[Sam via the web app; message ${messageId}]\nok` } }),
         JSON.stringify({ type: 'message', id: 'reply', timestamp: '2026-09-29T01:00:01Z', message: { role: 'assistant', content: 'Noted.' } }),
       ];
-      const read = () => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '1', PENDING: `${messageId},${missing}` }, encoding: 'utf8' }));
+      const read = () => JSON.parse(execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, '1', `${messageId},${missing}`)));
       writeFileSync(join(sd, 'sess-1.jsonl'), rows.join('\n'));
       expect(read()).toMatchObject({ messages: [{ text: 'Noted.' }], delivery: { checked: [messageId, missing], received: [messageId] } });
       writeFileSync(join(sd, 'sess-1.jsonl'), rows.join('\n') + '\n{"unfinished":');
       expect(read().delivery).toEqual({ checked: [], received: [messageId] });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
-  const run = (root: string, key: string) => spawnSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '100' }, encoding: 'utf8' });
+  const run = (root: string, key: string) => spawnSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, '100'));
   const ev = (id: string, role: string, content: unknown, ts: string) => JSON.stringify({ type: 'message', id, timestamp: ts, message: { role, content } });
   const setup = () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-legacy-'));
+    const root = readerHome('hb-webchat-legacy-');
     const sd = join(root, 'kitchen', 'sessions');
     mkdirSync(sd, { recursive: true });
     return { root, sd, key: webChatStoreKey('kitchen', SAM) };
@@ -831,7 +845,7 @@ describe('the in-container reader on 2026.7: what was missing or merged', () => 
 
 describe('the in-container reader on 2026.9', () => {
   it('reads every window of the key from the agent database, archives too, and nothing of other sessions', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-webchat-db-'));
+    const root = readerHome('hb-webchat-db-');
     const messageId = '11223344-5566-4777-8888-99aabbccddee', otherId = '22334455-6677-4888-9999-aabbccddeeff';
     try {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
@@ -852,7 +866,7 @@ describe('the in-container reader on 2026.9', () => {
       db.prepare('INSERT INTO session_transcript_archives VALUES (?, ?, ?, ?)').run('w-old', key, 'identity',
         Buffer.from([ev('a1', 'user', `[Sam via the web app; message ${messageId}]\nfirst`, '2026-09-29T10:00:00.000Z'), ev('a2', 'assistant', 'answer one', '2026-09-29T10:00:01.000Z')].join('\n')));
       db.close();
-      const out = execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', SKEY: key, CAP: '3', PENDING: `${messageId},${otherId}` }, encoding: 'utf8' });
+      const out = execFileSync(process.execPath, ['-e', HISTORY_SCRIPT], historyOptions(root, key, '3', `${messageId},${otherId}`));
       expect(JSON.parse(out).delivery).toEqual({ checked: [messageId, otherId], received: [messageId] });
       // Newest last, capped to the last 3.
       expect(JSON.parse(out).messages.map((m: { text: string }) => m.text)).toEqual(['answer one', '[Sam via the web app]\nsecond', 'answer two']);
@@ -942,12 +956,10 @@ describe('inviting someone to chat on the web', () => {
 
   it('accounts mode: a signed-in local account joins with its session cookie', async () => {
     _resetLoginThrottle();
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
-    const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 7), mode: 'accounts', store });
-    await registerRoutes(f, {
-      store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
+    const { store, f, register } = testWorld();
+    const signIn = await registerInstallSignIn(f, { secret: Buffer.alloc(32, 7), mode: 'accounts', store });
+    await register({
+      ...signIn,
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, authMode: 'accounts',
     });
     for (const [id, username, hostOwner] of [['acct-owner', 'robin', true], ['acct-jo', 'jo', false]] as const) {

@@ -1,8 +1,10 @@
 import type { Agent } from '../../domain/types.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import { whileBusy } from '../coordination/busy.js';
-import { CronSystemOwnedError, addCron, cronTargetFor, deleteCron, editCron, listCronRuns, listCrons, runCronNow, setCronEnabled, type Cron } from './crons.js';
-import { retryPendingSchedules } from './templateTasks.js';
-import type { ScheduleRefusal, SchedulesDeps } from './schedules.js';
+import type { Trace } from '../coordination/trace.js';
+import { CronSystemOwnedError, addCron, cronTargetFor, deleteCron, editCron, listCronRuns, listCrons, markCutOffQuietAdd, runCronNow, setCronEnabled, type Cron } from './crons.js';
+import { retryPendingSchedules, type TemplateTasksStore } from './templateTasks.js';
 
 /** An edit's write found the agent on another runtime than the one its task was read from (HB-0906). */
 const REPLACED = Symbol('runtime replaced');
@@ -23,6 +25,9 @@ export interface NewTask {
 
 /** What an edit changes (each field left out is kept). */
 export interface TaskEdit { name?: string; message?: string; cron?: string; everyMinutes?: number; tz?: string }
+
+/** A task is missing (404), conflicts with the requested change (409), or was refused by OpenClaw (502). */
+export type ScheduleRefusal = { refused: 'not-found' | 'conflict' | 'failed'; error: string };
 
 /**
  * One agent's scheduled tasks, as its Schedule tab and the CLI's `tasks`
@@ -56,11 +61,27 @@ export interface ScheduledTasks {
   remove(agent: Agent, jobId: string): Promise<boolean>;
 }
 
+/**
+ * What the tasks take of the store: a task's phone note and quiet mark
+ * (`store.cronMarks`), and what the template tasks still waiting take
+ * (TemplateTasksStore: those tasks, the agent, and where a task's results
+ * go); nothing else of Store (test/cronMarkStore.test.ts holds the type).
+ */
+export type TasksStore = { cronMarks: Pick<CronMarkStore, 'cronNotes' | 'setCronNote' | 'addQuietedCron'> } & TemplateTasksStore;
+
+export interface ScheduledTasksDeps {
+  store: TasksStore;
+  providerFor: (hostId: string) => RuntimeProvider;
+  trace: Trace;
+  /** Whether a task's note can reach its owner through their Hatchabot agent's Telegram bot or Discord. */
+  noteReach: (ownerId: string) => boolean;
+}
+
 // Crons live in the agent's own OpenClaw gateway store on its durable volume
 // (they survive rebuilds like MEMORY.md). We drive them through the
 // in-container `openclaw cron` CLI — never the store directly — exactly as
 // sessions/pairing do. The gateway must be up, so every route needs RUNNING.
-export function createScheduledTasks(deps: SchedulesDeps): ScheduledTasks {
+export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
   const { store, providerFor, trace } = deps;
 
   /** Template tasks not added yet, and why (HB-0231): the Tasks list shows them. */
@@ -69,7 +90,7 @@ export function createScheduledTasks(deps: SchedulesDeps): ScheduledTasks {
   }));
 
   const setNote = (agent: Agent, jobId: string, on: boolean) => {
-    store.setCronNote(agent.id, jobId, on, Date.now());
+    store.cronMarks.setCronNote(agent.id, jobId, on, Date.now());
     trace(agent.id)('cron.note_set', { id: jobId, on });
   };
 
@@ -78,7 +99,7 @@ export function createScheduledTasks(deps: SchedulesDeps): ScheduledTasks {
       crons: await listCrons(providerFor(agent.hostId), agent.runtimeRef!, agent.slug),
       waiting: waitingTasks(agent.id),
       // The tasks told on the owner's phone when they run, and whether a note can reach them (HB-0537).
-      notes: store.cronNotes(agent.id).map((n) => n.jobId),
+      notes: store.cronMarks.cronNotes(agent.id).map((n) => n.jobId),
       noteReach: deps.noteReach(agent.ownerId),
     }),
 
@@ -104,13 +125,23 @@ export function createScheduledTasks(deps: SchedulesDeps): ScheduledTasks {
         announce: task.announce !== false,
         deliverTo: cronTargetFor(store, agent),
       }));
-      if (!out.ok) return { refused: 'failed', error: out.error };
+      if (!out.ok) {
+        // Sent quiet for want of a recipient and cut off (a timeout, no
+        // answer), it may have landed, unmarked and reaching no one for good:
+        // looked for at once, and marked if there (HB-1660). Still "failed".
+        if (out.quieted) {
+          await markCutOffQuietAdd(store, providerFor(agent.hostId), agent.runtimeRef!, agent.slug, agent.id, {
+            name: task.name, message: task.message, cron: task.cron, everyMs: task.everyMinutes ? Math.round(task.everyMinutes * 60_000) : undefined, tz: task.tz,
+          });
+        }
+        return { refused: 'failed', error: out.error };
+      }
       // Quiet only until the owner can be reached: the repair pass points it at them then.
-      if (out.quieted && out.id) store.addQuietedCron(agent.id, out.id, new Date().toISOString());
+      if (out.quieted && out.id) store.cronMarks.addQuietedCron(agent.id, out.id, new Date().toISOString());
       trace(agent.id)('cron.created', { name: task.name, cron: task.cron, everyMinutes: task.everyMinutes });
       // Told on the phone when it runs (HB-0537): only with the new task's id to keep it under.
       const noted = task.notify === true && !!out.id;
-      if (noted) store.setCronNote(agent.id, out.id!, true, Date.now());
+      if (noted) store.cronMarks.setCronNote(agent.id, out.id!, true, Date.now());
       return { id: out.id, noted };
     },
 
@@ -205,7 +236,7 @@ export function createScheduledTasks(deps: SchedulesDeps): ScheduledTasks {
       const ok = await whileBusy(agent.id, 'task-remove', () =>
         deleteCron(providerFor(agent.hostId), agent.runtimeRef!, jobId),
       );
-      if (ok) store.setCronNote(agent.id, jobId, false, 0);
+      if (ok) store.cronMarks.setCronNote(agent.id, jobId, false, 0);
       return ok;
     },
   };

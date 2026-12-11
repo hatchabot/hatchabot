@@ -1,5 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { NAMES_NOBODY, type Store } from '../../store/store.js';
+import { NAMES_NOBODY, type MemberStore } from '../../store/memberStore.js';
+import type { Store } from '../../store/store.js';
+import type { MemberData } from './memberServiceTypes.js';
 
 /**
  * §12.3 invite & join, MVP-shaped for a world without user accounts yet:
@@ -33,7 +35,7 @@ export function generateInviteCode(): string {
 }
 
 export function createInvite(
-  store: Store,
+  store: Pick<MemberStore, 'insertInvite'>,
   agentId: string,
   createdBy: string,
   /** Who it is for — a Telegram @handle. The claim window it opens then
@@ -66,8 +68,11 @@ export type InviteCheck =
   | { valid: true; agentId: string; webChat: boolean }
   | { valid: false; reason: 'unknown' | 'expired' | 'used' | 'names-nobody' };
 
-export function checkInvite(store: Store, code: string): InviteCheck {
-  const invite = store.getInviteByCode(code.trim().toUpperCase());
+type InviteReader = MemberData<'getInviteByCode', 'getAgent'>;
+type InviteRow = NonNullable<ReturnType<MemberStore['getInviteByCode']>>;
+
+function readCheckedInvite(store: InviteReader, code: string): { valid: true; invite: InviteRow } | Extract<InviteCheck, { valid: false }> {
+  const invite = store.members.getInviteByCode(code.trim().toUpperCase());
   if (!invite) return { valid: false, reason: 'unknown' };
   if (invite.redeemedAt) return { valid: false, reason: 'used' };
   if (new Date(invite.expiresAt).getTime() < Date.now()) return { valid: false, reason: 'expired' };
@@ -81,7 +86,31 @@ export function checkInvite(store: Store, code: string): InviteCheck {
   if (!agent || agent.state === 'DELETED' || agent.state === 'DELETING') {
     return { valid: false, reason: 'unknown' };
   }
-  return { valid: true, agentId: invite.agentId, webChat: invite.webChat };
+  return { valid: true, invite };
+}
+
+export function checkInvite(store: InviteReader, code: string): InviteCheck {
+  const check = readCheckedInvite(store, code);
+  return check.valid ? { valid: true, agentId: check.invite.agentId, webChat: check.invite.webChat } : check;
+}
+
+function readSeat(store: Pick<Store, 'getMembership'>, invite: InviteRow, accountId: string | undefined) {
+  const seat = accountId ? store.getMembership(invite.agentId, accountId) : undefined;
+  if (!invite.webChat && seat?.status === 'active') throw new InviteInvalidError('member');
+  return seat;
+}
+
+/**
+ * What redemption refuses on a read, with no writer lock (another connection
+ * may hold it): a dead link, or someone already on the agent on a chat app.
+ * Throws InviteInvalidError. redeemInvite asks it first, and again under the
+ * lock; a caller that wraps redemption in its own write transaction asks it
+ * before that, so a refusal never waits for the lock.
+ */
+export function refuseOnRead(store: InviteReader & Pick<Store, 'getMembership'>, code: string, accountId?: string): void {
+  const first = readCheckedInvite(store, code);
+  if (!first.valid) throw new InviteInvalidError(first.reason);
+  if (!first.invite.webChat) readSeat(store, first.invite, accountId);
 }
 
 export interface JoinResult {
@@ -95,10 +124,12 @@ export interface JoinResult {
 
 /**
  * Redeems the invite and creates the membership. Atomic on the invite row, so
- * two people racing the same link produce exactly one member.
+ * two people racing the same link produce exactly one member. If called inside
+ * a transaction, the outermost caller must select immediate mode before its first read.
  */
 export function redeemInvite(
-  store: Store,
+  store: MemberData<'getInviteByCode' | 'markInviteRedeemed' | 'reactivateMembership' | 'setMembershipWebChat',
+    'getAgent' | 'getMembership' | 'insertMembership' | 'transact'>,
   code: string,
   displayName: string,
   /**
@@ -108,54 +139,51 @@ export function redeemInvite(
    */
   accountId?: string,
 ): JoinResult {
-  const check = checkInvite(store, code);
-  if (!check.valid) throw new InviteInvalidError(check.reason);
-  const invite = store.getInviteByCode(code.trim().toUpperCase());
+  // A dead link or an existing chat-app member can be refused while another connection writes.
+  refuseOnRead(store, code, accountId);
+  // Validate again on the snapshot that will claim the invite and write the seat.
+  return store.transact(() => {
+    const check = readCheckedInvite(store, code);
+    if (!check.valid) throw new InviteInvalidError(check.reason);
+    const { invite } = check;
 
-  // Keying the membership on the account id is what lets them log in later
-  // and see this agent; otherwise it's an opaque per-invite id.
-  const userId = accountId ?? `member-${randomUUID()}`;
-  const existing = accountId ? store.getMembership(check.agentId, accountId) : undefined;
-  // A web-chat invite needs an account: web chat is used signed in here.
-  if (check.webChat && !accountId) throw new InviteInvalidError('signin');
-  // Someone already in (on a chat app) who is sent a web-chat invite gets web
-  // chat added to the seat they have (2026-09-29).
-  const upgrade = check.webChat && existing?.status === 'active';
-  if (existing && existing.status === 'active' && !upgrade) {
-    throw new InviteInvalidError('member'); // already a member of this agent: the invite is left unused (HB-1149 review)
-  }
-  const name = displayName.trim().slice(0, 64) || 'Guest';
-  // One time for the redemption and the seat it makes: "Let them in again"
-  // reads the invites of the seat as it is now by it (inviteJoinFor).
-  const at = new Date().toISOString();
-  // Atomic: burn the code AND create/reactivate the membership together, or
-  // neither. A crash between them used to leave a single-use code spent with
-  // no member — "already used" for someone who never actually joined.
-  store.transact(() => {
-    if (!store.markInviteRedeemed(code.trim().toUpperCase(), userId, at)) {
+    // Keying the membership on the account id is what lets them log in later
+    // and see this agent; otherwise it's an opaque per-invite id.
+    const userId = accountId ?? `member-${randomUUID()}`;
+    const existing = readSeat(store, invite, accountId);
+    // A web-chat invite needs an account: web chat is used signed in here.
+    if (invite.webChat && !accountId) throw new InviteInvalidError('signin');
+    // Someone already in (on a chat app) who is sent a web-chat invite gets web
+    // chat added to the seat they have (2026-09-29).
+    const upgrade = invite.webChat && existing?.status === 'active';
+    const name = displayName.trim().slice(0, 64) || 'Guest';
+    // One time for the redemption and the seat it makes: "Let them in again"
+    // reads the invites of the seat as it is now by it (inviteJoinFor).
+    const at = new Date().toISOString();
+    if (!store.members.markInviteRedeemed(invite.code, userId, at)) {
       throw new InviteInvalidError('used'); // lost the race — rolls back
     }
     if (upgrade) {
-      store.setMembershipWebChat(check.agentId, userId, true);
+      store.members.setMembershipWebChat(invite.agentId, userId, true);
     } else if (existing) {
       // A previously-revoked account member is re-admitted, not blocked forever
       // (insertMembership would also hit UNIQUE(agent_id, user_id)). Reactivate
       // the row and let the caller's claim re-bind their telegram id.
-      store.reactivateMembership(check.agentId, userId, name, check.webChat, at);
+      store.members.reactivateMembership(invite.agentId, userId, name, invite.webChat, at);
     } else {
       store.insertMembership({
         id: randomUUID(),
-        agentId: check.agentId,
+        agentId: invite.agentId,
         userId,
         role: 'user',
         displayName: name,
         status: 'active',
         joinedAt: at,
-        webChat: check.webChat,
+        webChat: invite.webChat,
       });
     }
-  });
-  return { membershipUserId: userId, agentId: check.agentId, expectHandle: invite?.expectHandle, webChat: check.webChat };
+    return { membershipUserId: userId, agentId: invite.agentId, expectHandle: invite.expectHandle, webChat: invite.webChat };
+  }, 'immediate');
 }
 
 /** Someone already on the agent, joining again as themselves: the invite stays unused (HB-1149 review). */

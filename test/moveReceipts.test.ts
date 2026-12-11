@@ -10,7 +10,7 @@ import Database from 'better-sqlite3';
 import { gzipSync } from 'node:zlib';
 import { destinationHasAgent, moveState, preflight, receiveMove, migrateAgent } from '../src/orchestrator/transfer/migrate.js';
 import { importAgent, importProfile } from '../src/orchestrator/transfer/transfer.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { beginOperation, setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
@@ -18,6 +18,8 @@ import { MemSecrets, seedRunningAgent } from './support/world.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { rmSync } from 'node:fs';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 const OWNER = 'owner-household';
 
@@ -53,7 +55,7 @@ describe('preflight predicts the source the import picks (audit #001)', () => {
     expect(importProfile(store, OWNER, 'anthropic')?.id).toBe('other');
     const secrets = new MemSecrets();
     await secrets.put('ai/other', 'fixture-value');
-    const imported = await importAgent({ store, secrets, provider: new MockProvider(), channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} }, archive(), { ownerId: OWNER });
+    const imported = await importAgent({ store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} }, archive(), { ownerId: OWNER });
     expect(imported.aiProfileId).toBe('other');
   });
 
@@ -100,7 +102,7 @@ describe('a move receipt belongs to the request that made it (audit #002)', () =
     // The first request failed before its row; the resent one made the agent.
     receiveMove(store, 'move-fixture-0003', OWNER).finished('failed');
     const resent = receiveMove(store, 'move-fixture-0003', OWNER);
-    const op = beginOperation(store, 'import', null, {});
+    const op = beginOperation(quietOperations(store), 'import', null, {});
     resent.operation(op.get().id);
     op.done('imported');
     resent.finished('landed');
@@ -108,10 +110,10 @@ describe('a move receipt belongs to the request that made it (audit #002)', () =
 
     // An operation already attached is not replaced by a repeat's.
     const first = receiveMove(store, 'move-fixture-0004', OWNER);
-    const mine = beginOperation(store, 'import', null, {});
+    const mine = beginOperation(quietOperations(store), 'import', null, {});
     first.operation(mine.get().id);
     const again = receiveMove(store, 'move-fixture-0004', OWNER);
-    again.operation(beginOperation(store, 'import', null, {}).get().id);
+    again.operation(beginOperation(quietOperations(store), 'import', null, {}).get().id);
     again.finished('failed');
     expect(store.getMoveReceipt('move-fixture-0004')).toMatchObject({ opId: mine.get().id, outcome: null });
   });
@@ -123,7 +125,7 @@ describe('a rehost-scoped token reads its move receipt (audit #008)', () => {
     store.insertLocalAccount({ id: OWNER, username: 'household', pwHash: 'unused', pwSalt: 'unused', hostOwner: true, disabled: false, createdAt: 'now' });
     const { token } = store.createCliToken(OWNER, 'peer box', 90, 'rehost');
     const f = Fastify();
-    await registerAuth(f, { mode: 'accounts', secret: Buffer.alloc(32, 9), store,
+    await registerInstallSignIn(f, { mode: 'accounts', secret: Buffer.alloc(32, 9), store,
       cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
     f.get('/v1/agents', async () => []);
     f.get<{ Params: { id: string } }>('/v1/moves/:id', async (req) => ({ state: moveState(store, req.params.id, req.principal!.ownerId) }));
@@ -187,7 +189,7 @@ describe('a move to another Hatchabot (audit #090, #091)', () => {
       }
       return json({ error: 'made-up refusal after the preflight' }, 400);
     };
-    const err = await migrateAgent({ store: source.store, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    const err = await migrateAgent({ store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
     expect(sent[0]?.openclawVersion).toBe('2026.9.6');
     expect(String(err?.message)).not.toMatch(/older than the agent/);
   });
@@ -210,7 +212,7 @@ describe('a move to another Hatchabot (audit #090, #091)', () => {
       if (url.endsWith('/agents')) return json(destination.store.listAllActiveAgents());
       throw new Error(`unexpected route ${url}`);
     };
-    const err = await migrateAgent({ store: source.store, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    const err = await migrateAgent({ store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
     expect(String(err?.message)).toMatch(/couldn't confirm whether the agent arrived/);
     expect(source.store.getAgent(id)?.migratedTo).toBeUndefined();
     expect(source.store.listOperations([id])[0]?.status).toBe('held');

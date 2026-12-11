@@ -1,11 +1,11 @@
-import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
+import { stopEach } from '../../util/appShutdown.js';
 import type { Operation } from '../coordination/operations.js';
 import { createAgentList, type AgentList, type AgentListDeps } from './agentList.js';
-import { createAgentRecords, type AgentRecords, type AgentRecordsDeps } from './agentRecords.js';
-import { createAutoRebuilds, type AutoRebuilds, type AutoRebuildsDeps } from './autoRebuilds.js';
+import type { AgentRecords } from './agentRecords.js';
+import type { AutoRebuilds } from './autoRebuilds.js';
 import { createCapacity, type Capacity } from './capacity.js';
-import { createPower, type Power, type PowerDeps } from './power.js';
-import { createRebuildQueue, type RebuildQueue, type RebuildQueueDeps } from './rebuildQueue.js';
+import type { Power } from './power.js';
+import type { RebuildQueue } from './rebuildQueue.js';
 
 /**
  * The agent lifecycle service (HB-0808 step 11): what
@@ -26,15 +26,14 @@ import { createRebuildQueue, type RebuildQueue, type RebuildQueueDeps } from './
  *  - `list` (agentList.ts): the agent list's tiles;
  *  - `operations`: the owner's choice for a long operation held for them.
  *
- * Built once per process (`registerRoutes` in src/api/routes.ts), before the
- * other services, which are told of it as functions; on the route context as
+ * Assembled after the queue, rebuild sweep and power service. On the route context as
  * `ctx.lifecycle`, and the queue's functions are the context's
  * `kickProvision`, `provisionWhenFree`, `kickRebuild`, `oweRebuild` and
  * `rebuildOrOwe` as before. `stop()` ends the sweep's interval, a setup's
  * waits and an owed start's wait. Nothing here knows HTTP: who may ask and the words of an answer are
  * src/api/agents/lifecycleRoutes.ts's.
  *
- * Not here: PATCH /v1/agents/:id, which stays in src/api/routes.ts (HB-0825).
+ * PATCH /v1/agents/:id uses the separate agent edits service (HB-0825).
  */
 export interface AgentLifecycle {
   queue: RebuildQueue;
@@ -50,55 +49,43 @@ export interface AgentLifecycle {
   stop(): void;
 }
 
-/** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export interface AgentLifecycleDeps extends Omit<RebuildQueueDeps, 'deleting' | 'channel'>,
-  Pick<AutoRebuildsDeps, 'switchPendingFor' | 'activityEvidence' | 'warn' | 'sweepEveryMs'>,
-  Pick<PowerDeps, 'peersNotInstalled' | 'inLimitsTurn' | 'applyCurrentLimits' | 'tellMemoryBudget' | 'clearPinsWhenUp' | 'disownPauseOnStop' | 'hibernateDeps'>,
-  Pick<AgentRecordsDeps, 'hostGoing' | 'connectorFor' | 'dmChannelPeople' | 'parkArchivedChannels' | 'forgetSettings' | 'forgetConversations'>,
-  Omit<AgentListDeps, 'store' | 'providerFor' | 'channel' | 'rebuildNeedOf' | 'isQueued' | 'progressOf'> {
-  /** The channels: setup's and a rebuild's, a delete's bot back to the pool, the list's pool marks. */
-  channel: CompositeTelegramProvisioner;
+type LifecycleParts = Pick<AgentLifecycle, 'rebuilds' | 'queue' | 'power'>;
+
+function stopLifecycleParts(parts: Partial<LifecycleParts>): void {
+  stopEach(() => parts.rebuilds?.stop(), () => parts.queue?.stop(), () => parts.power?.stop());
+}
+
+/** Rollback owns each part as soon as its constructor returns. */
+export function createLifecycleStop() {
+  const parts: Partial<LifecycleParts> = {};
+  return {
+    add: (built: Partial<LifecycleParts>) => { Object.assign(parts, built); },
+    stop: () => stopLifecycleParts(parts),
+  };
+}
+
+/** Parts already built and the operations used by the agent list. */
+export interface AgentLifecycleDeps extends LifecycleParts, Omit<AgentListDeps, 'rebuildNeedOf' | 'isQueued' | 'progressOf'> {
+  records: AgentRecords;
   /** The boot's resume context, for the owner's choice (operationsResume.ts recoverOperation). */
   recoverOperation: (opId: string, action: string) => Promise<Operation>;
 }
 
 export function createAgentLifecycle(deps: AgentLifecycleDeps): AgentLifecycle {
-  // The queue reads the deletes under way, and power the archive marker: both
-  // are the records part's, built after the queue it uses (read when asked).
-  let records: AgentRecords | undefined;
-  const queue = createRebuildQueue({ ...deps, deleting: (agentId) => !!records?.isDeleting(agentId) });
-  records = createAgentRecords({
-    ...deps,
-    kickProvision: (agentId, opts) => queue.kickProvision(agentId, opts),
-    provisionWhenFree: (agentId) => queue.provisionWhenFree(agentId),
-    inFlight: queue.inFlight,
-    callOff: queue.callOff,
-  });
-  const rebuilds = createAutoRebuilds({
-    ...deps,
-    kickRebuild: (agentId) => queue.kickRebuild(agentId),
-    isInFlight: queue.isInFlight,
-    queueAtOnce: queue.atOnce,
-    queueCounts: queue.counts,
-    setQueueAtOnce: queue.setAtOnce,
-  });
-  const power = createPower({
-    ...deps,
-    kickRebuild: (agentId) => queue.kickRebuild(agentId),
-    isInFlight: queue.isInFlight,
-    rebuildNeedOf: rebuilds.rebuildNeedOf,
-    isArchiving: records.isArchiving,
-  });
+  const { queue, rebuilds, power, records, store, providerFor, channel, publicAgent, noteSelfRestart,
+    swapViewOf, defaultAliasesFor, lastActiveFor, lastActivityFor, unreadFor, botDisplayNameFor,
+    warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
   const list = createAgentList({
-    ...deps,
+    store, providerFor, channel: { get pool() { return channel.pool; } }, publicAgent, noteSelfRestart, swapViewOf, defaultAliasesFor,
+    lastActiveFor, lastActivityFor, unreadFor, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView,
     rebuildNeedOf: rebuilds.rebuildNeedOf,
     isQueued: queue.isQueued,
     progressOf: records.progressOf,
   });
   return {
     queue, rebuilds, power, records, list,
-    capacity: createCapacity(deps),
+    capacity: createCapacity({ store }),
     operations: { recover: (opId, action) => deps.recoverOperation(opId, action) },
-    stop: () => { rebuilds.stop(); queue.stop(); power.stop(); },
+    stop: () => stopLifecycleParts({ rebuilds, queue, power }),
   };
 }

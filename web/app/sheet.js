@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: chanApplyNote, openV2Agent, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2CtlDrawn, v2KeepsChoice,
+/* offers: chanApplyNote, openV2Agent, openWebChat, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2CtlDrawn, v2KeepsChoice,
    v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetNotes, v2SheetSaving, v2Tab, v2UsageCache, webChatForget,
    webChatPutAway */
 
@@ -124,7 +124,7 @@ function openV2Agent(id, tab) {
 async function v2SwitchAgent(id) {
   if (id === v2AgentId) return;
   const next = v2Find(id);
-  if (!next || next.state === 'DELETED' || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
+  if (!next || next.state === 'DELETED' || next.movedAway || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
   if (v2SheetUnsaved() && !await askConfirm('Discard unsaved changes and switch agents?', { yes: 'Discard changes', danger: true })) {
     $('v2AgentSwitch').value = v2AgentId;
     return;
@@ -142,7 +142,7 @@ function v2RenderSheetBar() {
   if (skillsOpening) v2SkillsSyncAvailability(skillsOpening);
   const skillsCard = $('v2Skills');
   if (skillsCard && !v2SkillsOwner(skillsCard.dataset.agent)) skillsCard.textContent = '';
-  const choices = agents.filter(x => x.id === a.id || (x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.migratedTo))
+  const choices = agents.filter(x => x.id === a.id || (x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.movedAway && !x.migratedTo))
     .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base', numeric: true }) || x.id.localeCompare(y.id));
   $('v2AgentDlg').setAttribute('aria-label', `${a.name} — settings`);
   const st = v2Status(a);
@@ -154,10 +154,10 @@ function v2RenderSheetBar() {
     <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => html`<option value="${x.id}"${x.id === a.id ? ' selected' : ''}>${x.name}${!v2Mine(x) ? ' — shared with you' : ''}</option>`)}</select></div>${!v2Mine(a) ? html`<span>shared with you</span>` : ''}</div>
     <span class="v2pill ${v2PillCls(st)}"${st.why.length ? html` title="${st.why.join(' · ')}"` : ''}>${st.glyph || '●'} ${st.label}</span>
     ${/* Lifecycle buttons are the owner's: the server answers a member 404 (review, 2026-10-09). */ ''}
-    ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
-    ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
+    ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt && !a.dockerHold ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
+    ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt && !v2DockerHeld(a) ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
     ${a.state === 'RUNNING' && v2Mine(a) && !a.ops && !v2ChannelKinds(a).some(k => k !== 'telegram') ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "hibernate"])} aria-label="Sleep" title="Stop it with its volume kept; it wakes on a Telegram message, its console or an ask">💤<span class="v2bw"> Sleep</span></button>` : ''}
-    ${v2Mine(a) && a.state === 'FAILED' ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
+    ${v2Mine(a) && a.state === 'FAILED' && !v2DockerHeld(a) ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
     ${v2Mine(a) && a.state === 'ARCHIVED' ? html`<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Close restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
     ${chat ? html`<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
     ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? html`<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}
@@ -950,11 +950,19 @@ async function openWebChat(id) {
   let acc = null;
   try { acc = await api(`/v1/agents/${id}/console/access`); } catch { acc = null; }
   if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
-  if (acc?.console === 'identity' && acc.session) return openGuestConsole(a, acc.session);
+  if (acc?.console === 'identity' && acc.session) return openGuestConsole(a, acc.session, ticket);
   return openWebChatPanel(id, acc?.console === 'needs-rebuild' ? acc.reason : '');
 }
-function openGuestConsole(a, sessionKey) {
-  const url = `/v1/agents/${a.id}/ui/chat?session=${encodeURIComponent(sessionKey)}`;
+async function openGuestConsole(a, sessionKey, ticket) {
+  const person = pagePerson;
+  const problem = await consoleWorkerProblem(a.id);
+  if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
+  if (problem) {
+    if ($('consoleDlg').open) closeConsole();
+    toast(problem, 16000);
+    return;
+  }
+  const url = `/v1/agents/${a.id}/console-ui/chat?session=${encodeURIComponent(sessionKey)}`;
   consoleUnloadAll(); consoleTabs = [];
   consoleGuest = true;
   consoleAgentId = null; // nothing of the owner's (settings, tabs) follows a guest's console
@@ -1334,7 +1342,7 @@ function renderV2Pane(a, tab, texts) {
       ${run ? row('Checks', html`${B('❤️ Check health', onAction('click', 'v2InlineHealth', [`${a.id}`, `${a.name}`]))}${B('💲 Usage', onAction('click', 'openUsage', [`${a.id}`, `${a.name}`]))}${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
         ${B('Stop', onAction('click', 'act', [`${a.id}`, "stop"]), html`title="Pause it. It keeps its Telegram bot — Archive hands that back."`)}
         <div id="v2HealthSlot" hidden style="flex-basis:100%"></div>`) : built ? row('Checks', html`${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
-      ${(run || a.state === 'STOPPED') && built ? row('Rebuild', html`${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`class="primary" title="A fresh container on the current image. Its memory, files and members are kept."`)}
+      ${(run || a.state === 'STOPPED') && built && !v2DockerHeld(a) ? row('Rebuild', html`${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`class="primary" title="A fresh container on the current image. Its memory, files and members are kept."`)}
         <span class="sub">Takes about a minute. Do this after changing its image, its data folders, or the agents it can ask — and whenever Hatchabot says an update is waiting.</span>`) : ''}
       <div class="v2danger"><h4>Archive or delete</h4><div class="v2v">
         ${a.archiving ? html`<span class="sub">Archiving…</span>` : ''}
@@ -1389,8 +1397,8 @@ function renderV2Pane(a, tab, texts) {
       : row('Files', html`<span>Nothing is built yet.</span>`);
     case 'advanced': return html`
       ${row('Machine', html`<span>${host ? (host.kind === 'local' ? (host.hostname || host.name) : host.name) : '—'}</span>
-        ${(run || a.state === 'STOPPED') && built && hosts.length > 1 ? B('Move…', onAction('click', 'moveHostAgent', [`${a.id}`, `${a.name}`])) : ''}`)}
-      ${built ? row('Runtime', html`${run || a.state === 'STOPPED' ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`title="New container, memory kept"`) : ''}
+        ${(run || a.state === 'STOPPED') && built && hosts.length > 1 && !v2DockerHeld(a) ? B('Move…', onAction('click', 'moveHostAgent', [`${a.id}`, `${a.name}`])) : ''}`)}
+      ${built ? row('Runtime', html`${(run || a.state === 'STOPPED') && !v2DockerHeld(a) ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`title="New container, memory kept"`) : ''}
         ${run && a.hasGateway ? B('OpenClaw console', onAction('click', 'v2Close openGateway', [[], [`${a.id}`, `${a.slug ?? ''}`]])) : ''}
         <div data-v2slot="imagePinRow" style="flex-basis:100%"></div>
         <div data-v2slot="embedModeRow" style="flex-basis:100%"></div>

@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import * as fs from 'node:fs';
@@ -335,7 +336,7 @@ describe('the members', () => {
     const provider = new MockProvider();
     const w = world({ provider });
     const a = w.agent('a1', { state: 'RUNNING' });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
     w.store.setAgentRuntimeRef(a.id, runtimeRef);
     w.channel(a.id, 'telegram', 'kitchen_bot');
     w.channel(a.id, 'discord', 'hatchabot');
@@ -600,6 +601,25 @@ describe('the members', () => {
     w.channel(a.id, 'discord', 'garden');
     expect(await w.members.roster.addKnown(a, SAM, () => a)).toEqual({ refused: 'conflict', error: 'Start the agent first — its allowlist lives in the container.' });
     expect(w.store.getMembership(a.id, SAM)).toBeUndefined();
+  });
+
+  it('an active web-chat seat cannot carry a revoked Discord identity into Add known person', async () => {
+    const w = world();
+    const web = w.agent('web');
+    const discord = w.agent('discord');
+    const target = w.agent('target', { state: 'RUNNING' }) as Agent & { runtimeRef: string };
+    w.channel(target.id, 'discord', 'garden');
+    w.store.insertMembership({ id: 'web-seat', agentId: web.id, userId: SAM, role: 'user', status: 'active', webChat: true });
+    w.store.insertMembership({ id: 'discord-seat', agentId: discord.id, userId: SAM, role: 'user', status: 'active' });
+    expect(w.store.bindMemberIdentity(discord.id, SAM, 'discord', DISCORD_ID)).toBe(true);
+    w.store.members.revokeMembership(discord.id, SAM);
+    expect(w.store.memberIdentities(discord.id, SAM).discord).toBe(DISCORD_ID);
+    const other = w.agent('other-discord', { owner: PAT });
+    w.store.insertMembership({ id: 'other-seat', agentId: other.id, userId: SAM, role: 'user', status: 'active' });
+    expect(w.store.bindMemberIdentity(other.id, SAM, 'discord', DISCORD_ID)).toBe(true);
+    expect(w.members.roster.knownPeople(target)).toEqual([]);
+    expect(await w.members.roster.addKnown(target, SAM, () => target)).toMatchObject({ refused: 'not-found' });
+    expect(w.store.getMembership(target.id, SAM)).toBeUndefined();
   });
 
   it('someone met first on Telegram and on Discord apart, then on both at once, is one person to add (HB-1137)', () => {

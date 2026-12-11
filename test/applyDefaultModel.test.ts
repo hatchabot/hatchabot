@@ -1,18 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { describe, expect, it, vi } from 'vitest';
+import { testWorld } from './helpers/testWorld.js';
+import * as compaction from '../src/orchestrator/memory/compaction.js';
 import { effectiveModel } from '../src/domain/modelRefs.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
@@ -23,8 +12,7 @@ const as = { 'x-hatchabot-owner': OWNER };
  * p-local: a local source with one agent, to prove local is rejected.
  */
 async function world(opts: { shared?: boolean } = {}) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({
     id: 'p1', ownerId: OWNER, name: 'Cloud', vendor: 'anthropic', kind: 'api_key',
@@ -44,8 +32,7 @@ async function world(opts: { shared?: boolean } = {}) {
   await seed('a2', 'f2', 'Follower2', 'p1');
   await seed('a3', 'ov', 'Override', 'p1', 'claude-sonnet-5');
   await seed('al', 'lo', 'LocalAgent', 'p-local');
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  await register();
   return { store, provider, f };
 }
 
@@ -53,6 +40,53 @@ const apply = (f: any, id: string, body: unknown, owner = OWNER) =>
   f.inject({ method: 'POST', url: `/v1/ai-profiles/${id}/apply-default-model`, headers: { 'x-hatchabot-owner': owner }, payload: body });
 
 describe('POST /v1/ai-profiles/:id/apply-default-model', () => {
+  it('a later class detach that aborts the apply leaves earlier members and their runtimes alone', async () => {
+    const { store, f, provider } = await world();
+    try {
+      const selected = store.listAgents(OWNER).filter(a => a.aiProfileId === 'p1').slice(0, 2);
+      store.upsertAgentClass({ id: 'same-model', name: 'Same model', ownerId: OWNER, model: 'claude-sonnet-5', memoryCap: '4g' });
+      for (const a of selected) {
+        store.setAgentClassIf(a.id, null, 'same-model');
+        store.setAgentModel(a.id, 'claude-sonnet-5');
+      }
+      store.rawDb().exec(`CREATE TEMP TRIGGER keep_class BEFORE UPDATE OF class_id ON agents
+        WHEN (SELECT count(*) FROM agents WHERE class_id = 'same-model') = 1
+        BEGIN SELECT RAISE(ABORT, 'keep class'); END`);
+      const response = await apply(f, 'p1', { model: 'new default', apply: selected.map(a => a.id) });
+      expect(response.statusCode).toBe(500);
+      for (const a of selected) expect(store.getAgent(a.id)).toMatchObject({ classId: 'same-model', model: 'claude-sonnet-5' });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(provider.memoryUpdates).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  it('rolls back both owners’ ledger rows and queued notifications when the shared follower cannot be recorded', async () => {
+    const sync = vi.spyOn(compaction, 'syncContextCap').mockResolvedValue('applied');
+    const { store, f, provider } = await world({ shared: true });
+    const log = vi.spyOn(f.log, 'info');
+    try {
+      const profile = store.getAIProfile('p1')!;
+      store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('neighbour', 'a2');
+      store.setContextCap('a3', 120_000, 'now');
+      store.rawDb().exec(`CREATE TEMP TRIGGER refuse_follower BEFORE INSERT ON model_changes
+        WHEN NEW.agent_id = 'a2' AND NEW.source = 'source-default'
+          AND EXISTS (SELECT 1 FROM model_changes WHERE agent_id = 'a3' AND source = 'default-model')
+        BEGIN SELECT RAISE(ABORT, 'follower ledger unavailable'); END`);
+      const response = await apply(f, 'p1', { model: 'new default', apply: ['a3'] });
+      expect(response.statusCode).toBe(500);
+      expect(response.json().message).toContain('follower ledger unavailable');
+      expect(store.getAIProfile('p1')).toEqual(profile);
+      expect(store.getAgent('a1')?.model).toBeUndefined();
+      expect(store.getAgent('a2')?.model).toBeUndefined();
+      expect(store.getAgent('a3')?.model).toBe('claude-sonnet-5');
+      expect(store.agentHold('a3', 'model-apply')).toBeUndefined();
+      for (const ownerId of [OWNER, 'neighbour']) expect(store.listModelChanges({ ownerId })).toEqual([]);
+      expect(log.mock.calls.some(([, event]) => event === 'model.changed')).toBe(false);
+      expect(sync).not.toHaveBeenCalled();
+      expect(provider.execLog.some(cmd => cmd[0] === 'models' && cmd[1] === 'set')).toBe(false);
+    } finally { sync.mockRestore(); log.mockRestore(); await f.close(); }
+  });
+
   it('switches only the selected agent and PINS every other one to its current model', async () => {
     const { store, f } = await world();
     const res = await apply(f, 'p1', { model: 'claude-opus-5', apply: ['a1'], rebuild: false });

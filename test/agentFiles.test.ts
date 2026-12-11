@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { fixtureShell } from './helpers/scriptEnv.js';
+import { testWorld } from './helpers/testWorld.js';
 import { createAgentHome } from '../src/orchestrator/files/agentHome.js';
 import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
 import { RUNTIME_STATE_FILES, catArgv, cleanFileName, cleanRelPath, downloadName, duShell, inlineType, listShell, parseListing, putArgv, tarArgv, uploadAllowed } from '../src/orchestrator/files/agentFiles.js';
@@ -66,15 +63,13 @@ const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   store.setAgentRuntimeRef('a1', runtimeRef); store.setAgentState('a1', 'RUNNING'); store.setAgentState('a1', 'STOPPED');
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never } as never);
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   return { store, provider, f };
 }
 
@@ -113,14 +108,14 @@ describe('GET /v1/agents/:id/fs', () => {
   });
 });
 
+const uploadTools = ['sh', 'realpath', 'od', 'tr', 'cat', 'mv', 'ln', 'rm'];
+
 describe('downloads', () => {
   it('preserves newlines in selected paths across file reads, uploads and folder archives', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-path-newline-'));
-    const bin = join(home, 'bin'); mkdirSync(bin);
     try {
-      for (const tool of ['sh', 'realpath', 'cat', 'du', 'cut', 'dirname', 'basename', 'tar', 'gzip', 'od', 'tr', 'mv', 'rm']) symlinkSync('/usr/bin/' + tool, join(bin, tool));
-      const env = { HOME: home, PATH: bin, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
-      const run = (argv: string[], input?: string) => spawnSync(join(bin, argv[0]!), argv.slice(1).map(arg => arg.replaceAll('/home/node', home)), { env, input });
+      const shell = fixtureShell(home, [...uploadTools, 'du', 'tar', 'gzip']);
+      const run = (argv: string[], input?: string) => spawnSync(argv[0]!, argv.slice(1).map(arg => arg.replaceAll('/home/node', home)), { ...shell, input });
       writeFileSync(join(home, 'notes.txt'), 'other file');
       writeFileSync(join(home, 'notes.txt\n'), 'selected file');
       const read = run(catArgv('notes.txt\n'));
@@ -139,7 +134,7 @@ describe('downloads', () => {
       expect(size.stdout.toString()).toMatch(/^\d+\n$/);
       const archive = run(tarArgv('out\n'));
       expect(archive.status).toBe(0);
-      const extracted = spawnSync(join(bin, 'tar'), ['xzOf', '-', 'out\n/notes.txt'], { env, input: archive.stdout });
+      const extracted = spawnSync('tar', ['xzOf', '-', 'out\n/notes.txt'], { ...shell, input: archive.stdout });
       expect(extracted.status).toBe(0);
       expect(extracted.stdout.toString()).toBe('selected folder');
     } finally { rmSync(home, { recursive: true, force: true }); }
@@ -147,13 +142,13 @@ describe('downloads', () => {
 
   it('folder preflight rejects files and failed size measurements before offering a download', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-folder-check-'));
-    const bin = join(home, 'bin'); mkdirSync(bin);
     try {
-      for (const tool of ['sh', 'realpath', 'cut', 'du']) symlinkSync('/usr/bin/' + tool, join(bin, tool));
+      const shell = fixtureShell(home, ['sh', 'realpath', 'du']);
+      const bin = join(home, 'bin');
       mkdirSync(join(home, 'out'));
       writeFileSync(join(home, 'notes.md'), 'a file, not a folder');
       const run = (rel: string) => spawnSync(join(bin, 'sh'), ['-c', duShell(rel).replaceAll('/home/node', home)],
-        { encoding: 'utf8', env: { HOME: home, PATH: bin, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+        { ...shell, encoding: 'utf8' });
       expect(run('out').status).toBe(0);
       expect(run('notes.md').status).toBe(4);
       // du can emit a partial total and fail when one child cannot be read.
@@ -261,10 +256,11 @@ describe('uploads and opening in the browser', () => {
     // The resolved folder decides: a link from the home into the agent's folder is caught by the one-shot itself.
     const home = mkdtempSync(join(tmpdir(), 'hb-home-'));
     try {
+      const shell = fixtureShell(home, uploadTools);
       mkdirSync(join(home, ws), { recursive: true });
       writeFileSync(join(home, ws, 'openclaw-agent.sqlite'), 'live');
       symlinkSync(join(home, ws), join(home, 'inbox'));
-      const run = (name: string) => spawnSync('sh', ['-c', putArgv('inbox', name, true, 'kitchen')[2]!.split('/home/node').join(home)], { input: 'uploaded' });
+      const run = (name: string) => spawnSync('sh', ['-c', putArgv('inbox', name, true, 'kitchen')[2]!.split('/home/node').join(home)], { ...shell, input: 'uploaded' });
       expect(run('openclaw-agent.sqlite-wal').status).toBe(6);
       expect(run('openclaw-agent.sqlite').status).toBe(6);
       expect(readFileSync(join(home, ws, 'openclaw-agent.sqlite'), 'utf8')).toBe('live');
@@ -275,13 +271,16 @@ describe('uploads and opening in the browser', () => {
   // Review 2026-10-22, A05/A06/A19: the one-shot run for real, under sh, in a temp home.
   it('a 255-byte name uploads; a failed write leaves no staging file; a name made meanwhile is not replaced', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-home-'));
-    const bin = join(home, 'bin'); mkdirSync(bin); mkdirSync(join(home, 'inbox'));
     try {
+      const shell = fixtureShell(home, uploadTools);
+      const bin = join(home, 'bin');
+      mkdirSync(join(home, 'inbox'));
+      rmSync(join(bin, 'cat'));
       // HB_CAT: "fail" writes some bytes and fails; "race" makes the target first, as another writer would.
       writeFileSync(join(bin, 'cat'), '#!/bin/sh\ncase "$HB_CAT" in fail) printf half; exit 1 ;; race) printf theirs > "$HB_RACE" ;; esac\nexec /bin/cat "$@"\n', { mode: 0o755 });
       const run = (name: string, overwrite: boolean, env: Record<string, string> = {}) =>
         spawnSync('sh', ['-c', putArgv('inbox', name, overwrite, 'kitchen')[2]!.split('/home/node').join(home)],
-          { input: 'uploaded', env: { PATH: `${bin}:/usr/bin:/bin`, ...env } });
+          { ...shell, input: 'uploaded', env: { ...shell.env, ...env } });
       const long = 'n'.repeat(252) + '.md';
       expect(run(long, false).status).toBe(0);
       expect(readFileSync(join(home, 'inbox', long), 'utf8')).toBe('uploaded');
@@ -299,12 +298,13 @@ describe('uploads and opening in the browser', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-core-upload-'));
     const ws = '.openclaw/agents/kitchen/agent';
     try {
+      const shell = fixtureShell(home, uploadTools);
       mkdirSync(join(home, ws), { recursive: true });
       mkdirSync(join(home, 'ordinary'));
       symlinkSync(join(home, ws), join(home, 'alias'));
       writeFileSync(join(home, ws, 'SOUL.md'), 'Original');
       const run = (dir: string, opts = { tooLarge: false, invalidText: false }, overwrite = true) =>
-        spawnSync('sh', ['-c', putArgv(dir, 'SOUL.md', overwrite, 'kitchen', opts)[2]!.split('/home/node').join(home)], { input: 'Uploaded', encoding: 'utf8' });
+        spawnSync('sh', ['-c', putArgv(dir, 'SOUL.md', overwrite, 'kitchen', opts)[2]!.split('/home/node').join(home)], { ...shell, input: 'Uploaded', encoding: 'utf8' });
       expect(run('alias', { tooLarge: true, invalidText: false }).status).toBe(7);
       expect(run('alias', { tooLarge: false, invalidText: true }).status).toBe(8);
       expect(run('alias', undefined, false).status).toBe(5);
@@ -316,10 +316,11 @@ describe('uploads and opening in the browser', () => {
       const ordinary = run('ordinary', { tooLarge: true, invalidText: true });
       expect(ordinary.status).toBe(0);
       expect(ordinary.stdout).toBe('');
-      const bin = join(home, 'bin'); mkdirSync(bin);
+      const bin = join(home, 'bin');
+      rmSync(join(bin, 'mv'));
       writeFileSync(join(bin, 'mv'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
       const failed = spawnSync('sh', ['-c', putArgv('alias', 'SOUL.md', true, 'kitchen')[2]!.split('/home/node').join(home)],
-        { input: 'Failed upload', encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin` } });
+        { ...shell, input: 'Failed upload', encoding: 'utf8' });
       expect(failed.status).toBe(1);
       expect(failed.stdout).toBe('');
       expect(readFileSync(join(home, ws, 'SOUL.md'), 'utf8')).toBe('Uploaded');

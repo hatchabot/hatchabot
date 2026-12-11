@@ -34,7 +34,7 @@ describe('an account with owner rights is recovered at the private address only'
     // Owner rights held through the machine's row (not the account's own flag) count the same.
     const co = await w.h.addAccount('co-owner', { totp: true });
     w.h.store.rawDb().prepare(`UPDATE hosts SET owner_id = ? WHERE kind = 'local'`).run(co.id);
-    expect(w.h.app.publicAccess!.hasOwnerRights(co.id)).toBe(true);
+    expect(w.h.sessions.publicAccess.hasOwnerRights(co.id)).toBe(true);
     w.h.store.setLocalAccountClaim(co.id, 'co-owner-reset-link', new Date(Date.now() + 600_000).toISOString());
     expect((await w.h.pub('/v1/local-accounts/claim?code=co-owner-reset-link')).status).toBe(403);
     expect((await w.h.pub('/v1/local-accounts/claim', { body: { code: 'co-owner-reset-link', password: 'a-thief-chose-this-one' } })).json).toMatchObject({ privateOnly: true });

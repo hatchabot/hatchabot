@@ -9,6 +9,8 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 const MEMBER = 'user-member';
 const OTHER = 'user-other';
@@ -20,7 +22,7 @@ async function heldMove(w: World, id: string) {
   const ref = w.store.getAgent(id)!.runtimeRef!;
   await w.provider.stop(ref);
   w.store.setAgentState(id, 'STOPPED');
-  const op = beginOperation(w.store, 'move-host', id, {
+  const op = beginOperation(quietOperations(w.store), 'move-host', id, {
     from: 'h1', to: 'h2', fromName: 'box', toName: 'Test Runner', wasRunning: true, oldRef: ref, keyBefore: null,
   });
   op.step('checked');
@@ -99,7 +101,7 @@ describe('a change only a new container picks up, while an operation is not over
     const there = new Promise<void>((r) => { reached = r; });
     const provision = target.provision.bind(target);
     target.provision = async (spec) => { reached(); await held; return provision(spec); };
-    const move = moveAgentToHost({ store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
+    const move = moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
     await there;
     expect(w.store.getAgent(id)!.state).toBe('STOPPED'); // the move's stop, not its owner's
     const r = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { browser: true } });
@@ -125,7 +127,7 @@ describe('a change only a new container picks up, while an operation is not over
     w.store.setAgentState(id, 'STOPPED');
     // The operation begins in the one await between the route's check and its answer.
     const orig = w.store.setAgentBrowser.bind(w.store);
-    w.store.setAgentBrowser = (...a: Parameters<typeof orig>) => { orig(...a); beginOperation(w.store, 'move-host', id, {}); };
+    w.store.setAgentBrowser = (...a: Parameters<typeof orig>) => { orig(...a); beginOperation(quietOperations(w.store), 'move-host', id, {}); };
     const r = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { browser: true } });
     expect(r.statusCode).toBe(200);
     expect(w.store.getAgent(id)!.rebuildOnStart).toBeUndefined();
@@ -139,7 +141,7 @@ describe('a change only a new container picks up, while an operation is not over
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
     const provision = target.provision.bind(target);
     target.provision = (spec) => { w.store.setRebuildOnStart(id, new Date().toISOString()); return provision(spec); };
-    await moveAgentToHost({ store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
+    await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
     expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING' });
     expect(w.store.getAgent(id)!.rebuildOnStart).toBeTruthy();
   });

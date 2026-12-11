@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { formatBuildInputs, type BuildInputs } from '../src/orchestrator/machines/buildInputs.js';
+import { envSettings } from '../src/config/envCatalog.js';
+import { setLiveSetting } from '../src/config/liveSettings.js';
 import {
   ensureRunnerKey,
   ensureSshConfigBlock,
@@ -62,6 +64,54 @@ describe('parseSshEndpoint', () => {
 });
 
 describe('ensureRunnerKey', () => {
+  it('keeps the key in HATCHABOT_SSH_DIR as it is at each setup; a folder handed in comes first, unset is ~/.ssh, and empty the folder it runs from (HB-1650)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-sshdir-setting-'));
+    // A key already made in each folder, its public half saying which: nothing runs ssh-keygen.
+    const keyIn = (dir: string, which: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'agentclaw_runner'), 'made-up private half\n', { mode: 0o600 });
+      writeFileSync(join(dir, 'agentclaw_runner.pub'), `ssh-ed25519 AAAAmadeup ${which}\n`);
+      return dir;
+    };
+    try {
+      const one = keyIn(join(root, 'one'), 'one');
+      const two = keyIn(join(root, 'two'), 'two');
+      keyIn(join(root, 'home', '.ssh'), 'home');
+      vi.stubEnv('HOME', join(root, 'home'));
+      vi.stubEnv('HATCHABOT_SSH_DIR', undefined);
+      expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup home');
+      // Set while the service runs: the next setup reads it.
+      vi.stubEnv('HATCHABOT_SSH_DIR', one);
+      expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup one');
+      vi.stubEnv('HATCHABOT_SSH_DIR', two);
+      expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup two');
+      expect(await ensureRunnerKey({ sshDir: one })).toBe('ssh-ed25519 AAAAmadeup one');
+      // Empty is kept as written: the key in the folder the process runs from, not ~/.ssh.
+      keyIn(root, 'here');
+      const cwd = process.cwd();
+      process.chdir(root);
+      try {
+        vi.stubEnv('HATCHABOT_SSH_DIR', '');
+        expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup here');
+      } finally { process.chdir(cwd); }
+      // From the catalogue when missing, and a live value over the inherited one.
+      const was = envSettings.sshDir.default;
+      try {
+        vi.stubEnv('HATCHABOT_SSH_DIR', undefined);
+        envSettings.sshDir.default = two;
+        expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup two');
+      } finally { envSettings.sshDir.default = was; }
+      vi.stubEnv('HATCHABOT_SSH_DIR', one);
+      setLiveSetting('HATCHABOT_SSH_DIR', two);
+      expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup two');
+      setLiveSetting('HATCHABOT_SSH_DIR', undefined);
+      expect(await ensureRunnerKey()).toBe('ssh-ed25519 AAAAmadeup home');
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('creates a passphrase-less key once and returns the same pubkey after', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
     const pub1 = await ensureRunnerKey({ sshDir: dir });

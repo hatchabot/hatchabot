@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -38,12 +39,6 @@ const ChatBody = z.object({ text: z.unknown().optional(), messageId: z.unknown()
 /** What a guest is told when the agent's gateway could not give them a member's (limited) turn. */
 export const webChatNeedsRebuild = (name: string): string =>
   `${name} needs a rebuild before web chat works with guest rights. Rebuild ${name} to turn on guest rights for web chat — ask its owner.`;
-
-/** Read per call, so a changed .env applies at the next restart and tests can tune it. */
-function perHour(): number {
-  const n = Number(process.env.HATCHABOT_WEB_CHAT_PER_HOUR);
-  return Number.isFinite(n) && n >= 1 && process.env.HATCHABOT_WEB_CHAT_PER_HOUR !== '' ? Math.floor(n) : 60;
-}
 
 export const webChatKey = (agentId: string, userId: string): string => `${agentId} ${userId}`;
 /** Is anyone mid-turn with this agent on the web? (Kept awake meanwhile.) */
@@ -112,9 +107,10 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
     if (deps.inFlight.has(key)) return reply.code(409).send({ error: 'It is still answering your last message.' });
     const now = Date.now();
     const times = store.rateHitsSince(bucketOf(key), now - HOUR_MS + 1);
-    if (times.length >= perHour()) {
+    const perHour = envSettings.webChatPerHour.read();
+    if (times.length >= perHour) {
       const mins = Math.max(1, Math.ceil((times[0]! + HOUR_MS - now) / 60_000));
-      return reply.code(429).send({ error: `That's ${perHour()} messages this hour — try again in ${mins} minute${mins === 1 ? '' : 's'}.` });
+      return reply.code(429).send({ error: `That's ${perHour} messages this hour — try again in ${mins} minute${mins === 1 ? '' : 's'}.` });
     }
     // Asleep is not down: a message wakes it, as a chat-app message would.
     // Before this turn is marked in flight — the wake refuses an agent that

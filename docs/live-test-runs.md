@@ -317,3 +317,19 @@ tests that run on their own.
 | 2026-12-05 | browser | fail | v2.201.0 | 5 | OpenClaw 2026.9.8 |
 | 2026-12-05 | browser | pass | v2.201.0 | 5 | OpenClaw 2026.9.8 |
 | 2026-12-05 | browser | pass | v2.201.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-07 | telegram | fail | v2.203.0 | 17 | OpenClaw 2026.9.8; T1 and T2 passed; T3 not done: the owner skipped the message from the phone for now |
+| 2026-12-07 | privacy | pass | v2.203.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-07 | upgrade-check | pass | v2.203.0 | 1 |  |
+| 2026-12-07 | restore-drill | pass | v2.203.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-07 | candidate-gate | pass | v2.203.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-07 | regress-autonomous | pass | v2.203.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-07 | apps | pass | v2.203.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-07 | skills | pass | v2.203.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-07 | core-features | pass | v2.203.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-07 | console | pass | v2.203.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-07 | browser | pass | v2.203.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-07 | transfer | pass | v2.203.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-07 | runner-scenarios | pass | v2.203.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-12-07 | clean-install | pass | v2.203.0 | 8 |  |
+| 2026-12-07 | clean-install-ubuntu-2204 | pass | v2.203.0 | 8 |  |
+| 2026-12-07 | clean-install-debian-12 | pass | v2.203.0 | 8 |  |

@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { ExecResult } from '../src/providers/provider.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * Archiving with "save the conversation first" runs an agent turn (~20 s)
@@ -14,13 +10,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * archiving from the first moment — on the agent, in the list, and as its
  * progress step — and clears that however the archive ends.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 /** A checkpoint turn that waits until the test lets it finish. */
 class SlowTurnProvider extends MockProvider {
@@ -44,8 +33,8 @@ const OWNER = 'owner-example';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world(channel: unknown = { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 }, release: async () => {}, discardPending: () => {} }) {
-  const store = new Store(new Database(':memory:'));
   const provider = new SlowTurnProvider();
+  const { store, f, register } = testWorld({ provider });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({
@@ -57,13 +46,7 @@ async function world(channel: unknown = { kind: 'telegram', pool: { owns: () => 
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Garden Helper', slug: 'garden', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.setAgentState('a1', 'RUNNING');
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', provider]]),
-    channel: channel as any,
-  });
+  await register({ channel: channel as any });
   return { f, store, provider };
 }
 

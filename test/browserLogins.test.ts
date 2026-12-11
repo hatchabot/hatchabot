@@ -92,7 +92,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(bin, 0o755);
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
     const argv = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []);
     return { p, argv, at: (prefix: string) => argv().findIndex((l) => l.startsWith(prefix)) };
   }

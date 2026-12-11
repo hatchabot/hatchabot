@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -83,6 +84,7 @@ export function generateDeployKey(comment: string): { privateKey: string; public
   const dir = mkdtempSync(join(tmpdir(), 'hatchabot-deploy-'));
   try {
     execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', comment, '-f', join(dir, 'key')], {
+      env: serviceEnvironment(),
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     return {
@@ -327,7 +329,7 @@ const defaultRunner: GitProbeRunner = (cmd, args, opts) =>
       done(r);
     };
     try {
-      const child = spawn(cmd, args, { env: { ...process.env, ...opts.env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      const child = spawn(cmd, args, { env: { ...serviceEnvironment(), ...opts.env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
       const stop = (tooMuch: boolean) => {
         try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
         // Not waiting for the pipes to close: a process that left the group could still hold them.

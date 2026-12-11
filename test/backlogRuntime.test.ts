@@ -7,17 +7,10 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { hostPathTargetProblem } from '../src/domain/sharePaths.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /** Open runtime backlog items fixed 2026-10-26 (the runtime group). */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error(`no secret ${ref}`); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 const tmps: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'hb-backlog-rt-')); tmps.push(d); return d; };
@@ -92,7 +85,7 @@ exec sh -c "$script"
     vi.resetModules();
     try {
       const { LocalDockerProvider } = await import('../src/providers/localDockerProvider.js');
-      const p = new LocalDockerProvider({ docker: stub });
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub });
       await expect(p.importState('kitchen-helper-df918a55', tgz)).rejects.toThrow(/\(3\): archive expands past the size limit/);
       expect(readFileSync(join(vol, 'MEMORY.md'), 'utf8')).toBe('# kept\n');
       expect(existsSync(join(vol, '.openclaw'))).toBe(false);
@@ -129,7 +122,7 @@ describe('HB-0066: a copy of a volume leaves out what the agent rebuilds by itse
     const log = join(d, 'argv.log');
     const stub = join(d, 'docker');
     writeFileSync(stub, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
-    await new LocalDockerProvider({ docker: stub }).exportState('kitchen-helper-df918a55');
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: stub }).exportState('kitchen-helper-df918a55');
     const tarLine = readFileSync(log, 'utf8').split('\n').find((l) => l.includes(' tar cz '))!;
     expect(tarLine).toContain('tar cz --exclude=./.openclaw/cache/control-ui-assets --exclude=./.openclaw/tmp --exclude=./.npm --exclude=./.cache/pip -C /vol .');
     let estimate = '';

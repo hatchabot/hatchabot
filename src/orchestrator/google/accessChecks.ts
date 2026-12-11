@@ -1,6 +1,6 @@
 import type { Agent } from '../../domain/types.js';
-import { accessOverview, verifyAgentAccess, type AgentAccess, type VerifyResult } from './accessOverview.js';
-import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import type { Trace } from '../coordination/trace.js';
+import { accessOverview, verifyAgentAccess, type AccessOverviewStore, type AgentAccess, type VerifyDeps, type VerifyResult } from './accessOverview.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -15,7 +15,14 @@ export interface AccessChecks {
   verify(agent: Agent): Promise<'busy' | { result: VerifyResult; access: AgentAccess }>;
 }
 
-export function createAccessChecks(deps: GoogleDeps, helpers: GoogleHelpers): AccessChecks {
+interface AccessChecksDeps {
+  store: AccessOverviewStore;
+  trace: Trace;
+}
+
+export function createAccessChecks(deps: AccessChecksDeps, helpers: {
+  connSyncDeps: (hostId: string) => VerifyDeps;
+}): AccessChecks {
   const { store, trace } = deps;
   const { connSyncDeps } = helpers;
   /** Verify now: look inside the running agent (no side effects) and record what is there. */

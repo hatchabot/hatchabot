@@ -124,7 +124,7 @@ describe('automatic upgrades: what counts as on', () => {
     const other = '[Service]\nExecStart=/usr/bin/env bash "/home/x/other-install/scripts/follow-channel.sh" stable\n';
     const r = await autoUpgradeStatus(probes({ unit: other }));
     expect(r.ok).toBe(false);
-    expect(r.why).toContain('upgrades the install in /home/x/other-install, not this one in /home/x/hatchabot');
+    expect(r.why).toContain('upgrades another install');
     // The same folder by a link to it is this install.
     const links: Record<string, string> = { '/home/x/hb-link': '/srv/hatchabot', '/home/x/hatchabot': '/srv/hatchabot' };
     const linked = { ...probes({ unit: other.replace('other-install', 'hb-link') }), realpath: async (d: string) => links[d] ?? d };
@@ -228,7 +228,11 @@ describe('hatchabot doctor', () => {
   });
   it('left-overs are warned about: Funnel on with the switch off, the switch on with no Funnel', () => {
     expect(publicAccessLines(pa(good(), false, { toPublicPort: true, toPrivatePort: false })).some((l) => l.level === 'warn')).toBe(true);
-    expect(publicAccessLines(pa(good(), true, { toPublicPort: false, toPrivatePort: false })).some((l) => l.level === 'warn' && l.fix === 'hatchabot reach on')).toBe(true);
+    expect(publicAccessLines(pa(good(), true, { toPublicPort: false, toPrivatePort: false })).some((l) => l.level === 'warn' && l.fix?.startsWith('hatchabot reach on'))).toBe(true);
+  });
+  it('the switch on with no Funnel: the fix also names an Off nothing could keep, which the service holds and the doctor cannot see (HB-1722)', () => {
+    const line = publicAccessLines(pa(good(), true, { toPublicPort: false, toPrivatePort: false })).find((l) => l.text.includes('not pointed at the public listener'));
+    expect(line?.fix).toBe('hatchabot reach on; or, if Off answered "Nothing could keep this decision", free space and run hatchabot reach off');
   });
 });
 

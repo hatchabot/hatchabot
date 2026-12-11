@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Pair once, not once per agent. Adding a bot to an agent that had none must
@@ -13,8 +9,7 @@ import { registerRoutes } from '../src/api/routes.js';
 let n = 0;
 async function world(ownerKnownOnAnotherAgent: boolean) {
   const ops = `hatchabot${++n}`;
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   const mk = async (id: string, extra: object = {}) => {
@@ -27,12 +22,9 @@ async function world(ownerKnownOnAnotherAgent: boolean) {
   if (ownerKnownOnAnotherAgent) store.bindMembershipChannelUser('first', 'o', '424242');
   // The Hatchabot agent: web-only, then given a bot.
   await mk(ops, { ops: true, webOnly: true });
-  const f = Fastify();
   // The spare's lease, as the pool lists it once leased: the attach checks it before connecting the bot (HB-1263).
   let leasedTo: string | undefined;
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-    providers: new Map([['mock', provider]]),
+  await register({
     channel: {
       kind: 'telegram',
       pool: { owns: () => true, availableCount: () => 1, list: () => [{ username: 'managerbot', leasedTo }] },
@@ -40,7 +32,7 @@ async function world(ownerKnownOnAnotherAgent: boolean) {
       syncDisplayName: async () => {},
       release: async () => {},
     } as never,
-  } as never);
+  });
   const attach = () => f.inject({ method: 'POST', url: `/v1/agents/${ops}/telegram`, headers: { 'x-hatchabot-owner': 'o' }, payload: {} });
   return { store, attach, ops };
 }

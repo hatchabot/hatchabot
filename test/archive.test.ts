@@ -7,7 +7,8 @@ import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { canTransition } from '../src/domain/stateMachine.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * Archiving exists for one reason: Telegram caps how many bots an account may
@@ -15,13 +16,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * be true for that trade to be safe — the bot really is reusable afterwards,
  * the people mid-conversation are told, and nothing else about the agent moves.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`missing ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 async function world(opts: { pasted?: boolean } = {}) {
   const calls: Array<{ method: string; body: any }> = [];
@@ -76,7 +70,7 @@ async function world(opts: { pasted?: boolean } = {}) {
   });
   calls.length = 0;
 
-  const deps = { store, secrets, provider, channel, log: () => {} };
+  const deps = { store, operations: quietOperations(store), secrets, provider, channel, log: () => {} };
   return { store, secrets, provider, pool, channel, calls, deps, runtimeRef };
 }
 

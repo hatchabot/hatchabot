@@ -1,10 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import Fastify from 'fastify';
-import Database from 'better-sqlite3';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { MemSecrets } from './support/world.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Sharing an agent with someone on this Hatchabot, no link (2026-11-10): the
@@ -22,8 +17,7 @@ const as = (who: string) => ({ 'x-hatchabot-owner': who });
 
 async function world(opts: { authMode?: 'password' | 'accounts' | 'identity'; passwords?: boolean } = {}) {
   if (opts.passwords ?? true) process.env.HATCHABOT_LOCAL_ACCOUNTS = '1';
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const agent = (id: string, ownerId: string, extra: Record<string, unknown> = {}) => store.insertAgent({
@@ -46,9 +40,7 @@ async function world(opts: { authMode?: 'password' | 'accounts' | 'identity'; pa
   local('acct-robin', 'robin', { displayName: 'Robin' });
   local('acct-sam', 'sam@example.com');
   local('acct-gone', 'kit', { disabled: true });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
+  await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     authMode: opts.authMode ?? 'identity',
   });

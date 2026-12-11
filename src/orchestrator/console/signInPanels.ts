@@ -31,7 +31,7 @@ export interface SignInPanels {
   /** Remember what a new panel of this agent was let in with. */
   rememberPanel(agentId: string, access: PanelAccess): void;
   /** A panel being opened for a browser session: `revoked` once that session signs out; `done` when the open has answered. */
-  pendingPanelOpen(session: string | undefined): { revoked(): boolean; done(): void };
+  pendingPanelOpen(session: string | undefined): { revoked(): boolean; done(): void } | undefined;
   /** That browser session signed out: its panels being opened are refused, and its open panels close. */
   signedOut(ended: string | undefined): void;
   /** End the 30-second sweep: at shutdown. */
@@ -59,6 +59,7 @@ export interface SignInPanelsDeps {
 
 export function createSignInPanels(deps: SignInPanelsDeps): SignInPanels {
   const { store, trace } = deps;
+  let stopped = false;
   const panelAccess = new Map<string, PanelAccess>();
   const pendingPanelOpens = new Set<{ session: string | undefined; revoked: boolean }>();
   const panelSessionValid = (access: Omit<PanelAccess, 'id' | 'agent'>, ownerId: string): boolean => {
@@ -115,11 +116,17 @@ export function createSignInPanels(deps: SignInPanelsDeps): SignInPanels {
     panelAccessOf: (agentId) => panelAccess.get(agentId),
     rememberPanel: (agentId, access) => { panelAccess.set(agentId, access); },
     pendingPanelOpen: (session) => {
+      if (stopped) return undefined;
       const pending = { session, revoked: false };
       pendingPanelOpens.add(pending);
       return { revoked: () => pending.revoked, done: () => { pendingPanelOpens.delete(pending); } };
     },
     signedOut,
-    stop: () => { clearInterval(panelSweep); },
+    stop: () => {
+      stopped = true;
+      clearInterval(panelSweep);
+      for (const pending of pendingPanelOpens) pending.revoked = true;
+      panels.closeAll('shutdown');
+    },
   };
 }

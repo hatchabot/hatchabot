@@ -1,13 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { ENV_SETTINGS } from '../src/config/envCatalog.js';
 import { Store } from '../src/store/store.js';
-import { computePosture, riskKeys, diffRisks, measureAgentDisks, runPostureSweep, DISK_MEASURE_SCRIPT, onlyVanished, RISK_KEYS_FORMAT } from '../src/orchestrator/health/posture.js';
+import { computePosture, diskWarnBytes, riskKeys, diffRisks, measureAgentDisks, runPostureSweep, DISK_MEASURE_SCRIPT, onlyVanished, RISK_KEYS_FORMAT } from '../src/orchestrator/health/posture.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 
 const OWNER = 'user-a';
 
-function baseStore() {
-  const store = new Store(new Database(':memory:'));
+function baseStore(db = new Database(':memory:')) {
+  const store = new Store(db);
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   return store;
@@ -19,6 +20,71 @@ function agent(store: Store, id: string, extra: Record<string, unknown> = {}) {
     createdAt: 'now', updatedAt: 'now', ...extra,
   } as any);
 }
+
+it('reads the current posture thresholds, allowed addresses and owner-header switch on each report', () => {
+  const db = new Database(':memory:');
+  const store = baseStore(db);
+  const report = () => computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
+  try {
+    for (const raw of [undefined, '', '0', '-1', 'bad', 'Infinity']) {
+      vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', raw);
+      vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
+      const { limits, install } = report();
+      expect(limits).toMatchObject({ diskWarnGB: 10, agentCap: 0 });
+      expect(install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'warn', title: 'No per-account agent cap' }));
+    }
+    vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', ' 2.5 ');
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '0x10');
+    vi.stubEnv('HATCHABOT_ALLOWED_EMAILS', ' ,one@example.org,  two@example.org\nthree@example.org ');
+    vi.stubEnv('HATCHABOT_ALLOW_OWNER_HEADER', '1');
+    const configured = report();
+    expect(configured.limits).toMatchObject({ diskWarnGB: 2.5, agentCap: 16 });
+    expect(configured.install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'ok', title: 'Per-account agent cap: 16' }));
+    expect(configured.install).toContainEqual(expect.objectContaining({ key: 'allowed-emails', title: 'Google sign-in limited to 3 addresses' }));
+    expect(configured.install).toContainEqual(expect.objectContaining({ key: 'owner-header', level: 'critical' }));
+    vi.stubEnv('HATCHABOT_ALLOWED_EMAILS', ' , ');
+    for (const raw of [undefined, 'true', ' 1 ']) {
+      vi.stubEnv('HATCHABOT_ALLOW_OWNER_HEADER', raw);
+      const { install } = report();
+      expect(install).toContainEqual(expect.objectContaining({ key: 'allowed-emails', level: 'critical' }));
+      expect(install).toContainEqual(expect.objectContaining({ key: 'owner-header', level: 'ok' }));
+    }
+  } finally { vi.unstubAllEnvs(); db.close(); }
+});
+
+it('takes posture fallbacks from the catalogue entries that document the install', () => {
+  const db = new Database(':memory:');
+  const store = baseStore(db);
+  const defaults = ([
+    ['HATCHABOT_AGENT_DISK_WARN_GB', '20'],
+    ['HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '7'],
+    ['HATCHABOT_ALLOWED_EMAILS', 'one@example.org,two@example.org'],
+    ['HATCHABOT_ALLOW_OWNER_HEADER', '1'],
+  ] as const).map(([name, value]) => {
+    const entry = ENV_SETTINGS.find((setting) => setting.name === name)!;
+    return { entry, value, original: entry.default };
+  });
+  try {
+    for (const { entry, value } of defaults) {
+      entry.default = value;
+      vi.stubEnv(entry.name, undefined);
+    }
+    for (const raw of [undefined, 'bad']) {
+      vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', raw);
+      vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
+      const { limits, install } = computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
+      expect(limits).toMatchObject({ diskWarnGB: 20, agentCap: 7 });
+      expect(diskWarnBytes()).toBe(20e9);
+      expect(install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'ok', title: 'Per-account agent cap: 7' }));
+      expect(install).toContainEqual(expect.objectContaining({ key: 'allowed-emails', title: 'Google sign-in limited to 2 addresses' }));
+      expect(install).toContainEqual(expect.objectContaining({ key: 'owner-header', level: 'critical' }));
+    }
+  } finally {
+    for (const { entry, original } of defaults) entry.default = original;
+    vi.unstubAllEnvs();
+    db.close();
+  }
+});
 
 describe('computePosture — per-agent Telegram exposure', () => {
   it('flags a wide-audience + send-email agent HIGH, and a bare agent LOW', () => {

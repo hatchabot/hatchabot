@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Agent } from '../domain/types.js';
 import { isBusy } from '../orchestrator/coordination/busy.js';
 import { holdDeleteEnds, operationRefusal } from '../orchestrator/coordination/operations.js';
+import { dockerHoldRefusal, wakeRefusal } from '../orchestrator/coordination/dockerHold.js';
 import type { Store } from '../store/store.js';
 import { ownerIdOf } from './principal.js';
 
@@ -70,6 +71,13 @@ export interface AgentChecks {
    */
   busyNow(agent: Agent, reply: FastifyReply, opts?: { deleting?: boolean }): boolean;
   /**
+   * Held while this machine's Docker has none of its agents (HB-1733,
+   * coordination/dockerHold.ts): a Retry, Start, Rebuild, Restore or wake
+   * would make an empty volume under its name there. Answered with the
+   * hold's words, which name the move and "Rebuild here, empty".
+   */
+  heldOnDocker(agent: Agent, reply: FastifyReply): boolean;
+  /**
    * The agent, when the caller owns it and it is running; else answered here
    * (404, or 409 "Start the agent to <action>." / "It is asleep — wake it to
    * <action>.") and undefined. The scheduled tasks' routes and the memory
@@ -113,7 +121,13 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
   const operationRefuses = (agent: Agent, reply: FastifyReply): boolean => {
     const onDisk = operationRefusal(store, agent.id);
     if (!onDisk) return false;
-    reply.code(409).send({ error: onDisk, operation: store.activeOperationFor(agent.id)?.id });
+    // The machine owner can restore another account's agent. Its held outcome is private to the agent owner.
+    const operation = store.activeOperationFor(agent.id);
+    reply.code(409).send(agent.ownerId === ownerIdOf(reply.request)
+      ? { error: onDisk, operation: operation?.id }
+      : { error: operation?.status === 'held'
+        ? 'An operation is held. The agent’s owner must choose how to recover it in Alerts.'
+        : 'Another operation is already running on this agent.' });
     return true;
   };
   const busyNow = (agent: Agent, reply: FastifyReply, opts: { deleting?: boolean } = {}): boolean => {
@@ -124,6 +138,12 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     // Rebuild or a move started under it would be cut off by the stop.
     if (!isBusy(agent.id) && !isArchiving(agent.id)) return false;
     reply.code(409).send({ error: 'Another operation is already running on this agent.' });
+    return true;
+  };
+  const heldOnDocker = (agent: Agent, reply: FastifyReply, asked?: 'wake'): boolean => {
+    const held = asked === 'wake' ? wakeRefusal(store, agent.id) : dockerHoldRefusal(store, agent.id);
+    if (!held) return false;
+    reply.code(409).send({ error: held, held: 'docker' });
     return true;
   };
   const ownsLocalHost = (req: FastifyRequest): boolean => store.isMachineOwner(ownerIdOf(req));
@@ -141,5 +161,5 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     }
     return agent;
   };
-  return { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, busyNow, runningAgent };
+  return { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, busyNow, heldOnDocker, runningAgent };
 }

@@ -1,3 +1,7 @@
+import { scriptEnv } from './helpers/scriptEnv.js';
+import { envMap } from '../src/doctor.js';
+import { setLiveSetting } from '../src/config/liveSettings.js';
+import { drillEvery, drillRunState } from '../src/orchestrator/backups/drills.js';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,14 +14,16 @@ import { AgentBusyError, clearBusy, markBusy } from '../src/orchestrator/coordin
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { SnapshotError } from '../src/orchestrator/files/snapshots.js';
 import type { Agent } from '../src/domain/types.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * The backups service (HB-0808): an agent's snapshots, the backup sets and
  * the restore drills, driven as the routes drive them but with no HTTP
  * server. A real store on an in-memory database; backup sets made up on disk
  * in a temp folder, as backup-volumes.sh writes them; a runtime provider that
- * answers each core-file read. Nothing here runs a backup or a drill script:
- * under a test runner both refuse to start (backups.ts, drills.ts).
+ * answers each core-file read. The child-environment case names a fixture
+ * drill script. All other cases use the default refusal under a test runner.
  */
 const OWNER = 'user-owner';
 const NEIGHBOUR = 'user-neighbour';
@@ -85,7 +91,7 @@ function world(opts: { drillSweepEveryMs?: number } = {}): World {
   };
   const chain = new Map<string, Promise<unknown>>();
   w.backups = createBackups({
-    store, secrets,
+    store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets,
     providerFor: (hostId) => { if (hostId !== 'h1' && hostId !== 'h2') throw new Error(`no host ${hostId}`); return provider as never; },
     trace: () => (event) => { w.traced.push(event); },
     agentGone: (id) => w.gone.has(id) || !store.getAgent(id),
@@ -132,11 +138,11 @@ describe('snapshots', () => {
     w.archiving.add('a1');
     await expect(w.backups.snapshots.take(a, undefined)).rejects.toThrow('It is busy (being archived); take the snapshot when that ends.');
     w.archiving.clear();
-    const op = beginOperation(w.store, 'app-update', 'a1', {});
+    const op = beginOperation(quietOperations(w.store), 'app-update', 'a1', {});
     await expect(w.backups.snapshots.take(a, undefined)).rejects.toBeInstanceOf(SnapshotError);
     op.done('Updated.');
     // Work that does not replace its files does not hold it up.
-    const other = beginOperation(w.store, 'backup-run', null, {}, { hostId: 'h1' });
+    const other = beginOperation(quietOperations(w.store), 'backup-run', null, {}, { hostId: 'h1' });
     await expect(w.backups.snapshots.take(a, undefined)).resolves.toMatchObject({ reason: 'manual' });
     other.done('Backed up.');
     expect(w.store.listSnapshots('a1')).toHaveLength(1);
@@ -177,7 +183,7 @@ describe('snapshots', () => {
     const w = world();
     const a = w.agent('a1');
     const snap = await w.backups.snapshots.take(a, 'kept');
-    const op = beginOperation(w.store, 'restore-snapshot', 'a1', { snapshotId: snap.id });
+    const op = beginOperation(quietOperations(w.store), 'restore-snapshot', 'a1', { snapshotId: snap.id });
     expect(w.backups.snapshots.remove('a1', snap.id)).toBe('in-use');
     op.done('Restored.');
     expect(w.backups.snapshots.remove('a1', snap.id)).toBe('deleted');
@@ -248,16 +254,37 @@ describe('restore drills', () => {
     expect(one.agents[0]!.restorable).toEqual([expect.objectContaining({ date: '2026-11-21' })]);
   });
 
+  it('passes the effective schedule and cleared settings to the drill script', async () => {
+    Object.assign(process.env, { BASH_ENV: '/dev/null', ENV: '/dev/null', HATCHABOT_FIXTURE_HOST_ONLY: 'host-only' });
+    process.env = scriptEnv(base, '/usr/bin:/bin', { VITEST: 'true', HATCHABOT_BACKUP_DIR: base });
+    const { drills } = world().backups;
+    process.env.HATCHABOT_ENV_FILE = join(base, 'settings');
+    process.env.HATCHABOT_DRILL_SCRIPT = join(base, 'fixture.sh');
+    process.env.HATCHABOT_DRILL_EVERY = 'off';
+    process.env.HATCHABOT_PUBLIC_ACCESS = 'funnel';
+    process.env.AGENTCLAW_PUBLIC_ACCESS = 'funnel';
+    writeFileSync(process.env.HATCHABOT_ENV_FILE, '');
+    writeFileSync(process.env.HATCHABOT_DRILL_SCRIPT,
+      '[ -z "${BASH_ENV+x}${ENV+x}${HATCHABOT_FIXTURE_HOST_ONLY+x}" ] || exit 64\necho "$HATCHABOT_DRILL_EVERY ${HATCHABOT_PUBLIC_ACCESS-unset} ${AGENTCLAW_PUBLIC_ACCESS-unset} $HATCHABOT_DRILL_TRIGGER"');
+    expect(await drills.setDrillEvery('weekly')).toMatchObject({ ok: true });
+    setLiveSetting('HATCHABOT_PUBLIC_ACCESS', undefined);
+    expect(drills.runDrill('app', OWNER).status).toBe('running');
+    await vi.waitFor(() => expect(drillRunState().status).toBe('ok'));
+    expect(drillRunState().summary).toBe('weekly unset unset app');
+  });
+
   it('the schedule is written to .env and live at once; the sweep is off until then', async () => {
     const w = world();
     const envDir = tmp('hb-bksvc-env-');
     process.env.HATCHABOT_ENV_FILE = join(envDir, '.env');
     writeFileSync(process.env.HATCHABOT_ENV_FILE, 'PORT=8080\n');
+    process.env.HATCHABOT_DRILL_EVERY = 'off';
     const five = new Date(); five.setHours(5, 30, 0, 0);
     expect(w.backups.drills.drillSweep(five)).toBe(false);
     expect(await w.backups.drills.setDrillEvery('weekly')).toMatchObject({ ok: true });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE, 'utf8')).toMatch(/^HATCHABOT_DRILL_EVERY=weekly$/m);
-    expect(process.env.HATCHABOT_DRILL_EVERY).toBe('weekly');
+    expect(drillEvery()).toBe('weekly');
+    expect(drillEvery(envMap(process.env.HATCHABOT_ENV_FILE))).toBe('weekly');
     expect(w.traced).toContain('backup.drill_schedule_set');
     const noon = new Date(five); noon.setHours(12);
     expect(w.backups.drills.drillSweep(noon)).toBe(false); // not in the quiet hours

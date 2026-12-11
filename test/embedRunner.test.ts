@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { envSettings } from '../src/config/envCatalog.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { EmbedderService, embedKeyHash, sha256File, EMBED_MODEL_FILE, EMBEDDER_KEY_REF } from '../src/embedder/embedder.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
+import { EmbedderService, embedDefault, embedKeyHash, sha256File, EMBED_MODEL_FILE, EMBEDDER_IMAGE, EMBEDDER_KEY_REF } from '../src/embedder/embedder.js';
 import { until } from './helpers/until.js';
 
 /**
@@ -19,13 +19,6 @@ import { until } from './helpers/until.js';
  */
 
 const OWNER = 'o';
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 function world() {
   const store = new Store(new Database(':memory:'));
   store.insertHost({ id: 'local', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: '1' } as never);
@@ -47,6 +40,69 @@ function world() {
 }
 
 describe('a runner\'s own memory search service', () => {
+  it('reads the local bind, image, port and limits again at each start', async () => {
+    const w = world();
+    try {
+      const sha = await sha256File(join(w.dataDir, 'models', EMBED_MODEL_FILE));
+      const home = w.make(undefined, w.local, sha);
+      vi.stubEnv('HATCHABOT_EMBED_URL', ' http://embed.example.org/v1 ');
+      expect(home.external).toBe('http://embed.example.org/v1');
+      vi.stubEnv('HATCHABOT_EMBED_URL', ' ');
+      expect(home.external).toBeUndefined();
+
+      vi.stubEnv('HATCHABOT_EMBED_BIND', ' ');
+      vi.stubEnv('HATCHABOT_EMBEDDER_IMAGE', '');
+      for (const value of ['0', 'bad', undefined]) {
+        vi.stubEnv('HATCHABOT_EMBED_PORT', value);
+        vi.stubEnv('HATCHABOT_EMBED_PER_MIN', value);
+        vi.stubEnv('HATCHABOT_EMBED_MB_PER_MIN', value);
+        await home.start();
+        expect(w.local.embedderSpecs.at(-1), `numeric settings = ${value}`).toMatchObject({
+          doorBind: '172.17.0.1', image: EMBEDDER_IMAGE, doorPort: 8093, perMin: 600, mbPerMin: 8,
+        });
+      }
+
+      vi.stubEnv('HATCHABOT_EMBED_BIND', ' 127.0.0.1 ');
+      vi.stubEnv('HATCHABOT_EMBEDDER_IMAGE', ' embed:test ');
+      vi.stubEnv('HATCHABOT_EMBED_PORT', ' 9001 ');
+      vi.stubEnv('HATCHABOT_EMBED_PER_MIN', '-2');
+      vi.stubEnv('HATCHABOT_EMBED_MB_PER_MIN', '2.5');
+      await home.start();
+      expect(w.local.embedderSpecs.at(-1)).toMatchObject({
+        doorBind: '127.0.0.1', image: 'embed:test', doorPort: 9001, perMin: -2, mbPerMin: 2.5,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(w.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the documented engine mode, external URL, bind address and image when unset', async ({ onTestFinished }) => {
+    const w = world();
+    onTestFinished(() => rmSync(w.dataDir, { recursive: true, force: true }));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const defaults = [
+      [envSettings.embedDefault, 'shared'],
+      [envSettings.embedUrl, 'http://embed.example.org/catalogue/v1'],
+      [envSettings.embedBind, '127.0.0.2'],
+      [envSettings.embedderImage, 'embed:catalogue'],
+    ] as const;
+    for (const [entry, value] of defaults) {
+      const original = entry.default;
+      onTestFinished(() => { entry.default = original; });
+      entry.default = value;
+      vi.stubEnv(entry.name, undefined);
+    }
+    const sha = await sha256File(join(w.dataDir, 'models', EMBED_MODEL_FILE));
+    const home = w.make(undefined, w.local, sha);
+    expect(embedDefault()).toBe('shared');
+    expect(home.external).toBe('http://embed.example.org/catalogue/v1');
+    // An external server disables local start. Clear the URL to inspect the local spec.
+    vi.stubEnv('HATCHABOT_EMBED_URL', '');
+    await home.start();
+    expect(w.local.embedderSpecs.at(-1)).toMatchObject({ doorBind: '127.0.0.2', image: 'embed:catalogue' });
+  });
+
   it('keeps its own state, holds only its own agents\' keys, and has its own server key', async () => {
     const w = world();
     const sha = await sha256File(join(w.dataDir, 'models', EMBED_MODEL_FILE));
@@ -134,13 +190,11 @@ describe('what a build on a runner is handed', () => {
   afterEach(() => { process.env.HATCHABOT_DB = db; });
   async function app() {
     process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-embed-runner-app-')), 'hatchabot.sqlite');
-    const store = new Store(new Database(':memory:'));
+    const { store, provider, f, register } = testWorld();
     store.insertHost({ id: 'local', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: '1' } as never);
     store.insertHost({ id: 'runner1', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'laptop', settings: {}, createdAt: '2' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'local', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const provider = new MockProvider();
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
     const adapter = routes.services.memorySearch.forProvision;
     const embedderFor = routes.services.memorySearch.serviceFor;
     // Both services as already on (start itself is covered above).
@@ -230,6 +284,7 @@ exit 0
     chmodSync(stub, 0o755);
     let fetched = 0;
     const provider = new LocalDockerProvider({
+      volumeEvent: () => {},
       docker: stub, host: 'ssh://laptop.example.org', image: 'test-image:latest', reachProbe: async () => true,
       fetchImpl: (async () => { fetched++; return new Response('{}', { status: 200 }); }) as typeof fetch,
     });
@@ -271,14 +326,12 @@ describe('removing a runner (2026-10-09)', () => {
   async function app() {
     const dbDir = mkdtempSync(join(tmpdir(), 'hb-embed-runner-rm-'));
     process.env.HATCHABOT_DB = join(dbDir, 'hatchabot.sqlite');
-    const store = new Store(new Database(':memory:'));
+    const { store, secrets, provider: home, providers, f, register } = testWorld();
     store.insertHost({ id: 'local', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: '1' } as never);
     store.insertHost({ id: 'runner1', ownerId: OWNER, kind: 'cloud', provider: 'mock-runner', name: 'laptop', settings: {}, createdAt: '2' } as never);
-    const home = new MockProvider();
     const provider = new MockProvider();
-    const secrets = new MemSecrets();
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', home], ['mock-runner', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    providers.set('mock-runner', provider);
+    const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
     const embedderFor = routes.services.memorySearch.serviceFor;
     const svc = embedderFor('runner1');
     mkdirSync(svc.dir, { recursive: true });
@@ -390,7 +443,7 @@ script="\${script//\\/v\\//${dir}/v/}"
 ${cut ? `head -c ${cut} | sh -c "$script"` : 'sh -c "$script"'}
 `, { mode: 0o755 });
     chmodSync(stub, 0o755);
-    const provider = new LocalDockerProvider({ docker: stub, host: 'ssh://laptop.example.org', image: 'test-image:latest', reachProbe: async () => true });
+    const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, host: 'ssh://laptop.example.org', image: 'test-image:latest', reachProbe: async () => true });
     const src = join(dir, 'src');
     mkdirSync(src);
     writeFileSync(join(src, 'keys.json'), JSON.stringify({ abc: 'agent-one', def: 'agent-two' }));
@@ -430,7 +483,7 @@ ${cut ? `head -c ${cut} | sh -c "$script"` : 'sh -c "$script"'}
     // `FAIL` there: it ends at once, reading nothing; otherwise it reads it all and ends well.
     writeFileSync(docker, `#!${process.execPath}\nconst fs = require('fs');\nif (fs.existsSync(${JSON.stringify(join(dir, 'FAIL'))})) process.exit(1);\nprocess.stdin.resume(); process.stdin.on('end', () => process.exit(0));\n`, { mode: 0o755 });
     const open = () => readdirSync('/proc/self/fd').filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === big; } catch { return false; } }).length;
-    const provider = new LocalDockerProvider({ docker, host: 'ssh://laptop.example.org', image: 'test-image:latest', reachProbe: async () => true });
+    const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker, host: 'ssh://laptop.example.org', image: 'test-image:latest', reachProbe: async () => true });
     const files = { keysFile: big, serverKeyFile: big, doorImage: 'test-image:latest', uid: 1000, gid: 1000 };
     try {
       writeFileSync(join(dir, 'FAIL'), '');

@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { firstAccountAdoption } from '../src/api/signIn/firstAccount.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import type { IdentityVerifier } from '../src/api/signIn/identity.js';
 
 const databases: Database.Database[] = [];
@@ -31,7 +31,7 @@ describe('designated identity ownership (HB-0625)', () => {
     };
     const adopt = firstAccountAdoption(store, log, () => now, { identityOwner: () => store.identityInstallOwner('owner@example.com') });
     try {
-      await registerAuth(app, { mode: 'identity', secret: Buffer.alloc(32, 4), store,
+      await registerInstallSignIn(app, { mode: 'identity', secret: Buffer.alloc(32, 4), store,
         verifier: { verify: async () => ({ sub: 'example-owner', email: 'owner@example.com', emailVerified: true, expMs: Date.now() + 60_000 }) } as unknown as IdentityVerifier,
         onAuthenticated: (p) => { store.recordAccount(p.ownerId, p.email); if (p.email) store.claimSharesForEmail(p.ownerId, p.email); adopt(p); },
       });

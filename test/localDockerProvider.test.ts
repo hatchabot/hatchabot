@@ -1,9 +1,12 @@
 import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { isDiskFull, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
+import { renderSeedScript } from '../src/openclaw/seedScript.js';
+import { CONTROL_UI_INVENTORY_SCRIPT } from '../src/providers/controlUiInventory.js';
+import { isDiskFull, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
 import { dockerMemoryBytes, LocalDockerProvider, remoteTarget, SEED_STEP_MARK, secretValuesOf, seedFailure, seedStepLabel, sshReachProbe, tcpReachable, THIS_PROCESS } from '../src/providers/localDockerProvider.js';
 import { createServer } from 'node:net';
 import { firstThen, heldPort, listenOnFreePort } from './helpers/ports.js';
@@ -13,6 +16,7 @@ import { archiveAgent, ArchiveError } from '../src/orchestrator/lifecycle/archiv
 import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { dirs, worlds, world, tempDir } from './helpers/trackedWorlds.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 // The docker processes the provider starts, as it starts them: the real node:child_process, each execFile kept
 // with its answer and each spawn with its arguments, so a test waits for a call to have answered and asserts
@@ -66,11 +70,12 @@ chmodSync(stub, 0o755);
 // image's `node`) streams the seed over stdin instead — covered by the remote
 // tests below — and GitHub's runner is uid 1001: red CI from 2026-09-28 on.
 vi.spyOn(process, 'getuid').mockReturnValue(1000);
-const provider = new LocalDockerProvider({ docker: stub, image: 'test-image:latest' });
+const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
 const argv = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8') : '');
 const seed = () => (existsSync(SEED_COPY) ? readFileSync(SEED_COPY, 'utf8') : '');
 
 const spec = (over: Record<string, unknown> = {}) => ({
+  renderSeedScript,
   agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6',
   slug: 'kitchen-helper',
   workspace: {
@@ -254,7 +259,7 @@ describe('a failed seed names the step it died in (To Do Agent, 2026-09-25)', ()
     const dd = mkdtempSync(join(tmpdir(), 'acl-seedfail-'));
     const st = join(dd, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo "Updated 3 config paths."; echo "${SEED_STEP_MARK}openclaw plugins enable discord" >&2; exit 1;; esac\nexit 0\n`, { mode: 0o755 });
-    await expect(new LocalDockerProvider({ docker: st, image: 'test-image:latest' }).provision(spec() as any))
+    await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' }).provision(spec() as any))
       .rejects.toThrow('seed failed at "openclaw plugins enable discord": Updated 3 config paths.'); // stdout alone needs no divider
   });
 });
@@ -366,7 +371,7 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
       for (const code of [0, 1]) {
         writeFileSync(docker, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo 'private fixture value'; echo '${mark}' >&2; echo '__hb_seed_optional_failed__: 999999' >&2; echo '__hb_seed_optional_failed__: private fixture value' >&2; exit ${code};; esac\nexit 0\n`, { mode: 0o755 });
         const warning = vi.fn();
-        const result = new LocalDockerProvider({ docker, image: 'test-image:latest' }).provision({ ...input, onSetupWarning: warning } as any);
+        const result = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' }).provision({ ...input, onSetupWarning: warning } as any);
         if (code) await expect(result).rejects.toThrow('seed failed');
         else await result;
         expect(warning.mock.calls).toEqual([['openclaw agents set-identity']]);
@@ -399,7 +404,7 @@ if [ "$1 $2" = "network inspect" ] && [ ! -f ${JSON.stringify(join(d, 'made'))} 
 if [ "$1 $2" = "network create" ]; then touch ${JSON.stringify(join(d, 'made'))}; fi
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     await p.provision(spec() as any);
     await p.provision(spec() as any);
     const lines = readFileSync(log, 'utf8').split('\n');
@@ -422,7 +427,7 @@ if [ "$1 $2" = "network create" ]; then touch ${JSON.stringify(made)}; fi
 if [ "$1" = create ] && [ ! -f ${JSON.stringify(made)} ] && echo "$*" | grep -q -- '--network hatchabot-agents'; then echo 'Error response from daemon: network hatchabot-agents not found' >&2; exit 1; fi
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const lines = () => readFileSync(log, 'utf8').split('\n');
     const count = (prefix: string) => lines().filter((l) => l.startsWith(prefix)).length;
     await p.provision(spec() as any);
@@ -463,7 +468,7 @@ if [ "$1" = create ] && echo "$*" | grep -q -- '--name hatchabot-kitchen-helper-
 if [ "$1" = create ] && [ ! -f ${JSON.stringify(made)} ] && echo "$*" | grep -q -- '--network hatchabot-agents'; then echo 'Error response from daemon: network hatchabot-agents not found' >&2; exit 1; fi
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const lines = () => readFileSync(log, 'utf8').split('\n');
     writeFileSync(made, '');
     await p.provision(spec() as any);
@@ -504,7 +509,7 @@ if [ "$1" = start ]; then id=$(sed -n 's/.*=//p' ${JSON.stringify(held)}); if [ 
 exit 0
 `, { mode: 0o755 });
       const lines = () => readFileSync(log, 'utf8').split('\n').filter(Boolean);
-      return { p: new LocalDockerProvider({ docker: st, image: 'test-image:latest' }), lines };
+      return { p: new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' }), lines };
     };
     const ref = 'kitchen-helper-df918a55';
 
@@ -586,7 +591,7 @@ exit 0
   });
 
   it('a default image, or a pin, in a registry with a port runs the agent on it (HB-1357)', async () => {
-    const p = new LocalDockerProvider({ docker: stub, image: 'registry.example:5000/family/runtime:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'registry.example:5000/family/runtime:latest' });
     await p.provision(spec() as any);
     expect(argv().split('\n').find((l) => l.startsWith('create '))).toMatch(/ registry\.example:5000\/family\/runtime:latest openclaw gateway$/);
     writeFileSync(LOG, '');
@@ -617,7 +622,7 @@ exit 0
       const log = join(d, 'argv.log');
       const st = join(d, 'docker');
       writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
-      await new LocalDockerProvider({ docker: st, image: 'test-image:latest' }).provision(spec() as any);
+      await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' }).provision(spec() as any);
       const create = readFileSync(log, 'utf8').split('\n').find((l) => l.startsWith('create '));
       expect(create).not.toContain('--network');
     } finally {
@@ -641,7 +646,7 @@ fi
 exit 0
 `, { mode: 0o755 });
     const multiline = '{\n  "fixture": "line one",\n  "also": "fixture line two"\n}';
-    await new LocalDockerProvider({ docker: st, image: 'test-image:latest' })
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' })
       .provision(spec({ env: { BRAVE_API_KEY: 'brave-fixture', SERVICE_KEY_JSON: multiline } }) as any);
     const args = readFileSync(out('args'), 'utf8');
     expect(args).not.toContain('fixture line two');
@@ -649,6 +654,36 @@ exit 0
     expect(args).toContain('\0-e\0SERVICE_KEY_JSON\0'); // a bare -e: docker reads the value from its environment
     expect(readFileSync(out('childenv'), 'utf8')).toBe(multiline);
     expect(readFileSync(out('envfile'), 'utf8')).toBe('BRAVE_API_KEY=brave-fixture\n');
+  });
+
+  it('a value with a line break reaches the client only under a name it neither reads nor has, and the agent\'s trail names the rest; a one-line one goes in the env file whatever its name (HB-1727)', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'acl-envdocker-'));
+    const out = (n: string) => join(d, n);
+    const st = join(d, 'docker');
+    // As above, and the client's own settings at the create.
+    writeFileSync(st, `#!/usr/bin/env bash
+if [ "$1" = create ]; then
+  printf '%s\\0' "$@" > ${JSON.stringify(out('args'))}
+  printf '%s|%s|%s' "\${DOCKER_HOST-unset}" "\${GODEBUG-unset}" "\${HOME-unset}" > ${JSON.stringify(out('client'))}
+  printf '%s' "\${SERVICE_KEY_JSON-unset}" > ${JSON.stringify(out('childenv'))}
+  prev=; for a in "$@"; do [ "$prev" = --env-file ] && cat "$a" > ${JSON.stringify(out('envfile'))}; prev=$a; done
+fi
+exit 0
+`, { mode: 0o755 });
+    const events: Array<[string, Record<string, unknown>]> = [];
+    const multiline = '{\n  "fixture": "line one"\n}';
+    await new LocalDockerProvider({ volumeEvent: (e, detail) => events.push([e, detail]), docker: st, image: 'test-image:latest' })
+      .provision(spec({ env: {
+        DOCKER_HOST: 'tcp://fixture.invalid:2375\n', GODEBUG: 'madvdontneed=1\n', HOME: '/fixture/home\n',
+        SERVICE_KEY_JSON: multiline, DOCKER_PASSWORD: 'fixture-registry-secret',
+      } }) as any);
+    const args = readFileSync(out('args'), 'utf8');
+    for (const name of ['DOCKER_HOST', 'GODEBUG', 'HOME']) expect(args, name).not.toContain(`\0${name}\0`);
+    expect(args).toContain('\0-e\0SERVICE_KEY_JSON\0');
+    expect(readFileSync(out('client'), 'utf8')).toBe([process.env.DOCKER_HOST ?? 'unset', process.env.GODEBUG ?? 'unset', process.env.HOME ?? 'unset'].join('|'));
+    expect(readFileSync(out('childenv'), 'utf8')).toBe(multiline);
+    expect(readFileSync(out('envfile'), 'utf8')).toBe('DOCKER_PASSWORD=fixture-registry-secret\n');
+    expect(events).toEqual([['runtime.env_left_out', { runtimeRef: expect.any(String), agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', names: 'DOCKER_HOST, GODEBUG, HOME' }]]);
   });
 
   it('runs with an init process, so orphaned grandchildren get reaped', async () => {
@@ -744,7 +779,7 @@ process.exit(r.status ?? 1);
     writeFileSync(join(tree, '.openclaw/openclaw.json'), '{}');
     writeFileSync(join(tree, '.openclaw/agents/main/agent/SOUL.md'), '# soul');
     const tgz = (args: string[]) => { const out = join(dd, `a${Math.random().toString(36).slice(2)}.tgz`); execFileSync('tar', ['czf', out, ...args]); return readFileSync(out); };
-    return { p: new LocalDockerProvider({ docker: bin, image: 'test-image:latest' }), target, tree, tgz };
+    return { p: new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' }), target, tree, tgz };
   }
   it('./.openclaw/…, .openclaw/… and the old layout all end in the volume\'s .openclaw', async () => {
     for (const make of [
@@ -801,7 +836,7 @@ describe('daemon-access errors are unknown, not absent', () => {
       'echo "Got permission denied while trying to connect to the Docker daemon socket" >&2\n' +
       'exit 1\n', { mode: 0o755 });
     chmodSync(permStub, 0o755);
-    const p = new LocalDockerProvider({ docker: permStub, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: permStub, image: 'test-image:latest' });
     const status = await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper');
     expect(status.phase).toBe('unknown');
   });
@@ -812,7 +847,7 @@ describe('daemon-access errors are unknown, not absent', () => {
     writeFileSync(goneStub,
       '#!/usr/bin/env bash\necho "Error: No such container: x" >&2\nexit 1\n', { mode: 0o755 });
     chmodSync(goneStub, 0o755);
-    const p = new LocalDockerProvider({ docker: goneStub, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: goneStub, image: 'test-image:latest' });
     const status = await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper');
     expect(status.phase).toBe('absent');
   });
@@ -829,20 +864,20 @@ describe('a running container is judged by the gateway\'s HTTP health (2026-09-2
   it('one GET to the container\'s address, no process in the container; a refusal is unhealthy', async () => {
     const calls: string[] = [];
     const ok = { st: inspectStub('running 172.18.0.25 '), fetchImpl: (async (u: string) => { calls.push(u); return new Response('ok', { status: 200 }); }) as never };
-    const p = new LocalDockerProvider({ docker: ok.st.st, image: 'test-image:latest', fetchImpl: ok.fetchImpl });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: ok.st.st, image: 'test-image:latest', fetchImpl: ok.fetchImpl });
     expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true });
     expect(calls).toEqual(['http://172.18.0.25:18789/health']);
     expect(ok.st.argv()).not.toContain('exec');
-    const down = new LocalDockerProvider({ docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: (async () => new Response('', { status: 503 })) as never });
+    const down = new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: (async () => new Response('', { status: 503 })) as never });
     expect(await down.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: false });
   });
   it('falls back to the CLI when the address is unreachable or absent', async () => {
     const noIp = inspectStub('running ');
-    const p = new LocalDockerProvider({ docker: noIp.st, image: 'test-image:latest', fetchImpl: (async () => { throw new Error('never called'); }) as never });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: noIp.st, image: 'test-image:latest', fetchImpl: (async () => { throw new Error('never called'); }) as never });
     expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true });
     expect(noIp.argv()).toMatch(/exec .* openclaw health/);
     const unreachable = inspectStub('running 10.9.9.9 ');
-    const q = new LocalDockerProvider({ docker: unreachable.st, image: 'test-image:latest', fetchImpl: (async () => { throw new TypeError('fetch failed'); }) as never });
+    const q = new LocalDockerProvider({ volumeEvent: () => {}, docker: unreachable.st, image: 'test-image:latest', fetchImpl: (async () => { throw new TypeError('fetch failed'); }) as never });
     expect(await q.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true });
     expect(unreachable.argv()).toMatch(/exec .* openclaw health/);
   });
@@ -858,7 +893,7 @@ describe('a stalled daemon is not a missing container', () => {
     const slowStub = join(slowDir, 'docker');
     writeFileSync(slowStub, '#!/usr/bin/env bash\nsleep 5\n', { mode: 0o755 });
     chmodSync(slowStub, 0o755);
-    const slow = new LocalDockerProvider({ docker: slowStub, image: 'test-image:latest' });
+    const slow = new LocalDockerProvider({ volumeEvent: () => {}, docker: slowStub, image: 'test-image:latest' });
 
     const prev = process.env.HATCHABOT_DOCKER_TIMEOUT_MS;
     process.env.HATCHABOT_DOCKER_TIMEOUT_MS = '200';
@@ -875,11 +910,17 @@ describe('a stalled daemon is not a missing container', () => {
 describe('remote (fleet) provider — points docker at a remote daemon', () => {
   const rdir = mkdtempSync(join(tmpdir(), 'acl-rdocker-'));
   const RLOG = join(rdir, 'argv.log');
+  const seedArchive = join(rdir, 'seed.tar.gz');
   const rstub = join(rdir, 'docker');
-  writeFileSync(rstub, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(RLOG)}\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(rstub, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(RLOG)}
+if [[ "$*" == *" run --rm -i "* ]]; then
+  cat > ${JSON.stringify(seedArchive)}
+fi
+`, { mode: 0o755 });
   chmodSync(rstub, 0o755);
   const HOST = 'ssh://runner@10.0.0.9';
-  const remote = new LocalDockerProvider({ docker: rstub, image: 'test-image:latest', host: HOST, reachProbe: async () => true });
+  const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: rstub, image: 'test-image:latest', host: HOST, reachProbe: async () => true });
   const rargv = () => (existsSync(RLOG) ? readFileSync(RLOG, 'utf8') : '');
 
   beforeEach(() => writeFileSync(RLOG, ''));
@@ -906,7 +947,10 @@ describe('remote (fleet) provider — points docker at a remote daemon', () => {
     // …and extracted to a world-writable path: the runtime runs as a NON-ROOT
     // user and can't `mkdir /seed` at the root fs — that was a real "Setting up
     // the agent workspace failed" on a live runner.
-    expect(log).toContain('mkdir -p /tmp/hatchabot-seed && tar xz -C /tmp/hatchabot-seed');
+    const extractionDir = '/tmp/hatchabot-seed';
+    expect(log).toContain(`mkdir -p ${extractionDir} && tar xz -C ${extractionDir}`);
+    const { stdout: script } = await promisify(execFile)('tar', ['-xzOf', seedArchive, './seed.sh']);
+    expect(script).toContain(`cp '${extractionDir}/workspace/SOUL.md' `);
     expect(log).not.toContain('mkdir -p /seed');
     // the control-plane host path is NOT mounted into the remote container
     expect(log).not.toContain('/home/me/docs:/home/me/docs');
@@ -923,7 +967,7 @@ describe('execShell with a secret sends the script over stdin', () => {
     const log = join(d, 'argv'), input = join(d, 'stdin');
     const stdinStub = join(d, 'docker');
     writeFileSync(stdinStub, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncat > ${JSON.stringify(input)}\necho done\n`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stdinStub, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stdinStub, image: 'test-image:latest' });
     const secret = ['made', 'up', 'refresh', 'value'].join('-');
     const b64 = Buffer.from(secret).toString('base64');
     const script = [
@@ -973,7 +1017,7 @@ describe('a remote machine that is asleep or offline answers at once (2026-10-05
 
   it('down: no docker call is made; status is unknown (never "gone"), exec is a timeout, streams and copies fail at once', async () => {
     let probes = 0;
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => { probes++; return false; } });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => { probes++; return false; } });
     // "At once" is without waiting on a timer: here none fires (faked, never moved), so a call that waited for
     // its time limit would never answer, and fails after 10 s of the real clock instead, saying which. A
     // budget of the wall clock (2 s) failed on a loaded machine for work that waits on nothing (HB-1631).
@@ -999,7 +1043,7 @@ describe('a remote machine that is asleep or offline answers at once (2026-10-05
   it('calls that ask while a probe is out wait for that one probe and share its answer (HB-1622 review)', async () => {
     let probes = 0;
     let answer!: (up: boolean) => void;
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: () => { probes++; return new Promise<boolean>((r) => { answer = r; }); } });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: () => { probes++; return new Promise<boolean>((r) => { answer = r; }); } });
     const asks = [p.reachable(), p.reachable(), p.reachable()];
     await vi.waitFor(() => expect(probes).toBe(1));
     answer(false);
@@ -1010,7 +1054,7 @@ describe('a remote machine that is asleep or offline answers at once (2026-10-05
 
   it('back up: the next probe after the down window lets calls through', async () => {
     let up = false, probes = 0;
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => { probes++; return up; } });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => { probes++; return up; } });
     expect(await p.reachable()).toBe(false);
     up = true;
     expect(await p.reachable()).toBe(false); // still inside the 30 s it is remembered
@@ -1026,7 +1070,7 @@ describe('a remote machine that is asleep or offline answers at once (2026-10-05
 
   it('this machine is never probed', async () => {
     let probes = 0;
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', reachProbe: async () => { probes++; return false; } });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', reachProbe: async () => { probes++; return false; } });
     expect(await p.reachable()).toBe(true);
     await p.execShell('docker://hatchabot-kitchen-helper-df918a55', 'true');
     expect(probes).toBe(0);
@@ -1058,7 +1102,7 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
       'if [ "$1" = volume ] && [ "$2" = inspect ]; then echo "Error response from daemon: get x-vol: no such volume" >&2; exit 1; fi\n' +
       'exit 0\n', { mode: 0o755 });
     chmodSync(bin, 0o755);
-    return { p: new LocalDockerProvider({ docker: bin, image: 'test-image:latest' }), argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
+    return { p: new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' }), argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
   }
 
   it('fails clearly instead of creating it empty and exporting nothing', async () => {
@@ -1107,7 +1151,7 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     const d = mkdtempSync(join(tmpdir(), 'acl-novol-'));
     const bin = join(d, 'docker');
     writeFileSync(bin, '#!/usr/bin/env bash\nif [ "$1" = volume ]; then echo "Cannot connect to the Docker daemon" >&2; exit 1; fi\nexit 0\n', { mode: 0o755 });
-    const res = await new LocalDockerProvider({ docker: bin, image: 'test-image:latest' }).execShellOnVolume('docker://hatchabot-kitchen-helper-df918a55', 'true');
+    const res = await new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' }).execShellOnVolume('docker://hatchabot-kitchen-helper-df918a55', 'true');
     expect(res.code).toBe(1);
     expect(res.volumeMissing).toBeUndefined();
     expect(res.stderr).toMatch(/Cannot connect/);
@@ -1118,7 +1162,7 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     const log = join(d, 'argv.log');
     const bin = join(d, 'docker');
     writeFileSync(bin, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nif [ "$1" = run ]; then printf 'bytes'; fi\nexit 0\n`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
     const ref = 'docker://hatchabot-kitchen-helper-df918a55';
     const chunks: Buffer[] = [];
     for await (const c of p.streamFromVolume(ref, ['cat', 'x'])) chunks.push(c as Buffer);
@@ -1149,7 +1193,7 @@ describe('a download stream from a volume (#178)', () => {
     const bin = join(d, 'docker');
     writeFileSync(bin, `#!/usr/bin/env bash\nif [ "$1" = volume ]; then exit 0; fi\nprintf 'first half'\necho 'cat: read error' >&2\nexit ${code}\n`, { mode: 0o755 });
     chmodSync(bin, 0o755);
-    return new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
   }
   const drain = async (s: NodeJS.ReadableStream) => { let got = ''; for await (const c of s) got += String(c); return got; };
 
@@ -1170,7 +1214,7 @@ describe('HB-0065: a pre-rename daemon gets the new image name before the seed r
     const log = join(dd, 'argv.log');
     const st = join(dd, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncase "$*" in "image inspect --format {{.Id}} hatchabot-runtime:"*) exit 1;; esac\nexit 0\n`, { mode: 0o755 });
-    await new LocalDockerProvider({ docker: st, image: 'hatchabot-runtime:2026.9.6-1' }).provision(spec() as any);
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'hatchabot-runtime:2026.9.6-1' }).provision(spec() as any);
     const lines = readFileSync(log, 'utf8').split('\n');
     const tag = lines.findIndex((l) => l === 'tag agentclaw-runtime:2026.9.6-1 hatchabot-runtime:2026.9.6-1');
     const seedRun = lines.findIndex((l) => l.startsWith('run ') && l.includes('seed.sh'));
@@ -1186,8 +1230,8 @@ describe('HB-0029: a tcp:// runner is spoken to over verified TLS only', () => {
     const st = join(dd, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
     const reachProbe = async () => true;
-    await new LocalDockerProvider({ docker: st, host: 'tcp://10.0.0.9:2376', reachProbe }).status('kitchen-helper-df918a55');
-    await new LocalDockerProvider({ docker: st, host: 'ssh://runner@10.0.0.9', reachProbe }).status('kitchen-helper-df918a55');
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, host: 'tcp://10.0.0.9:2376', reachProbe }).status('kitchen-helper-df918a55');
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, host: 'ssh://runner@10.0.0.9', reachProbe }).status('kitchen-helper-df918a55');
     const lines = readFileSync(log, 'utf8').trim().split('\n');
     expect(lines.filter((l) => l.startsWith('-H tcp://')).every((l) => l.startsWith('-H tcp://10.0.0.9:2376 --tlsverify '))).toBe(true);
     expect(lines.some((l) => l.startsWith('-H tcp://'))).toBe(true);
@@ -1202,7 +1246,7 @@ describe('HB-0050: info() does not run docker inspect on every poll', () => {
     const log = join(dd, 'argv.log');
     const st = join(dd, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncase "$1" in inspect) echo 'sha256:abc|2026.9.6|telegram|3|hatchabot-agents,|2026-10-20T08:00:00Z||||0|2026-10-20T08:00:01Z|0|0|abcdef123456|0';; esac\nexit 0\n`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const ref = 'kitchen-helper-df918a55';
     const inspects = () => readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('inspect -f {{.Image}}')).length;
     const [a, b] = await Promise.all([p.info(ref), p.info(ref)]);
@@ -1226,7 +1270,7 @@ describe('info() keeps only an answer, for its window from the start (HB-1622)',
     writeFileSync(failOnce, '');
     const st = join(dd, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncase "$1" in inspect) if [ -e ${JSON.stringify(failOnce)} ]; then rm -f ${JSON.stringify(failOnce)}; exit 1; fi; echo 'sha256:abc|2026.9.6|telegram|3|hatchabot-agents,|2026-10-20T08:00:00Z||||0|2026-10-20T08:00:01Z|0|0|abcdef123456|0';; esac\nexit 0\n`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const ref = 'kitchen-helper-df918a55';
     const inspects = () => readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('inspect -f {{.Image}}')).length;
     let now = 7_000_000;
@@ -1250,7 +1294,7 @@ describe('HB-0278: an info() failure the caller handles does not end the process
     const dd = mkdtempSync(join(tmpdir(), 'acl-info-nodocker-'));
     const mod = JSON.stringify(join(process.cwd(), 'src/providers/localDockerProvider.ts'));
     const code = `import { LocalDockerProvider } from ${mod};
-const p = new LocalDockerProvider({ docker: ${JSON.stringify(join(dd, 'no-docker-here'))} });
+const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: ${JSON.stringify(join(dd, 'no-docker-here'))} });
 await p.info('kitchen-helper-df918a55').catch(() => process.stdout.write('caught\\n'));
 process.once('beforeExit', () => process.stdout.write('still here\\n'));`;
     // "Still here" once the process has nothing left to do: whatever info() set off has ended by then, and a
@@ -1273,7 +1317,7 @@ case "$*" in
 esac
 exit 0
 `, { mode: 0o755 });
-    return new LocalDockerProvider({ docker: st, host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker: st, host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
   }
   it('rootless: no bridge address to bind, and agents reach the runner at 10.0.2.2', async () => {
     const p = runner('[name=seccomp,profile=builtin name=rootless name=cgroupns]');
@@ -1298,6 +1342,125 @@ exit 0
   });
 });
 
+describe('HB-1718: the gateway read tells "Docker did not answer" apart from "nothing to bind"', () => {
+  /**
+   * This machine's docker client: while `down` exists the daemon does not
+   * answer (what docker's client says then), afterwards it answers as a root
+   * daemon whose bridge has `gateway`. Every call is kept.
+   */
+  function machine(opts: { platform: NodeJS.Platform; gateway?: string; env?: NodeJS.ProcessEnv; bridgeError?: string }) {
+    const d = tempDir('hb-gateway-read-');
+    const down = join(d, 'down');
+    const log = join(d, 'argv.log');
+    const bin = join(d, 'docker');
+    writeFileSync(down, '');
+    writeFileSync(bin, `#!/usr/bin/env bash
+printf '%s\\n' "$1 $2" >> ${JSON.stringify(log)}
+if [ -e ${JSON.stringify(down)} ]; then
+  echo 'failed to connect to the docker API at unix:///made-up/docker.sock; check if the path is correct and if the daemon is running' >&2
+  exit 1
+fi
+case "$1 $2" in
+  "info --format") echo 'Ubuntu 24.04.3 LTS|[name=seccomp,profile=builtin]' ;;
+  "network inspect") ${opts.bridgeError ? `echo ${JSON.stringify(opts.bridgeError)} >&2; exit 1` : `echo ${JSON.stringify(opts.gateway ?? '172.17.0.1')}`} ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', env: { PATH: '/usr/bin:/bin', ...opts.env }, platform: opts.platform });
+    return { p, answer: () => rmSync(down), calls: () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('\n').filter(Boolean) };
+  }
+
+  it('rootful Linux before its daemon answers: the read fails, saying Docker did not answer, and the gateway once it does', async () => {
+    const m = machine({ platform: 'linux' });
+    const unread = await m.p.hostGatewayAddress().then((at) => ({ at }), (err: unknown) => err);
+    expect(unread).toBeInstanceOf(ProviderError);
+    expect((unread as ProviderError).userMessage).toBe('Docker did not answer. Try again once it is running.');
+    expect((unread as Error).message).toMatch(/failed to connect to the docker API/);
+    // Where the agents reach this machine is no more known than where to bind.
+    await expect(m.p.hostAddressForAgents()).rejects.toBeInstanceOf(ProviderError);
+    m.answer();
+    expect(await m.p.hostGatewayAddress()).toBe('172.17.0.1');
+    expect(await m.p.hostAddressForAgents()).toBe('172.17.0.1');
+  });
+
+  it('on the docker context the start pinned, which later starts keep, the words name it and both ways on: start that Docker, or move Hatchabot with DOCKER_CONTEXT in .env (HB-1732)', async () => {
+    const m = machine({ platform: 'linux', env: { DOCKER_CONTEXT: 'default' } });
+    const words = 'Docker did not answer on the docker context "default", the one Hatchabot runs its agents on. Start that Docker; or, to move Hatchabot to another, set DOCKER_CONTEXT=<its context> in .env and restart Hatchabot (its agents\' containers and volumes stay on the Docker they were made on).';
+    const unread = await m.p.hostGatewayAddress().then((at) => ({ at }), (err: unknown) => err);
+    expect((unread as ProviderError).userMessage).toBe(words);
+    const peers = await m.p.loopbackPeers().then((at) => ({ at }), (err: unknown) => err);
+    expect((peers as ProviderError).userMessage).toBe(words);
+    m.answer();
+    expect(await m.p.hostGatewayAddress()).toBe('172.17.0.1');
+  });
+
+  it('a daemon that answers with an error of its own (no `bridge` network): nothing to bind, as before, so a build keeps its fallback address', async () => {
+    const m = machine({ platform: 'linux', bridgeError: 'Error response from daemon: network bridge not found' });
+    m.answer();
+    expect(await m.p.hostGatewayAddress()).toBeUndefined();
+    expect(await m.p.hostAddressForAgents()).toBeUndefined();
+    expect(m.calls()).toContain('network inspect');
+  });
+
+  it('a daemon that answers with a bridge that has no IPv4 gateway: nothing to bind', async () => {
+    const m = machine({ platform: 'linux', gateway: 'fd00:made:up::1' });
+    m.answer();
+    expect(await m.p.hostGatewayAddress()).toBeUndefined();
+  });
+
+  it.each(['darwin', 'win32'] as const)('%s: Docker is in a VM, so nothing to bind, answered or not, and Docker is not asked', async (platform) => {
+    const m = machine({ platform });
+    expect(await m.p.hostGatewayAddress()).toBeUndefined();
+    expect(m.calls()).toEqual([]);
+    // HATCHABOT_DOCKER_DESKTOP=0 says it is not Desktop: then Docker is asked like anywhere else.
+    const said = machine({ platform, env: { HATCHABOT_DOCKER_DESKTOP: '0' } });
+    await expect(said.p.hostGatewayAddress()).rejects.toBeInstanceOf(ProviderError);
+    said.answer();
+    expect(await said.p.hostGatewayAddress()).toBe('172.17.0.1');
+  });
+
+  /** A local docker whose `network inspect` runs `body`; every other call exits 0 saying nothing. */
+  function inspectStub(body: string) {
+    const d = tempDir('hb-gateway-inspect-');
+    const bin = join(d, 'docker');
+    writeFileSync(bin, `#!/usr/bin/env bash
+case "$1 $2" in
+  "info --format") echo 'Ubuntu 24.04.3 LTS|[name=seccomp,profile=builtin]' ;;
+  "network inspect") ${body} ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', env: { PATH: '/usr/bin:/bin' }, platform: 'linux' });
+  }
+
+  it('a client killed by a signal, saying nothing: the read fails, not "nothing to bind"', async () => {
+    const p = inspectStub('kill -9 $$');
+    await expect(p.hostGatewayAddress()).rejects.toBeInstanceOf(ProviderError);
+  });
+
+  it('a daemon that hangs past the timeout: the read fails, saying Docker did not answer', async () => {
+    const p = inspectStub('sleep 5');
+    const prev = process.env.HATCHABOT_DOCKER_TIMEOUT_MS;
+    process.env.HATCHABOT_DOCKER_TIMEOUT_MS = '200';
+    try {
+      const err = await p.hostGatewayAddress().then(() => undefined, (e: unknown) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).userMessage).toMatch(/Docker did not answer/);
+    } finally {
+      if (prev === undefined) delete process.env.HATCHABOT_DOCKER_TIMEOUT_MS;
+      else process.env.HATCHABOT_DOCKER_TIMEOUT_MS = prev;
+    }
+  });
+
+  it('a runner that is away: the read fails, not "nothing to bind"', async () => {
+    const d = tempDir('hb-gateway-runner-');
+    const bin = join(d, 'docker');
+    writeFileSync(bin, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, host: 'ssh://runner@10.0.0.9', reachProbe: async () => false });
+    await expect(p.hostGatewayAddress()).rejects.toBeInstanceOf(ProviderError);
+  });
+});
+
 describe('HB-0977: which daemon a runner reaches is asked each time, never remembered', () => {
   /** A docker whose `info` answers what the file `daemon` holds, or fails when there is none. */
   function world() {
@@ -1312,7 +1475,7 @@ case "$*" in
 esac
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
     const asked = () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('\n').filter((l) => l.includes('info --format {{.ID}}')).length;
     return { p, asked, says: (id: string | undefined) => (id === undefined ? rmSync(answer, { force: true }) : writeFileSync(answer, `${id}\n`)) };
   }
@@ -1361,7 +1524,7 @@ ${config === undefined ? 'process.exit(255);' : `process.stdout.write(${JSON.str
     try {
       const s = sshSays(`user runner\nhostname 127.0.0.1\nport ${srv.port}\naddressfamily any\n`);
       writeFileSync(LOG, '');
-      const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: s.ssh });
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: s.ssh });
       expect(await p.reachable()).toBe(true);
       expect((await p.execShell('docker://hatchabot-kitchen-helper-df918a55', 'true')).code).toBe(0);
       expect(readFileSync(LOG, 'utf8')).toContain('-H ssh://fixture-alias.invalid exec');
@@ -1373,7 +1536,7 @@ ${config === undefined ? 'process.exit(255);' : `process.stdout.write(${JSON.str
   it('through another machine (ProxyJump, ProxyCommand): not probed from here', async () => {
     for (const via of ['proxyjump jump.fixture.invalid', 'proxycommand nc -X connect %h %p']) {
       const s = sshSays(`hostname fixture-alias.invalid\nport 22\n${via}\n`);
-      const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: s.ssh });
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: s.ssh });
       expect(await p.reachable()).toBe(true);
     }
   });
@@ -1382,13 +1545,13 @@ ${config === undefined ? 'process.exit(255);' : `process.stdout.write(${JSON.str
     const srv = await listening();
     try {
       const s = sshSays(undefined);
-      const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: `ssh://127.0.0.1:${srv.port}`, ssh: s.ssh });
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: `ssh://127.0.0.1:${srv.port}`, ssh: s.ssh });
       expect(await p.reachable()).toBe(true);
       expect(s.argv()).toEqual([['-G', '-p', String(srv.port), '127.0.0.1']]);
       // And one ssh routes nowhere that answers is down, as before.
       const gone = sshSays(`hostname 127.0.0.1\nport ${srv.port}\n`);
       await srv.close();
-      const q = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: gone.ssh });
+      const q = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', host: 'ssh://fixture-alias.invalid', ssh: gone.ssh });
       expect(await q.reachable()).toBe(false);
     } finally { await srv.close().catch(() => {}); }
   });
@@ -1436,6 +1599,81 @@ ${config === undefined ? 'process.exit(255);' : `process.stdout.write(${JSON.str
   });
 });
 
+it('checks actual writable bind mounts on existing local agent containers before trusting the cache', async () => {
+  const root = tempDir('console-mounts-');
+  const docker = join(root, 'docker');
+  const mounts = join(root, 'mounts.json');
+  const data = join(root, 'registry'), cache = join(root, 'cache');
+  const target = join(root, 'sqlite-target'), database = join(data, 'db.sqlite');
+  mkdirSync(data);
+  mkdirSync(target);
+  writeFileSync(join(target, 'registry.sqlite'), '');
+  symlinkSync(join(target, 'registry.sqlite'), database);
+  writeFileSync(docker, `#!/bin/sh
+case "$1:$2" in
+  ps:-a) echo 'hatchabot-old-agent|' ;;
+  container:inspect) cat "${mounts}" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const local = new LocalDockerProvider({ volumeEvent: () => {}, docker });
+  const check = () => local.checkConsoleMounts(['docker://hatchabot-old-agent'], database, cache);
+  for (const source of [target, join(target, 'future'), root, data, join(data, 'other'), join(cache, 'image')]) {
+    writeFileSync(mounts, JSON.stringify([{ Type: 'bind', Source: source, RW: true }]));
+    await expect(check()).rejects.toThrow(/writable agent mount/);
+  }
+  writeFileSync(mounts, JSON.stringify([{ Type: 'bind', Source: root, RW: false }, { Type: 'bind', Source: join(root, 'shared'), RW: true }]));
+  await expect(check()).resolves.toBeUndefined();
+});
+
+it.each(['local', 'runner'])('copies console bytes and their inventory from the pinned image on the %s', async machine => {
+  const imageId = 'sha256:' + (machine === 'runner' ? 'b' : 'c').repeat(64);
+  const dest = join(dir, 'console-fixture');
+  const host = 'ssh://fixture.invalid';
+  const source = machine === 'runner' ? new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, host, reachProbe: async () => true }) : provider;
+  const start = procs.files.length;
+  await source.copyControlUi(imageId, dest);
+  const calls = procs.files.slice(start).map(call => {
+    if (machine === 'local') return call.argv;
+    expect(call.argv.slice(0, 2)).toEqual(['-H', host]);
+    return call.argv.slice(2);
+  });
+  const run = calls.find(a => a[0] === 'run' && a.includes(imageId))!;
+  expect(run).toEqual(expect.arrayContaining(['--pull=never', '--read-only', '--network=none', '--entrypoint', '/usr/local/bin/node']));
+  const create = calls.find(a => a[0] === 'create' && a.includes(imageId))!;
+  expect(create).toContain('--pull=never');
+  for (const command of [run, create]) {
+    const flags = command.slice(1, command.indexOf(imageId));
+    expect(flags.some(arg => /^-v|^--(?:volume|mount|volumes-from|tmpfs)(?:=|$)/.test(arg))).toBe(false);
+  }
+  const container = create[create.indexOf('--name') + 1]!;
+  expect(calls).toContainEqual(['cp', container + ':/usr/local/lib/node_modules/openclaw/dist/control-ui', dest]);
+  expect(calls).toContainEqual(['rm', '-f', container]);
+  await expect(source.copyControlUi('fixture:latest', dest)).rejects.toThrow();
+
+  expect(run.slice(run.indexOf(imageId) + 1)).toEqual(['-e', CONTROL_UI_INVENTORY_SCRIPT]);
+});
+
+it('runs the production inventory on ordinary fixture files and rejects a symlink', () => {
+  const cwd = tempDir('console-inventory-');
+  mkdirSync(join(cwd, 'assets'));
+  writeFileSync(join(cwd, 'index.html'), '');
+  writeFileSync(join(cwd, 'assets', 'fixture.txt'), 'abc');
+  const inventory = () => spawnSync(process.execPath, ['-e', CONTROL_UI_INVENTORY_SCRIPT], { cwd, encoding: 'utf8', env: { HOME: cwd, PATH: dirname(process.execPath) } });
+  const ok = inventory();
+  if (ok.error) throw ok.error;
+  expect(ok.status).toBe(0);
+  expect(JSON.parse(ok.stdout)).toEqual([
+    { path: 'assets/fixture.txt', size: 3, sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' },
+    { path: 'index.html', size: 0, sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' },
+  ]);
+  symlinkSync(join(cwd, 'index.html'), join(cwd, 'linked'));
+  const invalid = inventory();
+  if (invalid.error) throw invalid.error;
+  expect(invalid.status).not.toBe(0);
+  expect(invalid.stderr).toContain('Unexpected console file type');
+});
+
 describe('HB-1027: the container a model copy makes is a one-shot the sweep can find', () => {
   it('named and labelled; one whose removal failed is taken by the next sweep', async () => {
     const d = mkdtempSync(join(tmpdir(), 'acl-copyimg-'));
@@ -1459,7 +1697,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const dest = join(d, 'model.gguf.part');
     expect(await p.copyFromImage('test-image:latest', '/opt/model.gguf', dest)).toBe(true);
     expect(readFileSync(dest, 'utf8')).toBe('made-up model');
@@ -1495,7 +1733,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     writeFileSync(join(d, 'hatchabot-cp-0000000000aa.made'), '');
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
     const copy = p.copyFromImage('test-image:latest', '/opt/model.gguf', join(d, 'model.gguf.part'));
     for (let i = 0; i < 100 && !existsSync(join(d, 'copying')); i++) await new Promise((r) => setTimeout(r, 50));
     const name = /--name (\S+)/.exec(readFileSync(log, 'utf8').split('\n').find((l) => l.startsWith('create '))!)?.[1];
@@ -1519,7 +1757,7 @@ describe('HB-1107: an agent\'s logs keep the order the container wrote them in',
     const d = mkdtempSync(join(tmpdir(), 'acl-logs-'));
     const st = join(d, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(join(d, 'argv.log'))}\n[ "$1" = logs ] || exit 0\n${body}\n`, { mode: 0o755 });
-    return { p: new LocalDockerProvider({ docker: st, image: 'test-image:latest' }), argv: () => readFileSync(join(d, 'argv.log'), 'utf8') };
+    return { p: new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' }), argv: () => readFileSync(join(d, 'argv.log'), 'utf8') };
   };
 
   it('stdout and stderr interleaved as written, not every stderr line after all of stdout', async () => {
@@ -1533,7 +1771,7 @@ describe('HB-1107: an agent\'s logs keep the order the container wrote them in',
   it('what docker says when it fails is still the answer, and a missing docker is still "not available"', async () => {
     const { p } = logsStub(`echo 'Error response from daemon: No such container: hatchabot-kitchen-helper-df918a55' >&2\nexit 1`);
     expect(await p.logs('docker://hatchabot-kitchen-helper-df918a55', 40)).toBe('Error response from daemon: No such container: hatchabot-kitchen-helper-df918a55');
-    const gone = new LocalDockerProvider({ docker: join(tmpdir(), 'acl-no-docker-here', 'docker'), image: 'test-image:latest' });
+    const gone = new LocalDockerProvider({ volumeEvent: () => {}, docker: join(tmpdir(), 'acl-no-docker-here', 'docker'), image: 'test-image:latest' });
     await expect(gone.logs('docker://hatchabot-kitchen-helper-df918a55', 40)).rejects.toThrow(/docker unavailable/);
   });
 
@@ -1542,7 +1780,7 @@ describe('HB-1107: an agent\'s logs keep the order the container wrote them in',
     const st = join(d, 'docker');
     writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(join(d, 'argv.log'))}\necho one\necho two >&2\necho three\n`, { mode: 0o755 });
     // Known up, so no probe runs: the fixture address answers nothing.
-    const p = new LocalDockerProvider({ docker: st, image: 'test-image:latest', host: 'tcp://runner.invalid:2376', reachProbe: async () => true });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest', host: 'tcp://runner.invalid:2376', reachProbe: async () => true });
     expect(await p.logs('docker://hatchabot-kitchen-helper-df918a55', 10)).toBe('one\ntwo\nthree');
     expect(readFileSync(join(d, 'argv.log'), 'utf8')).toMatch(/^-H tcp:\/\/runner\.invalid:2376 .*logs --tail 10 hatchabot-kitchen-helper-df918a55$/m);
   });
@@ -1568,7 +1806,7 @@ case "$*" in
 esac
 exit 0
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host: 'tcp://runner.invalid:2376', reachProbe: async () => true, reapRetryMs: 10 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host: 'tcp://runner.invalid:2376', reachProbe: async () => true, reapRetryMs: 10 });
     const lines = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []);
     const named = (kind: string) => lines().map((l) => new RegExp(`--name (hatchabot-${kind}-[0-9a-f]{12})`).exec(l)?.[1]).find(Boolean);
     const removed = (name: string) => until(`the one-shot ${name} to be removed by name`, () => lines().some((l) => l.endsWith(` rm -f ${name}`)));
@@ -1635,7 +1873,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-    return new LocalDockerProvider({ docker, image: 'test-image:latest' });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' });
   };
 
   it('the provider reports it as an error, not stopped', async () => {
@@ -1648,10 +1886,21 @@ exit 0
     w.store.setAgentRuntimeRef(id, 'docker://hatchabot-kitchen-0000aa11');
     const released: string[] = [];
     w.channel.release = async (accountId: string) => { released.push(accountId); };
-    const err = await archiveAgent({ store: w.store, secrets: w.secrets, provider: pausedDocker(), channel: w.channel, log: () => {} }, id).catch((e) => e);
+    const err = await archiveAgent({ store: w.store, operations: quietOperations(w.store), secrets: w.secrets, provider: pausedDocker(), channel: w.channel, log: () => {} }, id).catch((e) => e);
     expect(err).toBeInstanceOf(ArchiveError);
     expect(released).toEqual([]);
     expect(w.store.getAgent(id)?.state).toBe('RUNNING');
     expect(w.store.getChannelForAgent(id)?.accountId).toBe('kitchenbot');
+  });
+});
+
+describe('the docker context it asks, which a hold names (HB-1739)', () => {
+  it('names the DOCKER_CONTEXT it runs on; none when it is not set, when DOCKER_HOST is, or for a runner\'s daemon', () => {
+    const at = (env: NodeJS.ProcessEnv, host?: string) =>
+      new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', env, ...(host ? { host } : {}) }).dockerContext();
+    expect(at({ DOCKER_CONTEXT: ' desktop-linux ' })).toBe('desktop-linux');
+    expect(at({})).toBeUndefined();
+    expect(at({ DOCKER_CONTEXT: 'desktop-linux', DOCKER_HOST: 'unix:///made-up/docker.sock' })).toBeUndefined();
+    expect(at({ DOCKER_CONTEXT: 'desktop-linux' }, 'ssh://made-up-shed')).toBeUndefined();
   });
 });

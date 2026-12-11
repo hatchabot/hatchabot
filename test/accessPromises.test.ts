@@ -1,11 +1,15 @@
+import { installAppShutdown } from '../src/api/appShutdown.js';
+import { registerDatabaseShutdown } from '../src/api/databaseShutdown.js';
+import { gate } from './support/patchWorld.js';
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
+import { fixtureShell } from './helpers/scriptEnv.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { expectedHandle, handleText, NAMES_NOBODY, normalizeHandle, Store } from '../src/store/store.js';
 import { claimFirstContact, closeKnockWindow, holdDoorForKnocks, KnockWindowError } from '../src/orchestrator/members/claim.js';
@@ -39,8 +43,10 @@ function doorProvider(): MockProvider {
   return provider;
 }
 
-async function world(opts: { ops?: boolean; secondHost?: MockProvider } = {}) {
-  const store = new Store(new Database(':memory:'));
+async function world(opts: { ops?: boolean; secondHost?: MockProvider; closeDatabase?: boolean } = {}) {
+  const provider = doorProvider();
+  const { db, store, f, providers, register } = testWorld({ provider, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
+  if (opts.secondHost) providers.set('mock-there', opts.secondHost);
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   if (opts.secondHost) store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'local', provider: 'mock-there', name: 'other box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
@@ -48,19 +54,15 @@ async function world(opts: { ops?: boolean; secondHost?: MockProvider } = {}) {
     id: 'a1', ownerId: OWNER, name: 'Tax', slug: 'a1', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
     persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', ...(opts.ops ? { ops: true } : {}),
   } as unknown as Agent);
-  const provider = doorProvider();
-  const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
+  const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'TaxBot', secretRef: 's', deepLink: 'https://t.me/TaxBot', createdAt: 'now' } as never);
   // The owner is linked, so the door rests in allowlist.
   store.insertMembership({ id: 'm0', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active' } as never);
   store.bindMembershipChannelUser('a1', OWNER, tgId(1));
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-    providers: new Map<string, MockProvider>([['mock', provider], ...(opts.secondHost ? [['mock-there', opts.secondHost] as [string, MockProvider]] : [])]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-  } as never);
+  const shutdown = installAppShutdown(f);
+  if (opts.closeDatabase) registerDatabaseShutdown(shutdown, db);
+  const routes = await register({ shutdown, channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   /** The pending requests the container's pairing store holds. */
   const knocks = (requests: Array<{ id: string; code: string; meta?: Record<string, string> }>) => {
     provider.execShell = (async () => ({ code: 0, stdout: JSON.stringify({ version: 1, requests }), stderr: '' })) as never;
@@ -69,7 +71,7 @@ async function world(opts: { ops?: boolean; secondHost?: MockProvider } = {}) {
     .filter((c) => c[0] === 'sh-volume')
     .map((c) => /"policy":"(allowlist|pairing)"/.exec(c[1] ?? '')?.[1])
     .filter(Boolean);
-  return { store, provider, f, knocks, policies };
+  return { db, store, provider, f, routes, knocks, policies };
 }
 
 describe('the Telegram invite opens a knock window when sent (finding 1)', () => {
@@ -413,7 +415,7 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
     try {
       expect((await w.f.inject({ method: 'POST', url: `/v1/agents/a1/invites/${inv.code}/knock-window`, headers: H })).statusCode).toBe(200);
       // Moved, and up on the other machine with a container of its own.
-      const { runtimeRef } = await there.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
+      const { runtimeRef } = await provisionRunning(there, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
       w.store.setAgentHost('a1', 'h2');
       w.store.setAgentRuntimeRef('a1', runtimeRef);
       const here = w.policies().length;
@@ -971,6 +973,8 @@ describe('a newly admitted Slack/Discord person is let into the rooms live (find
   const HOME = '/home/node/.openclaw';
   function volume() {
     const dir = mkdtempSync(join(tmpdir(), 'rooms-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const shell = fixtureShell(dir, ['sh', 'node']);
     mkdirSync(join(dir, 'credentials'));
     writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: {
       discord: {
@@ -981,38 +985,67 @@ describe('a newly admitted Slack/Discord person is let into the rooms live (find
     } }));
     const provider = {
       execShellOnVolume: async (_ref: string, script: string) => {
-        try { return { code: 0, stdout: execFileSync('sh', ['-c', script.replaceAll(HOME, dir)], { encoding: 'utf8' }), stderr: '' }; }
-        catch (e) { return { code: 1, stdout: '', stderr: String(e) }; }
+        try { return { code: 0, stdout: execFileSync('sh', ['-c', script.replaceAll(HOME, dir)], { ...shell, encoding: 'utf8' }), stderr: '' }; }
+        catch (e) {
+          if (typeof (e as NodeJS.ErrnoException).code === 'string') throw e;
+          return { code: 1, stdout: '', stderr: String(e) };
+        }
       },
     } as never;
     const cfg = () => JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8'));
-    return { dir, provider, cfg, done: () => rmSync(dir, { recursive: true, force: true }) };
+    return { provider, cfg };
   }
 
   it('grantRoomAccess adds them to every room Hatchabot wrote, never to an open or empty one', async () => {
     const v = volume();
-    try {
-      const deps = { store: new Store(new Database(':memory:')), provider: v.provider };
-      expect(await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'discord', channelUserId: discordId(2) })).toBe(true);
-      const g = v.cfg().channels.discord.guilds;
-      expect(g[discordId(900)].users).toEqual([discordId(1), discordId(2)]);
-      expect(g[discordId(901)].users).toBeUndefined(); // no list = not ours to narrow
-      // Twice is once.
-      await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'discord', channelUserId: discordId(2) });
-      expect(v.cfg().channels.discord.guilds[discordId(900)].users).toEqual([discordId(1), discordId(2)]);
-      // Telegram has no per-room list: nothing to do.
-      expect(await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'telegram', channelUserId: tgId(3) })).toBe(false);
-    } finally { v.done(); }
+    const deps = { store: new Store(new Database(':memory:')), provider: v.provider };
+    expect(await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'discord', channelUserId: discordId(2) })).toBe(true);
+    const g = v.cfg().channels.discord.guilds;
+    expect(g[discordId(900)].users).toEqual([discordId(1), discordId(2)]);
+    expect(g[discordId(901)].users).toBeUndefined(); // no list = not ours to narrow
+    // Twice is once.
+    await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'discord', channelUserId: discordId(2) });
+    expect(v.cfg().channels.discord.guilds[discordId(900)].users).toEqual([discordId(1), discordId(2)]);
+    // Telegram has no per-room list: nothing to do.
+    expect(await grantRoomAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'telegram', channelUserId: tgId(3) })).toBe(false);
   });
 
   it('grantChannelAccess (someone you already know) writes the rooms too', async () => {
     const v = volume();
-    try {
-      const deps = { store: new Store(new Database(':memory:')), provider: v.provider };
-      await grantChannelAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'slack', accountId: 'hatchabot', channelUserId: 'U0GUEST001' });
-      const sl = v.cfg().channels.slack;
-      expect(sl.accounts.hatchabot.allowFrom).toEqual(['U0OWNER01', 'U0GUEST001']);
-      expect(sl.channels.C0ROOM0001.users).toEqual(['U0OWNER01', 'U0GUEST001']);
-    } finally { v.done(); }
+    const deps = { store: new Store(new Database(':memory:')), provider: v.provider };
+    await grantChannelAccess(deps, { agentId: 'a1', runtimeRef: 'r', kind: 'slack', accountId: 'hatchabot', channelUserId: 'U0GUEST001' });
+    const sl = v.cfg().channels.slack;
+    expect(sl.accounts.hatchabot.allowFrom).toEqual(['U0OWNER01', 'U0GUEST001']);
+    expect(sl.channels.C0ROOM0001.users).toEqual(['U0OWNER01', 'U0GUEST001']);
   });
+});
+
+it('drains an expired knock window through the corrective pairing write for a new window', async () => {
+  const w = await world({ closeDatabase: true });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  forgetDmPolicy('a1');
+  const invite = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/invites', headers: H, payload: {} });
+  const opened = await w.f.inject({ method: 'POST', url: `/v1/agents/a1/invites/${invite.json().code}/knock-window`, headers: H });
+  expect(opened.statusCode).toBe(200);
+  const [window] = w.store.pairingWindows('a1');
+  const closing = gate(), correcting = gate();
+  const shell = w.provider.execShellOnVolume.bind(w.provider);
+  w.provider.execShellOnVolume = async (...args) => {
+    if (args[1].includes('"policy":"allowlist"')) { closing.reach(); await closing.held; }
+    if (args[1].includes('"policy":"pairing"')) { correcting.reach(); await correcting.held; }
+    return shell(...args);
+  };
+  await vi.advanceTimersByTimeAsync(Date.parse(window!.until) - Date.now() + 500);
+  await closing.reached;
+  expect(w.store.pairingWindows('a1', new Date(0))).toEqual([]);
+  w.store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'knock:next', { kind: 'telegram' });
+  closing.open();
+  await correcting.reached;
+  const stop = w.routes.stop();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  try { expect(w.db.open).toBe(true); }
+  finally { correcting.open(); await stop; }
+  expect(w.policies().slice(-2)).toEqual(['allowlist', 'pairing']);
+  expect(w.db.open).toBe(false);
 });

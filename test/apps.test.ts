@@ -1,14 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import type { ExecResult } from '../src/providers/provider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import type { Store } from '../src/store/store.js';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 import { filesReplacingCount, newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { resolvePendingValues, stashPendingSecrets } from '../src/orchestrator/apps/appPending.js';
@@ -17,6 +15,8 @@ import {
 } from '../src/orchestrator/apps/apps.js';
 import { until } from './helpers/until.js';
 import { turnWatch } from './helpers/lockTurns.js';
+import { MemSecrets } from './helpers/memSecrets.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Apps in agents (docs/apps-in-agents.md): a repo with hatchabot.json installed
@@ -49,9 +49,53 @@ const INTEGRATION_TIMEOUT = 30_000;
 // and agent volumes in one afterAll, past 10 and then 30 seconds at load 60 to
 // 90 (HB-0383, HB-1631); a test's own are a handful.
 const tmp: string[] = [];
+/** The secrets of an agent on the plan `p`: its credential stored (made up), as an install has it. */
+async function planSecret(): Promise<MemSecrets> {
+  const secrets = new MemSecrets();
+  await secrets.put('ai/p', 'made-up-plan-token');
+  return secrets;
+}
 afterEach(() => { for (const d of tmp.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-const gitIn = (dir: string, ...a: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', dir, ...a]);
+/**
+ * Every git this file runs is in a sandbox: the routes' host git (appGit:
+ * hostGit, which runs with this process's environment, serviceEnvironment),
+ * hostGit itself, and the fixtures' own. A home of its own, no global or
+ * system config, hooks off; so nothing of this machine's git setup (its hooks,
+ * its ~/.gitconfig, its attributes) is read. Set for the file, put back after.
+ */
+const GIT_SANDBOX = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'] as const;
+const gitSandboxSaved = new Map<string, string | undefined>();
+let gitSandboxHome = '';
+beforeAll(() => {
+  gitSandboxHome = mkdtempSync(join(tmpdir(), 'hb-apps-home-'));
+  for (const name of GIT_SANDBOX) gitSandboxSaved.set(name, process.env[name]);
+  Object.assign(process.env, {
+    HOME: gitSandboxHome, XDG_CONFIG_HOME: join(gitSandboxHome, '.config'),
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
+  });
+});
+afterAll(() => {
+  for (const [name, value] of gitSandboxSaved) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  rmSync(gitSandboxHome, { recursive: true, force: true });
+});
+
+it('runs every git here in its sandbox: no config but the hooks it turns off', async () => {
+  const away = mkdtempSync(join(tmpdir(), 'hb-apps-nogit-'));
+  tmp.push(away);
+  // What git lists without the sandbox is this machine's own setup (a name, an address, a hooks path, a
+  // URL that can carry a token): never shown, nor kept in a report. Compared, and only its lines counted.
+  const SANDBOXED = 'core.hookspath=/dev/null\n';
+  const asked = await hostGit(['config', '--list'], away);
+  const fixtures = spawnSync('git', ['config', '--list'], { cwd: away, encoding: 'utf8' });
+  for (const [who, code, listed] of [['hostGit', asked.code, asked.stdout.toString()], ["the fixtures' git", fixtures.status, fixtures.stdout]] as const) {
+    const others = listed.split('\n').filter((line) => line && `${line}\n` !== SANDBOXED).length;
+    expect(code === 0 && listed === SANDBOXED, `${who} read ${others} setting(s) from outside the sandbox (not shown: they are this machine's)`).toBe(true);
+  }
+});
+
+const gitIn =(dir: string, ...a: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', dir, ...a]);
 /** A work tree's git folder: what repoFor gives for it, and what the reads take. */
 const gitOf = (dir: string) => join(dir, '.git');
 
@@ -702,14 +746,13 @@ describe('scheduled task transitions never enable both generations (HB-0691)', {
 
 describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
   const OWNER = 'owner-1';
-  async function app(appGit?: typeof hostGit, secrets: { put(r: string, v: string): Promise<void>; get(r: string): Promise<string>; delete(r: string): Promise<void> } = { put: async () => {}, get: async () => 'x', delete: async () => {} }) {
-    const store = new Store(new Database(':memory:'));
+  async function app(appGit: typeof hostGit = hostGit, secrets?: MemSecrets) {
     const provider = new FakeAgent();
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    const w = testWorld({ localOwner: OWNER, provider, secrets: secrets ?? await planSecret() });
+    const { store, f } = w;
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, appGit } as never);
+    const routes = await w.register({ appGit });
     return { f, store, provider, routes };
   }
   const as = { 'x-hatchabot-owner': OWNER };
@@ -1216,6 +1259,78 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     expect(store.getAgentApp('a1')).toBeUndefined();
   });
 
+  it.each([
+    ['it goes in', 200, (r: Record<string, unknown>) => expect(r).toMatchObject({ app: { app: 'demoapp' } })],
+    ['its tests fail', 400, (r: Record<string, unknown>) => expect(r).toMatchObject({ test: { output: expect.stringMatching(/FAILED/) }, unchanged: true })],
+    ['a required value is missing', 400, (r: Record<string, unknown>) => expect(r).toMatchObject({ needs: [expect.objectContaining({ key: 'mailbox' })] })],
+    ['another agent runs it on the same account', 409, (r: Record<string, unknown>) => expect(r).toMatchObject({ conflict: ['Demo Two'] })],
+  ] as const)("a direct install's answer stands when the look for a request saved meanwhile fails after it: %s", async (what, code, check) => {
+    const { f, store, provider } = await app();
+    if (what === 'its tests fail') provider.testCode = 1;
+    if (what === 'another agent runs it on the same account') {
+      store.insertAgent({ id: 'a2', ownerId: OWNER, name: 'Demo Two', slug: 'demo-two', state: 'STOPPED', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+      store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'demo@example.org', services: ['gmail'], secretRef: 's/c1' });
+      for (const id of ['a1', 'a2']) store.attachConnection(id, 'c1', false);
+      store.setAgentApp({ agentId: 'a2', app: 'demoapp', source: '/srv/demoapp', ref: 'HEAD', sha: 'b'.repeat(40), manifest: MANIFEST, installedAt: 'now' });
+    }
+    // The read before the install answers; the one after it fails (a full disk, another writer).
+    const waiting = store.appPending;
+    const read = waiting.getAppPending.bind(waiting);
+    let reads = 0;
+    (waiting as unknown as Record<string, unknown>).getAppPending = (id: string) => {
+      if (++reads > 1) throw new Error('SQLITE_FULL: made-up');
+      return read(id);
+    };
+    const values = what === 'a required value is missing' ? {} : { mailbox: 'demo@example.org' };
+    const r = await f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: as, payload: { source: repo(), values } });
+    expect(reads).toBe(2);
+    expect(r.statusCode).toBe(code);
+    expect(r.json().error ?? '').not.toMatch(/SQLITE_FULL|did not finish/);
+    check(r.json());
+    await f.close();
+  });
+
+  it("a direct install's answer stands when forgetting the request it superseded fails after it", async () => {
+    const { f, store } = await app();
+    store.setAgentState('a1', 'STOPPED');
+    const dir = repo();
+    // A request waits, a failed one: it is not run.
+    expect((await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { source: dir, values: { mailbox: 'demo@example.org' } } })).statusCode).toBe(200);
+    store.setAppPendingError('a1', 'its tests failed (made-up)');
+    store.setAgentState('a1', 'RUNNING');
+    const waiting = store.appPending;
+    (waiting as unknown as Record<string, unknown>).deleteAppPending = () => { throw new Error('SQLITE_BUSY: fixture'); };
+    const warn = vi.spyOn(f.log, 'warn');
+    const r = await f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: as, payload: { source: dir, values: { mailbox: 'demo@example.org' } } });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ app: { app: 'demoapp' } });
+    expect(JSON.stringify(r.json())).not.toMatch(/SQLITE|did not finish/);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'a1', err: expect.stringContaining('SQLITE_BUSY') }), 'app.pending_drop_failed');
+    await f.close();
+  });
+
+  it('Try again with nothing waiting any more says so: not retried, and not taken for an install with no repo given', async () => {
+    const { f, store } = await app();
+    store.setAgentState('a1', 'STOPPED');
+    const dir = repo();
+    expect((await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { source: dir, values: { mailbox: 'demo@example.org' } } })).statusCode).toBe(200);
+    store.setAppPendingError('a1', 'its tests failed (made-up)');
+    // The page shows the failure and Try again; pressed, it is retried.
+    expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/app', headers: as })).json().pending).toMatchObject({ source: dir, error: 'its tests failed (made-up)' });
+    const again = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual({ pending: true, retried: true });
+    expect(store.getAppPending('a1')?.error).toBeUndefined();
+    // Then it goes (it went in, or was stopped or replaced) while the page still offers Try again.
+    store.setAppPendingError('a1', 'its tests failed (made-up)');
+    store.deleteAppPending('a1');
+    const late = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    expect(late.statusCode).toBe(409);
+    expect(late.json()).toEqual({ error: 'Nothing is waiting to install in it any more: it went in, or was stopped or replaced.' });
+    expect(store.getAppPending('a1')).toBeUndefined();
+    await f.close();
+  });
+
   it('a new agent from a repo: checked at once, installed when it runs, a failure kept for its page', async () => {
     const { f, store, provider } = await app();
     const dir = repo();
@@ -1243,12 +1358,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
 
   it('a waiting app keeps its secret values in the secret store, and they go when it goes in or the agent goes (2026-10-10)', async () => {
     const kept = new Map<string, string>();
-    const secrets = {
-      put: async (r: string, v: string) => { kept.set(r, v); },
-      get: async (r: string) => { const v = kept.get(r); if (v === undefined) throw new Error('missing'); return v; },
-      delete: async (r: string) => { kept.delete(r); },
-    };
-    const { f, store, provider } = await app(undefined, secrets);
+    const { f, store, provider } = await app(undefined, new MemSecrets({ map: kept }));
     const PASSWORD = 'made-up-app-password';
     const withSecret = { ...MANIFEST, config: { fields: [...MANIFEST.config.fields, { key: 'app_password', type: 'text', required: true, secret: true }] } };
     const dir = repo(withSecret);
@@ -1287,11 +1397,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
 
   it('a waiting app from before v2.160.0 has its plain-text secret moved to the secret store at boot', async () => {
     const kept = new Map<string, string>();
-    const secrets = {
-      put: async (r: string, v: string) => { kept.set(r, v); },
-      get: async (r: string) => { const v = kept.get(r); if (v === undefined) throw new Error('missing'); return v; },
-      delete: async (r: string) => { kept.delete(r); },
-    };
+    const secrets = new MemSecrets({ map: kept });
     const { store, routes } = await app(undefined, secrets);
     const PASSWORD = 'made-up-old-app-password';
     const withSecret = { ...MANIFEST, config: { fields: [...MANIFEST.config.fields, { key: 'app_password', type: 'text', required: true, secret: true }] } };
@@ -1326,8 +1432,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
 
   it('a waiting value made to look like a secret reference reads nothing (2026-10-10)', async () => {
     const kept = new Map([['ai/p', 'made-up-key'], ['app-pending/a1/mailbox', '"demo@example.org"']]);
-    const secrets = { put: async () => {}, get: async (r: string) => kept.get(r)!, delete: async () => {} };
-    const got = await resolvePendingValues(secrets, 'a1', { mode: { $secretRef: 'ai/p' }, mailbox: { $secretRef: 'app-pending/a1/mailbox' } });
+    const got = await resolvePendingValues(new MemSecrets({ map: kept }), 'a1', { mode: { $secretRef: 'ai/p' }, mailbox: { $secretRef: 'app-pending/a1/mailbox' } });
     expect(got).toEqual({ mailbox: 'demo@example.org' });
   });
 
@@ -1481,12 +1586,15 @@ describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRAT
     const dir = mkdtempSync(join(tmpdir(), 'hb-app-record-')); tmp.push(dir);
     const database = join(dir, 'store.sqlite');
     const provider = new FakeAgent(); provider.jobs = [];
-    let db = new Database(database), store = new Store(db), f = Fastify();
+    // The same machine and secrets after a restart, and a new store over the same file.
+    const secrets = await planSecret();
+    const open = () => testWorld({ db: new Database(database), provider, secrets });
+    let w = open();
+    let { db, store, f } = w;
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const open = () => registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } } } as never);
-    let routes = await open();
+    let routes = await w.register({ appGit: hostGit });
     close.push(async () => { await f.close(); db.close(); });
     return {
       provider, source: repo(), get store() { return store; },
@@ -1494,7 +1602,7 @@ describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRAT
       recover: (id: string, action: string) => f.inject({ method: 'POST', url: `/v1/operations/${id}/recover`, headers: hdr, payload: { action } }),
       restart: async () => {
         await f.close(); db.close(); clearBusy('a1'); newBootForTests();
-        db = new Database(database); store = new Store(db); f = Fastify(); routes = await open();
+        w = open(); ({ db, store, f } = w); routes = await w.register({ appGit: hostGit });
         await routes.resumeOperations();
       },
     };
@@ -1626,14 +1734,12 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
   const crashAt = (key: string) => setStepHookForTests((_op, k) => { if (k === key) throw new SimulatedCrash(); });
   const reboot = () => { setStepHookForTests(undefined); clearBusy('a1'); newBootForTests(); };
   async function world() {
-    const store = new Store(new Database(':memory:'));
     const provider = new FakeAgent();
     provider.jobs = [];
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    const { store, f, register } = testWorld({ localOwner: OWNER, provider, secrets: await planSecret() });
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } } } as never);
+    const routes = await register({ appGit: hostGit });
     const dir = repo();
     const install = (payload: Record<string, unknown> = { source: dir, values: { mailbox: 'demo@example.org' } }) =>
       f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: hdr, payload });
@@ -2108,15 +2214,13 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     };
     return { run, arm: (only = '') => { armed = only; }, inFetch, letGo };
   };
-  async function world(appGit?: typeof hostGit, state = 'RUNNING') {
-    const store = new Store(new Database(':memory:'));
+  async function world(appGit: typeof hostGit = hostGit, state = 'RUNNING') {
     const provider = new FakeAgent();
     provider.jobs = [];
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    const { store, f, register } = testWorld({ localOwner: OWNER, provider, secrets: await planSecret() });
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state, runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } }, appGit } as never);
+    const routes = await register({ appGit });
     const dir = repo();
     const post = (suffix: string, source?: string) =>
       f.inject({ method: 'POST', url: `/v1/agents/a1/app${suffix}`, headers: hdr, payload: { ...(source ? { source } : {}), values: { mailbox: 'demo@example.org' } } });
@@ -2181,6 +2285,25 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     await w.routes.resumeOperations();
     expect(w.store.getAgentApp('a1')).toBeUndefined();
     expect(w.provider.jobs).toEqual([]);
+    await w.f.close();
+  });
+
+  it('a direct install retires only the request waiting when it began: one saved while it ran goes in after it (HB-0252, HB-0256)', async () => {
+    const w = await world();
+    const other = repo({ ...MANIFEST, app: 'otherapp' });
+    w.store.setAgentState('a1', 'STOPPED');
+    expect((await w.post('/pending', w.dir)).statusCode).toBe(200);
+    w.store.setAgentState('a1', 'RUNNING');
+    // Saved while the direct install runs (its first step): the agent is busy, so it waits.
+    let newer: string | undefined;
+    setStepHookForTests((op) => {
+      if (newer || op.kind !== 'app-install') return;
+      newer = w.store.setAppPending('a1', { source: other, ref: 'HEAD', values: { mailbox: 'demo@example.org' } });
+    });
+    expect((await w.post('', w.dir)).statusCode).toBe(200);
+    expect(newer).toBeDefined();
+    await until('otherapp installed after it, with no request left waiting', () => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
+    expect(names(w.provider)).toEqual(['otherapp-tick']);
     await w.f.close();
   });
 
@@ -2790,24 +2913,16 @@ describe('apps: what the 2026-10-22 review found', { timeout: INTEGRATION_TIMEOU
   it('waiting secret values are stored all or none (B29)', async () => {
     const kept = new Map<string, string>();
     let puts = 0;
-    const secrets = {
-      put: async (r: string, v: string) => { if (++puts === 2) throw new Error('disk full'); kept.set(r, v); },
-      get: async (r: string) => kept.get(r)!, delete: async (r: string) => { kept.delete(r); },
-    };
+    const secrets = new MemSecrets({ map: kept, before: ({ op }) => { if (op === 'put' && ++puts === 2) throw new Error('disk full'); } });
     const m = withFields([{ key: 'app_password', secret: true }, { key: 'api_key', secret: true }]);
     await expect(stashPendingSecrets(secrets, 'a1', m, { app_password: 'made-up-one', api_key: 'made-up-two' })).rejects.toThrow(/disk full/);
     expect([...kept.keys()]).toEqual([]);
   });
 
   it("replacing a waiting install that fails part way keeps the waiting one's secrets (final audit, 2026-10-22)", async () => {
-    const { SecretNotFoundError } = await import('../src/secrets/secretStore.js');
     const kept = new Map<string, string>([['app-pending/a1/app_password', JSON.stringify('the-old-one')]]);
     let puts = 0;
-    const secrets = {
-      put: async (r: string, v: string) => { if (++puts === 2) throw new Error('disk full'); kept.set(r, v); },
-      get: async (r: string) => { if (!kept.has(r)) throw new SecretNotFoundError(r); return kept.get(r)!; },
-      delete: async (r: string) => { kept.delete(r); },
-    };
+    const secrets = new MemSecrets({ map: kept, before: ({ op }) => { if (op === 'put' && ++puts === 2) throw new Error('disk full'); } });
     const m = withFields([{ key: 'app_password', secret: true }, { key: 'api_key', secret: true }]);
     await expect(stashPendingSecrets(secrets, 'a1', m, { app_password: 'made-up-new', api_key: 'made-up-two' })).rejects.toThrow(/disk full/);
     expect([...kept]).toEqual([['app-pending/a1/app_password', JSON.stringify('the-old-one')]]);
@@ -2873,16 +2988,13 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
   const OWNER = 'owner-1';
   const hdr = { 'x-hatchabot-owner': OWNER };
   afterEach(() => { setStepHookForTests(undefined); });
-  async function world(o: { secrets?: { put(r: string, v: string): Promise<void>; get(r: string): Promise<string>; delete(r: string): Promise<void> }; appGit?: typeof hostGit } = {}) {
-    const store = new Store(new Database(':memory:'));
+  async function world(o: { secrets?: MemSecrets; appGit?: typeof hostGit } = {}) {
     const provider = new FakeAgent();
     provider.jobs = [];
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    const { store, f, register } = testWorld({ localOwner: OWNER, provider, secrets: o.secrets ?? await planSecret() });
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const f = Fastify();
-    const secrets = o.secrets ?? { put: async () => {}, get: async () => 'x', delete: async () => {} };
-    const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] } }, appGit: o.appGit } as never);
+    const routes = await register({ appGit: o.appGit ?? hostGit });
     const post = (suffix: string, payload: Record<string, unknown>, agent = 'a1') => f.inject({ method: 'POST', url: `/v1/agents/${agent}/app${suffix}`, headers: hdr, payload });
     /** The config files the installs wrote, in order. */
     const configsWritten = () => provider.calls.filter((c) => c.kind === 'write' && c.what.includes('config.json')).map((c) => JSON.parse(c.input!) as Record<string, unknown>);
@@ -2895,16 +3007,15 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     let entered!: () => void, letGo!: () => void;
     const inRead = new Promise<void>((r) => { entered = r; });
     const gate = new Promise<void>((r) => { letGo = r; });
-    const secrets = {
-      put: async (r: string, v: string) => { kept.set(r, v); },
-      get: async (r: string) => {
-        if (r === hold) { hold = undefined; entered(); await gate; }
-        const v = kept.get(r);
-        if (v === undefined) throw new Error('missing');
-        return v;
+    const secrets = new MemSecrets({
+      map: kept,
+      // The read of `hold` waits at the gate, once.
+      before: ({ op, ref }) => {
+        if (op !== 'get' || ref !== hold) return;
+        hold = undefined; entered();
+        return gate;
       },
-      delete: async (r: string) => { kept.delete(r); },
-    };
+    });
     // The replacement's repo is read: then it goes on to save its request.
     let replacementRead!: () => void;
     const readIt = new Promise<void>((r) => { replacementRead = r; });

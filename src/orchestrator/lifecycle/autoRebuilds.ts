@@ -1,4 +1,6 @@
-import { join } from 'node:path';
+import { envFilePath } from '../../config/envFile.js';
+import { setLiveSetting } from '../../config/liveSettings.js';
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
@@ -37,6 +39,7 @@ export interface AutoRebuilds {
 
 /** What it needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AutoRebuildsDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -79,33 +82,33 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
   };
 
   const setAtOnce = async (n: number): Promise<{ ok: boolean; error?: string }> => {
-    const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
+    const envFile = envFilePath();
     const wrote = await writeEnvVar(envFile, 'HATCHABOT_REBUILD_CONCURRENCY', String(n), () => true,
       'Written by Hatchabot: how many agents rebuild at once (Settings → Hosts → Automatic rebuilds).')
       .catch((err: unknown) => ({ ok: false, error: String(err) }));
     if (!wrote.ok) return wrote;
-    process.env.HATCHABOT_REBUILD_CONCURRENCY = String(n);
+    setLiveSetting('HATCHABOT_REBUILD_CONCURRENCY', String(n));
     setQueueAtOnce(n); // live: queued rebuilds follow the new number at once
     trace()('rebuild.concurrency_set', { atOnce: n });
     return { ok: true };
   };
   const setMaxAgeDays = async (days: number): Promise<{ ok: boolean; error?: string }> => {
-    const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
+    const envFile = envFilePath();
     const wrote = await writeEnvVar(envFile, 'HATCHABOT_REBUILD_MAX_AGE_DAYS', String(days), () => true,
       'Written by Hatchabot: the age in days at which an agent is rebuilt on its own, 0 for never (Settings → Hosts → Automatic rebuilds).')
       .catch((err: unknown) => ({ ok: false, error: String(err) }));
     if (!wrote.ok) return wrote;
-    process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS = String(days); // live: the sweep reads it each time
+    setLiveSetting('HATCHABOT_REBUILD_MAX_AGE_DAYS', String(days)); // live: the sweep reads it each time
     trace()('rebuild.max_age_set', { days });
     return { ok: true };
   };
   const setPolicy = async (policy: RebuildPolicy): Promise<{ ok: boolean; error?: string }> => {
-    const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env'); // (tests point it elsewhere)
+    const envFile = envFilePath();
     const wrote = await writeEnvVar(envFile, 'HATCHABOT_REBUILD_POLICY', policy, () => true,
       'Written by Hatchabot: when agents are rebuilt on their own (Settings → Hosts → Automatic rebuilds).')
       .catch((err: unknown) => ({ ok: false, error: String(err) }));
     if (!wrote.ok) return wrote;
-    process.env.HATCHABOT_REBUILD_POLICY = policy; // live: the sweep reads it each time
+    setLiveSetting('HATCHABOT_REBUILD_POLICY', policy); // live: the sweep reads it each time
     trace()('rebuild.policy_set', { policy });
     return { ok: true };
   };
@@ -188,7 +191,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
 
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   if (deps.sweepEveryMs > 0) {
-    sweepTimer = setInterval(() => { void rebuildSweep().catch((err) => deps.warn({ err }, 'rebuild sweep failed')); }, deps.sweepEveryMs);
+    sweepTimer = setInterval(servicePass(deps.shutdown, () => rebuildSweep().catch((err) => deps.warn({ err }, 'rebuild sweep failed'))), deps.sweepEveryMs);
     sweepTimer.unref();
   }
 

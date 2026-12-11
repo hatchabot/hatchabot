@@ -1,15 +1,11 @@
+import { readerHome, readerOptions } from './helpers/scriptEnv.js';
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { RENDER_SCRIPT, recoveryCheckScript } from '../src/orchestrator/memory/transcript.js';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 // ---- the real in-container renderer, run against fixture transcripts --------
 const line = (o: unknown) => JSON.stringify(o);
@@ -17,7 +13,7 @@ const msg = (role: string, content: unknown, ts: string) => line({ type: 'messag
 const sess = (ts: string) => line({ type: 'session', id: 'x', timestamp: ts });
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'tx-'));
+  const root = readerHome('tx-');
   const dir = join(root, 'kitchen', 'sessions');
   mkdirSync(dir, { recursive: true });
   // A conversation from BEFORE a reset — with OpenClaw's doubled reply.
@@ -51,9 +47,10 @@ function fixture() {
   ].join('\n'));
   return root;
 }
-const render = (root: string, extra: Record<string, string> = {}) => JSON.parse(execFileSync(process.execPath, ['-e', RENDER_SCRIPT], {
-  env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', NAME_B64: Buffer.from('Kitchen').toString('base64'), TZ: 'UTC', ...extra },
-}).toString());
+const renderOptions = (root: string, extra: Record<string, string> = {}) =>
+  readerOptions(root, { AGENTS_DIR: root, SLUG: 'kitchen', NAME_B64: Buffer.from('Kitchen').toString('base64'), TZ: 'UTC', ...extra });
+const render = (root: string, extra: Record<string, string> = {}) =>
+  JSON.parse(execFileSync(process.execPath, ['-e', RENDER_SCRIPT], renderOptions(root, extra)));
 
 describe('context stats — did a rebuild eat the chat?', () => {
   it('reports the newest reset, what it took, and what the agent still has', () => {
@@ -70,7 +67,7 @@ describe('context stats — did a rebuild eat the chat?', () => {
   });
 
   it('says nothing was lost when no conversation was ever reset', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-clean-'));
+    const root = readerHome('tx-clean-');
     const dir = join(root, 'kitchen', 'sessions');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'only.jsonl'), [sess('2026-09-01T10:00:00Z'), msg('user', 'hello', '2026-09-01T10:00:00Z'), msg('assistant', 'hi', '2026-09-01T10:00:01Z')].join('\n'));
@@ -113,7 +110,7 @@ describe('transcript renderer (in-container script)', () => {
   });
 
   it('two different pictures sent at the same moment are two replies; the same one twice, or its delivery copy, is one (HB-1361)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-pictures-'));
+    const root = readerHome('tx-pictures-');
     try {
       const dir = join(root, 'kitchen', 'sessions');
       mkdirSync(dir, { recursive: true });
@@ -171,7 +168,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('reads 2026.9\'s database: current windows, archived (reset) ones, and old reset files', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-db-'));
+    const root = readerHome('tx-db-');
     mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
     mkdirSync(join(root, 'kitchen', 'sessions'), { recursive: true });
     const ev = (id: string, role: string, text: string, ts: string) => line({ type: 'message', id, timestamp: ts, message: { role, content: [{ type: 'text', text }] } });
@@ -210,7 +207,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('a damaged record or archive is left out and said so, not dropped in silence (review 2026-10-22, A24)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-dmg-'));
+    const root = readerHome('tx-dmg-');
     mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
     const ev = (id: string, role: string, text: string, ts: string) => line({ type: 'message', id, timestamp: ts, message: { role, content: [{ type: 'text', text }] } });
     const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
@@ -231,7 +228,7 @@ describe('every current conversation is current, wherever it is kept', () => {
 
   /** The renderer with a small heap: only what it keeps of a history fits in it. */
   const renderSmall = (root: string, extra: Record<string, string>) => spawnSync(process.execPath, ['--max-old-space-size=40', '-e', RENDER_SCRIPT], {
-    env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', NAME_B64: Buffer.from('Kitchen').toString('base64'), TZ: 'UTC', ...extra }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+    ...renderOptions(root, extra), maxBuffer: 16 * 1024 * 1024,
   });
   const toolHeavy = (n: number, id = (i: number) => `e${i}`) => {
     const pad = 'z'.repeat(250_000);
@@ -242,7 +239,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   };
 
   it('reads a long, tool-heavy legacy transcript in bounded memory (HB-0969)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-big-'));
+    const root = readerHome('tx-big-');
     try {
       mkdirSync(join(root, 'kitchen', 'sessions'), { recursive: true });
       writeFileSync(join(root, 'kitchen', 'sessions', 'big.jsonl'), toolHeavy(200).join('\n')); // about 50 MB
@@ -257,7 +254,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('reads a long, tool-heavy 2026.9 database in bounded memory (HB-0969)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-bigdb-'));
+    const root = readerHome('tx-bigdb-');
     try {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
@@ -285,7 +282,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   };
 
   it('an export of a long chat history holds only what its limit can show (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-longchat-'));
+    const root = readerHome('tx-longchat-');
     try {
       const dir = join(root, 'kitchen', 'sessions'); mkdirSync(dir, { recursive: true });
       for (let c = 0; c < 4; c++) writeFileSync(join(dir, `c${c}.jsonl.reset.2026-11-0${c + 2}T00-00-00`), longChat(`c${c}`, 50, c * 100).join('\n'));
@@ -306,7 +303,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('a 2026.9 database of long chats is read a conversation at a time (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-longchatdb-'));
+    const root = readerHome('tx-longchatdb-');
     try {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
@@ -323,7 +320,7 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('cut at any limit, an export is the end of the whole one (HB-1172)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-cut-'));
+    const root = readerHome('tx-cut-');
     try {
       const dir = join(root, 'kitchen', 'sessions'); mkdirSync(dir, { recursive: true });
       const day = (d: number, h: number) => new Date(Date.UTC(2026, 10, d, h)).toISOString();
@@ -353,10 +350,10 @@ describe('every current conversation is current, wherever it is kept', () => {
   });
 
   it('a sessions folder that cannot be read fails the read instead of looking empty', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tx-bad-'));
+    const root = readerHome('tx-bad-');
     mkdirSync(join(root, 'kitchen'), { recursive: true });
     writeFileSync(join(root, 'kitchen', 'sessions'), 'not a folder'); // ENOTDIR
-    const r = spawnSync(process.execPath, ['-e', RENDER_SCRIPT], { env: { ...process.env, AGENTS_DIR: root, SLUG: 'kitchen', TZ: 'UTC' }, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, ['-e', RENDER_SCRIPT], renderOptions(root));
     expect(r.status).toBe(3);
     expect(r.stdout).toBe('');
     expect(r.stderr).toMatch(/chat history unreadable: the sessions folder: ENOTDIR/);
@@ -370,12 +367,6 @@ describe('every current conversation is current, wherever it is kept', () => {
 // ---- the routes ------------------------------------------------------------
 const OWNER = 'user-o';
 const H = { 'x-hatchabot-owner': OWNER };
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 describe('the look at a recovery turn\'s process (in-container shell, HB-0887)', () => {
   // Only /proc is read: nothing on the machine is changed.
   const env = { PATH: '/usr/bin:/bin' };
@@ -408,15 +399,13 @@ describe('the look at a recovery turn\'s process (in-container shell, HB-0887)',
 });
 
 async function world(state = 'RUNNING') {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } as any }, env: {} });
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: state as any, aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
-  const f = Fastify();
-  const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  const routes = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   return { provider, f, routes };
 }
 

@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { ChannelConnector } from '../src/channels/connector.js';
 
 /**
@@ -20,13 +16,6 @@ const OLD = '1111111111111111111';
 const B = '2222222222222222222';
 const C = '3333333333333333333';
 
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('no secret'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const gate = () => {
   let open!: () => void;
   let entered!: () => void;
@@ -36,11 +25,9 @@ const gate = () => {
 };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
-  const provider = new MockProvider();
   // The platform answers for a token: its account is the token's name. A test
   // holds one token's answer (`hold`), or changes what is listed (`listing`).
   const holds = new Map<string, Promise<void>>();
@@ -68,12 +55,10 @@ async function world() {
       };
     },
   };
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: secrets as never, providers: new Map([['mock', provider]]),
+  await register({
     channel: { kind: 'telegram', pool: { owns: () => false } } as never,
     connectors: { discord: connector },
-  } as never);
+  });
   const inject = (method: string, url: string, payload?: unknown) => f.inject({ method: method as never, url, headers: H, payload: payload as never });
   /** Hold the platform's next answer for one token until `open()`; `reached` settles once a request is waiting on it. */
   const hold = (token: string) => {

@@ -34,10 +34,31 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.164.2`
 - **Code:** `scripts/promote.sh` — `pending_gate`, `fast_lane`; `scripts/release-check.sh`; `.github/workflows/promote-images.yml` — `plan`
 
+### The pull request looks green but landing reports "no successful job"
+- **Check:** Check the PR number and head SHA on each Actions run. Open the newest run of each workflow for that PR and SHA. Look for successful `test`, `ui`, `secrets` and `upgrade` jobs in CI, and `kit-checks` in its own workflow. A skipped `privacy` job is expected in the private repo.
+- **Cause:** A workflow or job can be absent even when every visible check is green. A skipped or neutral result also leaves a required job without a pass.
+- **Fix:** If the job is queued, let it finish. If it never started, check that the workflow is enabled for pull requests and the job's condition includes this repo. Correct the trigger or condition and land the corrected commit.
+- **Fixed in:** — pending release (HB-1683).
+- **Code:** `scripts/land.sh` — `checks`, `WAITING`
+
+### Landing stops because the PR head or base changed
+- **Check:** Inspect the PR's head commit, base branch and merge state. For a merged PR, fetch `origin/main` and check whether it contains the merge commit GitHub reports.
+- **Cause:** A push or a change of base during landing can leave green checks for an earlier head or a merge on a different branch.
+- **Fix:** Review the newer commits and run the checks for the intended PR against `main`. If GitHub reports a merge onto a different base, open the intended PR against `main`. Cleanup preserves a branch that has moved beyond the checked commit.
+- **Fixed in:** — pending release (HB-1683).
+- **Code:** `scripts/land.sh` — `require_main_head`, `delete_checked_branch`
+
+### The release check cannot verify GitHub's CI answer
+- **Check:** Run `gh run list --repo <owner/repo> --workflow ci.yml --commit <full-sha> --event push --branch main --limit 1 --json headSha,status,conclusion` for the release commit. Check the returned SHA, status and conclusion.
+- **Cause:** A missing run, an unreadable answer, a pending run and a completed failure each stop the CI check. A pass for another commit also leaves this release unverified. A slow first lookup counts toward the appearance deadline, and a stalled poll can exhaust the time allowed for completion.
+- **Fix:** For a missing run, check that the commit reached main and triggered CI. For a queued or running job, use `--wait-ci`. For a failed run, inspect its log and fix the failure. If the lookup is unavailable, restore access with the existing Actions read permission and retry.
+- **Fixed in:** — pending release (HB-1683).
+- **Code:** `scripts/release-check.sh` — `ci_passed`, `read_ci`
+
 ### `scripts/land.sh` says "Still waiting" though every check passed, and the waiting list names "unreadable"
 - **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `land.sh` uses (403, or no network).
 - **Cause:** since this fix, a failed read of the Actions runs or the commit statuses counts as a pending check. Before, `land.sh` took it as "nothing there", so a green result from the other source alone could merge the pull request. The dev repo has no branch rules, so `land.sh` is its only gate.
-- **Fix:** give the token read access to Actions and Commit statuses (or wait out the GitHub outage), then run `scripts/land.sh` again. A pull request left open merges with `gh pr merge <url> --rebase --delete-branch` once its CI run has passed.
+- **Fix:** give the token read access to Actions and Commit statuses (or wait out the GitHub outage), then run `scripts/land.sh` again. For a PR left open, verify that each expected job passed for that PR and head SHA, then use the SHA-matched merge command printed by the script.
 - **Fixed in:** `v2.164.2`
 - **Code:** `scripts/land.sh` — `checks`
 

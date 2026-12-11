@@ -131,6 +131,14 @@
       try {
         openV2Agent('a1', 'personality');
         await until(() => editAgentId === 'a1' && $('v2Pane').contains($('editName')));
+        const moved = { ...v2Find('a2'), id: 'moved-copy', name: 'Moved copy', role: 'user', state: 'STOPPED', movedAway: true };
+        agents.push(moved);
+        try {
+          v2RenderSheetBar();
+          ok('moved shared copy is absent from the switcher', ![...$('v2AgentSwitch').options].some(o => o.value === moved.id));
+          await v2SwitchAgent(moved.id);
+          eq('a stale selection keeps the current agent', [v2AgentId, $('v2AgentSwitch').value], ['a1', 'a1']);
+        } finally { agents = agents.filter(a => a !== moved); v2RenderSheetBar(); }
         const names = [...$('v2AgentSwitch').options].map(o => o.textContent);
         eq('settings agents alphabetical', names, [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })));
         $('editName').value = 'Unsaved draft';

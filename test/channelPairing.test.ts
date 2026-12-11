@@ -1,9 +1,7 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { claimFirstContact } from '../src/orchestrator/members/claim.js';
 
 /** Join requests on Slack and Discord: listed, approved, turned away, and claimed per channel. */
@@ -12,12 +10,11 @@ const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function setup(files: Record<string, unknown>) {
-  const store = new Store(new Database(':memory:'));
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
-  const provider = new MockProvider();
   const id = `pair-${Math.random().toString(36).slice(2, 8)}`;
-  await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} } as never);
+  await provisionRunning(provider, { agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} } as never);
   const ref = [...provider.runtimes.keys()].pop()!;
   // Serve a different pairing file per channel.
   vi.spyOn(provider, 'execShell').mockImplementation(async (_r: string, script: string) => {
@@ -25,9 +22,9 @@ async function setup(files: Record<string, unknown>) {
     return { code: 0, stdout: hit ? JSON.stringify(hit[1]) : '', stderr: '' } as never;
   });
   provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-    providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never } as never);
+  await register({
+    channel: { kind: 'telegram', pool: { owns: () => false } } as never,
+  });
   store.insertAgent({ id, ownerId: OWNER, name: 'Tax', slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: ref,
     persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
   store.insertMembership({ id: 'mo', agentId: id, userId: OWNER, role: 'owner', status: 'active' });

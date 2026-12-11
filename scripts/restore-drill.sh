@@ -91,6 +91,21 @@ fi
 
 # Pre-rename .env files: alias AGENTCLAW_* → HATCHABOT_* (existing HATCHABOT_* wins).
 for v in $(compgen -A variable AGENTCLAW_ 2>/dev/null); do n="HATCHABOT_${v#AGENTCLAW_}"; [ -n "${!n+x}" ] || export "$n=${!v}"; done
+# The Docker the service runs its agents on, as the nightly backup finds it
+# (HB-1728, HB-1732): the context its start wrote down beside its database
+# (service_docker_context, scripts/service-env.sh), unless DOCKER_HOST or
+# DOCKER_CONTEXT is set (the app's run has the service's pin in its
+# environment already). A run by hand followed the docker CLI's current
+# context: after Docker Desktop opened on Linux it restored into throwaway
+# volumes on a Docker that holds none of the agents, with an image that may
+# not be there. A record it cannot use is said, and the drill goes on with
+# the current context. Without scripts/service-env.sh (said above): as before.
+if [ "$SERVICE_ENV" = 1 ]; then
+  SERVICE_DB="${HATCHABOT_DB:-data/hatchabot.sqlite}"
+  [ -f "$SERVICE_DB" ] || [ -n "${HATCHABOT_DB:-}" ] || { [ -f data/agentclaw.sqlite ] && SERVICE_DB=data/agentclaw.sqlite; }   # pre-rename default
+  case "$SERVICE_DB" in /*) ;; *) SERVICE_DB="$PWD/$SERVICE_DB" ;; esac   # named in full when said
+  service_docker_context "$SERVICE_DB" || true
+fi
 # Whose record this is: the mark this install's backup sets carry, a fingerprint
 # and never the key (key_owner, scripts/backup-owner.sh: the one copy).
 # uninstall.sh goes by it, as two installs or machines can share the folder (HB-0440).

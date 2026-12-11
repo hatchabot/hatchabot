@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -116,6 +116,215 @@ describe('scripts/uninstall.sh', () => {
   });
 });
 
+describe('scripts/uninstall.sh acts on the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+  /**
+   * Docker Engine (`default`) and Docker Desktop (`desktop-linux`) on one
+   * machine, in front of purgeWorld's database: the agents' volumes are on
+   * `has` only. The client picks a daemon as the docker CLI does (DOCKER_HOST,
+   * DOCKER_CONTEXT, then the current context, desktop-linux here: Docker
+   * Desktop opened since the service started). `calls`: the daemon each went to.
+   */
+  function twoDockers(has = 'default') {
+    const w = purgeWorld();
+    const current = join(w.repo, 'current-context'), log = join(w.repo, 'contexts.log');
+    writeFileSync(current, 'desktop-linux\n');
+    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
+if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST
+elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT
+else read -r to < '${current}'; fi
+echo "$to|$*" >> '${log}'
+if [ "$1 $2" = 'context inspect' ]; then
+  name="\${5:-$to}"
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+[ "$to" = '${has}' ] || exit 0
+case "$1 $2" in
+  "volume ls") for a in "$@"; do case "$a" in name=*) n="\${a#name=^}"; echo "\${n%\$}" ;; esac; done ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    const record = join(w.repo, 'data', 'hatchabot.sqlite.docker-context');
+    const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
+      .map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) }));
+    /** What was stopped or removed: any call but a look. */
+    const changed = () => calls().filter((c) => /^(rm|stop|rmi|volume rm|network rm)\b/.test(c.args));
+    return { w, record, calls, changed, db: join(w.repo, 'data', 'hatchabot.sqlite') };
+  }
+
+  it('after Docker Desktop made its context current, --purge still stops and removes the agents on Docker Engine, then the record with the database', () => {
+    const { w, record, calls, db } = twoDockers();
+    writeFileSync(record, 'default\n# The docker context Hatchabot\'s service pinned at its last start\n');
+    writeFileSync(`${record}.4242.tmp`, 'defa'); // one a start cut off as it wrote it
+    // This shell's own context is not the service's: dropped, and said (HB-1728 review).
+    const r = run(w, ['--purge', '--yes'], { DOCKER_CONTEXT: 'made-up-shell-context' });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/Note: not using.* DOCKER_CONTEXT from this shell/);
+    expect(calls()[0]).toEqual({ to: 'desktop-linux', args: 'context inspect --format {{.Name}} default' });
+    expect(calls().slice(1).filter((c) => c.to !== 'default')).toEqual([]);
+    expect(calls().map((c) => c.args)).toEqual(expect.arrayContaining(['volume rm hatchabot-leaky-11111111-vol', 'volume rm hatchabot-stuck-22222222-vol']));
+    expect(r.stdout).toContain('removed 2 volumes');
+    expect(r.stderr).not.toMatch(/docker context/);
+    for (const f of [db, record, `${record}.4242.tmp`]) expect(existsSync(f), f).toBe(false);
+  });
+
+  it('DOCKER_CONTEXT in .env wins over the record, as it does for the service', () => {
+    const { w, record, calls, db } = twoDockers('desktop-linux');
+    writeFileSync(record, 'default\n');
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nDOCKER_CONTEXT=desktop-linux\n');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(new Set(calls().map((c) => c.to))).toEqual(new Set(['desktop-linux']));
+    expect(calls().filter((c) => c.args.startsWith('context inspect --format {{.Name}} '))).toEqual([]);
+    expect(r.stdout).toContain('removed 2 volumes');
+    expect(existsSync(db)).toBe(false);
+  });
+
+  it.each([
+    ['a context this client does not have', 'made-up-gone\n', 'The docker context "made-up-gone" Hatchabot\'s service runs its agents on'],
+    ['a FIFO, not a regular file', null, 'cannot be read (not a regular file)'],
+  ] as const)('a record naming %s: --purge refuses and deletes nothing, naming the record and the way on (HB-1728 review)', (_, text, said) => {
+    const { w, record, changed, db } = twoDockers();
+    if (text === null) execFileSync('mkfifo', [record]); else writeFileSync(record, text);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stderr).toContain(said);
+    expect(r.stderr).toContain('so --purge stops here (below).');
+    expect(r.stdout).toContain(`The docker context Hatchabot's service pinned at its start, where its agents are, is in ${record}, and the docker client here cannot use it (above).`);
+    expect(r.stdout).toContain('Refusing.');
+    expect(r.stdout).toContain(`name the Docker its agents are on in ${w.repo}/.env (DOCKER_CONTEXT=<a context of this client> or DOCKER_HOST=…)`);
+    expect(r.stdout).toContain('--purge-anyway');
+    expect(changed()).toEqual([]);
+    expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(/systemctl|launchctl/);
+    for (const f of [db, join(w.repo, '.env')]) expect(existsSync(f), f).toBe(true);
+  });
+
+  it('a plain uninstall with a record it cannot use goes on, on the current context, and says so', () => {
+    const { w, record, calls, db } = twoDockers();
+    writeFileSync(record, 'made-up-gone\n');
+    const r = run(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain('The docker context "made-up-gone" Hatchabot\'s service runs its agents on');
+    expect(r.stderr).toContain("this run goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept");
+    expect(new Set(calls().slice(1).map((c) => c.to))).toEqual(new Set(['desktop-linux']));
+    // Kept: the service's next start finds it again once the context is back (HB-1732 review).
+    expect(readFileSync(record, 'utf8')).toBe('made-up-gone\n');
+    expect(existsSync(db)).toBe(true);
+  });
+});
+
+describe('scripts/uninstall.sh --purge refuses when Docker answers with none of the agents its database names (HB-1728 review)', () => {
+  /** purgeWorld's database, and a Docker that answers but has none of its agents (another context's, another user's). */
+  function elsewhere() {
+    const w = purgeWorld();
+    dockerShim(w, '"context inspect"*) echo made-up-other ;;');
+    return { w, db: join(w.repo, 'data', 'hatchabot.sqlite') };
+  }
+
+  it('--purge refuses, names the Docker it asked, and deletes nothing', () => {
+    const { w, db } = elsewhere();
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain('Docker answered on the docker context "made-up-other", and 2 of this install\'s 2 agents on this machine have neither a container nor a volume there:\n  · hatchabot-leaky-11111111\n  · hatchabot-stuck-22222222\n');
+    expect(r.stdout).toContain('--purge-anyway');
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls).not.toMatch(/docker (rm|stop|volume rm|rmi|network rm)|systemctl|launchctl/);
+    for (const f of [db, join(w.repo, '.env')]) expect(existsSync(f), f).toBe(true);
+  });
+
+  it('with DOCKER_HOST in .env, it names that', () => {
+    const { w } = elsewhere();
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nDOCKER_HOST=unix:///made-up/other.sock\n');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain('Docker answered on DOCKER_HOST=unix:///made-up/other.sock, and 2 of');
+  });
+
+  it('--purge-anyway goes on: the database and .env go', () => {
+    const { w, db } = elsewhere();
+    const r = run(w, ['--purge-anyway', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('Refusing');
+    for (const f of [db, join(w.repo, '.env')]) expect(existsSync(f), f).toBe(false);
+  });
+
+  it('--purge-anyway also goes past a record this client cannot use, on the current context', () => {
+    const { w, db } = elsewhere();
+    dockerShim(w, `"context inspect --format {{.Name}} made-up-gone") echo 'context "made-up-gone": context not found: fixture' >&2; exit 1 ;;
+"context inspect"*) echo made-up-other ;;`);
+    writeFileSync(join(w.repo, 'data', 'hatchabot.sqlite.docker-context'), 'made-up-gone\n');
+    const r = run(w, ['--purge-anyway', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain("this run goes to the docker CLI's current context instead");
+    expect(existsSync(db)).toBe(false);
+  });
+
+  it('each agent is looked for: a Docker with one agent\'s volume and not the other\'s is refused, and nothing is stopped or removed (HB-1728 review 2)', () => {
+    const w = purgeWorld();
+    // An empty volume under one agent's name on the Docker asked (a Retry there made it); the other agent is elsewhere.
+    dockerShim(w, `"context inspect"*) echo made-up-other ;;
+"volume ls"*name=^hatchabot-leaky-11111111-vol*) echo hatchabot-leaky-11111111-vol ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain('Docker answered on the docker context "made-up-other", and 1 of this install\'s 2 agents on this machine have neither a container nor a volume there:\n  · hatchabot-stuck-22222222\n');
+    expect(r.stdout).not.toContain('· hatchabot-leaky-11111111');
+    expect(readFileSync(w.log, 'utf8')).not.toMatch(/docker (rm|stop|volume rm|rmi|network rm)|systemctl|launchctl/);
+    for (const f of [join(w.repo, 'data', 'hatchabot.sqlite'), join(w.repo, '.env')]) expect(existsSync(f), f).toBe(true);
+  });
+
+  /** A database with these agents: [ref, state, on a runner]. */
+  function agents(rows: [string, string, boolean][]) {
+    const w = world();
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    const db = new Database(join(w.repo, 'data', 'hatchabot.sqlite'));
+    db.exec('CREATE TABLE hosts (id TEXT, kind TEXT, name TEXT, settings TEXT); CREATE TABLE agents (id TEXT, name TEXT, host_id TEXT, runtime_ref TEXT, image TEXT, state TEXT)');
+    db.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run('h-local', 'local', 'This machine', '{}');
+    db.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run('h-runner', 'cloud', 'Garage box', JSON.stringify({ dockerHost: 'ssh://garage-box.example.test' }));
+    rows.forEach(([ref, state, runner], i) => db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?, NULL, ?)').run(`${i}-fixture`, `Fixture ${i}`, runner ? 'h-runner' : 'h-local', ref, state));
+    db.close();
+    symlinkSync(dirname(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json'))), join(w.repo, 'node_modules'));
+    return w;
+  }
+
+  it('a deleted agent\'s leftover volume is no hit: the live agent it lacks is still missing (HB-1728 review 2)', () => {
+    const w = agents([['docker://hatchabot-meal-planner-11111111', 'DELETED', false], ['docker://hatchabot-garden-notes-22222222', 'RUNNING', false]]);
+    dockerShim(w, `"context inspect"*) echo made-up-other ;;
+"volume ls"*name=^hatchabot-meal-planner-11111111-vol*) echo hatchabot-meal-planner-11111111-vol ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain('1 of this install\'s 1 agent on this machine have neither a container nor a volume there:\n  · hatchabot-garden-notes-22222222\n');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+  });
+
+  it('a record this client cannot use does not stop a purge with no agent on this machine: its only agent was deleted (HB-1728 review 2)', () => {
+    const w = agents([['docker://hatchabot-meal-planner-11111111', 'DELETED', false]]);
+    dockerShim(w, '"context inspect"*made-up-gone*) echo \'context "made-up-gone": context not found: fixture\' >&2; exit 1 ;;');
+    writeFileSync(join(w.repo, 'data', 'hatchabot.sqlite.docker-context'), 'made-up-gone\n');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain("this run goes to the docker CLI's current context instead");
+    expect(r.stdout).not.toContain('Refusing');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+  });
+
+  it('a deleted agent, or one on a runner, is not looked for here', () => {
+    const w = world();
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    const db = new Database(join(w.repo, 'data', 'hatchabot.sqlite'));
+    db.exec('CREATE TABLE hosts (id TEXT, kind TEXT, name TEXT, settings TEXT); CREATE TABLE agents (id TEXT, name TEXT, host_id TEXT, runtime_ref TEXT, image TEXT, state TEXT)');
+    db.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run('h-local', 'local', 'This machine', '{}');
+    db.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run('h-runner', 'cloud', 'Garage box', JSON.stringify({ dockerHost: 'ssh://garage-box.example.test' }));
+    db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?, NULL, ?)').run('11111111-aaaa', 'Meal Planner', 'h-local', 'docker://hatchabot-meal-planner-11111111', 'DELETED');
+    db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?, NULL, ?)').run('22222222-bbbb', 'Garden Notes', 'h-runner', 'docker://hatchabot-garden-notes-22222222', 'RUNNING');
+    db.close();
+    symlinkSync(dirname(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json'))), join(w.repo, 'node_modules'));
+    const r = run(w, ['--purge', '--forget-runners', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('Docker answered on');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+  });
+});
+
 describe('scripts/uninstall.sh when Docker does not answer (audit #024)', () => {
   /** A docker whose every call fails as a stopped daemon's does — or only the calls `failing` matches. */
   const dockerDown = (w: ReturnType<typeof world>, failing = '*') => writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
@@ -144,6 +353,23 @@ exit 0
     expect(r.stdout).toContain('Docker stopped answering part-way');
     expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
     expect(existsSync(join(w.repo, '.env'))).toBe(true);
+  });
+
+  it('a purge that lost Docker part-way after removing every volume it listed names --purge-anyway for the run after (HB-1728 review 2)', () => {
+    const w = purgeWorld();
+    // The containers cannot be listed; the volumes can, and go.
+    dockerShim(w, `"ps -aq --filter name=^/"*) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;
+${VOLS}`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('removed 2 volumes');
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    expect(r.stdout).toContain('This run removed every volume of theirs it listed, so the next run may find none of them on this Docker and refuse: run it as ./scripts/uninstall.sh --purge-anyway once Docker answers.');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    // Volumes not all removed: not said.
+    const v = purgeWorld();
+    dockerDown(v, '"volume ls"*');
+    expect(run(v, ['--purge', '--yes']).stdout).not.toContain('--purge-anyway once Docker answers');
   });
 
   it('without --purge nothing is deleted anyway, but it says the agents were not stopped, exit 1', () => {
@@ -242,6 +468,8 @@ describe('scripts/uninstall.sh and agents on a runner (audit #037)', () => {
 
   it('--purge --forget-runners goes on, and says the runner\'s agent still runs there', () => {
     const w = runnerWorld();
+    // This machine's agent is on this Docker (a purge that finds none of them refuses: HB-1728 review).
+    dockerShim(w, VOLS);
     const r = run(w, ['--purge', '--forget-runners', '--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
@@ -1020,7 +1248,8 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
   /** This install's database moved into `dir` as `name`, with its -wal and -shm, and what the app keeps beside a database. */
   function sharedWith(dir: string, name = 'one.sqlite') {
     const w = purgeWorld();
-    dockerShim(w, VOLS);
+    // A client with the context the record names (HB-1728).
+    dockerShim(w, `${VOLS}\n"context inspect"*) echo "$5" ;;`);
     mkdirSync(dir, { recursive: true });
     const db = join(dir, name);
     renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), db);
@@ -1031,6 +1260,8 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     writeFileSync(`${db}.rolled-back.tmp`, '2026-11-0'); // and one cut off as it was written
     writeFileSync(`${db}.uses-this-folder`, `{"database":${JSON.stringify(db)}}\n`); // the mark its start leaves on the folder (HB-1151)
     writeFileSync(`${db}.uses-this-folder.4242.tmp`, '{"database":'); // the mark's, of a start that ended before its rename
+    writeFileSync(`${db}.docker-context`, 'default\n'); // the docker context its start pinned (HB-1728)
+    writeFileSync(`${db}.docker-context.4242.tmp`, 'defa'); // and one a start cut off as it wrote it
     mkdirSync(join(dir, 'embed')); writeFileSync(join(dir, 'embed', 'server-key'), 'made-up-embed-key');
     mkdirSync(join(dir, 'derived-builds')); writeFileSync(join(dir, 'derived-builds', 'notes.log'), 'made-up build log');
     writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${db}\n`);
@@ -1048,9 +1279,11 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     writeFileSync(`${two}.uses-this-folder`, `{"database":${JSON.stringify(two)}}\n`);
     writeFileSync(`${two}.uses-this-folder.4343.tmp`, '{"database":');
     writeFileSync(`${db}.uses-this-folder.notes.tmp`, 'not a temporary file of the mark');
+    writeFileSync(`${two}.docker-context`, 'default\n');
     const r = run(w, ['--purge', '--yes']);
     expect(r.status, name + r.stdout + r.stderr).toBe(0);
-    for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`, `${db}.uses-this-folder`, `${db}.uses-this-folder.4242.tmp`]) expect(existsSync(f), f).toBe(false);
+    for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`, `${db}.uses-this-folder`, `${db}.uses-this-folder.4242.tmp`, `${db}.docker-context`, `${db}.docker-context.4242.tmp`]) expect(existsSync(f), f).toBe(false);
+    expect(readFileSync(`${two}.docker-context`, 'utf8')).toBe('default\n');
     // The other install's mark is its own, and no database (HB-1151), and
     // so are its temporary files, and a file named otherwise.
     expect(existsSync(`${two}.uses-this-folder`)).toBe(true);

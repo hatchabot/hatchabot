@@ -1,10 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import type { Agent } from '../src/domain/types.js';
@@ -652,8 +650,7 @@ describe('runBudgets', () => {
 // ---------------------------------------------------------------------------
 
 async function app() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'API key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-opus-4-8', 'claude-haiku-4-5'], secretRef: 'ai/key', createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'k2', ownerId: OTHER, name: 'Theirs', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/k2', createdAt: 'now' } as never);
@@ -665,8 +662,7 @@ async function app() {
   await add('r1', 'Garden Notes');
   await add('rops', 'Hatchabot', OWNER, { ops: true });
   await add('x1', 'Theirs', OTHER);
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
   return { f, store, provider };
 }
 
@@ -1564,8 +1560,7 @@ describe('budgets that act together, and messages that did not get through', () 
 describe('spend on a model with no known price is unknown, not $0 (HB-0402)', () => {
   const NOPRICE = 'gpt-made-up-1';
   async function routes() {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/key', createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'oa', ownerId: OWNER, name: 'Other vendor', vendor: 'openai', kind: 'api_key', model: NOPRICE, secretRef: 'ai/oa', createdAt: 'now' } as never);
@@ -1575,8 +1570,7 @@ describe('spend on a model with no known price is unknown, not $0 (HB-0402)', ()
       persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now',
     } as never);
     agent('n1', 'oa'); agent('c1', 'key'); agent('l1', 'lo'); agent('m1', 'key');
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const now = Date.now();
     const at = now;
     store.setModelProfile('n1', profile(now, { [NOPRICE]: model({ [at]: { input: 5_000_000, output: 1_000_000 } }) }), iso(now));
@@ -1655,8 +1649,9 @@ describe('spend on a model with no known price is unknown, not $0 (HB-0402)', ()
 describe('an owner no chat reaches, and one on Discord (HB-0403)', () => {
   const DISCORD_ID = '2'.repeat(18);
   async function routes(discord: boolean) {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    // The source's key and the Discord bot's secret stored; any other ref is refused, as the real store does.
+    const secrets = new MemSecrets({ map: new Map([['channel/m1/discord', 'made-up-secret'], ['ai/key', 'made-up-key']]) });
+    const { store, provider, f, register } = testWorld({ secrets });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/key', createdAt: 'now' } as never);
     const agent = async (id: string, extra: Record<string, unknown> = {}) => {
@@ -1665,17 +1660,14 @@ describe('an owner no chat reaches, and one on Discord (HB-0403)', () => {
     };
     await agent('m1', { ops: true });
     await agent('w1');
-    const secrets = new Map([['channel/m1/discord', 'made-up-secret']]);
     if (discord) {
       store.insertChannel({ id: 'cd', agentId: 'm1', kind: 'discord', accountId: 'managerbot', secretRef: 'channel/m1/discord', deepLink: 'https://example.test/x', createdAt: 'now' } as never);
       store.insertMembership({ id: 'mem-m1', agentId: 'm1', userId: OWNER, role: 'owner', status: 'active', joinedAt: 'now' } as never);
       store.bindMemberIdentity('m1', OWNER, 'discord', DISCORD_ID);
     }
     const dms: Array<{ to: string; text: string }> = [];
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async (r: string) => secrets.get(r) ?? 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
+    await register({
+      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
       connectors: { discord: { dm: async (_s: string, to: string, text: string) => { dms.push({ to, text }); return true; } } as never },
     });
     const now = Date.now();

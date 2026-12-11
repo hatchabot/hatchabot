@@ -42,7 +42,7 @@ esac
 exit 0
 `, { mode: 0o755 });
   chmodSync(stub, 0o755);
-  const provider = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
+  const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
   return { provider, dir, argv: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []) };
 }
 
@@ -102,7 +102,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(stub, 0o755);
-    const provider = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
+    const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
     return { provider, dir, argv: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []) };
   }
   it('a second start keeps a running door with the same configuration; a changed limit replaces it', async () => {
@@ -196,7 +196,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(stub, 0o755);
-    const provider = new LocalDockerProvider({ docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
+    const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', fetchImpl: (async () => new Response('{"ok":true}', { status: 200 })) as typeof fetch });
     const keyFile = join(dir, 'server-key');
     writeFileSync(keyFile, 'the-key\n');
     const spec = {

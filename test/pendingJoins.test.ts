@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { createMembersAndInvites, type MembersAndInvites } from '../src/orchestrator/members/membersAndInvites.js';
 import { checkInvite, createInvite } from '../src/orchestrator/members/invite.js';
 import { revokeMember } from '../src/orchestrator/members/members.js';
@@ -11,7 +10,6 @@ import { claimFirstContact, resumeFirstContacts } from '../src/orchestrator/memb
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
-import { MemSecrets } from './support/world.js';
 
 /**
  * A join to an agent that is not running (HB-0992, as the owner decided on
@@ -66,14 +64,16 @@ async function settle(cond: () => boolean, rounds = 5000): Promise<void> {
   if (!cond()) throw new Error(`the watch never came to ${String(cond).replace(/\s+/g, ' ')} in ${rounds} turns`);
 }
 
-/** One machine: its database and its containers, and the Hatchabot processes that run on it in turn. */
-function machine() {
+/**
+ * One machine: its database and its containers, and the Hatchabot processes that run on it in turn.
+ * `path`: the database is that file, for a test that reads it from another connection as well.
+ */
+function machine(path?: string) {
   vi.useFakeTimers({ toFake: ['Date'] });
-  const db = new Database(':memory:');
+  const db = new Database(path ?? ':memory:');
   const provider = new MockProvider();
-  provider.execResponses.set('pairing approve', { code: 0, stdout: 'ok', stderr: '' });
   /** Someone writes to the bot (the joiner, @made_up_guest, by default): OpenClaw records a pairing request, as it does under `pairing`. */
-  const theyWrite = (id = JOINER_TG, username = 'made_up_guest') => provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id, code: `CODE${id.slice(-4)}`, meta: { firstName: 'Guest', username } }] }), stderr: '' });
+  const theyWrite = (id = JOINER_TG, username = 'made_up_guest') => provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [{ id, code: `CODE${id.slice(-4)}`, meta: { firstName: 'Guest', username } }] }), stderr: '' });
   /**
    * A Hatchabot process. `dead`: one that has stopped, whose watch never
    * looks again. Otherwise each wait moves the clock on, and `onWait` may
@@ -87,6 +87,8 @@ function machine() {
      * unless a test says, or 'no answer'. Asked anything else, it throws.
      */
     waiting?: (() => unknown[]) | 'no answer';
+    /** Hears what the process logs as an error (a watch that failed). */
+    failed?: (err: unknown) => void;
   } = {}): Life => {
     const store = new Store(db);
     const life = { store, told: [], details: [], woken: [] } as unknown as Life;
@@ -105,7 +107,7 @@ function machine() {
         if (waiting === 'no answer' || url !== 'https://api.telegram.org/botmade-up-bot-token/getUpdates?limit=100&timeout=0') throw new Error('Telegram did not answer');
         return new Response(JSON.stringify({ ok: true, result: waiting() }));
       },
-      logError: () => {},
+      logError: (detail) => { opts.failed?.(detail.err); },
       sleep: opts.dead ? () => new Promise<void>(() => {}) : async (ms) => { await opts.gate?.(); vi.setSystemTime(Date.now() + ms); opts.onWait?.(store, ms); },
     });
     return life;
@@ -462,7 +464,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     message_id: updateId, date, chat: chat === 'private' ? { id: Number(from), type: 'private' } : { id: -1009990001, type: 'group', title: 'Made-up Club' },
     from: { id: Number(from), is_bot: false, first_name: 'Someone' }, text: 'hello' } });
   /** At the wake, OpenClaw's list: the stranger who wrote while it slept first, then the joiner. */
-  const strangerFirst = (m: ReturnType<typeof machine>, stranger: string) => m.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [
+  const strangerFirst = (m: ReturnType<typeof machine>, stranger: string) => m.provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [
     { id: stranger, code: 'CODE0099', meta: { firstName: 'Someone' } }, { id: JOINER_TG, code: 'CODE0002', meta: { firstName: 'Guest', username: 'made_up_guest' } }] }), stderr: '' });
 
   it('HB-1221: open to anyone, to a sleeping agent: a stranger who wrote while it slept, handed over first at the wake, is not let in; the joiner is', async () => {
@@ -557,7 +559,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
       waiting: () => [dm(700, OWNER_TG, Math.floor(t0 / 1000) - 3600), dm(701, KID_TG, Math.floor(t0 / 1000) - 600)],
       onWait: (store) => {
         if (store.getAgent('a1')!.state === 'STOPPED' && Date.now() >= t0 + 2 * MIN) {
-          m.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
+          m.provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
           m.start(store, ref);
         }
       },
@@ -634,7 +636,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
       // Up ten minutes on (started, or woken); a stranger's DM came in first, then theirs.
       const life = m.boot({ onWait: (store) => {
         if (store.getAgent('a1')!.state !== 'STOPPED' || Date.now() < t0 + 10 * MIN) return;
-        m.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [
+        m.provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [
           { id: STRANGER, code: 'CODE0099', meta: { firstName: 'Someone' } }, { id: JOINER_TG, code: 'CODE0002', meta: { firstName: 'Guest' } }] }), stderr: '' });
         m.start(store, ref);
       } });
@@ -985,23 +987,73 @@ describe('two processes at once, in a deploy\'s overlap: one note per join (HB-1
         persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now', runtimeRef } as never);
       // What the other process reads the moment the window is written.
       const read: Array<{ windows: number; watch: boolean }> = [];
-      const open = mine.openPairingWindow.bind(mine);
-      mine.openPairingWindow = (...args: Parameters<Store['openPairingWindow']>) => {
+      const open = mine.members.openPairingWindow.bind(mine.members);
+      mine.members.openPairingWindow = (...args) => {
         const generation = open(...args);
         read.push({ windows: theirs.pairingWindows('a1', new Date(0)).length, watch: theirs.agentHold('a1', 'first-contact') !== undefined });
         return generation;
       };
       // The watch is let look once, and then waits for good (the database is closed after it).
       let waiting = false;
-      void claimFirstContact({ store: mine, provider, sleep: () => { waiting = true; return new Promise<void>(() => {}); } },
+      const watch = () => claimFirstContact({ store: mine, provider, sleep: () => { waiting = true; return new Promise<void>(() => {}); } },
         { agentId: 'a1', runtimeRef, accountId: BOT, forUserId: OWNER, timeoutMs: 30 * MIN });
+      dbs[0]!.exec(`CREATE TEMP TRIGGER fail_watch BEFORE INSERT ON agent_holds WHEN NEW.kind = 'first-contact'
+        BEGIN SELECT RAISE(ABORT, 'watch unavailable'); END`);
+      await expect(watch()).rejects.toThrow('watch unavailable');
+      expect(theirs.pairingWindows('a1', new Date(0))).toEqual([]);
+      expect(theirs.agentHold('a1', 'first-contact')).toBeUndefined();
+
+      dbs[0]!.exec('DROP TRIGGER fail_watch');
+      void watch();
       await settle(() => waiting);
-      // Was: the window was there for the other process before what its watch keeps of it.
-      expect(read[0]).toEqual({ windows: 0, watch: false });
+      expect(read).toEqual([{ windows: 0, watch: false }, { windows: 0, watch: false }]);
       expect(theirs.pairingWindows('a1')).toHaveLength(1);
       expect(theirs.agentHold('a1', 'first-contact')).toBeDefined();
     } finally {
       for (const db of dbs) db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a kept join whose watch cannot write where it stands: the window it had and the join as kept stay as they were, seen from another process (HB-1708)', async () => {
+    const dir = mkdtempSync(joinPath(tmpdir(), 'hb-kept-'));
+    const path = joinPath(dir, 'hatchabot.db');
+    const m = machine(path);
+    const theirs = new Store(new Database(path));
+    try {
+      // The first process keeps the join, its watch writes where it stands, and the process stops.
+      const first = m.boot({ dead: true });
+      const ref = await m.agent(first.store);
+      m.start(first.store, ref);
+      await m.join(first, '@made_up_guest');
+      await settle(() => m.kept(first.store)[0]?.generation !== undefined);
+      const windowBefore = theirs.pairingWindows('a1', new Date(0));
+      const joinsBefore = theirs.agentHold('a1', 'pending-joins');
+      expect(windowBefore).toHaveLength(1);
+      expect(JSON.parse(joinsBefore!)).toEqual([expect.objectContaining({ generation: windowBefore[0]!.generation })]);
+      // The next process takes the join up, and its watch (kept: true) cannot write the join's new generation (onKept).
+      m.db.exec(`CREATE TEMP TRIGGER fail_note_insert BEFORE INSERT ON agent_holds WHEN NEW.kind = 'pending-joins'
+          BEGIN SELECT RAISE(ABORT, 'join list unavailable'); END;
+        CREATE TEMP TRIGGER fail_note_update BEFORE UPDATE ON agent_holds WHEN NEW.kind = 'pending-joins'
+          BEGIN SELECT RAISE(ABORT, 'join list unavailable'); END`);
+      const failures: unknown[] = [];
+      const next = m.boot({ failed: (err) => failures.push(err) });
+      const opened: string[] = [];
+      const open = next.store.members.openPairingWindow.bind(next.store.members);
+      next.store.members.openPairingWindow = (...args) => { const generation = open(...args); opened.push(generation); return generation; };
+      next.members.invites.resumePendingJoins();
+      await settle(() => failures.length > 0);
+      expect(String(failures[0])).toContain('join list unavailable');
+      // Its window was written over, a new generation, in the write that failed...
+      expect(opened).toHaveLength(1);
+      expect(opened[0]).not.toBe(windowBefore[0]!.generation);
+      // ...and nothing of it was kept: another process reads the window it had and the join as it was kept,
+      // so the next start watches the join again.
+      expect(theirs.pairingWindows('a1', new Date(0))).toEqual(windowBefore);
+      expect(theirs.agentHold('a1', 'pending-joins')).toBe(joinsBefore);
+    } finally {
+      theirs.rawDb().close();
+      m.db.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -1067,14 +1119,17 @@ describe('a join whose agent failed while nothing watched it (HB-1523)', () => {
 
 describe('POST /v1/join to an agent that is not running (HB-0992)', () => {
   it('asleep: answers that it is not running, and wakes it once the join has let go of its turn; stopped by its owner, an invite that names nobody is refused and still good', async () => {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
-    const f = Fastify();
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     // Telegram, asked at the join who has written to the sleeping bot (HB-1221): nobody. Never the real one.
     const telegram: string[] = [];
-    const oauthFetch = async (url: string) => { telegram.push(url.replace(/bot[^/]+\//, 'bot…/')); return new Response(JSON.stringify({ ok: true, result: [] })); };
-    const routes = await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never, oauthFetch } as never);
+    const oauthFetch: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      telegram.push(url.replace(/bot[^/]+\//, 'bot…/'));
+      return new Response(JSON.stringify({ ok: true, result: [] }));
+    };
+    const routes = await register({
+      channel: { kind: 'telegram', pool: { owns: () => false } } as never, oauthFetch,
+    });
     try {
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });

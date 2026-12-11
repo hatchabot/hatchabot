@@ -1,9 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { once } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { testWorld } from './helpers/testWorld.js';
 import { guestConsoleSessionKey } from '../src/openclaw/consoleIdentity.js';
 import { publicClassFor, guestMay } from '../src/api/publicRoutes.js';
 import { until } from './helpers/until.js';
@@ -13,11 +11,11 @@ import { until } from './helpers/until.js';
 const OWNER = 'owner-recent', GUEST = 'guest-recent', MEMBER = 'member-recent', STRANGER = 'stranger-recent';
 const as = (who: string) => ({ 'x-hatchabot-owner': who });
 
-async function world(opts: { guestNewest?: boolean } = {}) {
-  const store = new Store(new Database(':memory:'));
+async function world(opts: { guestNewest?: boolean; guestRole?: 'owner' | 'user' } = {}) {
+  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} };
+  const { store, provider, f, register } = testWorld({ secrets });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
-  const provider = new MockProvider();
   const now = Date.now();
   // Filled in once the agents exist (a guest's conversation key comes from its gateway secret).
   const sessions: Record<string, Record<string, unknown>> = {};
@@ -30,9 +28,7 @@ async function world(opts: { guestNewest?: boolean } = {}) {
   const exec = vi.spyOn(provider, 'exec');
   const start = vi.spyOn(provider, 'start');
   const execOnVolume = vi.spyOn(provider, 'execShellOnVolume');
-  const f = Fastify();
-  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} };
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
   const agent = (id: string, name: string, slug: string, state = 'RUNNING') => store.insertAgent({
     id, ownerId: OWNER, name, slug, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `mock://${id}`,
     persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
@@ -56,7 +52,7 @@ async function world(opts: { guestNewest?: boolean } = {}) {
   store.setAgentRecent('r-sleepy', { lastActiveAt: now - 3 * 3600_000, sessions: { 'agent:stocks:cron:b': { at: now - 3 * 3600_000, role: 'assistant', text: 'markets up', task: 'Morning brief' } } });
   agent('r-old', 'Meal Planner', 'cook', 'STOPPED');
   store.setAgentRecent('r-old', { lastActiveAt: now - 9 * 86_400_000, sessions: {} });
-  store.insertMembership({ id: 'm1', agentId: 'r-lunch', userId: GUEST, role: 'user', displayName: 'Sam', status: 'active', webChat: true });
+  store.insertMembership({ id: 'm1', agentId: 'r-lunch', userId: GUEST, role: opts.guestRole ?? 'user', displayName: 'Sam', status: 'active', webChat: true });
   store.insertMembership({ id: 'm2', agentId: 'r-lunch', userId: MEMBER, role: 'user', displayName: 'Robin', channelUserId: '4242', status: 'active' });
   const recent = async (who: string, q = '') => {
     const r = await f.inject({ method: 'GET', url: `/v1/recent${q}`, headers: as(who) });
@@ -127,6 +123,34 @@ describe('GET /v1/recent', () => {
     const v = await world({ guestNewest: true });
     v.store.setAgentSeen(GUEST, 'r-lunch', Date.now() - 5 * 60_000);
     expect((await v.recent(GUEST)).items.find((i) => i.id === 'r-lunch')?.unread).toBe(true);
+  });
+
+  it('an owner-labelled member sees their own unread mark and last line, including while the owner has an alert', async () => {
+    const w = await world({ guestRole: 'owner' });
+    await w.settle(OWNER);
+    const seenAt = Date.now() - 5 * 60_000;
+    w.store.setAgentPendingAction('r-lunch', { type: 'bot_token' } as never);
+    for (const who of [OWNER, GUEST]) {
+      w.store.setAgentSeen(who, 'r-lunch', seenAt);
+      const list = await w.f.inject({ url: '/v1/agents', headers: as(who) });
+      expect(list.statusCode).toBe(200);
+      expect(list.json().find((a: { id: string }) => a.id === 'r-lunch').unread).toBe(who === OWNER);
+      const row = (await w.recent(who)).items.find(a => a.id === 'r-lunch');
+      expect(row).toMatchObject(who === OWNER
+        ? { unread: true, by: 'needs-you', said: 'Booked Thursday at Pasta Place' }
+        : { unread: false, line: 'You: is there a vegetarian option?', said: 'You: is there a vegetarian option?' });
+    }
+  });
+
+  it('opens web chat for an owner-labelled member and marks their newer message unread', async () => {
+    const w = await world({ guestRole: 'owner', guestNewest: true });
+    await w.settle(OWNER);
+    // The owner’s last message is older than this mark. Only the guest’s own message is newer.
+    w.store.setAgentSeen(GUEST, 'r-lunch', Date.now() - 90_000);
+    const list = await w.f.inject({ url: '/v1/agents', headers: as(GUEST) });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().find((a: { id: string }) => a.id === 'r-lunch')).toMatchObject({ role: 'user', unread: true, webChat: true });
+    expect((await w.recent(GUEST)).items[0]).toMatchObject({ unread: true, line: 'You: hello there' });
   });
 
   it('owner reads the guest\'s line under the guest\'s name when it is the newest', async () => {
@@ -230,10 +254,24 @@ describe('a machine whose agent check hangs (2026-10-04)', () => {
     // Every agent on that machine says its machine isn't answering (here the test world has one machine).
     const list = (await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as(OWNER) })).json() as Array<{ id: string; hostUnreachable?: boolean; state: string }>;
     expect(list.find((a) => a.id === 'r-ledger')!.hostUnreachable).toBe(true);
+    let gatewayConnections = 0;
+    const gateway = createServer((socket) => {
+      gatewayConnections++;
+      socket.destroy();
+    });
+    const listening = once(gateway, 'listening');
+    gateway.listen(0, '127.0.0.1');
+    await listening;
+    onTestFinished(() => new Promise<void>((resolve, reject) => {
+      gateway.close((err) => err ? reject(err) : resolve());
+    }));
+    const { port } = gateway.address() as AddressInfo;
+    w.store.rawDb().prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(port, 'gw-token', 'r-ledger');
     // Its console answers in words, at once, instead of a JSON error.
-    const ui = await w.f.inject({ method: 'GET', url: '/v1/agents/r-ledger/ui/', headers: as(OWNER) });
+    const ui = await w.f.inject({ method: 'GET', url: '/v1/agents/r-ledger/console-ui/', headers: as(OWNER) });
     expect(ui.statusCode).toBe(503);
     expect(ui.headers['content-type']).toMatch(/text\/html/);
     expect(ui.body).toMatch(/isn(&#39;|&#x27;|')t answering/);
+    expect(gatewayConnections).toBe(0);
   }, 20_000);
 });

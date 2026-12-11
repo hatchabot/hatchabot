@@ -7,7 +7,7 @@ import { controlUiHtmlAttributes, controlUiHtmlTags, controlUiScriptInsertionPoi
  * OpenClaw 2026.9 serves its Control UI for the root of the gateway: the page
  * carries `data-openclaw-control-ui-base-path=""` and every asset link is
  * absolute (`/assets/index-….js`, `/favicon.svg?v=…`). Reached through
- * `/v1/agents/<id>/ui/`, those links resolve against Hatchabot's own root,
+ * `/v1/agents/<id>/console-ui/`, those links resolve against Hatchabot's own root,
  * the app bundle never loads, and the page's watchdog reports "Control UI
  * did not start" (one agent, 2026-09-24). 2026.7 wrote relative links
  * (`./assets/…`) and worked untouched.
@@ -65,7 +65,7 @@ export const TALK_PROXY_SCRIPT = String.raw`(() => {
   const script = new URL(source, window.location.href);
   if (script.origin !== window.location.origin || !script.pathname.endsWith(suffix)) return;
   const prefix = script.pathname.slice(0, -suffix.length);
-  if (!/^\/v1\/agents\/[^/]+\/ui$/.test(prefix)) return;
+  if (!/^\/v1\/agents\/[^/]+\/console-ui$/.test(prefix)) return;
   // OpenClaw 2026.9.8 exposes its retained chat panes in light DOM. Its toggle
   // retires session ownership and local media synchronously before awaiting
   // provider cleanup. Never invoke it on an idle pane: that would start a call.

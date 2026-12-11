@@ -118,7 +118,7 @@ describe('Add, clicked twice, adds one (HB-0062)', () => {
   it('a memory-service guest key', async () => {
     const w = await makeWorld();
     const g = gate();
-    (w.provider as unknown as { hostAddresses: HostAddresses }).hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, hostAddressForAgents: async () => { await g.wait(); return '10.0.2.2'; }, agentProxySource: async () => undefined };
+    (w.provider as unknown as { hostAddresses: HostAddresses }).hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, loopbackPeers: async () => ({ rootless: true, desktop: false }), hostAddressForAgents: async () => { await g.wait(); return '10.0.2.2'; }, agentProxySource: async () => undefined };
     const add = () => w.f.inject({ method: 'POST', url: '/v1/embedder/guests', headers: as(), payload: { name: 'garage' } });
     const first = add();
     await g.entered;

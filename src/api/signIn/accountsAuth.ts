@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, scrypt as scryptCb } from 'node:crypto';
 import { promisify } from 'node:util';
-import { loopbackIsRemote, type SharedBucket } from './auth.js';
+import { loopbackIsRemote, type SharedBucket } from './signInGuards.js';
 import { isPublic, viaProxy } from '../trust.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
@@ -8,7 +8,7 @@ import type { LocalAccount } from '../../domain/types.js';
 import type { LocalAccounts } from '../../orchestrator/accounts/localAccounts.js';
 import type { Principal } from '../principal.js';
 import type { LinkSignIn } from './signinLink.js';
-import { setSessionCookie as setSessionCookieAs } from './sessionCookie.js';
+import { setSessionCookie as setSessionCookieAs, type SessionCookieEvents } from './sessionCookie.js';
 import { safeEqual } from '../../util/safeEqual.js';
 
 /**
@@ -84,6 +84,8 @@ export function passwordProblem(password: string): string | undefined {
 }
 
 export interface AccountsAuthDeps {
+  sessions: SessionCookieEvents;
+  loopbackIsRemote?: () => boolean;
   /** For what the routes read: an account, the agents and sources it still holds. */
   store: Store;
   /** Every change of an account (the accounts service's `localAccounts`). */
@@ -125,7 +127,7 @@ function isLoopback(ip: string | undefined): boolean {
  * connects from loopback on behalf of every device on the tailnet, and it
  * says so with forwarding headers. Those requests are remote.
  */
-export function onThisMachine(req: FastifyRequest): boolean {
+export function onThisMachine(req: FastifyRequest, remote = loopbackIsRemote): boolean {
   // Public traffic reaches us from 127.0.0.1 (tailscaled proxies Funnel). It
   // is judged by the listener it arrived on, before any header is looked at:
   // a stranger is never "on this machine" (trust.ts).
@@ -135,7 +137,7 @@ export function onThisMachine(req: FastifyRequest): boolean {
   if (viaProxy(req)) return false;
   // A rootless daemon's containers are loopback peers too: then nobody is
   // "on this machine" and the setup code is asked of everyone (30th audit).
-  if (loopbackIsRemote()) return false;
+  if (remote()) return false;
   if (!isLoopback(req.ip)) return false;
   const h = req.headers;
   return !h['x-forwarded-for'] && !h['forwarded'] && !h['x-forwarded-host'] && !h['tailscale-user-login'];
@@ -202,8 +204,8 @@ export function sessionAccount(store: Store, secret: Buffer, token: string | und
 }
 
 /** The session cookie (sessionCookie.ts: `__Host-` over HTTPS). */
-function setSessionCookie(reply: FastifyReply, req: FastifyRequest, value: string): void {
-  setSessionCookieAs(reply, req, value, TTL_MS / 1000);
+function setSessionCookie(sessions: SessionCookieEvents, reply: FastifyReply, req: FastifyRequest, value: string): void {
+  setSessionCookieAs(sessions, reply, req, value, TTL_MS / 1000);
 }
 
 /**
@@ -217,14 +219,14 @@ function setSessionCookie(reply: FastifyReply, req: FastifyRequest, value: strin
  * one is used, and the owner leaves with a password and a recovery code that
  * work without the provider.
  */
-export function signInLocalByLink(store: Store, accounts: Pick<LocalAccounts, 'linkClaim'>, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined): LinkSignIn {
+export function signInLocalByLink(sessions: SessionCookieEvents, store: Store, accounts: Pick<LocalAccounts, 'linkClaim'>, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined): LinkSignIn {
   if (!account) return { kind: 'refused', why: 'no-account' };
   if (account.disabled) return { kind: 'refused', why: 'disabled' };
   if (account.pwHash === '') {
     if (ownerFirstClaimFromPublic(store, req, account)) return { kind: 'refused', why: 'no-account' };
     return { kind: 'claim', ownerId: account.id, code: accounts.linkClaim(account.id) };
   }
-  setSessionCookie(reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
+  setSessionCookie(sessions, reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
   return { kind: 'session', ownerId: account.id };
 }
 
@@ -251,7 +253,8 @@ export function registerAccountRoutes(
   },
   opts: { bootstrap?: boolean } = {},
 ): void {
-  const { store, accounts, secret } = deps;
+  const { store, accounts, secret, sessions } = deps;
+  const remote = deps.loopbackIsRemote ?? loopbackIsRemote;
   const allowBootstrap = opts.bootstrap !== false;
   /**
    * Before a secret is checked off the event loop (scrypt): take a place in
@@ -304,7 +307,7 @@ export function registerAccountRoutes(
       // public route table refuses this route already; this is the second lock.
       if (isPublic(req)) return reply.code(403).send({ error: 'The first account is created on the machine itself or its private address.' });
       if (store.countLocalAccounts() > 0) return reply.code(403).send({ error: HAS_ACCOUNTS });
-      if (!onThisMachine(req) && (req.body?.setupCode ?? '').trim() !== SETUP_CODE) {
+      if (!onThisMachine(req, remote) && (req.body?.setupCode ?? '').trim() !== SETUP_CODE) {
         // One bucket for the code itself as well as the client's: a forged
         // forwarded-for only escapes the client's (night review).
         if (guard.throttled(req, SETUP_BUCKET)) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
@@ -312,7 +315,7 @@ export function registerAccountRoutes(
         return reply.code(403).send({
           error:
             'Creating the first account from another machine needs the setup code this server printed when it started. ' +
-            (loopbackIsRemote()
+            (remote()
               ? 'Find it in the server log ("first-run setup code"), or run on this machine: hatchabot accounts create <you> --host-owner'
               : 'Find it in the server log ("first-run setup code"), or create the account on the machine itself.'),
         });
@@ -335,7 +338,7 @@ export function registerAccountRoutes(
       const { id, adopted } = made;
       if (adopted > 0) app.log.warn({ ownerId: id, rows: adopted }, 'first account adopted this installation\'s data');
       const recoveryCode = recovery.code;
-      setSessionCookie(reply, req, mintSession(secret, id, hash, Date.now() + TTL_MS, store.sessionEpoch(id)));
+      setSessionCookie(sessions, reply, req, mintSession(secret, id, hash, Date.now() + TTL_MS, store.sessionEpoch(id)));
       return reply.code(201).send({ ok: true, id, username, hostOwner: true, adopted, recoveryCode });
     },
   );
@@ -370,7 +373,7 @@ export function registerAccountRoutes(
     // time: the one person nobody can send a reset link gets a recovery code
     // now, as account #1 does at bootstrap.
     const recoveryCode = store.isMachineOwner(account.id) && !account.recoveryHash ? await issueRecoveryCode(account.id) : undefined;
-    setSessionCookie(reply, req, mintSession(secret, account.id, hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
+    setSessionCookie(sessions, reply, req, mintSession(secret, account.id, hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
     return { ok: true, id: account.id, username: account.username, ...(recoveryCode ? { recoveryCode } : {}) };
   });
 
@@ -439,7 +442,7 @@ export function registerAccountRoutes(
       return reply.code(401).send({ error: 'Wrong username or password' });
     }
     release();
-    setSessionCookie(reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
+    setSessionCookie(sessions, reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
     deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return { ok: true, id: account.id, username: account.username, hostOwner: store.isMachineOwner(account.id) };
   });
@@ -533,7 +536,7 @@ export function registerAccountRoutes(
     guard.clearFailures?.(account.username, account.id);
     app.log.warn({ account: account.id }, 'account.recovered_with_code');
     // The new hash signs out every other session; this browser gets a fresh one.
-    setSessionCookie(reply, req, mintSession(secret, account.id, pw.hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
+    setSessionCookie(sessions, reply, req, mintSession(secret, account.id, pw.hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
     deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return { ok: true, username: account.username, recoveryCode, ownerId: account.id };
   });
@@ -624,7 +627,7 @@ export function registerAccountRoutes(
       }
       // Every session of that account dies with the old hash. Re-issue one for
       // the caller when it's their own, so changing it doesn't log them out.
-      if (self) setSessionCookie(reply, req, mintSession(secret, target.id, hash, Date.now() + TTL_MS, store.sessionEpoch(target.id)));
+      if (self) setSessionCookie(sessions, reply, req, mintSession(secret, target.id, hash, Date.now() + TTL_MS, store.sessionEpoch(target.id)));
       return { ok: true };
     },
   );

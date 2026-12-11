@@ -34,14 +34,6 @@ export interface ConsoleSocket {
   close(): void;
 }
 
-export interface ConsoleSocketsApi {
-  /** Re-judge every open socket now; closes those no longer allowed. Returns how many it closed. */
-  revalidate(): number;
-  /** Close one person's sockets whatever their standing (their second factor was reset or removed). */
-  closeFor(ownerId: string, opts?: { publicOnly?: boolean }): number;
-  size(): number;
-}
-
 export class ConsoleSockets {
   private readonly open = new Set<ConsoleSocket>();
 

@@ -20,7 +20,7 @@ import { type ProvisionDeps, defaultSleep } from './provisionDeps.js';
  * hold the agent hostage, so failures are logged and the run is capped.
  */
 export async function runRebuildHook(
-  deps: ProvisionDeps,
+  deps: Pick<ProvisionDeps, 'store' | 'provider'>,
   agentId: string,
   runtimeRef: string,
   log: (event: string, detail: Record<string, unknown>) => void,
@@ -50,7 +50,7 @@ export async function runRebuildHook(
  * start, as a rebuild runs it. Best-effort: still owed if it never answers.
  */
 export async function runOwedRebuildHook(
-  deps: ProvisionDeps,
+  deps: Pick<ProvisionDeps, 'store' | 'provider' | 'sleep'>,
   agentId: string,
   runtimeRef: string,
   log: (event: string, detail: Record<string, unknown>) => void,

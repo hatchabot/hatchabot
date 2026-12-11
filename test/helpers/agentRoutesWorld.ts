@@ -1,12 +1,7 @@
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../src/store/store.js';
-import { MockProvider } from '../../src/providers/mockProvider.js';
-import { registerRoutes } from '../../src/api/routes.js';
-import type { SecretStore } from '../../src/secrets/secretStore.js';
+import { testWorld } from './testWorld.js';
 
 /**
  * The app's routes on a store in memory, owner 'user-owner', with a local
@@ -21,13 +16,6 @@ const OWNER = 'user-owner';
 
 export const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 export const deferred = () => { let resolve!: (v?: unknown) => void; const promise = new Promise<unknown>((r) => { resolve = r; }); return { promise, resolve }; };
 
 export const dirs: string[] = [];
@@ -39,10 +27,7 @@ export const tempDir = (prefix: string) => { const d = mkdtempSync(join(tmpdir()
 type Released = Array<{ accountId: string; agentId?: string }>;
 
 export async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, secrets, provider, f, register } = testWorld({ localOwner: OWNER });
   store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud' as never, provider: 'mock', name: 'garage runner', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-5', models: ['claude-haiku-4-5'], secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', 'made-up-key');
@@ -54,8 +39,7 @@ export async function world() {
     release: async (accountId: string, o?: { agentId?: string }) => { released.push({ accountId, agentId: o?.agentId }); },
     syncDisplayName: async () => {},
   };
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel } as never);
+  await register({ channel: channel as never });
   closers.push(() => f.close());
   const agent = async (id: string, extra: Record<string, unknown> = {}) => {
     store.insertAgent({ id, ownerId: OWNER, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: `mock://${id}`, persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra } as never);

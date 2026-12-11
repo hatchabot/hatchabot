@@ -3,15 +3,18 @@
  * the registry at each build, and what is recorded once a provider has
  * accepted it (recordApplied). (HB-1620: this was in lifecycle/provision.ts.)
  */
-import { ensureOpsServer } from '../../ops/opsServer.js';
+import { envSettings } from '../../config/envCatalog.js';
+import { serviceEnvironment } from '../../config/liveSettings.js';
+import { hasLineBreak, keptFromClient, reservedEnvProblem } from '../../domain/envPolicy.js';
 import { claudePlanAllowed, CLAUDE_PLAN_HOSTED } from '../../config/claudePlan.js';
 import { clearOpsDrift } from '../../ops/opsDrift.js';
 import { randomBytes } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
 import { basename } from 'node:path';
 import type { Store } from '../../store/store.js';
-import { type ChannelRooms, type OpenClawConfigPatch, type RuntimeSpec, ProviderError } from '../../providers/provider.js';
-import { DOORMAN_EMBED_PORT } from '../../ops/doorman.js';
+import { renderSeedScript } from '../../openclaw/seedScript.js';
+import { type ChannelRooms, type OpenClawConfigPatch, type RuntimeSpec, type ProvisionSpec, ProviderError } from '../../providers/provider.js';
+import { DOORMAN_EMBED_PORT } from '../../providers/doorman.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 import { GOG_HOME } from '../google/googleConnections.js';
 import { channelTimeoutEnv } from '../channels/channelTimeout.js';
@@ -29,6 +32,7 @@ import { effectiveModel, modelProviderOf } from '../../domain/modelRefs.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import type { ProvisionDeps } from './provisionDeps.js';
+import { DockerHeldError, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 
 /**
  * Renders the full RuntimeSpec for an agent from its current registry state.
@@ -42,7 +46,7 @@ export async function buildRuntimeSpec(
   // mid-move can't strand the record on a host that has no data yet) — this
   // overrides which host the spec resolves against, without a store mutation.
   hostOverride?: Host,
-): Promise<RuntimeSpec> {
+): Promise<ProvisionSpec> {
   const { store, secrets } = deps;
   const agent = store.getAgent(agentId);
   if (!agent) throw new Error(`No such agent: ${agentId}`);
@@ -226,10 +230,21 @@ export async function buildRuntimeSpec(
   // values are secrets; fetch them here. The managed AI credentials are spread
   // AFTER these below, so a same-named var can never shadow the agent's own AI
   // auth (the API also refuses those names up front).
+  // A value with a line break goes to the docker client as a bare `-e NAME`,
+  // filled from the client's own environment (#withEnvFile): one under a name
+  // the agent may not have, one the client reads, or one the client has
+  // already (HOME, LD_PRELOAD: rows an older release could store) is left out
+  // and said, so it never becomes the client's own setting (HB-1727). One-line
+  // values go in the env file only the container reads, as before.
   const perAgentEnv: Record<string, string> = {};
+  const clientEnv = serviceEnvironment();
+  const leftOut: string[] = [];
   for (const e of store.listAgentEnv(agentId)) {
-    perAgentEnv[e.name] = await secrets.get(e.secretRef);
+    const value = await secrets.get(e.secretRef);
+    if (hasLineBreak(value) && (keptFromClient(e.name, clientEnv) || reservedEnvProblem(e.name))) { leftOut.push(e.name); continue; }
+    perAgentEnv[e.name] = value;
   }
+  if (leftOut.length) deps.log?.('runtime.env_left_out', { agentId, names: leftOut.join(', ') });
   // Agent-to-agent: an agent granted peers gets its call token + the address it
   // reaches the control plane on, so its `call-agent` tool can consult them.
   const peerIds = store.listAgentPeers(agentId);
@@ -240,12 +255,22 @@ export async function buildRuntimeSpec(
     // machine at, and the port this instance listens on (several instances
     // share a rootless host, each on its own port).
     perAgentEnv.HATCHABOT_INTERNAL_URL = process.env.HATCHABOT_INTERNAL_URL
-      ?? `http://${(await deps.provider.hostAddresses?.hostAddressForAgents()) ?? '172.17.0.1'}:${Number(process.env.PORT) || 8080}`;
+      ?? `http://${(await deps.provider.hostAddresses?.hostAddressForAgents()) ?? '172.17.0.1'}:${envSettings.appPort.read()}`;
   }
   // The management agent: a fresh propose-only key on every build, and the
   // address of the ops server — its tools and its only way to its AI provider.
   let ops: { mcpUrl: string; token: string; proxyUrl: string; host: string } | undefined;
   if (agent.ops) {
+    // Hatchabot's door listens on THIS machine's loopback, and the agent
+    // reaches it through its doorman — the one arrangement that works the same
+    // on Linux and on Docker Desktop, where the host cannot listen on a Docker
+    // address at all (docs/ops-agent-design.md). The door is the process's
+    // own, built with its handlers (HB-1654), and opened before the manager's
+    // keys are minted: a door that cannot open (NO_OPS_DOOR, a machine that
+    // cannot bind) leaves nothing of this build behind. The door reads where
+    // to listen from this machine itself, and an open door is reused as it is
+    // (HB-1716).
+    const at = await deps.opsDoor.open(deps.provider);
     const token = randomBytes(32).toString('base64url');
     // The doorman's own key: what it says first on every connection to the
     // door, so the door knows a doorman from any other container on a host
@@ -258,11 +283,6 @@ export async function buildRuntimeSpec(
     // that changes it can restart it instead of leaving it describing tools it
     // no longer has. Keyed on the list, not the version (review, 2026-09-29).
     store.setAppliedAppVersion(agentId, opsToolsFingerprint());
-    // Hatchabot's door listens on THIS machine's loopback, and the agent
-    // reaches it through its doorman — the one arrangement that works the same
-    // on Linux and on Docker Desktop, where the host cannot listen on a Docker
-    // address at all (docs/ops-agent-design.md).
-    const at = await ensureOpsServer([await deps.provider.hostAddresses?.hostGatewayAddress()]);
     // The memory search door, when the manager uses the shared service: its
     // port rides on the doorman, and the agent is pointed at the doorman.
     const embedUrl = embed ? (() => { try { return new URL(embed.baseUrl); } catch { return undefined; } })() : undefined;
@@ -311,7 +331,8 @@ export async function buildRuntimeSpec(
   }
   const seedFiles = store.getAgentSeed(agentId);
   const limits = agentMemoryLimits(store, agent);
-  const spec: RuntimeSpec = {
+  const spec: ProvisionSpec = {
+    renderSeedScript,
     agentId,
     slug: agent.slug,
     onSetupWarning: (step) => deps.log?.('runtime.setup_warning', { agentId, step }),
@@ -539,11 +560,16 @@ export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec)
  * after a restart: the same second provision Import and Move use.
  */
 export async function reapplyCurrentSettings(deps: ProvisionDeps, agentId: string): Promise<void> {
+  // Held while this machine's Docker has none of its agents, or its own
+  // volume is not there (asked once, HB-1739): refused, no volume made. A
+  // restore that put its volume back lets the hold go (HB-1733).
+  { const held = await volumeHoldLeft(deps.store, deps.provider, agentId); if (held) throw new DockerHeldError(held.words); }
   // A build that was never accepted: its memory-search decision must not be
   // stamped by a later model change (2026-10-09).
-  let spec: RuntimeSpec;
+  let spec: ProvisionSpec;
   try { spec = await buildRuntimeSpec(deps, agentId); await deps.provider.provision(spec); }
   catch (err) { forgetEmbedDecision(agentId); throw err; }
+  volumeMade(deps.store, agentId);
   recordApplied(deps.store, agentId, spec);
 }
 

@@ -6,6 +6,7 @@
 #   ./scripts/uninstall.sh --purge --backups --yes
 #   ./scripts/uninstall.sh --installed  # the install the service runs, from another clone
 #   ./scripts/uninstall.sh --purge --forget-runners  # …though agents on a runner keep running there
+#   ./scripts/uninstall.sh --purge-anyway  # --purge, though Docker has none of the agents its database names
 #
 # Without --purge NOTHING you would miss is deleted: agent volumes (memory,
 # files, members), the database, the backups and the runtime image all stay,
@@ -21,15 +22,16 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 HERE="$REPO"  # this script's own clone, where its helpers are (REPO can become the service's install, below)
 
-PURGE=0; BACKUPS=0; ASSUME_YES=0; INSTALLED=0; FORGET_RUNNERS=0
+PURGE=0; BACKUPS=0; ASSUME_YES=0; INSTALLED=0; FORGET_RUNNERS=0; PURGE_ANYWAY=0
 for arg in "$@"; do
   case "$arg" in
     --purge) PURGE=1 ;;
+    --purge-anyway) PURGE=1; PURGE_ANYWAY=1 ;;
     --backups) BACKUPS=1 ;;
     --installed) INSTALLED=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
     --forget-runners) FORGET_RUNNERS=1 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)"; exit 2 ;;
   esac
 done
@@ -115,6 +117,15 @@ SHELL_DB=""; SHELL_DB_NAME=""
 for v in $(compgen -A variable HATCHABOT_ 2>/dev/null) $(compgen -A variable AGENTCLAW_ 2>/dev/null); do
   case "${v#*_}" in SECRET_KEY|DB|BACKUP_DIR|PREFIX|IMAGE|AGENT_NETWORK) IGNORED="$IGNORED $v" ;; esac
   case "$v" in HATCHABOT_DB|AGENTCLAW_DB) [ -n "$SHELL_DB" ] || { SHELL_DB="${!v}"; SHELL_DB_NAME="$v"; } ;; esac
+  unset "$v"
+done
+# And the shell's daemon: the service has the one .env names (or the context
+# its start pinned, below), never this shell's. A DOCKER_CONTEXT exported
+# here beat the service's record, and --purge asked a Docker the agents are
+# not on (HB-1728 review), as `hatchabot upgrade-image` once built on one (HB-1354).
+for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG; do
+  [ -n "${!v+x}" ] || continue
+  IGNORED="$IGNORED $v"
   unset "$v"
 done
 [ -z "$IGNORED" ] || printf 'Note: not using%s from this shell — %s and its defaults decide, as they do for the service.\n' "$IGNORED" "$ENV_DIR/.env"
@@ -217,24 +228,41 @@ PREFIX="${HATCHABOT_PREFIX:-hatchabot}"
 # a legacy pre-slug ref (docker://<short id>) is agentclaw-<short> and
 # agentclaw-vol-<short>. The bare id was looked up, found nothing, and such
 # agents were "none running" while they ran, and orphaned by a purge (HB-0282).
+# `agent_names local`: only the agents that should be on this machine's
+# Docker, not deleted (the app removed their runtime first) and not on a
+# runner (HB-1728 review 2).
 agent_names() {
   [ -f "$DB_PATH" ] && [ -d "$REPO/node_modules/better-sqlite3" ] || return 0
   (cd "$REPO" && node -e '
     const db = require("better-sqlite3")(process.argv[1], { readonly: true });
     const P = process.argv[2];
-    for (const r of db.prepare("SELECT runtime_ref FROM agents WHERE runtime_ref IS NOT NULL").all()) {
+    let rows = db.prepare("SELECT * FROM agents WHERE runtime_ref IS NOT NULL").all();
+    if (process.argv[3] === "local") {
+      const has = (t, c) => !!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(t, c);
+      const hosts = new Map(has("agents", "host_id") && has("hosts", "settings") ? db.prepare("SELECT id, settings FROM hosts").all().map((h) => [h.id, h.settings]) : []);
+      rows = rows.filter((r) => {
+        if (r.state === "DELETED") return false;
+        let s = {}; try { s = JSON.parse(hosts.get(r.host_id)) || {}; } catch {}
+        return !(typeof s.dockerHost === "string" && s.dockerHost.trim());
+      });
+    }
+    for (const r of rows) {
       const s = String(r.runtime_ref);
       const n = s.replace(/^\w+:\/\//, "");
       if (!s.startsWith("docker://") || n.startsWith(P + "-") || n.startsWith("agentclaw-")) { console.log(n + " " + n + "-vol"); continue; }
       const p = P === "hatchabot" ? "agentclaw" : P;
       console.log(p + "-" + n.slice(0, 12) + " " + p + "-vol-" + n.slice(0, 12));
-    }' "$DB_PATH" "$PREFIX" 2>/dev/null)
+    }' "$DB_PATH" "$PREFIX" "${1:-}" 2>/dev/null)
 }
 # Its exit status counts too: a database the module cannot open (a Node major
 # upgrade breaks the native build) printed nothing, which read as "no agents"
 # — "none running" with agents still up, or a purge that orphaned every
 # volume (night review, 2026-09-28).
 if AGENT_REFS="$(agent_names)"; then DB_READ=1; else DB_READ=0; AGENT_REFS=""; fi
+# This machine's live agents, each "<container> <volume>": the ones a purge
+# must find on the Docker it asks (HB-1728 review 2). Not read: every agent.
+LOCAL_REFS="$(agent_names local)" || LOCAL_REFS="$AGENT_REFS"
+LOCAL_N="$(printf '%s\n' "$LOCAL_REFS" | grep -c .)" || LOCAL_N=0
 # Whether there was a database to name the agents at all: with none, a purge
 # removes none of them, and must not end by saying they are gone.
 if [ -f "$DB_PATH" ]; then DB_FOUND=1; else DB_FOUND=0; fi
@@ -281,6 +309,24 @@ if [ -n "$RUNNERS" ] && [ "$PURGE" = 1 ] && [ "$FORGET_RUNNERS" != 1 ]; then
   echo "--purge would delete the only record of them, and the key to their data, and leave them running there."
   echo "  Delete them in the app first (or move them to this machine), then purge again."
   echo "  To purge anyway and leave them running where they are: add --forget-runners."
+  exit 2
+fi
+# This install's docker calls go to the Docker its service pinned at its
+# start (service_docker_context, scripts/service-env.sh), unless .env sets
+# DOCKER_HOST or DOCKER_CONTEXT: after Docker Desktop opened on Linux and made
+# its context current, the docker CLI's has none of its agents, and a --purge
+# removed none of them but deleted the database that named them (HB-1728).
+# A record this client cannot use (run as another user, whose docker config
+# lacks that context; a context removed since) says the agents are on a
+# Docker this run cannot reach: a --purge of agents refuses, as for a Docker
+# that does not answer, unless --purge-anyway (HB-1728 review).
+CONTEXT_STOPS=""
+if [ "$PURGE" = 1 ] && [ "$PURGE_ANYWAY" != 1 ] && [ "$LOCAL_N" -gt 0 ]; then CONTEXT_STOPS="so --purge stops here (below)."; fi
+if ! service_docker_context "$DB_PATH" "$CONTEXT_STOPS" && [ -n "$CONTEXT_STOPS" ]; then
+  echo "The docker context Hatchabot's service pinned at its start, where its agents are, is in $DB_PATH.docker-context, and the docker client here cannot use it (above)."
+  echo "--purge would ask another Docker, find none of this install's $LOCAL_N agent$([ "$LOCAL_N" = 1 ] || echo s) on this machine there, and delete the database and .env, the only record of them and the key to their data. Refusing."
+  echo "  Run this as the user Hatchabot runs as (its docker client has that context), or name the Docker its agents are on in $ENV_DIR/.env (DOCKER_CONTEXT=<a context of this client> or DOCKER_HOST=…), then run this again."
+  echo "  If its agents are gone from this machine for good: --purge-anyway."
   exit 2
 fi
 # Docker must answer before anything is taken away. A daemon that was down (or
@@ -398,6 +444,44 @@ backup_sets() {
   done
   echo "$n"
 }
+
+# The Docker asked: by .env's DOCKER_HOST or DOCKER_CONTEXT, the service's
+# record, or the docker CLI's current context.
+asked_docker() {
+  if [ -n "${DOCKER_HOST:-}" ]; then printf 'DOCKER_HOST=%s' "$DOCKER_HOST"; return 0; fi
+  local c="${DOCKER_CONTEXT:-}"
+  [ -n "$c" ] || c="$(docker context inspect --format '{{.Name}}' 2>/dev/null)" || c=""
+  printf 'the docker context "%s"' "${c:-?}"
+}
+# A Docker that answers and lacks any of this install's agents on this
+# machine (neither its container nor its volume is there) is not where they
+# all are: Docker Engine and Docker Desktop on one machine, another context,
+# another user's docker config. A --purge read that as "nothing to remove"
+# and deleted the database and .env, the only record of them and the key to
+# their data (HB-1728 review). One agent found was not enough: an empty
+# volume made under its name on the other Docker (a Retry after Hatchabot
+# moved there) let the purge through for the rest (review 2). So each agent
+# is looked for, and the purge refuses, naming the missing ones and the
+# Docker it asked, unless --purge-anyway. A lookup that fails is left to the
+# purge's own (it keeps the database then); a Docker that does not answer at
+# all is refused above (audit #024).
+if [ "$PURGE" = 1 ] && [ "$PURGE_ANYWAY" != 1 ] && [ "$LOCAL_N" -gt 0 ] && [ "$DOCKER_OK" = 1 ]; then
+  MISSING=""
+  while read -r c v; do
+    [ -n "$c" ] || continue
+    fc="$(docker ps -aq --filter "name=^/$c$" 2>/dev/null </dev/null)" || continue
+    fv="$(docker volume ls -q --filter "name=^$v$" 2>/dev/null </dev/null)" || continue
+    [ -n "$fc$fv" ] || MISSING="$MISSING $c"
+  done <<<"$LOCAL_REFS"
+  if [ -n "$MISSING" ]; then
+    echo "Docker answered on $(asked_docker), and $(wc -w <<<"$MISSING" | tr -d ' ') of this install's $LOCAL_N agent$([ "$LOCAL_N" = 1 ] || echo s) on this machine have neither a container nor a volume there:"
+    for c in $MISSING; do echo "  · $c"; done
+    echo "They may be on another Docker (Docker Engine and Docker Desktop each have their own: docker context ls), and --purge would delete the database and .env, the only record of them and the key to their data. Refusing."
+    echo "  If they are on another Docker: name it in $ENV_DIR/.env (DOCKER_CONTEXT=… or DOCKER_HOST=…), then run this again."
+    echo "  If they are gone from this machine for good (or never started): --purge-anyway."
+    exit 2
+  fi
+fi
 
 say "This install"
 echo "  repo:      $REPO"
@@ -653,6 +737,11 @@ if [ "$PURGE" = 1 ]; then
     echo
     echo "Docker stopped answering part-way, so some of this install's containers or volumes may still be there."
     echo "Kept the database ($DB_PATH) and $ENV_DIR/.env: they are the map to them. Start Docker and run this again."
+    # Their volumes went (each one listed was removed): the next run finds
+    # none of them, and refuses but for --purge-anyway (HB-1728 review 2).
+    if [ -n "${VOLS:-}" ] && [ -z "${VOLS_LEFT:-}" ]; then
+      echo "This run removed every volume of theirs it listed, so the next run may find none of them on this Docker and refuse: run it as ./scripts/uninstall.sh --purge-anyway once Docker answers."
+    fi
     exit 1
   fi
   # Nor while an agent still runs: they are its map and its key (HB-0343).
@@ -814,7 +903,7 @@ if [ "$PURGE" = 1 ]; then
     for e in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
       { [ -e "$e" ] || [ -L "$e" ]; } || continue
       n="${e##*/}"
-      case "$n" in "$DB_NAME"|"$DB_NAME-wal"|"$DB_NAME-shm"|"$DB_NAME-journal"|"$DB_NAME.lock"|"$DB_NAME.rolled-back"|"$DB_NAME.rolled-back.prev"|"$DB_NAME.rolled-back.tmp"|"$DB_NAME.uses-this-folder"|"$DB_NAME".uses-this-folder.*.tmp|"$DB_NAME".from-*|"$DB_NAME".schema-work.*) continue ;; esac
+      case "$n" in "$DB_NAME"|"$DB_NAME-wal"|"$DB_NAME-shm"|"$DB_NAME-journal"|"$DB_NAME.lock"|"$DB_NAME.rolled-back"|"$DB_NAME.rolled-back.prev"|"$DB_NAME.rolled-back.tmp"|"$DB_NAME.uses-this-folder"|"$DB_NAME".uses-this-folder.*.tmp|"$DB_NAME".from-*|"$DB_NAME".schema-work.*|"$DB_NAME.docker-context"|"$DB_NAME".docker-context.*.tmp) continue ;; esac
       [ "$n" = "$KEEP_TOP" ] && continue
       case " $BESIDE_DB " in *" $n "*) continue ;; esac
       if [ -L "$e" ]; then continue   # removing the folder takes the link, not what it leads to
@@ -857,14 +946,16 @@ if [ "$PURGE" = 1 ]; then
   # off as it was written, .part; HB-1634): this install's database too,
   # never another's to keep, said with it. And the markers a start keeps
   # beside the database while it copies it and changes its form
-  # (<database>.schema-work.<pid>, with its .tmp), left by one cut off.
+  # (<database>.schema-work.<pid>, with its .tmp), left by one cut off. And
+  # the docker context its start pinned (<database>.docker-context, with the
+  # .<pid>.tmp of one cut off as it wrote it; HB-1728).
   rm_db() {
     local f mid had=0 left=""
     for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" "$DB_PATH".from-*; do
       { [ -e "$f" ] || [ -L "$f" ]; } || continue
       had=1; rm -f "$f" 2>/dev/null || left="$left $f"
     done
-    for f in "$DB_PATH.lock" "$DB_PATH.rolled-back" "$DB_PATH.rolled-back.prev" "$DB_PATH.rolled-back.tmp" "$DB_PATH.uses-this-folder" "$DB_PATH".uses-this-folder.*.tmp "$DB_PATH".schema-work.*; do
+    for f in "$DB_PATH.lock" "$DB_PATH.rolled-back" "$DB_PATH.rolled-back.prev" "$DB_PATH.rolled-back.tmp" "$DB_PATH.uses-this-folder" "$DB_PATH".uses-this-folder.*.tmp "$DB_PATH".schema-work.* "$DB_PATH.docker-context" "$DB_PATH".docker-context.*.tmp; do
       { [ -e "$f" ] || [ -L "$f" ]; } || continue
       case "$f" in
         "$DB_PATH".uses-this-folder.*.tmp)
@@ -872,6 +963,9 @@ if [ "$PURGE" = 1 ]; then
           case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
         "$DB_PATH".schema-work.*)
           mid="${f#"$DB_PATH".schema-work.}"; mid="${mid%.tmp}"
+          case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
+        "$DB_PATH".docker-context.*.tmp)
+          mid="${f#"$DB_PATH".docker-context.}"; mid="${mid%.tmp}"
           case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
       esac
       rm -f "$f" 2>/dev/null || left="$left $f"

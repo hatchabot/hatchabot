@@ -1,4 +1,4 @@
-import type { Store } from '../../store/store.js';
+import type { AccountStore } from '../../store/accountStore.js';
 
 /**
  * The security record and what ends a sign-in (docs/public-access.md;
@@ -7,9 +7,8 @@ import type { Store } from '../../store/store.js';
  * sign-in link spent. The routes (src/api/signIn/, src/api/machine/reachRoutes.ts)
  * ask who may and word the answer; each of these changes is an operation here.
  *
- * No state and no timer: built by the sign-in (`registerAuth`,
- * src/api/signIn/auth.ts) for its own routes, and by `createAccounts` for the
- * rest of the app (`ctx.accounts.security`). Nothing here knows about HTTP.
+ * The sign-in and the machine's Security panel share one instance. It owns
+ * no state or timer. Nothing here knows about HTTP.
  */
 export interface Security {
   /**
@@ -38,7 +37,7 @@ export interface Security {
   spendSigninLink(nonce: string, sub: string, keepUntilMs: number, now: number): boolean;
 }
 
-type SecurityStore = Pick<Store, 'recordSecurity' | 'markSecurityNoticeSeen' | 'bumpSessionEpoch' | 'revokePersonalCliTokens' | 'forgetDevices' | 'spendSigninNonce'>;
+type SecurityStore = Pick<AccountStore, 'recordSecurity' | 'markSecurityNoticeSeen' | 'bumpSessionEpoch' | 'revokePersonalCliTokens' | 'forgetDevices' | 'spendSigninNonce'>;
 
 export function createSecurity(deps: { store: SecurityStore }): Security {
   const { store } = deps;

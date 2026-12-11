@@ -2,12 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import { probeGitSource, type GitProbeRunner } from '../src/orchestrator/apps/gitSource.js';
 import { until } from './helpers/until.js';
 
@@ -17,13 +12,6 @@ import { until } from './helpers/until.js';
  * The git command is substituted here, so no test reaches a git host.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 const tmps: string[] = [];
@@ -31,13 +19,11 @@ const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'dsc-')); tmps.push(d);
 afterEach(() => { while (tmps.length) { const d = tmps.pop()!; try { chmodSync(d, 0o755); } catch {} rmSync(d, { recursive: true, force: true }); } });
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
   return { store, secrets, f };
 }
 

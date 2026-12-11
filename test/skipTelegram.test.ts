@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * The pool is empty and there is no spare token: an agent parked on "paste a
@@ -13,13 +9,12 @@ const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function box() {
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   store.insertAgent({ id: 'lunch', ownerId: OWNER, name: 'Lunch Picker', slug: 'lunch-picker', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: false, createdAt: 'now', updatedAt: 'now' } as never);
   store.setAgentPendingAction('lunch', { type: 'bot_token', instructions: 'paste it' } as never);
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
   return { store, f };
 }
 

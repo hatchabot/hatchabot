@@ -14,7 +14,7 @@ import { randomInt } from 'node:crypto';
  * (EADDRINUSE on CI). So the port comes from a band below that range, which
  * the kernel never hands out by itself, above the agents' gateway ports
  * (HATCHABOT_GATEWAY_PORT_BASE, 19100 up), and below the fixed ports the
- * smoke-adopt live test uses on the same machine (scripts/smoke-adopt-full.ts:
+ * smoke-adopt live test uses on the same machine (scripts/smoke-adopt-scenario.ts:
  * gateways from 29100, memory search 28093). It is checked free before it is
  * returned. Another test choosing the same port in the same moment is still
  * possible, so whatever opens it chooses again when it was taken (onFreePort).

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { BrowserPanels, PANEL_MAX_OPS, panelAddress, panelCommands, panelSize, panelTransportOk, type PanelEvent } from '../src/orchestrator/console/browserPanel.js';
 import { channelFromChild, PANEL_CDP_METHODS, PANEL_RELAY_SOURCE, type BrowserPanelChannel } from '../src/providers/browserPanelRelay.js';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import * as security from '../src/orchestrator/accounts/security.js';
 import { mintSession } from '../src/api/signIn/accountsAuth.js';
 import { publicApp } from './helpers/publicApp.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -372,8 +372,8 @@ describe('a connection fit to type a password on', () => {
 });
 
 describe('the routes', () => {
-  async function ready(): Promise<{ w: World; relay: () => World['provider']['panelRelays'][number] }> {
-    const w = await makeWorld();
+  async function ready(accountSecret?: Buffer): Promise<{ w: World; relay: () => World['provider']['panelRelays'][number] }> {
+    const w = await makeWorld(undefined, 0, { accountSecret });
     await seedRunningAgent(w);
     (w.store as unknown as { db: Database.Database }).db.prepare(`UPDATE agents SET browser = 1 WHERE id = 'a1'`).run();
     w.provider.browsers.set('a1', true);
@@ -499,6 +499,24 @@ describe('the routes', () => {
     } finally { await w.f.close(); }
   });
 
+  it('refuses an admitted open held before its handler when shutdown stops the panels', async () => {
+    const { w } = await ready();
+    let release!: () => void, reached!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { reached = resolve; });
+    w.f.addHook('preHandler', async () => { reached(); await held; });
+    try {
+      const opening = open(w);
+      await entered;
+      const stopped = w.routes!.stop();
+      release();
+      const response = await opening;
+      expect(response.statusCode, response.body).toBe(503);
+      expect(w.provider.panelRelays).toHaveLength(0);
+      await stopped;
+    } finally { release(); await w.routes!.stop(); w.db!.close(); }
+  });
+
   it('ends an existing stream before sending a frame after ownership changes (HB-0700)', async () => {
     const { w, relay } = await ready();
     try {
@@ -527,13 +545,23 @@ describe('the routes', () => {
   });
 
   const signedIn = async () => {
-    const r = await ready();
     const secret = Buffer.alloc(32, 5);
+    const r = await ready(secret);
     r.w.store.insertLocalAccount({ id: r.w.owner, username: 'owner', pwHash: 'fixture-hash', pwSalt: 'fixture-salt', hostOwner: true, disabled: false, createdAt: 'now' });
-    await registerAuth(r.w.f, { mode: 'accounts', store: r.w.store, secret, cliTokenOwner: (t) => r.w.store.ownerForCliToken(t) });
     const cookie = `hatchabot_session=${mintSession(secret, r.w.owner, 'fixture-hash', Date.now() + 3_600_000)}`;
     return { ...r, cookie };
   };
+
+  it('builds the signed-in panel with the same security service as the routes', async () => {
+    const build = vi.spyOn(security, 'createSecurity');
+    try {
+      const { w } = await signedIn();
+      try {
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(w.routes!.services.accounts.security).toBe(build.mock.results[0]!.value);
+      } finally { await w.f.close(); }
+    } finally { build.mockRestore(); }
+  });
 
   it('checks the browser session again after a slow listing (HB-0700)', async () => {
     const { w, cookie } = await signedIn();
@@ -631,10 +659,10 @@ describe('the routes', () => {
 
   it('ends a public stream before another frame when its second-factor pass is revoked (HB-0700)', async () => {
     const provider = new MockProvider();
-    const h = await publicApp({ fullRoutes: true, routeDeps: { providers: new Map([['mock', provider]]) } });
+    const h = await publicApp({ fullRoutes: true, provider });
     try {
       const owner = await h.addAccount('owner', { owner: true });
-      await h.app.publicAccess!.evaluate();
+      await h.sessions.publicAccess.evaluate();
       const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'garden', workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} });
       await provider.start(runtimeRef);
       h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Garden', slug: 'garden', state: 'RUNNING', hostId: h.store.localHostId()!, aiProfileId: 'p1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
@@ -645,7 +673,7 @@ describe('the routes', () => {
       expect(opened.status, JSON.stringify(opened.json)).toBe(201);
       const stream = h.pub(`/v1/agents/a1/browser/panel/${opened.json.panel}/stream`, { jar });
       await new Promise((r) => setTimeout(r, 30));
-      h.app.publicAccess!.secondFactorsChanged(owner.id);
+      h.sessions.publicAccess.secondFactorsChanged(owner.id);
       provider.panelRelays.at(-1)!.emit({ method: 'Page.screencastFrame', params: { data: FRAME, sessionId: 7, metadata: { deviceWidth: 1000, deviceHeight: 700 } } });
       const res = await stream;
       expect(res.status).toBe(200);

@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { ghProjection } from './helpers/ghProjection.js';
 import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
@@ -33,15 +34,62 @@ function world() {
   const bin = join(root, 'bin'); mkdirSync(bin);
   const log = join(root, 'gh.log');
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
-echo "gh $*" >> ${JSON.stringify(log)}
+set -eu -o pipefail
+echo "gh $*" >> "${log}"
+${ghProjection}
+[ "$1 $2" = "run list" ] || exit 1
 ci="\${HB_CI:-success}"
-case "$1 $2" in
-  "run list")
-    case "$ci" in late:*) n=$(cat ${JSON.stringify(log)}.ci 2>/dev/null || echo 0); echo $((n+1)) > ${JSON.stringify(log)}.ci; if [ "$n" -ge 2 ]; then echo "4242 completed \${ci#late:}"; fi ;; none) ;; pr-only) case "$*" in *"--event push"*) ;; *) echo "4243 completed success" ;; esac ;; running:*) n=$(cat ${JSON.stringify(log)}.ci 2>/dev/null || echo 0); echo $((n+1)) > ${JSON.stringify(log)}.ci; if [ "$n" -ge 2 ]; then echo "4242 completed \${ci#running:}"; else echo "4242 in_progress "; fi ;; *) echo "4242 completed $ci" ;; esac ;;
-  *) exit 1 ;;
+field() {
+  local name="$1"; shift
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = "$name" ]; then echo "$2"; return; fi
+    shift
+  done
+  return 1
+}
+sha=$(field --commit "$@")
+# A different full SHA with the same 39-character prefix as the candidate.
+other_sha() {
+  local digit=0
+  [[ "$sha" != *0 ]] || digit=1
+  echo "\${sha%?}$digit"
+}
+status=completed; conclusion=success
+case "$ci" in
+  none) echo '[]' | project "$@"; exit ;;
+  pr-only)
+    if [ "$(field --event "$@")" = push ]; then echo '[]' | project "$@"; exit; fi ;;
+  no-answer) exit 0 ;;
+  no-conclusion) conclusion="" ;;
+  wrong-commit) sha=$(other_sha) ;;
+  late:*|running:*)
+    count="${root}/polls-$ci"
+    n=$(cat "$count" 2>/dev/null || echo 0)
+    echo $((n+1)) > "$count"
+    if [ "$n" -ge 2 ]; then
+      conclusion="\${ci#*:}"
+      if [ "$conclusion" = wrong-commit ]; then sha=$(other_sha); conclusion=success; fi
+    elif [[ "$ci" = late:* ]]; then echo '[]' | project "$@"; exit
+    else status=in_progress; conclusion=""; fi ;;
+  clock:*)
+    if [ "$ci" = clock:stalled-first ]; then exec /bin/sleep 6
+    elif [ "$ci" = clock:first ]; then echo 10 > "$HB_CLOCK"
+    elif [ "$(cat "$HB_CLOCK")" = 0 ]; then
+      if [ "$ci" = clock:missing ]; then echo '[]' | project "$@"; exit; fi
+      status=in_progress; conclusion=""
+    elif [ "$ci" = clock:stalled ]; then
+      # This poll's clock has one second remaining. A stuck gh cannot return.
+      exec /bin/sleep 6
+    else
+      echo $(( $(cat "$HB_CLOCK") + 2 )) > "$HB_CLOCK"
+    fi ;;
+  *) conclusion="$ci" ;;
 esac
+echo "$sha" >> "${root}/reported-heads"
+jq -n --arg sha "$sha" --arg status "$status" --arg conclusion "$conclusion" \
+  '[{databaseId:4242, headSha:$sha, status:$status, conclusion:$conclusion}]' | project "$@"
 `, { mode: 0o755 });
-  const env = scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_DEV_SLUG: 'example-owner/example-dev', HATCHABOT_DISPATCH_POLL: '0', HATCHABOT_CI_APPEAR_SECS: '2' });
+  const env = scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_DEV_SLUG: 'example-owner/example-dev', HATCHABOT_DISPATCH_POLL: '0', HATCHABOT_CI_APPEAR_SECS: '2', HATCHABOT_CI_WAIT_SECS: '10' });
   const git = (cwd: string, ...args: string[]) => {
     const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
@@ -514,18 +562,32 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     const w = world();
     const sha = w.landed('9.8.7');
     w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
-    const tagged = (extra: Record<string, string> = {}) => w.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci', '--repo', 'example-owner/example'], { HATCHABOT_CI_APPEAR_SECS: '0', ...extra });
+    w.landed('9.8.8'); // A green run at today's main cannot vouch for the older tag.
+    const tagged = (extra: Record<string, string> = {}) => w.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci', '--repo', 'example-owner/example'], extra);
     const ok = tagged();
     expect(ok.status, out(ok)).toBe(0);
     expect(ok.stderr).toContain(`✓ v9.8.7: ${sha.slice(0, 9)} is on main, package.json and CHANGELOG say 9.8.7, CI passed on example-owner/example`);
     // The run for that commit's push to main, in the repository the workflow runs in.
-    expect(w.ghLog()).toBe(`gh run list --repo example-owner/example --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 --json databaseId,status,conclusion -q .[] | "\\(.databaseId) \\(.status) \\(.conclusion)"\n`);
+    expect(w.ghLog()).toContain(`gh run list --repo example-owner/example --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 `);
     const refused = (r: ReturnType<typeof tagged>, why: string) => { expect(r.status, out(r)).toBe(1); expect(r.stderr).toContain(why); expect(r.stdout).toBe(''); };
+    refused(tagged({ HB_CI: 'wrong-commit' }), `Could not verify GitHub's CI answer for ${sha.slice(0, 9)}`);
+    const beforePoll = w.ghLog();
+    refused(tagged({ HB_CI: 'running:wrong-commit' }), `Could not verify GitHub's CI answer for ${sha.slice(0, 9)}`);
+    expect(w.ghLog().slice(beforePoll.length).match(/gh run list/g)).toHaveLength(3);
+    // Check what gh actually reported, including both pending polls at the tag.
+    const heads = readFileSync(join(w.root, 'reported-heads'), 'utf8').trim().split('\n');
+    const wrong = heads[1]!;
+    expect(wrong).toMatch(/^[a-f0-9]{40}$/);
+    expect(wrong.slice(0, -1)).toBe(sha.slice(0, -1));
+    expect(wrong).not.toBe(sha);
+    expect(heads).toEqual([sha, wrong, sha, sha, wrong]);
+    refused(tagged({ HB_CI: 'no-answer' }), `Could not verify GitHub's CI answer for ${sha.slice(0, 9)}`);
+    refused(tagged({ HB_CI: 'no-conclusion' }), `GitHub returned no CI conclusion for ${sha.slice(0, 9)}`);
     refused(tagged({ HB_CI: 'failure' }), `CI failed on ${sha.slice(0, 9)} (failure): https://github.com/example-owner/example/actions/runs/4242`);
     refused(tagged({ HB_CI: 'cancelled' }), 'CI failed on');
     refused(tagged({ HB_CI: 'none' }), `No CI run for the push to main of ${sha.slice(0, 9)}`);
     refused(tagged({ HB_CI: 'pr-only' }), 'No CI run for the push to main');   // a pull request's run is not main's
-    refused(tagged({ HB_CI: 'running:success', HATCHABOT_CI_WAIT_SECS: '0' }), 'is still running after 0 min');
+    refused(tagged({ HB_CI: 'running:success', HATCHABOT_CI_WAIT_SECS: '0' }), 'was confirmed within 0 seconds');
     // gh that cannot answer, and none at all.
     writeFileSync(join(w.root, 'bin', 'gh'), '#!/usr/bin/env bash\necho "HTTP 502" >&2; exit 1\n', { mode: 0o755 });
     refused(tagged(), `Could not ask GitHub about CI for ${sha.slice(0, 9)}`);
@@ -535,6 +597,39 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     symlinkSync(process.execPath, join(w.root, 'node-only', 'node'));
     const PATH = `${join(w.root, 'bin')}:${join(w.root, 'node-only')}:${systemPathWithout(join(w.root, 'nogh'), ['gh'])}`;
     refused(tagged({ PATH }), "Can't check CI: the gh command is not installed.");
+  });
+
+  it.each([
+    { state: 'first', budget: 1, poll: 0, sleeps: '', requests: 1 },
+    { state: 'missing', budget: 3, poll: 2, sleeps: '2\n', requests: 2 },
+    { state: 'pending', budget: 3, poll: 2, sleeps: '2\n', requests: 2 },
+    { state: 'stalled', budget: 30, poll: 29, sleeps: '29\n', requests: 2 },
+    { state: 'stalled-first', budget: 1, poll: 0, sleeps: '', requests: 1 },
+    { state: 'missing', budget: 1, poll: 20, sleeps: '1\n', requests: 1 },
+  ])('bounds the $state lookup and poll sleeps to $budget seconds (poll $poll)', ({ state, budget, poll, sleeps, requests }) => {
+    const w = world();
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', 'v9.8.7', sha);
+    w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    const clock = join(w.root, 'clock');
+    writeFileSync(clock, '0');
+    writeFileSync(`${clock}.sleeps`, '');
+    writeFileSync(join(w.root, 'bin', 'date'), `#!/bin/sh
+if [ "$*" = +%s ]; then cat "$HB_CLOCK"; else exec /bin/date "$@"; fi
+`, { mode: 0o755 });
+    writeFileSync(join(w.root, 'bin', 'sleep'), `#!/bin/sh
+echo "$1" >> "$HB_CLOCK.sleeps"
+echo $(( $(cat "$HB_CLOCK") + $1 )) > "$HB_CLOCK"
+`, { mode: 0o755 });
+    const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--wait-ci'], {
+      HB_CLOCK: clock, HB_CI: `clock:${state}`, HATCHABOT_DISPATCH_POLL: String(poll),
+      HATCHABOT_CI_APPEAR_SECS: String(budget), HATCHABOT_CI_WAIT_SECS: String(budget),
+    });
+    expect(r.status, out(r)).toBe(1);
+    expect(r.stderr).toContain(['first', 'stalled-first', 'missing'].includes(state) ? 'No CI run for the push to main' : 'No CI completion');
+    expect(r.stdout).toBe('');
+    expect(readFileSync(`${clock}.sleeps`, 'utf8')).toBe(sleeps);
+    expect(w.ghLog().match(/gh run list/g)).toHaveLength(requests);
   });
 
   it('--tagged --wait-ci waits for the run to be listed and to finish (HB-1630)', () => {
@@ -601,12 +696,13 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     expect(off.stderr).toContain('is not on main');
   });
 
-  it('CI still running is refused without --wait-ci (the workflow never waits)', () => {
+  it('without --wait-ci a pending run is refused on the first lookup', () => {
     const w = world();
     w.landed('9.8.7');
     const r = w.run('release-check.sh', ['9.8.7'], { HB_CI: 'running:success' });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('is still running');
+    expect(w.ghLog().trim().split('\n')).toHaveLength(1);
     expect(r.stdout).toBe('');
   });
 

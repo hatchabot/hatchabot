@@ -1,3 +1,4 @@
+import type { ConnectionStore } from '../../store/connectionStore.js';
 import { createHash } from 'node:crypto';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -70,8 +71,10 @@ export function botTokenOf(kind: ChannelKind, secret: string | null): string | n
   } catch { return null; }
 }
 
+type AccessIntentStore = Pick<Store, 'listDataSources' | 'listChannelsForAgent' | 'listAgentEnv'>;
+
 /** Where Hatchabot put each folder and repo, and what it injects — the intent. */
-function intent(store: Store, agent: Agent) {
+function intent(store: AccessIntentStore, agent: Agent) {
   const folders = [
     ...(agent.sharedPaths ?? []).map((p) => ({ path: `/data/${p.replace(/\/+$/, '').split('/').pop()}`, label: p.replace(/\/+$/, '').split('/').pop() ?? p, note: 'read-only' })),
     ...store.listDataSources(agent.id).filter((d) => d.kind === 'folder' && d.hostPath).map((d) => ({
@@ -172,7 +175,13 @@ export function parseProbe(stdout: string): ProbeResult | null {
   } catch { return null; }
 }
 
-export interface VerifyDeps { store: Store; secrets: SecretStore; provider: RuntimeProvider }
+export interface VerifyDeps {
+  store: AccessIntentStore & Pick<ConnectionStore, 'recordAccessCheck' | 'getConnection'>
+    & Pick<Store, 'getAgent' | 'listAccessChecks' | 'listAgentConnections' | 'connectionRemovals'
+      | 'listConnections' | 'listMemberships' | 'memberIdentities'>;
+  secrets: SecretStore;
+  provider: RuntimeProvider;
+}
 export type VerifyResult =
   | { status: 'checked'; at: string; checked: number; skipped?: string[] }
   | { status: 'not-checkable'; reason: string };
@@ -234,7 +243,7 @@ async function verifyNow(deps: VerifyDeps, agent: Agent, runtimeRef: string, sam
   // Every finding waits here, and is written at the end in one go, only if
   // the agent is still the one looked into (`same`).
   const writes: Array<() => void> = [];
-  const record = (...a: Parameters<Store['recordAccessCheck']>) => { writes.push(() => store.recordAccessCheck(...a)); };
+  const record = (...a: Parameters<ConnectionStore['recordAccessCheck']>) => { writes.push(() => store.recordAccessCheck(...a)); };
   const done = (r: VerifyResult): VerifyResult => {
     if (!same()) return replaced;
     for (const w of writes) w();
@@ -248,7 +257,7 @@ async function verifyNow(deps: VerifyDeps, agent: Agent, runtimeRef: string, sam
   let checked = 0;
 
   // Google: one gog list, judged against everything Hatchabot knows of.
-  const held = await gogAccounts({ store, secrets, provider }, runtimeRef);
+  const held = await gogAccounts(deps, runtimeRef);
   if (held) {
     writes.push(() => recordGoogleSeen(store, agent.id, held, [
       ...store.listAgentConnections(agent.id).map((a) => store.getConnection(a.connectionId)?.email).filter((e): e is string => !!e),
@@ -363,12 +372,16 @@ async function verifyNow(deps: VerifyDeps, agent: Agent, runtimeRef: string, sam
   return done({ status: 'checked', at, checked, ...(skipped.length ? { skipped } : {}) });
 }
 
+export type AccessOverviewStore = AccessIntentStore & Pick<ConnectionStore, 'getConnection'>
+  & Pick<Store, 'listAccessChecks' | 'listConnections' | 'listAgentConnections' | 'connectionRemovalsSince'
+    | 'getAIProfile' | 'listAgentActionPeers' | 'listAgentPeers' | 'getAgent' | 'listMemberships' | 'memberIdentities' | 'getAgentApp'>;
+
 /**
  * The overview for one agent, from the store alone (no exec): what is
  * intended, the last check of each thing, pending removals, mismatches.
  * Never a secret: names, addresses and times only.
  */
-export function accessOverview(store: Store, agent: Agent, now = Date.now()): AgentAccess {
+export function accessOverview(store: AccessOverviewStore, agent: Agent, now = Date.now()): AgentAccess {
   const want = intent(store, agent);
   const checks = store.listAccessChecks(agent.id);
   const check = (kind: string, subject: string) => checks.find((c) => c.kind === kind && c.subject === subject);
@@ -589,7 +602,7 @@ export function accessAlertOf(ov: AgentAccess): { key: string; line: string } | 
 }
 
 /** The agents that have anything for an Alerts line, from two fleet-wide reads (the agent list). */
-export function agentsWithAccessFindings(store: Store, now = Date.now()): Set<string> {
+export function agentsWithAccessFindings(store: Pick<ConnectionStore, 'presentAccessChecks' | 'allConnectionRemovals'>, now = Date.now()): Set<string> {
   const out = new Set(store.presentAccessChecks().map((c) => c.agentId));
   for (const r of store.allConnectionRemovals()) if (r.since && now - Date.parse(r.since) > STALE_REMOVAL_MS) out.add(r.agentId);
   return out;

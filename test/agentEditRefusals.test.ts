@@ -7,6 +7,7 @@ import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { ProviderError } from '../src/providers/provider.js';
 import { as } from './support/world.js';
 import { addRunner, bareAgent, gate, holdDockerUpdate, MEMBER, OTHER, patchWorld, pick, runningAgent, tick, type PatchWorld } from './support/patchWorld.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * PATCH /v1/agents/:id, what it refuses (HB-0825): every refusal it can give,
@@ -76,7 +77,7 @@ const addSource = (w: PatchWorld, id = 'p2', over: Record<string, unknown> = {})
 const machineLogin = (w: PatchWorld, id: string, ownerId = w.owner, shared = false) =>
   w.store.insertAIProfile({ id, ownerId, name: `Max ${id}`, vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', createdAt: 'now', ...(shared ? { shared: true } : {}) } as never);
 /** A move to another machine under way on disk. */
-const moving = (w: PatchWorld, id: string) => beginOperation(w.store, 'move-host', id, {});
+const moving = (w: PatchWorld, id: string) => beginOperation(quietOperations(w.store), 'move-host', id, {});
 const markBusyHere = (id: string) => { markBusy(id); busy.push(id); };
 
 describe('PATCH /v1/agents/:id refuses, each with its words', () => {
@@ -349,11 +350,13 @@ describe('PATCH /v1/agents/:id refuses, each with its words', () => {
     w.provider.currentImageInfo = async (image?: string) => { g.reach(); await g.held; return imageInfo(image); };
     const r = Promise.resolve(w.patch(id, { aiProfileId: 'p2', group: 'Home' }));
     await g.reached;
-    // No hold yet: the delete goes through.
+    // The PATCH has not started a transaction. The concurrent DELETE has its own.
+    expect(pick(w.log, 'tx{', 'setAgentGroup')).toEqual([]);
     expect((await w.f.inject({ method: 'DELETE', url: '/v1/ai-profiles/p2', headers: as() })).statusCode).toBe(200);
+    const afterDelete = w.log.length;
     g.open();
     expect(said(await r)).toEqual({ status: 409, error: SOURCE_GONE });
-    expect(pick(w.log, 'tx{', 'setAgentGroup')).toEqual([]);
+    expect(pick(w.log.slice(afterDelete), 'tx{', 'setAgentGroup')).toEqual([]);
   });
 });
 

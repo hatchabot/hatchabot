@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * What the routes' registry (src/api/routes.ts) decided itself before
@@ -61,7 +62,7 @@ describe('every notion of busy the idle rule counts (isBusy)', () => {
     expect(await blocker(w, id)).not.toBe('busy');
 
     const op = await seedRunningAgent(w, { id: 'a2', slug: 'garden', accountId: 'gardenbot' });
-    beginOperation(w.store, 'restore-snapshot', op, {});
+    beginOperation(quietOperations(w.store), 'restore-snapshot', op, {});
     expect(await blocker(w, op)).toBe('busy');
   });
 

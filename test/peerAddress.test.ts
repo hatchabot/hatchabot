@@ -10,13 +10,13 @@ it.each(['http://192.168.1.2:9999', 'https://fixture.example.org', 'http://[fd00
 });
 
 it.each(['http://[::1]:9999','http://[::ffff:127.0.0.1]:9999','http://[fe80::1]:9999'])('peer URL rejects prohibited IPv6 address %s',async url=>{
- const w=await makeWorld(); const calls:string[]=[];
- const spy=vi.spyOn(globalThis,'fetch').mockImplementation(async u=>{calls.push(String(u));return new Response('[]');});
+ const peerFetch = vi.fn(async () => new Response('[]'));
+ const w = await makeWorld(undefined, 0, { peerFetch });
  try {
   const r=await w.f.inject({method:'POST',url:'/v1/peers',headers:as('fixture-member'),payload:{name:'Fixture peer',url,token:'fixture-credential'}});
   expect(r.statusCode).toBe(400);
-  expect(calls).toEqual([]);
- } finally {spy.mockRestore();await w.f.close();}
+  expect(peerFetch).not.toHaveBeenCalled();
+ } finally {await w.f.close();}
 });
 
 // From the 26th audit (2026-09-23): each test is the attack, or the failure, as reported.

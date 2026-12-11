@@ -1,9 +1,10 @@
+import { basename } from 'node:path';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
 import { MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
 import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.js';
+import { maskSetupDescription, PARAM_KEY_RE, templateFileHashes, TemplateParamSchema } from '../../domain/templateParams.js';
 import type { Agent, TemplateParam } from '../../domain/types.js';
 import { SourceGoneError, type Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -34,6 +35,7 @@ import { zoneIntlTakes } from '../schedules/timezone.js';
 import { createAgentRecord } from '../provisioning/setup.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly } from '../../domain/sourceRules.js';
 import { inflateWhole, TemplateTaskRefused, TransferError } from './transfer.js';
+import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
 import { envValueProblem } from '../../domain/envPolicy.js';
 import { normalizeGitUrl } from '../apps/gitSource.js';
 
@@ -57,8 +59,7 @@ export const LEGACY_TEMPLATE_FORMAT = 'agentclaw-template';
 export const TEMPLATE_VERSION = 1;
 /** The longest description a template carries; a full backup's schema (transfer.ts) holds it to the same. */
 export const MAX_PERSONA_CHARS = 8000;
-/** What a template file may hold: older apps refuse a file with more. */
-export const MAX_TEMPLATE_PARAMS = 24;
+export { MAX_TEMPLATE_PARAMS };
 export const MAX_TEMPLATE_SCHEDULES = 12;
 export const MAX_TEMPLATE_TASK_MESSAGE = 4000;
 
@@ -84,7 +85,7 @@ export interface TemplateManifest {
   exportedAt: string;
   /** `sharedMemory` is always true, and read by nothing here: written only
    *  because Hatchabot before v2.170.0 refuses a template without it (HB-0094). */
-  agent: { name: string; persona: string; sharedMemory?: true; icon?: string; iconColor?: string; curatedSkills?: string[] };
+  agent: { name: string; persona: string; memberPersona?: string | null; sharedMemory?: true; icon?: string; iconColor?: string; curatedSkills?: string[] };
   files: Record<string, string>;
   ai: { vendor: string };
   /** What the agent expects to read — declarations only, never secrets. */
@@ -105,6 +106,7 @@ const TemplateSchema = z.object({
   agent: z.object({
     name: z.string().min(1).max(64),
     persona: z.string().max(MAX_PERSONA_CHARS),
+    memberPersona: z.string().max(MAX_PERSONA_CHARS).nullable().optional(),
     // `sharedMemory` is accepted and ignored: memory is always shared since
     // v2.107.0, so an old file's `false` means nothing (HB-0094).
     sharedMemory: z.boolean().optional(),
@@ -169,8 +171,8 @@ export interface TemplateDeps {
 export async function exportTemplate(
   deps: TemplateDeps,
   agentId: string,
-  opts: { includeMemory?: boolean } = {},
-): Promise<{ filename: string; data: Buffer; personal: PersonalScan; edited: string[] }> {
+  opts: { includeMemory?: boolean; copyForOwner?: string } = {},
+): Promise<{ filename: string; data: Buffer; personal: PersonalScan; edited: string[]; originalHashes: NonNullable<Agent['templateFileHashes']> }> {
   const { store, provider } = deps;
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to export yet.');
@@ -182,7 +184,8 @@ export async function exportTemplate(
   const assertSourceCurrent = () => {
     const now = store.getAgent(agentId);
     if (!now || now.ownerId !== agent.ownerId || now.runtimeRef !== agent.runtimeRef || now.hostId !== agent.hostId
-        || now.slug !== agent.slug || now.state !== 'RUNNING') {
+        || now.slug !== agent.slug || now.state !== 'RUNNING'
+        || (agent.templateFileHashes === undefined && now.templateFileHashes !== undefined)) {
       throw new TransferError('The agent changed while preparing its template. Refresh and try again.');
     }
   };
@@ -199,7 +202,10 @@ export async function exportTemplate(
   // uses. Its live files carry the values filled here, so a child or a
   // recipient got the fields but no placeholders, and their own answers
   // never replaced the author's (#164).
-  const layer = agent.parameters?.length ? agent.paramFiles : undefined;
+  const ownCopy = opts.copyForOwner === agent.ownerId;
+  const layer = ownCopy && !agent.parameters?.length ? undefined : agent.paramFiles;
+  const layerHashes = templateFileHashes(layer ?? {});
+  const originals: { soul?: string; agents?: string } = {};
   const files: Record<string, string> = {};
   // The files whose live text is not what the layer renders: changed outside
   // the Files editor (by the agent itself, in its console) after the values
@@ -208,7 +214,13 @@ export async function exportTemplate(
   // answers would travel in place of the fields again (#164).
   const edited: string[] = [];
   for (const name of wanted) {
-    const raw = name === 'SOUL.md' ? layer?.soul : name === 'AGENTS.md' ? layer?.agents : undefined;
+    const key = name === 'SOUL.md' ? 'soul' : name === 'AGENTS.md' ? 'agents' : undefined;
+    const raw = key && layer?.[key];
+    // Once setup has run, neither the live file nor a later edit of its raw
+    // layer proves what was there before the sender supplied answers.
+    const verified = agent.templateFileHashes === undefined || (key && typeof raw === 'string'
+      && layerHashes[key] === agent.templateFileHashes[key]);
+    if (key && !verified && !ownCopy) continue;
     let text: string;
     if (typeof raw === 'string') {
       text = raw;
@@ -230,9 +242,22 @@ export async function exportTemplate(
     }
     assertSourceCurrent();
     files[name] = name === 'AGENTS.md' ? stripManagedSections(text) : text;
+    if (key && verified) originals[key] = files[name];
     if (Buffer.byteLength(files[name]!, 'utf8') > MAX_FILE_BYTES) throw tooBig(name);
   }
-  const persona = typeof layer?.persona === 'string' ? layer.persona : agent.persona;
+  let memberPersona = agent.memberPersona;
+  if (typeof memberPersona === 'string') {
+    // Once the question is gone a recipient cannot check a literal collision
+    // with its old answer. The owner's copy can still keep its private text.
+    const masked = maskSetupDescription(memberPersona);
+    const lostAnswer = Object.entries(agent.paramValues ?? {}).some(([key, value]) =>
+      value && masked.includes(value) && !agent.parameters?.some(p => p.key === key && p.target !== 'env' && p.target !== 'datasource'));
+    if (lostAnswer) memberPersona = null;
+  }
+  const persona = ownCopy ? layer?.persona ?? agent.persona
+    : memberPersona === undefined ? agent.persona : memberPersona ?? '';
+  const parameters = collectParameters(agent, files, persona);
+  if (memberPersona === undefined && parameters.length) memberPersona = persona;
 
   // agentTurn crons travel as DECLARATIONS (name/schedule/message) — a daily
   // briefing's crons arrive scheduled. Command crons carry scripts and stay
@@ -275,7 +300,7 @@ export async function exportTemplate(
     format: TEMPLATE_FORMAT,
     version: TEMPLATE_VERSION,
     exportedAt: new Date().toISOString(),
-    agent: { name: agent.name, persona, sharedMemory: true, icon: agent.icon, iconColor: agent.iconColor,
+    agent: { name: agent.name, persona, memberPersona, sharedMemory: true, icon: agent.icon, iconColor: agent.iconColor,
       ...(!agent.ops && agent.curatedSkills !== undefined ? { curatedSkills: agent.curatedSkills } : {}) },
     files,
     ai: { vendor: profile?.vendor ?? 'anthropic' },
@@ -289,14 +314,16 @@ export async function exportTemplate(
         // into the importer's chat (2026-10-10).
         ...(c.announce === false ? { announce: false } : {}),
       })),
-    dataNeeds: store.listDataSources(agentId).map((d) => ({
-      kind: d.kind,
-      access: d.access,
-      mountName: d.mountName,
-      repoUrl: d.repoUrl,
-    })),
+    dataNeeds: store.listDataSources(agentId).flatMap(d => {
+      // Older rows cannot distinguish a separately attached repo from a setup
+      // answer. A configured agent shares only repositories known to be separate.
+      if (d.kind === 'git' && (d.setupBinding ?? (agent.memberPersona !== undefined))) return [];
+      const folder = basename(d.hostPath ?? '');
+      const mountName = d.mountAtHostPath ? (folder && folder.length <= MAX_MOUNT_NAME ? folder : 'Shared folder') : d.mountName;
+      return [{ kind: d.kind, access: d.access, mountName, repoUrl: d.repoUrl }];
+    }),
     envNeeds: store.listAgentEnv(agentId).map((e) => e.name),
-    parameters: collectParameters(agent, files, persona),
+    parameters,
   };
   const personal = scanTemplate(manifest);
   deps.log?.('template.exported', { agentId, emails: personal.emails, phones: personal.phones, tokens: personal.tokens });
@@ -307,6 +334,7 @@ export async function exportTemplate(
     data: await gzipAsync(Buffer.from(JSON.stringify(manifest))),
     personal,
     edited,
+    originalHashes: templateFileHashes(originals),
   };
 }
 
@@ -407,6 +435,8 @@ export function scanTemplate(m: TemplateManifest): PersonalScan {
     // Its name too: it travels in the file (HB-0291).
     { where: 'Name', text: m.agent.name },
     { where: 'Description', text: m.agent.persona },
+    ...(m.agent.memberPersona && m.agent.memberPersona !== m.agent.persona
+      ? [{ where: 'Shared description', text: m.agent.memberPersona }] : []),
     // Names, labels and options travel too: an address in one went out
     // unwarned (review, 2026-10-22).
     ...(m.schedules ?? []).map((s) => ({ where: `Scheduled task “${s.name}”`, text: `${s.name}\n${s.message}` })),
@@ -691,6 +721,8 @@ export function importTemplate(
      *  made cloning any master with a required no-default field (every
      *  required datasource field) impossible (10th audit). */
     lenient?: boolean;
+    /** Same-owner copies may include private training. Preserve which files can be shared again. */
+    originalHashes?: Agent['templateFileHashes'];
   },
 ): ImportTemplateResult {
   const { store } = deps;
@@ -808,52 +840,59 @@ export function importTemplate(
     if (Buffer.byteLength(seed[n], 'utf8') > MAX_FILE_BYTES) throw renderedTooBig(n);
   }
   const persona = renderPersona(manifest.agent.persona, values);
-  let agent: Agent;
-  try {
-    // Fresh identity: importer owns it, provisions their own bot, invites their
-    // own people. createAgentRecord slugifies the name and binds the owner seat.
-    agent = createAgentRecord(store, {
-      ownerId: opts.ownerId,
-      name,
-      persona,
-      aiProfileId: profile.id,
-      hostId: host.id,
-    });
-  } catch (err) {
-    // Its source deleted meanwhile is that, not a name taken: 409, in its own words.
-    if (err instanceof SourceGoneError) throw err;
-    throw new TransferError(`Couldn't create "${name}" — an agent with that name may already exist here. Import under a different name.`);
-  }
-  if (validIcon(manifest.agent.icon)) {
-    store.setAgentIcon(agent.id, manifest.agent.icon, validIconColor(manifest.agent.iconColor) ? manifest.agent.iconColor : null);
-  }
+  const agent = store.transact(() => {
+    let agent: Agent;
+    try {
+      // Fresh identity: importer owns it, provisions their own bot, invites their
+      // own people. createAgentRecord slugifies the name and binds the owner seat.
+      agent = createAgentRecord(store, {
+        ownerId: opts.ownerId,
+        name,
+        persona,
+        aiProfileId: profile.id,
+        hostId: host.id,
+      });
+    } catch (err) {
+      // Its source deleted meanwhile is that, not a name taken: 409, in its own words.
+      if (err instanceof SourceGoneError) throw err;
+      throw new TransferError(`Couldn't create "${name}" — an agent with that name may already exist here. Import under a different name.`);
+    }
+    if (validIcon(manifest.agent.icon)) {
+      store.setAgentIcon(agent.id, manifest.agent.icon, validIconColor(manifest.agent.iconColor) ? manifest.agent.iconColor : null);
+    }
 
-  store.setAgentSeed(agent.id, seed);
-  // Only reviewed catalog IDs travel; custom skill files and credentials do
-  // not. An empty choice stays empty instead of restoring the gog default.
-  if (manifest.agent.curatedSkills !== undefined) store.setAgentCuratedSkills(agent.id, manifest.agent.curatedSkills);
+    store.setAgentSeed(agent.id, seed);
+    // Only reviewed catalog IDs travel; custom skill files and credentials do
+    // not. An empty choice stays empty instead of restoring the gog default.
+    if (manifest.agent.curatedSkills !== undefined) store.setAgentCuratedSkills(agent.id, manifest.agent.curatedSkills);
 
-  // A configured copy stays RE-configurable: keep the field declarations (so
-  // re-sharing works and the values panel knows its schema), the values as
-  // applied, and the raw placeholder-bearing layer they rendered into — so
-  // values can be edited or reset later without a re-import.
-  if (manifest.parameters.length) {
-    store.setAgentParameters(agent.id, manifest.parameters);
-    store.setAgentParamState(agent.id, values, {
-      soul: manifest.files['SOUL.md'],
-      agents: manifest.files['AGENTS.md'],
-      persona: manifest.agent.persona,
-    });
-  }
+    // A configured copy stays RE-configurable: keep the field declarations (so
+    // re-sharing works and the values panel knows its schema), the values as
+    // applied, and the raw placeholder-bearing layer they rendered into — so
+    // values can be edited or reset later without a re-import.
+    const original = manifest.agent.memberPersona;
+    if (manifest.parameters.length || original !== undefined) {
+      store.setAgentParameters(agent.id, manifest.parameters, {
+        carried: original == null ? null : { template: original, layer: manifest.agent.persona },
+      });
+      const training = { soul: manifest.files['SOUL.md'], agents: manifest.files['AGENTS.md'] };
+      store.setAgentParamState(agent.id, values, {
+        ...training,
+        originalHashes: opts.originalHashes ?? templateFileHashes(training),
+        persona: manifest.agent.persona,
+      });
+    }
 
-  // Schedules apply once the agent is RUNNING (the gateway must exist) —
-  // parked on the record; provision's final step materializes and clears.
-  if (manifest.schedules?.length) store.setPendingSchedules(agent.id, manifest.schedules);
-  // Another agent's tasks, perhaps ones an adopt carried: this one has no
-  // record of them, so adopting that folder into it again matches them by
-  // look and does not add them twice (HB-0985). Clone, derive, a template
-  // imported and a share accepted all come here.
-  if (manifest.schedules?.length) store.markUnrecordedCarriedTasks(agent.id);
+    // Schedules apply once the agent is RUNNING (the gateway must exist) —
+    // parked on the record; provision's final step materializes and clears.
+    if (manifest.schedules?.length) store.setPendingSchedules(agent.id, manifest.schedules);
+    // Another agent's tasks, perhaps ones an adopt carried: this one has no
+    // record of them, so adopting that folder into it again matches them by
+    // look and does not add them twice (HB-0985). Clone, derive, a template
+    // imported and a share accepted all come here.
+    if (manifest.schedules?.length) store.markUnrecordedCarriedTasks(agent.id);
+    return store.getAgent(agent.id)!;
+  });
 
   deps.log?.('template.imported', { agentId: agent.id });
   return { agent, needs: { dataSources: manifest.dataNeeds, envVars: manifest.envNeeds }, envValues, dataSourceValues };

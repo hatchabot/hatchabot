@@ -41,6 +41,29 @@ server-side, and the web app can log in through Identity Platform's REST API
   cookie mechanism stays for the browser; it just gets minted from a
   verified token instead of the shared password.
 
+### Changing sign-in mode on an existing install
+
+A shared-password install supports two hand-overs. In **Settings → You → Turn
+on family accounts**, account #1 takes over the stand-in owner's data. To
+switch to Google sign-in, configure identity mode and set
+`HATCHABOT_OWNER_EMAIL` first. The hand-over happens when that owner signs
+in with their verified Google address.
+
+Switching from identity mode to local accounts is unsupported. This applies
+to both Google sign-in and Identity Platform email/password. Hatchabot
+checks who owns the local machine, agents (including stopped and archived
+agents), AI sources and connections, and who was recorded to receive a
+hand-over. Deleted agents kept for usage history and membership on someone
+else's agent do not count as ownership.
+
+If any of those owners is an identity account, **Turn on family accounts**
+explains why it cannot switch. The shared password still works. If you
+set `HATCHABOT_AUTH=accounts` by hand, Hatchabot refuses at startup.
+Set `HATCHABOT_AUTH=identity` again, restore the original project and
+sign-in settings (including the Google OAuth client ID if configured), and
+restart. To offer local passwords alongside identity sign-in, keep identity
+mode and set `HATCHABOT_LOCAL_ACCOUNTS=1`. Each account keeps its own data.
+
 ### Principal plumbing
 
 `ownerIdOf()` returns the verified principal's uid (in password mode, the

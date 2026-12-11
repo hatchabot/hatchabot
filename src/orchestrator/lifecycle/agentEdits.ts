@@ -13,7 +13,8 @@ import type { ChatBots } from '../channels/chatBots.js';
 import { announceToMembers } from '../members/members.js';
 import type { CronTriggers } from '../schedules/triggers.js';
 import { isBusy } from '../coordination/busy.js';
-import { ownModelOverClass } from '../usage/budgets.js';
+import { CHEAPER_ASK } from '../../domain/budgetRules.js';
+import { ownCheaperSwitches, ownModelOverClass } from '../usage/budgets.js';
 import { operationRefusal } from '../coordination/operations.js';
 import { OPS_NO_LOCAL } from '../ops/hatchabotAgent.js';
 import { sharePathProblem } from '../../domain/sharePaths.js';
@@ -223,7 +224,7 @@ export interface AgentEditsDeps {
   connectorFor: ChatBots['connectorFor'];
   renameChannelBot: ChatBots['renameChannelBot'];
   /** The agent as the routes show it (publicAgent). */
-  view: (agent: Agent, extra?: Record<string, unknown>) => Record<string, unknown>;
+  view: (agent: Agent, viewerId: string) => Record<string, unknown>;
 }
 
 export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
@@ -531,7 +532,12 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           if (model !== undefined) {
             // Set by hand after a class ended its budget's switch: it wins for the rest of the month (HB-1477 review).
             if ((current.model ?? null) !== (model ?? null)) ownModelOverClass(store, agent.id);
-            store.setAgentModel(agent.id, model);
+            // Chosen by hand, the budget's own cheaper model included: its switch is theirs now (HB-1709).
+            ownCheaperSwitches(store, agent.id);
+            // Saving the same model takes over a pending budget request.
+            // Its refusal after a restart must leave this choice in place.
+            const takesApply = current.model === model && store.agentHold(agent.id, 'model-apply')?.startsWith(CHEAPER_ASK);
+            store.setAgentModel(agent.id, model, { apply: takesApply });
           } else if (switchingProfile && agent.model && target && (dropRuntimePin || modelOverrideProblem(target, agent.model))) {
             // The switch strands the old pin (new source lacks it, is local, or its
             // runtime cannot use it there). Drop it so the agent falls back to the
@@ -546,7 +552,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           if (data.icon !== undefined || data.iconColor !== undefined) {
             store.setAgentIcon(agent.id, data.icon, data.iconColor);
           }
-          if (data.parameters !== undefined) store.setAgentParameters(agent.id, data.parameters);
+          if (data.parameters !== undefined) store.setAgentParameters(agent.id, data.parameters, { authored: persona?.trim() });
           if (data.groupAccess !== undefined) store.setAgentGroupAccess(agent.id, data.groupAccess);
           if (data.richMessages !== undefined) store.setAgentRichMessages(agent.id, data.richMessages);
           if (data.embedMode !== undefined) {
@@ -593,7 +599,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           // switch waits for its rebuild, which writes the budget
           // (tellMemoryBudget leaves it to that).
           if ((switchingProfile || model !== undefined) && !dropped) noteDetach(detachClassIfDrifted(agent.id));
-        });
+        }, 'immediate');
       } catch (err) {
         await putBack();
         throw err;
@@ -697,7 +703,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     if (capOn) void tellMemoryBudget(agent.id).catch(() => undefined);
 
     return { ok: true, answer: {
-      ...view(store.getAgent(agent.id)!, { classDetached }), ...(sameImage !== undefined ? { sameImage } : {}),
+      ...view(store.getAgent(agent.id)!, caller.ownerId), classDetached, ...(sameImage !== undefined ? { sameImage } : {}),
       ...keptSaid(agent.name, kept),
       ...(filesCapGone ? { filesCapPending: `The limit is saved, but it could not be written to the agent. ${VOLUME_GONE}` } : {}),
       ...(browserPending ? { browserPending } : {}),

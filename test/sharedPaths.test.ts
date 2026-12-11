@@ -1,9 +1,15 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sharePathProblem } from '../src/domain/sharePaths.js';
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { dirs, closers, tempDir, world } from './helpers/agentRoutesWorld.js';
+
+// Every test judges shares against a database of its own, never the
+// checkout's data/, so where the checkout sits never decides a share.
+const ownDatabase = join(mkdtempSync(join(tmpdir(), 'share-db-')), 'hatchabot.sqlite');
+beforeEach(() => { vi.stubEnv('HATCHABOT_DB', ownDatabase); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 /**
  * Sharing a folder with an agent is deliberately powerful, so the list of
@@ -13,8 +19,21 @@ describe('sharePathProblem', () => {
   const home = '/home/tester';
 
   it('allows an ordinary data folder', () => {
-    expect(sharePathProblem('/home/tester/Documents/taxes', { home })).toBeUndefined();
-    expect(sharePathProblem('/srv/shared', { home })).toBeUndefined();
+    // Real folders, not made-up ones under /home: a share's real location is
+    // checked (HB-0007), and where /home cannot be searched (CI's runners run
+    // with ProtectHome) the check refuses, as it should.
+    const ordinary = tempDir('share-home-');
+    expect(sharePathProblem(join(ordinary, 'Documents/taxes'), { home: ordinary })).toBeUndefined();
+    expect(sharePathProblem(join(tempDir('share-srv-'), 'shared'), { home: ordinary })).toBeUndefined();
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a folder whose real location cannot be checked (HB-0007)', () => {
+    const root = tempDir('share-locked-');
+    mkdirSync(join(root, 'locked'));
+    chmodSync(join(root, 'locked'), 0o000);
+    try {
+      expect(sharePathProblem(join(root, 'locked', 'later'), { home: root })).toBe(`Refusing ${join(root, 'locked', 'later')}: the folder's real location could not be checked.`);
+    } finally { chmodSync(join(root, 'locked'), 0o700); }
   });
 
   it('refuses the credentials and keys that would hand over the installation', () => {
@@ -59,9 +78,25 @@ describe('sharePathProblem (audit 2026-09-13)', () => {
     expect(sharePathProblem('/var/run/docker.sock', { home })).toMatch(/root/);
   });
   it('still allows an ordinary folder', () => {
-    expect(sharePathProblem(join(home, 'Documents/tax'), { home })).toBeUndefined();
-    expect(sharePathProblem(join(home, '.config/rclone'), { home })).toBeDefined(); // inside .config
-    expect(sharePathProblem('/srv/media', { home })).toBeUndefined();
+    const real = tempDir('share-alice-');
+    expect(sharePathProblem(join(real, 'Documents/tax'), { home: real })).toBeUndefined();
+    expect(sharePathProblem(join(real, '.config/rclone'), { home: real })).toMatch(/^Refusing .*\.config/); // inside .config
+    expect(sharePathProblem(join(tempDir('share-media-'), 'media'), { home })).toBeUndefined();
+  });
+  it('protects the canonical database and separate cache location, including missing descendants', () => {
+    const root = tempDir('share-registry-');
+    for (const dir of ['registry', 'sqlite-target', 'copies', 'ordinary']) mkdirSync(join(root, dir));
+    symlinkSync(join(root, 'registry'), join(root, 'alias'));
+    symlinkSync(join(root, 'copies'), join(root, 'registry', 'console-images'));
+    writeFileSync(join(root, 'sqlite-target', 'registry.sqlite'), '');
+    symlinkSync('../sqlite-target/registry.sqlite', join(root, 'registry', 'db.sqlite'));
+    vi.stubEnv('HATCHABOT_DB', join(root, 'alias', 'db.sqlite'));
+    try {
+      for (const path of ['registry', 'registry/future', 'copies', 'copies/future', 'alias/console-images/future', 'sqlite-target', 'sqlite-target/future']) {
+        expect(sharePathProblem(join(root, path)), path).toBeDefined();
+      }
+      expect(sharePathProblem(join(root, 'ordinary'))).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
   });
   it('refuses a custom backup folder, inside it and above it (review, 2026-10-22)', () => {
     const root = mkdtempSync(join(tmpdir(), 'share-nas-'));

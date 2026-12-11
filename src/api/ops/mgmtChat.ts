@@ -1,3 +1,4 @@
+import type { AppShutdown } from '../../util/appShutdown.js';
 import { buildRecommendations, inRecommended } from '../../orchestrator/usage/recommendations.js';
 import { publicReplayHeaders } from '../trust.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -6,12 +7,12 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import { quoteOutput } from '../../ops/notify.js';
 import { Broker } from '../../mgmt/broker.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
-import type { InterruptedConfirm, MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
+import type { MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
 import { HttpApiClient, type Requester } from '../../mgmt/apiClient.js';
 import { toolDef } from '../../mgmt/tools.js';
 import { safeEqual } from '../../util/safeEqual.js';
 import { internalHeaders, ownerIdOf } from '../principal.js';
-import { OpsAuthError, setOpsHandlers } from '../../ops/opsServer.js';
+import { OpsAuthError, type OpsHandlers } from '../../ops/opsServer.js';
 import { makeOpsWeb, type OpsWebDeps } from '../../ops/opsWeb.js';
 import { opsDoorTools } from '../../ops/opsTools.js';
 import { SEARCH_KEY_REF } from '../../orchestrator/settings/fleetKeys.js';
@@ -45,46 +46,167 @@ interface Confirmer {
 }
 
 export interface MgmtChatDeps {
+  shutdown?: AppShutdown;
   /** For what the routes read: a card, an owner's cards, their agents. */
   store: Store;
   /** The cards and each change of one (orchestrator/ops/mgmtCards.ts, HB-1621). */
+  cards: MgmtCards;
+  /** Tell the owner's management agent what happened to a change it filed
+   *  (routes.ts owns the notifier; see src/ops/notify.ts). */
+  notifyOps?: (ownerId: string, body: string) => void;
+  /** Does this request's person own the machine (its Recommended has the machine's budget too; routes.ts ownsLocalHost)? */
+  machineOwner?: (req: FastifyRequest) => boolean;
+}
+
+/** What the management agents' door answers with is built from (createOpsDoorHandlers). */
+export interface OpsDoorDeps {
+  shutdown?: AppShutdown;
+  /** The agent a key belongs to, its owner's cards and agents, the doormen's keys. */
+  store: Store;
+  /** The cards its changes are filed as (the same as the routes': routes.ts builds one). */
   cards: MgmtCards;
   secrets: SecretStore;
   /** Test seams for the management agent's web tools. */
   opsWeb?: Partial<OpsWebDeps>;
   /** May this peer address use the management agents' door? (routes.ts) */
   opsPeerOk?: (ip: string) => Promise<boolean>;
-  /** Tell the owner's management agent what happened to a change it filed
-   *  (routes.ts owns the notifier; see src/ops/notify.ts). */
-  notifyOps?: (ownerId: string, body: string) => void;
   /** Push "something is waiting" to the owner's Telegram, through the
    *  management agent's own bot (routes.ts owns it; see src/ops/push.ts). */
   pushOps?: (ownerId: string, headline: string, detail?: string) => void;
-  /** Does this request's person own the machine (its Recommended has the machine's budget too; routes.ts ownsLocalHost)? */
-  machineOwner?: (req: FastifyRequest) => boolean;
 }
 
+/** The proposer identity for web confirms and the door's cards: owner-scoped
+ *  broker + a fixed synthetic chat, so the pending record's user/chat binding
+ *  is satisfied without pretending the web is Telegram. */
+const WEB_WHO = { chatId: 0, fromUserId: 0 };
+
+/** At most this many of an owner's cards wait at once: the door files no more, and File it again refuses. */
+const OPEN_PROPOSALS_CAP = 20;
+const openProposals = (store: Store, ownerId: string): number =>
+  store.listMgmtProposals<PendingConfirm>(ownerId, Date.now()).filter((p) => p.status === 'pending').length;
+
+
+export { interruptedConfirmsNote } from '../../orchestrator/ops/mgmtCards.js';
 
 /**
- * What the owner's management agent is told at start about their cards a
- * restart cut off (HB-1053; routes.ts `tellInterruptedConfirms`): each one's
- * first line, quoted, since a card's words can come from what the agent read.
+ * The management agents' door (docs/ops-agent-design.md): what the ops
+ * listener answers with (src/ops/opsServer.ts createOpsListener, built with
+ * these in routes.ts). Reached only through that listener, with the agent's
+ * propose-only key. Reads run as its owner, in process. Changes are filed as
+ * proposals in the owner's "Alerts" list; they execute later, with the auth
+ * of whoever presses Confirm — never with anything the agent holds.
  */
-export function interruptedConfirmsNote(cards: InterruptedConfirm[]): string {
-  const one = cards.length === 1;
-  const shown = cards.slice(0, 5).map((c) => `"${quoteOutput(c.summary.split('\n')[0] ?? c.tool, 200)}"`);
-  const more = cards.length > shown.length ? ` and ${cards.length - shown.length} more` : '';
-  return `Hatchabot restarted while it was carrying out ${one ? 'a change' : `${cards.length} changes`} your owner had confirmed, so ${one ? 'it' : 'they'} may not have happened, or only in part: ${shown.join('; ')}${more}. `
-    + `${one ? 'Its card' : 'Their cards'} on the Hatchabot home screen, under Alerts, ${one ? 'says' : 'say'} Interrupted, with a File it again button that files the same change again for them to confirm. Nothing is tried again by itself.`;
+export function createOpsDoorHandlers(app: FastifyInstance, deps: OpsDoorDeps): OpsHandlers {
+  const { store, secrets } = deps;
+  const pendingStore = deps.cards.pending;
+  const TOO_MANY_OPEN = `There are already ${OPEN_PROPOSALS_CAP} proposals waiting for the owner. Ask them to confirm or cancel some first.`;
+  const opsWeb = makeOpsWeb({ braveKey: () => secrets.get(SEARCH_KEY_REF).catch(() => undefined), ...deps.opsWeb });
+  const opsBrokers = new Map<string, Broker>();
+  const opsBrokerFor = (ownerId: string): Broker => {
+    let b = opsBrokers.get(ownerId);
+    if (!b) {
+      const requester: Requester = async (method, path, body) => {
+        const res = await app.inject({
+          method: method as 'GET', url: path,
+          headers: { ...internalHeaders(ownerId), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+          payload: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        let parsed: unknown;
+        try { parsed = res.json(); } catch { parsed = res.body; }
+        if (res.statusCode >= 400) {
+          throw new Error(parsed && typeof parsed === 'object' && typeof (parsed as { error?: unknown }).error === 'string'
+            ? (parsed as { error: string }).error : `${method} ${path} → ${res.statusCode}`);
+        }
+        return parsed;
+      };
+      b = new Broker(new HttpApiClient(requester), pendingStore, {
+        audit: (event, detail) => app.log.info({ ...detail, via: 'ops-agent' }, event),
+        // Counted again as the card is filed: two calls that each saw 19
+        // waiting both filed theirs once their agents were resolved (HB-0942).
+        admit: (who) => (openProposals(store, who.ownerId) >= OPEN_PROPOSALS_CAP ? TOO_MANY_OPEN : undefined),
+      });
+      b.setMode(true);
+      opsBrokers.set(ownerId, b);
+    }
+    return b;
+  };
+
+  const opsMcp = async (token: string, message: unknown): Promise<unknown> => {
+    const agent = store.opsAgentForToken(token);
+    if (!agent) throw new OpsAuthError('unknown key');
+    const m = (message ?? {}) as { id?: unknown; method?: string; params?: { name?: unknown; arguments?: unknown; protocolVersion?: string } };
+    if (m.id === undefined || m.id === null) return undefined; // a notification
+    const ok = (result: unknown) => ({ jsonrpc: '2.0', id: m.id, result });
+    switch (m.method) {
+      case 'initialize':
+        return ok({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'hatchabot', version: '1' } });
+      case 'ping':
+        return ok({});
+      case 'tools/list':
+        // Change tools take one extra argument, the agent's reason (opsTools.ts).
+        return ok({ tools: opsDoorTools() });
+      case 'tools/call': {
+        const name = String(m.params?.name ?? '');
+        const text = (t: string, isError = false) => ok({ content: [{ type: 'text', text: t }], isError });
+        // Before anything is resolved, so a full list costs nothing; the broker counts again as it files (admit).
+        if (toolDef(name)?.tier === 'mutate' && openProposals(store, agent.ownerId) >= OPEN_PROPOSALS_CAP) return text(TOO_MANY_OPEN, true);
+        const { why, ...args } = (m.params?.arguments ?? {}) as Record<string, unknown>;
+        if (name === 'web_search' || name === 'read_result') {
+          const out = await opsWeb(agent.ownerId, name, args).catch((e) => ({ text: `Error: ${String((e as Error).message ?? e)}`, isError: true }));
+          return text(out.text, out.isError);
+        }
+        const r = await opsBrokerFor(agent.ownerId).handleTool(name, args, { ownerId: agent.ownerId, ...WEB_WHO, source: 'agent', note: typeof why === 'string' ? why : undefined });
+        if (r.ok && 'pending' in r) {
+          // The owner may be nowhere near the app. If their management agent
+          // has a Telegram bot, say so there — one way, with no approve button:
+          // the card is still pressed in Hatchabot, signed in.
+          deps.pushOps?.(agent.ownerId,
+            `🔑 Your Hatchabot manager has prepared a change and is waiting for you.`,
+            r.pending.summary.split('\n')[0]);
+          const warned = r.pending.warnings?.length
+            ? ` Hatchabot put these risks on the card, for the owner to weigh: ${r.pending.warnings.join(' ')} Say so when you tell them about it.`
+            : '';
+          return text(`Filed for the owner's approval: "${r.pending.summary.split('\n')[0]}". It is NOT done. It appears under "Alerts" on their Hatchabot home screen and only happens if they press Confirm there. Tell them so; never say it succeeded.${warned}`);
+        }
+        if (r.ok) return text(JSON.stringify(r.data).slice(0, 12_000));
+        // The list filled while this one was being resolved: the same answer as the early check's (HB-0942).
+        if (r.error.code === 'TOO_MANY_OPEN') return text(r.error.message, true);
+        return text(`Error ${r.error.code}: ${r.error.message}`, true);
+      }
+      default:
+        return { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Unknown method ${String(m.method)}` } };
+    }
+  };
+
+  /** Its text provider, explicitly approved voice provider, and attached chat
+   * apps. Voice grants are fixed hosts tied to the current runtime context. */
+  const opsAllowedHosts = (token: string): string[] | undefined => {
+    const agent = store.opsAgentForToken(token);
+    if (!agent) return undefined;
+    const vendor = store.getAIProfile(agent.aiProfileId)?.vendor;
+    const hosts = vendor === 'openai' ? ['api.openai.com']
+      : vendor === 'google' ? ['generativelanguage.googleapis.com']
+      : vendor === 'anthropic' ? ['api.anthropic.com']
+      : [];
+    if (store.getChannelForAgent(agent.id)) hosts.push('api.telegram.org');
+    if (store.getChannelForAgent(agent.id, 'discord')) hosts.push('discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'media.discordapp.net');
+    return [...new Set([...hosts, ...voiceNetworkHosts(store, agent)])];
+  };
+  // A doorman's key, compared in constant time against every live doorman's.
+  const doormanKeyOk = (key: string): boolean => {
+    return store.listDoormanKeys().some((x) => safeEqual(x, key));
+  };
+  return { shutdown: deps.shutdown, mcp: opsMcp, allowedHosts: opsAllowedHosts, peerOk: deps.opsPeerOk, doormanKeyOk, log: (event, detail) => app.log.info(detail, event) };
 }
 
 export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void {
-  const { store, secrets, cards } = deps;
+  const { store, cards } = deps;
   const pendingStore = cards.pending;
   // Nothing called sweep(): cards were kept for ever and overdue ones never
   // marked expired (night review, 2026-09-27). Hourly, off the event loop's books.
   const proposalSweep = setInterval(() => { try { pendingStore.sweep(); } catch { /* next hour */ } }, 3600_000);
   proposalSweep.unref?.();
+  deps.shutdown?.timer(proposalSweep);
   app.addHook('onClose', async () => { clearInterval(proposalSweep); });
 
   /**
@@ -136,11 +258,6 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
     confirmers.set(ownerId, confirmer);
     return confirmer;
   };
-
-  /** The proposer identity for web confirms: owner-scoped broker + a fixed
-   *  synthetic chat, so the pending record's user/chat binding is satisfied
-   *  without pretending the web is Telegram. */
-  const WEB_WHO = { chatId: 0, fromUserId: 0 };
 
   /** A proposal, enriched with the FULL spec so the web card can show every
    *  byte that would execute — the clipped-preview lesson (audit 2026-09-03)
@@ -234,113 +351,6 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
     return { done: out.done, text: out.text };
   };
 
-  // ---- the management agent's door (docs/ops-agent-design.md) --------------
-  // Reached only through the ops server, with the agent's propose-only key.
-  // Reads run as its owner, in process. Changes are filed as proposals in the
-  // owner's "Alerts" list; they execute later, with the auth of
-  // whoever presses Confirm — never with anything the agent holds.
-  const OPEN_PROPOSALS_CAP = 20;
-  const TOO_MANY_OPEN = `There are already ${OPEN_PROPOSALS_CAP} proposals waiting for the owner. Ask them to confirm or cancel some first.`;
-  const openProposals = (ownerId: string): number =>
-    store.listMgmtProposals<PendingConfirm>(ownerId, Date.now()).filter((p) => p.status === 'pending').length;
-  const opsWeb = makeOpsWeb({ braveKey: () => secrets.get(SEARCH_KEY_REF).catch(() => undefined), ...deps.opsWeb });
-  const opsBrokers = new Map<string, Broker>();
-  const opsBrokerFor = (ownerId: string): Broker => {
-    let b = opsBrokers.get(ownerId);
-    if (!b) {
-      const requester: Requester = async (method, path, body) => {
-        const res = await app.inject({
-          method: method as 'GET', url: path,
-          headers: { ...internalHeaders(ownerId), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-          payload: body !== undefined ? JSON.stringify(body) : undefined,
-        });
-        let parsed: unknown;
-        try { parsed = res.json(); } catch { parsed = res.body; }
-        if (res.statusCode >= 400) {
-          throw new Error(parsed && typeof parsed === 'object' && typeof (parsed as { error?: unknown }).error === 'string'
-            ? (parsed as { error: string }).error : `${method} ${path} → ${res.statusCode}`);
-        }
-        return parsed;
-      };
-      b = new Broker(new HttpApiClient(requester), pendingStore, {
-        audit: (event, detail) => app.log.info({ ...detail, via: 'ops-agent' }, event),
-        // Counted again as the card is filed: two calls that each saw 19
-        // waiting both filed theirs once their agents were resolved (HB-0942).
-        admit: (who) => (openProposals(who.ownerId) >= OPEN_PROPOSALS_CAP ? TOO_MANY_OPEN : undefined),
-      });
-      b.setMode(true);
-      opsBrokers.set(ownerId, b);
-    }
-    return b;
-  };
-
-  const opsMcp = async (token: string, message: unknown): Promise<unknown> => {
-    const agent = store.opsAgentForToken(token);
-    if (!agent) throw new OpsAuthError('unknown key');
-    const m = (message ?? {}) as { id?: unknown; method?: string; params?: { name?: unknown; arguments?: unknown; protocolVersion?: string } };
-    if (m.id === undefined || m.id === null) return undefined; // a notification
-    const ok = (result: unknown) => ({ jsonrpc: '2.0', id: m.id, result });
-    switch (m.method) {
-      case 'initialize':
-        return ok({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'hatchabot', version: '1' } });
-      case 'ping':
-        return ok({});
-      case 'tools/list':
-        // Change tools take one extra argument, the agent's reason (opsTools.ts).
-        return ok({ tools: opsDoorTools() });
-      case 'tools/call': {
-        const name = String(m.params?.name ?? '');
-        const text = (t: string, isError = false) => ok({ content: [{ type: 'text', text: t }], isError });
-        // Before anything is resolved, so a full list costs nothing; the broker counts again as it files (admit).
-        if (toolDef(name)?.tier === 'mutate' && openProposals(agent.ownerId) >= OPEN_PROPOSALS_CAP) return text(TOO_MANY_OPEN, true);
-        const { why, ...args } = (m.params?.arguments ?? {}) as Record<string, unknown>;
-        if (name === 'web_search' || name === 'read_result') {
-          const out = await opsWeb(agent.ownerId, name, args).catch((e) => ({ text: `Error: ${String((e as Error).message ?? e)}`, isError: true }));
-          return text(out.text, out.isError);
-        }
-        const r = await opsBrokerFor(agent.ownerId).handleTool(name, args, { ownerId: agent.ownerId, ...WEB_WHO, source: 'agent', note: typeof why === 'string' ? why : undefined });
-        if (r.ok && 'pending' in r) {
-          // The owner may be nowhere near the app. If their management agent
-          // has a Telegram bot, say so there — one way, with no approve button:
-          // the card is still pressed in Hatchabot, signed in.
-          deps.pushOps?.(agent.ownerId,
-            `🔑 Your Hatchabot manager has prepared a change and is waiting for you.`,
-            r.pending.summary.split('\n')[0]);
-          const warned = r.pending.warnings?.length
-            ? ` Hatchabot put these risks on the card, for the owner to weigh: ${r.pending.warnings.join(' ')} Say so when you tell them about it.`
-            : '';
-          return text(`Filed for the owner's approval: "${r.pending.summary.split('\n')[0]}". It is NOT done. It appears under "Alerts" on their Hatchabot home screen and only happens if they press Confirm there. Tell them so; never say it succeeded.${warned}`);
-        }
-        if (r.ok) return text(JSON.stringify(r.data).slice(0, 12_000));
-        // The list filled while this one was being resolved: the same answer as the early check's (HB-0942).
-        if (r.error.code === 'TOO_MANY_OPEN') return text(r.error.message, true);
-        return text(`Error ${r.error.code}: ${r.error.message}`, true);
-      }
-      default:
-        return { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Unknown method ${String(m.method)}` } };
-    }
-  };
-
-  /** Its text provider, explicitly approved voice provider, and attached chat
-   * apps. Voice grants are fixed hosts tied to the current runtime context. */
-  const opsAllowedHosts = (token: string): string[] | undefined => {
-    const agent = store.opsAgentForToken(token);
-    if (!agent) return undefined;
-    const vendor = store.getAIProfile(agent.aiProfileId)?.vendor;
-    const hosts = vendor === 'openai' ? ['api.openai.com']
-      : vendor === 'google' ? ['generativelanguage.googleapis.com']
-      : vendor === 'anthropic' ? ['api.anthropic.com']
-      : [];
-    if (store.getChannelForAgent(agent.id)) hosts.push('api.telegram.org');
-    if (store.getChannelForAgent(agent.id, 'discord')) hosts.push('discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'media.discordapp.net');
-    return [...new Set([...hosts, ...voiceNetworkHosts(store, agent)])];
-  };
-  // A doorman's key, compared in constant time against every live doorman's.
-  const doormanKeyOk = (key: string): boolean => {
-    return store.listDoormanKeys().some((x) => safeEqual(x, key));
-  };
-  setOpsHandlers({ mcp: opsMcp, allowedHosts: opsAllowedHosts, peerOk: deps.opsPeerOk, doormanKeyOk, log: (event, detail) => app.log.info(detail, event) });
-
   /** The last Recommended build the list could not make, and when it was logged (a plain variable: one reason at a time). */
   let recommendedFailed: { why: string; at: number } = { why: '', at: -Infinity };
   /** Recommended as built, for the cards list, with prune off (only read: the home screen polls the list). Throws as the build does. */
@@ -410,7 +420,7 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
       const waits = card?.status === 'pending' && card.expiresAtMs > Date.now();
       return reply.code(409).send({ error: waits ? `It was filed again already: its card is ${PLACE_WORDS[cardPlace(req, ownerId, card)]}.` : 'It was filed again already, and that card is not waiting any more.' });
     }
-    if (openProposals(ownerId) >= OPEN_PROPOSALS_CAP) return reply.code(409).send({ error: `There are already ${OPEN_PROPOSALS_CAP} changes waiting for you. Confirm or cancel some first.` });
+    if (openProposals(store, ownerId) >= OPEN_PROPOSALS_CAP) return reply.code(409).send({ error: `There are already ${OPEN_PROPOSALS_CAP} changes waiting for you. Confirm or cancel some first.` });
     // The new card, the old one marked and the guard's ledger moved, in one transaction.
     const fresh = cards.refile(ownerId, old);
     return { confirmId: fresh.id, summary: fresh.summary.split('\n')[0], where: cardPlace(req, ownerId, fresh) };

@@ -15,12 +15,12 @@
 #
 #   HATCHABOT_SMOKE_BOT_TOKEN=<token>
 #   # optional: HATCHABOT_SMOKE_AI_KEY=<real anthropic key>, HATCHABOT_SMOKE_PORT=18099
-set -uo pipefail
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ ! -x node_modules/.bin/tsx ]; then
+if [ ! -r node_modules/tsx/dist/loader.mjs ]; then
   echo "✗ tsx not found — run 'npm install' first." >&2
   exit 1
 fi
 
-exec node_modules/.bin/tsx scripts/smoke-adopt-full.ts "$@"
+exec node --import ./scripts/service-loader.mjs scripts/smoke-adopt-full.ts "$@"

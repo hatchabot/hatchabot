@@ -1,13 +1,10 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify, { type FastifyInstance } from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import type { FastifyInstance } from 'fastify';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MigrateError, migrateAgent, versionBehind } from '../src/orchestrator/transfer/migrate.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Cross-server rehost over REAL HTTP: two in-process servers, real auth (a CLI
@@ -16,13 +13,6 @@ import type { ChannelProvisioner } from '../src/channels/channel.js';
  * they can't see — preflight refusals travelling the wire, the import route's
  * body handling, and the source's rollback behaviour on refusal.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 const channelStub = {
   kind: 'telegram',
@@ -35,24 +25,17 @@ afterAll(async () => { for (const f of openServers) await f.close(); });
 
 /** A destination server with real routes + real bearer auth, listening on 127.0.0.1. */
 async function destination() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'hB', ownerId: 'owner-b', kind: 'local', provider: 'mock', name: 'dest', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'pB', ownerId: 'owner-b', name: 'B-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pB', createdAt: 'now' });
   await secrets.put('ai/pB', 'sk-b');
 
-  const f = Fastify();
-  await registerAuth(f, {
+  const signIn = await registerInstallSignIn(f, {
     password: 'dest-password',
     secret: Buffer.alloc(32, 7), // session-cookie HMAC key; any 32 bytes for tests
     cliTokenOwner: (token) => store.ownerForCliToken(token),
   });
-  await registerRoutes(f, {
-    store, secrets,
-    providers: new Map([['mock', provider]]),
-    channel: channelStub as never,
-  });
+  await register({ ...signIn, channel: channelStub as never });
   await f.listen({ port: 0, host: '127.0.0.1' });
   openServers.push(f);
   const addr = f.server.address() as { port: number };
@@ -62,9 +45,7 @@ async function destination() {
 
 /** A source world with one RUNNING agent, wired to trust the destination. */
 async function source(dest: { url: string; token: string }) {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { store, secrets, provider } = testWorld();
   store.insertHost({ id: 'hA', ownerId: 'o', kind: 'local', provider: 'mock', name: 'src', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'pA', ownerId: 'o', name: 'A-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pA', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING', aiProfileId: 'pA', hostId: 'hA', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -82,7 +63,7 @@ async function source(dest: { url: string; token: string }) {
   store.setAgentState('a1', 'RUNNING');
   provider.stateStore.set(runtimeRef, Buffer.from('the-volume'));
   const peer = { id: 'p1', ownerId: 'o', name: 'Desktop', url: dest.url, secretRef: 'peer/tok', createdAt: 'now' };
-  const deps = { store, secrets, provider, channel: channelStub as never, sleep: async () => {} };
+  const deps = { store, operations: quietOperations(store), secrets, provider, channel: channelStub as never, sleep: async () => {} };
   return { store, provider, deps, peer };
 }
 

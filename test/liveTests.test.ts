@@ -484,6 +484,17 @@ describe('review of 2026-10-09: when a test is due', () => {
     }
   });
 
+  it('makes browser due for a change confined to the rebuild builder', () => {
+    const r = repo();
+    const file = 'src/api/agents/rebuildServices.ts';
+    mkdirSync(join(r.dir, 'src/api/agents'));
+    r.commit(file, 'const queue = createRebuildQueue({ browsersNow });', 'v1');
+    r.commit(file, 'const queue = createRebuildQueue({});', 'v2');
+    const browser = LIVE_TESTS.filter((t: { name: string }) => t.name === 'browser');
+    expect(dueFor('v2', [{ ...pass('v1'), test: 'browser' }], browser, r.dir))
+      .toEqual([{ test: 'browser', why: expect.stringContaining(file) }]);
+  });
+
   it('a change to the browser switch of PATCH /v1/agents/:id, in the agent edits service, makes the browser test due (HB-0825)', () => {
     const file = 'src/orchestrator/lifecycle/agentEdits.ts';
     const src = readFileSync(file, 'utf8');

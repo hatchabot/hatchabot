@@ -1,10 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { MemSecrets } from './support/world.js';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { offline, testWorld } from './helpers/testWorld.js';
+import './support/world.js';
+import { until } from './helpers/until.js';
+
+// The routes' door, as built with its handlers, but opened nowhere: its opens, and the machine each hands it, are watched here.
+const door = vi.hoisted(() => vi.fn(async (_machine?: unknown) => ({ host: '127.0.0.1', port: 12345 })));
+vi.mock(import('../src/ops/opsServer.js'), async original => {
+  const real = await original();
+  return { ...real, createOpsListener: (handlers) => ({ ...real.createOpsListener(handlers), open: door }) };
+});
 
 /**
  * The bodies of the Hatchabot agent's and Report a problem's routes, parsed
@@ -12,19 +19,37 @@ import { MemSecrets } from './support/world.js';
  * 14): a field of the wrong type, or a body that is not an object, is a 400
  * that changes nothing; null is as good as left out. Made-up names only.
  */
+// The shared fixture supplies defaults and respects overrides already in the runner.
+const readiness = vi.hoisted(() => ({
+  poll: process.env.HATCHABOT_READY_POLL_MS ?? '1',
+  timeout: process.env.HATCHABOT_READY_TIMEOUT_MS ?? '2000',
+}));
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
 const JSON_H = { ...H, 'content-type': 'application/json' };
 
+beforeEach(() => {
+  door.mockClear();
+  const dir = mkdtempSync(resolve(tmpdir(), 'hb-ops-bodies-'));
+  vi.stubEnv('HATCHABOT_DB', join(dir, 'hatchabot.sqlite'));
+  vi.stubEnv('HATCHABOT_EMBED_DEFAULT', 'baked');
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(offline);
+  onTestFinished(() => {
+    const calls = fetch.mock.calls.length;
+    fetch.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+    expect(calls).toBe(0);
+  });
+});
+
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'openai', kind: 'api_key', model: 'gpt-5', secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', ['made', 'up'].join('-'));
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 } } as never, allowUnjailedOps: true });
-  return { store, f };
+  await register({ channel: { pool: { availableCount: () => 0 } } as never, allowUnjailedOps: true });
+  return { store, f, provider };
 }
 
 describe('the operator\'s profile', () => {
@@ -43,14 +68,65 @@ describe('the operator\'s profile', () => {
 });
 
 describe('making the Hatchabot agent', () => {
+  it('uses the route fixture readiness timings for background provisioning', () => {
+    expect(process.env.HATCHABOT_READY_POLL_MS).toBe(readiness.poll);
+    expect(process.env.HATCHABOT_READY_TIMEOUT_MS).toBe(readiness.timeout);
+  });
+
+  it('polls an unsettled agent at the configured interval and lets it go live at the deadline', async () => {
+    const { store, provider, f } = await world();
+    vi.stubEnv('HATCHABOT_READY_POLL_MS', '7');
+    vi.stubEnv('HATCHABOT_READY_TIMEOUT_MS', '21');
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+
+    const probes: number[] = [];
+    const exec = provider.exec.bind(provider);
+    provider.exec = async (ref, args, opts) => {
+      if (args[0] !== 'skills' || args[1] !== 'check') return exec(ref, args, opts);
+      probes.push(Date.now());
+      return { code: 1, stdout: '', stderr: 'still starting' };
+    };
+    const created = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: {} });
+    expect(created.statusCode, created.body).toBe(202);
+    const { id } = store.getOpsAgent(OWNER)!;
+    await until('the first skills check', () => {
+      const a = store.getAgent(id);
+      if (a?.state === 'FAILED') throw new Error(a.stateReason);
+      return probes.length;
+    });
+    const start = probes[0]!;
+    await vi.advanceTimersByTimeAsync(6);
+    expect(probes).toEqual([start]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probes).toEqual([start, start + 7]);
+    await vi.advanceTimersByTimeAsync(13);
+    expect(store.getAgent(id)?.state).toBe('PROVISIONING');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.listEvents([id]).find(e => e.event === 'runtime.ready')?.detail)
+      .toMatchObject({ settled: false, polls: 3, afterHealthyMs: 21 });
+    expect(probes).toEqual([start, start + 7, start + 14]);
+    await until('the agent to go live after the readiness deadline', () => store.getAgent(id)?.state === 'RUNNING');
+    // Runtime-spec construction opens the door for its machine, which reads where itself.
+    expect(door).toHaveBeenCalledWith(provider);
+  });
+
   it('a source id of the wrong type is a 400 that makes nothing; null takes the default', async () => {
-    const { store, f } = await world();
+    const { store, f, provider } = await world();
     const bad = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: { aiProfileId: 7 } });
     expect(bad.statusCode).toBe(400);
     expect(store.getOpsAgent(OWNER)).toBeUndefined();
+    expect(door).not.toHaveBeenCalled();
     const ok = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: { aiProfileId: null } });
     expect(ok.statusCode).toBe(202);
-    expect(store.getOpsAgent(OWNER)?.aiProfileId).toBe('p1');
+    const agent = store.getOpsAgent(OWNER)!;
+    expect(agent.aiProfileId).toBe('p1');
+    await until('background provisioning to finish', () => store.getAgent(agent.id)?.state === 'RUNNING');
+    // The creation route opens the door for the machine its build does, and
+    // the door reads where from it (HB-1716): the creation first, then the build.
+    expect(door).toHaveBeenCalledTimes(2);
+    expect(door.mock.calls[0]![0]).toBe(provider);
+    expect(door.mock.calls[1]![0]).toBe(provider);
   });
 });
 

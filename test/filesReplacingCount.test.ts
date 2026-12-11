@@ -19,6 +19,8 @@ import { applyWorkspace } from '../src/orchestrator/transfer/adopt.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import type { Agent } from '../src/domain/types.js';
 import { MemSecrets, makeWorld, seedRunningAgent, viaGlobalFetch } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * When the count of changes that replace an agent's files moves
@@ -59,7 +61,7 @@ describe('each change that replaces files counts once, as its row begins', () =>
   it('an archive: in the tick it is taken, once its checks pass; one its checks refuse, or of an agent archived already, is taken and counts nothing', async () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-archive');
-    const deps = { store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, log: () => {} };
+    const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, log: () => {} };
     const c0 = count(id);
     const archiving = archiveAgent(deps, id);
     expect(isBusy(id)).toBe(true);
@@ -134,7 +136,7 @@ describe('each change that replaces files counts once, as its row begins', () =>
     const id = await agentIn(w, 'fr-adopt');
     const dir = tmp('hb-fr-adopt-');
     writeFileSync(join(dir, 'SOUL.md'), 'A made-up soul.\n');
-    const deps = { store: w.store, provider: w.provider, log: () => {} };
+    const deps = { store: w.store, operations: quietOperations(w.store), provider: w.provider, log: () => {} };
     const c0 = count(id);
     crashAt('packed');
     const adopting = applyWorkspace(deps as never, id, dir);
@@ -199,7 +201,7 @@ describe('a restore counts as its row begins, inside its take; one its own check
       runner: { reachable: async () => false, dispose: () => {}, pushEmbedKeys: async () => {} },
     };
     const backups = createBackups({
-      store, secrets,
+      store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets,
       providerFor: () => provider as never,
       trace: () => () => {},
       agentGone: (id) => !store.getAgent(id),
@@ -284,7 +286,7 @@ describe('a setup or a rebuild counts under its take, so one another holder refu
     const { runtimeRef } = await w.provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} });
     w.store.setAgentRuntimeRef(id, runtimeRef);
     await w.provider.start(runtimeRef);
-    const op = beginOperation(w.store, 'provision', id, {});
+    const op = beginOperation(quietOperations(w.store), 'provision', id, {});
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     const release = markBusy(id); // another holder: a stand-in
     const c0 = count(id);
@@ -299,7 +301,7 @@ describe('a setup or a rebuild counts under its take, so one another holder refu
   it('a rebuild queued before a restart, another holder on the agent at its turn: its take refused, it counts nothing', async () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-requeued');
-    const op = beginOperation(w.store, 'rebuild', id, { checkpoint: false, was: {} }, { queued: true });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { checkpoint: false, was: {} }, { queued: true });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     const release = markBusy(id); // another holder: a stand-in
     const c0 = count(id);
@@ -318,7 +320,7 @@ describe('settled again: a resume, a recover, a reuse', () => {
   it('a resume after a restart counts in the tick of its take; one the owner settled after it was read is taken and counts nothing', async () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-resume');
-    const op = beginOperation(w.store, 'restore-snapshot', id, { snapshotId: 'made-up-snapshot' });
+    const op = beginOperation(quietOperations(w.store), 'restore-snapshot', id, { snapshotId: 'made-up-snapshot' });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     const c0 = count(id);
     const settling = resumeOperations(resumeCtx(w));
@@ -328,7 +330,7 @@ describe('settled again: a resume, a recover, a reuse', () => {
 
     // Read as interrupted, then settled by its owner before its rule ran.
     const other = await agentIn(w, 'fr-resume-2');
-    const op2 = beginOperation(w.store, 'restore-snapshot', other, { snapshotId: 'made-up-snapshot' });
+    const op2 = beginOperation(quietOperations(w.store), 'restore-snapshot', other, { snapshotId: 'made-up-snapshot' });
     w.store.updateOperation(op2.id, { bootId: 'an-earlier-boot' });
     const store = new Proxy(w.store, {
       get(t, k) {
@@ -354,7 +356,7 @@ describe('settled again: a resume, a recover, a reuse', () => {
   it("the owner's choice on a held operation counts in the tick of its take; a choice it does not offer is refused before any take and counts nothing", async () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-recover');
-    const op = beginOperation(w.store, 'restore-snapshot', id, { snapshotId: 'made-up-snapshot' });
+    const op = beginOperation(quietOperations(w.store), 'restore-snapshot', id, { snapshotId: 'made-up-snapshot' });
     op.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const c0 = count(id);
     await expect(recoverOperation(resumeCtx(w), op.id, 'not-offered')).rejects.toThrow('"not-offered" is not one of this operation\'s choices.');
@@ -370,7 +372,7 @@ describe('settled again: a resume, a recover, a reuse', () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-reuse');
     w.store.setAgentState(id, 'REBUILDING');
-    const op = beginOperation(w.store, 'rebuild', id, {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
     op.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const c0 = count(id);
     const choosing = recoverOperation(resumeCtx(w), op.id, 'retry');
@@ -383,7 +385,7 @@ describe('settled again: a resume, a recover, a reuse', () => {
     const other = await agentIn(w, 'fr-reuse-2');
     w.store.setAgentState(other, 'REBUILDING');
     await w.provider.stop(w.store.getAgent(other)!.runtimeRef!);
-    const op2 = beginOperation(w.store, 'rebuild', other, {});
+    const op2 = beginOperation(quietOperations(w.store), 'rebuild', other, {});
     op2.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const o0 = count(other);
     await recoverOperation(resumeCtx(w), op2.id, 'retry').catch(() => undefined);
@@ -451,7 +453,7 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-rebuild-up');
     w.store.setAgentState(id, 'REBUILDING');
-    const op = beginOperation(w.store, 'rebuild', id, {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     const release = markBusy(id); // another holder: a stand-in
     const c0 = count(id);
@@ -471,7 +473,7 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
     const other = await agentIn(w, 'fr-rebuild-down');
     w.store.setAgentState(other, 'REBUILDING');
     await w.provider.stop(w.store.getAgent(other)!.runtimeRef!);
-    const op2 = beginOperation(w.store, 'rebuild', other, {});
+    const op2 = beginOperation(quietOperations(w.store), 'rebuild', other, {});
     w.store.updateOperation(op2.id, { bootId: 'an-earlier-boot' });
     const o0 = count(other);
     await resumeOperations(resumeCtx(w));
@@ -486,7 +488,7 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
     const { runtimeRef } = await w.provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} });
     w.store.setAgentRuntimeRef(id, runtimeRef);
     await w.provider.start(runtimeRef);
-    const op = beginOperation(w.store, 'provision', id, {});
+    const op = beginOperation(quietOperations(w.store), 'provision', id, {});
     op.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const c0 = count(id);
     const choosing = recoverOperation(resumeCtx(w), op.id, 'retry');
@@ -500,7 +502,7 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
   it('an app install, which replaces no files: its resume and its choices count nothing', async () => {
     const w = await makeWorld();
     const id = await agentIn(w, 'fr-app-install');
-    const op = beginOperation(w.store, 'app-install', id, { app: 'demo' });
+    const op = beginOperation(quietOperations(w.store), 'app-install', id, { app: 'demo' });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     const c0 = count(id);
     expect(c0).toBe(0);
@@ -517,7 +519,7 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
 /** The setup and rebuild queue over the world, as the agent lifecycle service builds it. */
 function queueOf(w: Awaited<ReturnType<typeof makeWorld>>) {
   const q = createRebuildQueue({
-    store: w.store, secrets: w.secrets, providerFor: () => w.provider, trace: () => () => {}, channel: w.channel,
+    store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, providerFor: () => w.provider, trace: () => () => {}, channel: w.channel,
     embedder: () => undefined, runPendingApp: async () => {}, priorChatIdsOf: () => [], deleting: () => false,
     browsersNow: async () => undefined, logError: () => {},
   });
@@ -528,7 +530,7 @@ const queues: Array<ReturnType<typeof createRebuildQueue>> = [];
 afterEach(() => { for (const q of queues.splice(0)) q.stop(); });
 
 function resumeCtx(w: Awaited<ReturnType<typeof makeWorld>>): ResumeContext {
-  return { store: w.store, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: (h) => (h === 'h1' ? w.provider : undefined) };
+  return { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: (h) => (h === 'h1' ? w.provider : undefined) };
 }
 
 /** An agent on this machine and a second machine to move it to (as test/operations.test.ts's moveWorld). */
@@ -538,7 +540,7 @@ async function moveWorld() {
   const target = new MockProvider();
   w.providers.set('mock2', target);
   const id = await agentIn(w, 'fr-move');
-  const deps = { store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
+  const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
   return { w, target, id, deps };
 }
 
@@ -562,7 +564,7 @@ async function migrateWorld(id = 'fr-migrate') {
   store.setAgentRuntimeRef(id, runtimeRef);
   await provider.start(runtimeRef);
   store.setAgentState(id, 'RUNNING');
-  const deps = { store, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {}, peerFetch: viaGlobalFetch };
+  const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {}, peerFetch: viaGlobalFetch };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request) => {
     const u = String(url);
     if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify({ ok: true, reasons: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -580,7 +582,7 @@ async function importWorlds() {
     store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'not-a-key');
-    return { store, secrets, provider, deps: { store, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {} } };
+    return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {} } };
   };
   const src = await mk('o');
   src.store.insertAgent({ id: 'fr-export', ownerId: 'o', name: 'Test Agent', slug: 'test-agent', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'helps', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });

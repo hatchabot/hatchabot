@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { sourceDatabase } from './helpers/sourceDatabase.js';
+import type { Store } from '../src/store/store.js';
+import { testWorld } from './helpers/testWorld.js';
 import { wakeAgent, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
 import { midMonthClock } from './helpers/clock.js';
@@ -22,25 +20,23 @@ const OTHER = 'owner-b';
 const H = { 'x-hatchabot-owner': OWNER };
 
 let worldNo = 0;
-async function makeWorld() {
+async function makeWorld(existing?: Store) {
   // Ids unique per world: the busy flag is process-wide.
   const tag = ++worldNo;
-  const store = new Store(new Database(':memory:'));
+  const secrets = { put: async () => {}, get: async (_ref: string) => 'x', delete: async () => {} };
+  const { store, provider, f, register } = testWorld({ secrets, store: existing });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   for (const [id, ownerId] of [['p1', OWNER], ['p2', OWNER]] as const) {
     store.insertAIProfile({ id, ownerId, name: id, vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: `ai/${id}`, shared: true, createdAt: 'now' } as never);
   }
-  const provider = new MockProvider();
   const provision = vi.spyOn(provider, 'provision');
-  const secrets = { put: async () => {}, get: async (_ref: string) => 'x', delete: async () => {} };
   const channel = {
     kind: 'telegram',
     pool: { owns: () => true, addToPool: async () => {} },
     provision: async () => ({ accountId: `bot${tag}`, secretRef: `pool/bot${tag}`, deepLink: `https://t.me/bot${tag}` }),
     release: async () => {},
   };
-  const f = Fastify();
-  const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel } as never);
+  const routes = await register({ channel: channel as never });
   const agent = async (name: string, state: 'RUNNING' | 'STOPPED', ownerId = OWNER) => {
     const id = `${name}-${tag}`;
     store.insertAgent({
@@ -99,6 +95,54 @@ describe('moving agents to another source (HB-0411)', () => {
     await stillDown(w, id);
     await startApplies(w, id);
     expect(w.store.getAgent(id)!.appliedProfileId).toBe('p2');
+  });
+
+  it('an aborted assignment leaves no rebuild obligation or notification', async () => {
+    const w = await makeWorld();
+    try {
+      const id = await w.agent('kitchen', 'STOPPED');
+      const log = vi.spyOn(w.f.log, 'info');
+      const transact = w.store.transact.bind(w.store);
+      vi.spyOn(w.store, 'transact').mockImplementationOnce((work, mode) => transact(() => {
+        work();
+        throw new Error('abort after storing the assignment');
+      }, mode));
+      const response = await w.f.inject({ method: 'POST', url: '/v1/ai-profiles/p2/adopt-agents', headers: H, payload: { apply: [id], rebuild: true } });
+      expect(response.json().message).toContain('abort after storing the assignment');
+      expect(w.store.getAgent(id)?.aiProfileId).toBe('p1');
+      expect(w.store.getAgent(id)?.rebuildOnStart).toBeUndefined();
+      expect(log.mock.calls.some(([, event]) => event === 'rebuild.owed')).toBe(false);
+    } finally { await w.f.close(); }
+  });
+
+  it('reopens after the assignment commit and rebuilds on Start under manual policy', async () => {
+    process.env.HATCHABOT_REBUILD_POLICY = 'manual';
+    const { store, open } = sourceDatabase();
+    const w = await makeWorld(store);
+    const id = await w.agent('kitchen', 'STOPPED');
+    const transact = store.transact.bind(store);
+    const interrupted = vi.spyOn(store, 'transact').mockImplementation((work, mode) => {
+      const value = transact(work, mode);
+      if (!store.rawDb().inTransaction && store.getAgent(id)?.aiProfileId === 'p2') {
+        interrupted.mockRestore();
+        throw new Error('interrupted after assignment commit');
+      }
+      return value;
+    });
+    const cut = await w.f.inject({ method: 'POST', url: '/v1/ai-profiles/p2/adopt-agents', headers: H, payload: { apply: [id], rebuild: true } });
+    expect(cut.json().message).toContain('interrupted after assignment commit');
+    await w.f.close();
+    store.rawDb().close();
+
+    const next = testWorld({ store: open(), provider: w.provider, secrets: w.secrets });
+    await next.register();
+    try {
+      expect(next.store.getAgent(id)).toMatchObject({ aiProfileId: 'p2', state: 'STOPPED' });
+      const start = await next.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: H, payload: {} });
+      expect(start.json()).toMatchObject({ rebuilding: true });
+      await until('the new source to be provisioned', () => next.store.getAgent(id)?.appliedProfileId === 'p2' && !isBusy(id));
+      expect(w.provision).toHaveBeenCalled();
+    } finally { await next.f.close(); }
   });
 
   it('a recovery asked for does not reach a stopped agent, and the answer says so', async () => {
@@ -198,6 +242,23 @@ describe('moving agents to another source (HB-0411)', () => {
     expect(w.provision).toHaveBeenCalled();
   });
 
+  it.each([false, true])('a sleeper with an unsettled budget stop defers waking (rebuild owed %s)', async rebuild => {
+    const w = await makeWorld();
+    const id = await w.agent('kitchen', 'STOPPED');
+    w.store.setHibernated(id, new Date().toISOString(), 7);
+    if (rebuild) w.store.setRebuildOnStart(id, new Date().toISOString());
+    w.store.setAgentHold(id, 'budget-pause', 'pending');
+    const rebuildOnWake = vi.fn();
+    const deps = {
+      store: w.store, secrets: {}, providerFor: () => w.provider, isBusy: () => false,
+      rebuildOnWake, log: () => () => {},
+    } as unknown as HibernateDeps;
+    await wakeAgent(deps, w.store.getAgent(id)!, 'a message');
+    expect(rebuildOnWake).not.toHaveBeenCalled();
+    expect((await w.provider.status(`mock://${id}`)).phase).toBe('stopped');
+    expect(w.store.agentHold(id, 'budget-pause')).toBe('pending');
+  });
+
   it('a wake with no way to rebuild never starts the old container while a change is owed under the lock', async () => {
     const w = await makeWorld();
     const id = await w.agent('kitchen', 'STOPPED');
@@ -223,11 +284,8 @@ describe('moving agents to another source (HB-0411)', () => {
       const hold = await w.agent('garden', 'RUNNING');
       let free: () => void = () => {};
       w.provision.mockImplementationOnce(async (spec) => { await new Promise<void>((r) => { free = r; }); return { runtimeRef: `mock://${spec.agentId}` }; });
-      const f2 = Fastify();
-      await registerRoutes(f2, {
-        store: w.store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-        providers: new Map([['mock', w.provider]]), channel: { kind: 'telegram', pool: { owns: () => true } },
-      } as never);
+      const { f: f2, register } = testWorld({ store: w.store, provider: w.provider, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
+      await register({ channel: { kind: 'telegram', pool: { owns: () => true } } as never });
       await f2.inject({ method: 'POST', url: `/v1/agents/${hold}/rebuild`, headers: H, payload: {} });
       await vi.waitFor(() => expect(w.provision).toHaveBeenCalled(), { timeout: 2000, interval: 10 });
       w.provision.mockClear();

@@ -1,12 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld, type MemSecrets } from './helpers/testWorld.js';
 import { createPeers, type Peers } from '../src/orchestrator/consult/peers.js';
 import type { Agent } from '../src/domain/types.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * One link at a time (HB-1582): the agent sheet's Apply sets this agent's
@@ -19,20 +15,12 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 const OWNER = 'user-owner', OTHER = 'user-other';
 const NOTE = 'is asleep. A sleeping agent wakes for a message as it was; it takes this change at its next Start or Rebuild, and its card says its peers changed.';
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error(`no secret ${ref}`); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
-interface World { store: Store; secrets: MemSecrets; peers: Peers; warned: Array<{ detail: Record<string, unknown>; msg: string }>; agent(id: string, o?: { owner?: string; state?: 'STOPPED' | 'ARCHIVED' | 'ASLEEP' | 'FAILED'; ops?: boolean }): Agent; get(id: string): Agent }
+interface World extends Pick<ReturnType<typeof testWorld<MemSecrets>>, 'store' | 'secrets' | 'f' | 'register'> { peers: Peers; warned: Array<{ detail: Record<string, unknown>; msg: string }>; agent(id: string, o?: { owner?: string; state?: 'STOPPED' | 'ARCHIVED' | 'ASLEEP' | 'FAILED'; ops?: boolean }): Agent; get(id: string): Agent }
 
 function world(): World {
-  const store = new Store(new Database(':memory:'));
+  const { store, secrets, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
-  const secrets = new MemSecrets();
   const warned: World['warned'] = [];
   const peers = createPeers({
     store, secrets,
@@ -52,7 +40,7 @@ function world(): World {
     if (o.state === 'FAILED') store.setAgentState(id, 'FAILED');
     return store.getAgent(id)!;
   };
-  return { store, secrets, peers, warned, agent, get: (id) => store.getAgent(id)! };
+  return { store, secrets, f, register, peers, warned, agent, get: (id) => store.getAgent(id)! };
 }
 
 /** Every grant, as "caller→peer" with "+act" when it may ask it to act. */
@@ -219,8 +207,8 @@ describe('PUT and DELETE /v1/agents/:id/peers/:peerId (HB-1582)', () => {
   async function app() {
     const w = world();
     w.agent('hw'); w.agent('soc'); w.agent('meal'); w.agent('theirs', { owner: OTHER });
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { f, register } = w;
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const put = (id: string, peer: string, payload: unknown) => f.inject({ method: 'PUT', url: `/v1/agents/${id}/peers/${peer}`, headers: as, payload: payload as never });
     const del = (id: string, peer: string) => f.inject({ method: 'DELETE', url: `/v1/agents/${id}/peers/${peer}`, headers: as });
     return { ...w, f, put, del };

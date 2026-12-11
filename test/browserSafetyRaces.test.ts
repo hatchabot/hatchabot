@@ -47,7 +47,7 @@ else if (args[0] === 'run') console.log('fixture-browser');
 else if (args[0] === 'exec') console.log('READY');
 `, { mode: 0o700 });
   return {
-    provider: new LocalDockerProvider({ docker, image: 'fixture-image' }),
+    provider: new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture-image' }),
     calls: () => readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]),
     current: () => !existsSync(changed),
   };

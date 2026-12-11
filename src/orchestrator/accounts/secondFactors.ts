@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { SecondFactorRow, Store } from '../../store/store.js';
+import type { AccountStore, SecondFactorRow } from '../../store/accountStore.js';
+import type { Store } from '../../store/store.js';
 
 /**
  * Second factors (docs/public-access.md, safeguard b; HB-1621): what changes
@@ -8,8 +9,7 @@ import type { SecondFactorRow, Store } from '../../store/store.js';
  * may, check the proof, the codes and the passkeys' signatures, and word the
  * answer; each change of a person's factors is an operation here.
  *
- * Built once by the sign-in (`registerAuth`, src/api/signIn/auth.ts), as part
- * of its accounts service (signInChanges.ts). It owns the ceremonies under way
+ * Built once by `createSignIn` (signInChanges.ts) for the sign-in routes. It owns the ceremonies under way
  * (`challenges`); no timer. Nothing here knows about HTTP.
  */
 export interface SecondFactors {
@@ -75,11 +75,11 @@ const CHALLENGE_TTL_MS = 5 * 60_000;
 /** Passkey ceremonies one person may have pending of each kind (a tab each); the oldest makes way. */
 const PENDING_CEREMONIES = 5;
 
-type SecondFactorStore = Pick<Store,
+type SecondFactorStore = Pick<AccountStore,
   'listSecondFactors' | 'secondFactorGeneration' | 'insertSecondFactor' | 'deleteSecondFactor' | 'deleteSecondFactors'
-  | 'confirmSecondFactor' | 'advanceTotpStep' | 'touchPasskey' | 'spendBackupCode' | 'replaceBackupCodes' | 'transact'>;
+  | 'confirmSecondFactor' | 'advanceTotpStep' | 'touchPasskey' | 'spendBackupCode' | 'replaceBackupCodes'>;
 
-export function createSecondFactors(deps: { store: SecondFactorStore }): SecondFactors {
+export function createSecondFactors(deps: { store: SecondFactorStore; transact: Store['transact'] }): SecondFactors {
   const { store } = deps;
   /**
    * Pending passkey ceremonies, per person and kind, keyed by the challenge
@@ -130,7 +130,7 @@ export function createSecondFactors(deps: { store: SecondFactorStore }): SecondF
       return id;
     },
     confirmApp: (ownerId, id, step, replaced) => {
-      store.transact(() => {
+      deps.transact(() => {
         let gone = 0;
         for (const old of real(ownerId).filter((f) => f.kind === 'totp')) if (store.deleteSecondFactor(ownerId, old.id)) gone++;
         if (gone) replaced();

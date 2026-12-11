@@ -1,3 +1,4 @@
+import type { AgentView } from './agentView.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { searchTroubleOf } from '../settings/searchUsage.js';
 import { formatMemoryCap, memoryCapFor } from '../../domain/memoryCap.js';
@@ -37,7 +38,7 @@ export interface AgentListDeps {
   /** The Telegram pool's view of a bot (pooled, a name pending, when last renamed). */
   channel: Pick<CompositeTelegramProvisioner, 'pool'>;
   /** The only shape an agent leaves the process in (routes.ts). */
-  publicAgent: (agent: Agent, extra?: Record<string, unknown>) => Record<string, unknown>;
+  publicAgent: AgentView['publicAgent'];
   rebuildNeedOf: AutoRebuilds['rebuildNeedOf'];
   isQueued: (agentId: string) => boolean;
   progressOf: (a: Agent) => { at: string; step: string } | undefined;
@@ -206,18 +207,18 @@ export function createAgentList(deps: AgentListDeps): AgentList {
         }
         const chan = store.getChannelForAgent(a.id);
         const role = store.accessRole(a.id, viewer);
+        const own = a.ownerId === viewer;
         // Its machine missed a question in the last minute (asleep or offline):
         // the tile says so instead of looking ready (2026-10-04).
         const unreachable = a.state === 'RUNNING' && (slowHostUntil.get(a.hostId) ?? 0) > Date.now();
-        const noBotSince = role === 'owner' && a.webOnly && !chan && a.state !== 'ARCHIVED' ? store.telegramSkippedForNoBot(a.id) : undefined;
-        return publicAgent(a, {
+        const noBotSince = own && a.webOnly && !chan && a.state !== 'ARCHIVED' ? store.telegramSkippedForNoBot(a.id) : undefined;
+        return publicAgent(a, viewer, {
           // The machine owner's --all view of someone else's agent: metadata, not where their files live.
-          foreign: a.ownerId !== viewer && !role,
+          foreign: !own && !role,
           ...(unreachable ? { hostUnreachable: true, hostName: store.getHost(a.hostId)?.name } : {}),
           selfRestarts: rebuild?.running.restartCount || undefined,
           // Its memory: the cap it has (its own / class / default), what the
           // container actually runs with, and how it has fared against it.
-          memoryCap: a.memoryCap,
           memoryCapEffective: rebuild?.running.memoryLimitBytes ? formatMemoryCap(rebuild.running.memoryLimitBytes) : memoryCapFor(store, a),
           memoryPeakBytes: peakSinceClear(a, rebuild?.running.memPeakBytes, undefined),
           memoryCapHits: capHitsSince(a, rebuild?.running.memCapHits, rebuild?.running.startedAt),
@@ -225,7 +226,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           // Its swap (swap.ts): the allowance it should have, what the container
           // runs with, how much sits in swap now, and why none is given here.
           ...(await forHost(a.hostId, () => swapViewOf(a, rebuild?.running), {} as Awaited<ReturnType<typeof swapViewOf>>)),
-          ...(role === 'owner' && (disks.get(a.id)?.bytes ?? 0) > diskWarn
+          ...(own && (disks.get(a.id)?.bytes ?? 0) > diskWarn
             ? { diskOver: { bytes: disks.get(a.id)!.bytes, warnBytes: diskWarn, measuredAt: disks.get(a.id)!.measuredAt } }
             : {}),
           peersPending: peersPendingSet.has(a.id),
@@ -237,10 +238,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           /** What the viewer may do — drives which controls the app renders. */
           role,
           /** A member the owner lets chat from this app (the 💬 Chat panel, 2026-09-29). */
-          ...(role && role !== 'owner' && store.webChatAllowed(a.id, viewer) ? { webChat: true } : {}),
-          // The owner's applied setup ANSWERS are theirs — a member (or the
-          // ?all=1 metadata view) gets the declarations, never the values.
-          ...(role === 'owner' ? {} : { paramValues: undefined }),
+          ...(role && !own && store.webChatAllowed(a.id, viewer) ? { webChat: true } : {}),
           deepLink: chan?.deepLink,
           botUsername: chan?.accountId,
           /** It came back (or was made) with no Telegram bot free, so it runs
@@ -250,33 +248,33 @@ export function createAgentList(deps: AgentListDeps): AgentList {
            *  the owner has not dealt with it yet — the app offers Recover. */
           contextReset: store.getContextReset(a.id),
           /** A loop the watcher found and the fix (owner only): Alerts. */
-          ...(role === 'owner' && stuckBy.get(a.id) ? { stuck: stuckBy.get(a.id) } : {}),
+          ...(own && stuckBy.get(a.id) ? { stuck: stuckBy.get(a.id) } : {}),
           /** Its monthly budget, this month's spend against it, and a pause (owner only): Alerts from 80%. */
-          ...(role === 'owner' && budgetOf(a) ? { budget: { ...budgetOf(a)!, ...(budgetOf(a)!.level || budgetOf(a)!.paused?.ended || budgetOf(a)!.downgraded?.ended ? { line: budgetLine(budgetOf(a)!, 'it') } : {}) } } : {}),
-          ...(role === 'owner' && machinePaused.has(a.id) ? { budgetPaused: { scope: 'machine', at: machinePaused.get(a.id)!.pausedAt, ...(machinePaused.get(a.id)!.alreadyStopped ? { staysStopped: true } : {}),
+          ...(own && budgetOf(a) ? { budget: { ...budgetOf(a)!, ...(budgetOf(a)!.level || budgetOf(a)!.paused?.ended || budgetOf(a)!.downgraded?.ended ? { line: budgetLine(budgetOf(a)!, 'it') } : {}) } } : {}),
+          ...(own && machinePaused.has(a.id) ? { budgetPaused: { scope: 'machine', at: machinePaused.get(a.id)!.pausedAt, ...(machinePaused.get(a.id)!.alreadyStopped ? { staysStopped: true } : {}),
             ...(machinePaused.get(a.id)!.ended ? { ended: machinePaused.get(a.id)!.ended, line: endedPauseLine(machinePaused.get(a.id)!.ended!, 'this Hatchabot') } : {}) } }
-            : role === 'owner' && ownEnded.has(a.id) ? { budgetPaused: { scope: 'agent', at: ownEnded.get(a.id)!.pausedAt, ended: ownEnded.get(a.id)!.ended, line: endedPauseLine(ownEnded.get(a.id)!.ended, 'it') } } : {}),
+            : own && ownEnded.has(a.id) ? { budgetPaused: { scope: 'agent', at: ownEnded.get(a.id)!.pausedAt, ended: ownEnded.get(a.id)!.ended, line: endedPauseLine(ownEnded.get(a.id)!.ended, 'it') } } : {}),
           /**
            * On a cheaper model a budget switched it to (its own or the machine's): a
            * download or a move carries `own`, its owner's model (ownersModel), so the
            * other machine runs that until a budget there says otherwise; the
            * confirmations say so (owner only, HB-1299).
            */
-          ...(role === 'owner' ? budgetSwitchOf(a) : {}),
+          ...(own ? budgetSwitchOf(a) : {}),
           /**
            * On a cheaper model the machine's budget moved it to, until the 1st (owner only): Alerts. Gone once its model
            * is changed by hand. `classModel`: that model is its class's own, which stays: no "until" (HB-1477 review).
            */
           // `ended`: an earlier month's, its own model not back yet: no "until", and its line (HB-1496).
-          ...(role === 'owner' && machineCheaper.has(a.id) && machineCheaper.get(a.id)!.to === a.model ? { budgetCheaper: { scope: 'machine', to: machineCheaper.get(a.id)!.to,
+          ...(own && machineCheaper.has(a.id) && machineCheaper.get(a.id)!.to === a.model ? { budgetCheaper: { scope: 'machine', to: machineCheaper.get(a.id)!.to,
             ...(machineCheaper.get(a.id)!.ended ? { ended: machineCheaper.get(a.id)!.ended, line: endedSwitchLine(machineCheaper.get(a.id)!.ended!) } : machineCheaper.get(a.id)!.classModel ? { classModel: true } : { until: machineUntil }) } } : {}),
           /** A change of its chat bot was cut off by a restart and it is still stopped (owner only): Alerts (HB-1481). */
-          ...(role === 'owner' && a.state === 'STOPPED' && handoverCut.has(a.id) ? { handoverCutOff: true } : {}),
-          ...(role === 'owner' && stepOf(a.id) ? { spendStep: stepOf(a.id) } : {}),
+          ...(own && a.state === 'STOPPED' && handoverCut.has(a.id) ? { handoverCutOff: true } : {}),
+          ...(own && stepOf(a.id) ? { spendStep: stepOf(a.id) } : {}),
           /** It used far more than its usual day in the last 24 hours (owner only): an Alerts line. */
-          ...(role === 'owner' && spikeBy.has(a.id) ? { spike: spikeBy.get(a.id) } : {}),
+          ...(own && spikeBy.has(a.id) ? { spike: spikeBy.get(a.id) } : {}),
           /** It can still reach something it should not (access overview), owner only: Alerts. */
-          ...(role === 'owner' && accessFindings.has(a.id) ? (() => { const al = accessAlertOf(accessOverview(store, a, budgetNow)); return al ? { accessAlert: al } : {}; })() : {}),
+          ...(own && accessFindings.has(a.id) ? (() => { const al = accessAlertOf(accessOverview(store, a, budgetNow)); return al ? { accessAlert: al } : {}; })() : {}),
           ...(a.ops && machineStep ? { machineStep } : {}),
           ...(a.ops && machineBudget ? { machineBudget: { ...machineBudget, ...(machineBudget.level ? { line: budgetLine(machineBudget, 'this Hatchabot') } : {}) } } : {}),
           /** Slack and Discord, for the icon marks and the Messaging row. */

@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MACHINE, machineTz, monthKey, monthName, nextMonth } from '../src/orchestrator/usage/budgets.js';
 import { midMonthClock } from './helpers/clock.js';
 
@@ -20,15 +16,13 @@ const as = { 'x-hatchabot-owner': OWNER };
 
 async function app() {
   midMonthClock();
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'API key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-opus-4-8', 'claude-haiku-4-5'], secretRef: 'ai/key', createdAt: 'now' } as never);
   const { runtimeRef } = await provider.provision({ agentId: 'g1', slug: 'g1', workspace: { files: {}, configPatch: { agentId: 'g1', authMode: 'api-key' } }, env: {} } as never);
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'g1', ownerId: OWNER, name: 'Garden Notes', slug: 'g1', state: 'RUNNING', runtimeRef, aiProfileId: 'key', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now' } as never);
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
   const tile = async (headers: Record<string, string> = as) => ((await f.inject({ method: 'GET', url: '/v1/agents', headers })).json() as Array<{ id: string; budgetPaused?: unknown; budgetCheaper?: unknown; budgetSwitch?: unknown }>).find((a) => a.id === 'g1');
   return { f, store, tile };
 }

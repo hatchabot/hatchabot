@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -61,8 +62,8 @@ export interface CopyOptions {
 function copyImage(docker: string, image: string, conn: string[], opts: CopyOptions): Promise<{ ok: boolean; error?: string; stopped?: true }> {
   const { signal } = opts;
   return new Promise((resolve) => {
-    const save = spawn(docker, ['save', image]);
-    const load = spawn(docker, [...conn, 'load']);
+    const save = spawn(docker, ['save', image], { env: serviceEnvironment() });
+    const load = spawn(docker, [...conn, 'load'], { env: serviceEnvironment() });
     // Fast compression: the layers are plain tars, so even level 1 roughly
     // halves what crosses the link, at little CPU here.
     const gzip = createGzip({ level: 1 });
@@ -185,7 +186,7 @@ export type DockerRan = { code: number; stdout: string; stderr: string; timedOut
 export function dockerRun(docker: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<DockerRan> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve({ code: 1, stdout: '', stderr: 'stopped', stopped: true });
-    const child = spawn(docker, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(docker, args, { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let why: 'timedOut' | 'stopped' | undefined;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as opsServer from '../src/ops/opsServer.js';
+import { fixtureOpsDoor } from './helpers/opsDoors.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
 import Database from 'better-sqlite3';
 import { buildRuntimeSpec, reapplyCurrentSettings } from '../src/orchestrator/provisioning/runtimeSpec.js';
@@ -17,19 +17,10 @@ import { dataSourcesSection, fenceScansForTests, memoryPolicySection, operatorSe
 import { Store } from '../src/store/store.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { DISCORD_ID } from './support/fixtures.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /** Channel stub: succeeds by default; can park once; records releases. */
 function stubChannel(opts: { parkFirst?: boolean } = {}) {
@@ -74,7 +65,7 @@ async function world(opts: { failOn?: 'provision' | 'start'; parkFirst?: boolean
   });
   await secrets.put('ai/p1', 'sk-test');
   await secrets.put('chan/stub', 'bot-token');
-  const deps = { store, secrets, provider, channel, sleep: async () => {} };
+  const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel, sleep: async () => {} };
   return { store, secrets, provider, channel, deps };
 }
 
@@ -102,13 +93,10 @@ describe('curated selections are applied only with the accepted runtime spec', (
     expect(w.store.getAgent(agent.id)?.appliedCuratedSkills).toBeUndefined();
     w.store.setAgentOps(agent.id, true);
     w.store.setAgentCuratedSkills(agent.id, ['hatchabot-research']);
-    const door = vi.spyOn(opsServer, 'ensureOpsServer').mockResolvedValue({ host: '127.0.0.1', port: 12345 });
-    try {
-      const ops = await buildRuntimeSpec(w.deps, agent.id);
-      expect(ops.workspace.configPatch.curatedSkills).toBeUndefined();
-      expect(ops.workspace.files['skills/hatchabot-research/SKILL.md']).toBeUndefined();
-      expect(ops.workspace.files['skills/gog/SKILL.md']).toBeDefined();
-    } finally { door.mockRestore(); }
+    const ops = await buildRuntimeSpec({ ...w.deps, opsDoor: fixtureOpsDoor() }, agent.id);
+    expect(ops.workspace.configPatch.curatedSkills).toBeUndefined();
+    expect(ops.workspace.files['skills/hatchabot-research/SKILL.md']).toBeUndefined();
+    expect(ops.workspace.files['skills/gog/SKILL.md']).toBeDefined();
   });
 
   it('seeds the selected files and records the rendered choice, even if desired state changes during provider work', async () => {
@@ -619,6 +607,8 @@ describe('rebuildAgent', () => {
     });
     w.store.setAgentAIProfile(agent.id, 'p2');
     const broken = new MockProvider({ failOn: 'provision' });
+    // The same Docker as before, with the agent's volume on it: the rebuild's first look finds it (HB-1739).
+    broken.volumesThere = (refs) => w.provider.volumesThere(refs);
     const rebuilt = await rebuildAgent({ ...w.deps, provider: broken }, agent.id);
     expect(rebuilt.state).toBe('FAILED');
     expect(w.store.getAgent(agent.id)!.appliedProfileId).toBe('p1');

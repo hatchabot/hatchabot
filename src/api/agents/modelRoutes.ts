@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { keptSaid } from '../../orchestrator/lifecycle/memoryLimits.js';
 import { assessModelChange } from '../../orchestrator/usage/modelLedger.js';
-import { ownModelOverClass } from '../../orchestrator/usage/budgets.js';
+import { ownCheaperSwitches, ownModelOverClass } from '../../orchestrator/usage/budgets.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { VOLUME_GONE } from '../../providers/provider.js';
 import { zodMessage, type RouteContext } from '../routeContext.js';
@@ -51,9 +51,11 @@ export function registerModelRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const dropped = await ledgered(req, 'model', [agent.id], () => store.transact(() => {
         // Set by hand after a class ended its budget's switch: it wins for the rest of the month (HB-1477 review).
         if ((store.getAgent(agent.id)?.model ?? null) !== model) ownModelOverClass(store, agent.id);
+        // Chosen by hand, the budget's own cheaper model included: its switch is theirs now (HB-1709).
+        ownCheaperSwitches(store, agent.id);
         store.setAgentModel(agent.id, model, { apply: true });
         return detachClassIfDrifted(agent.id);
-      }));
+      }, 'immediate'));
       const classDetached = dropped.detached;
       const applied = effectiveModel(store.getAgent(agent.id)!, profile);
       const how = await applyModelToRuntime(agent.id);

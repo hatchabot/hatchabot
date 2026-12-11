@@ -38,8 +38,9 @@ export type BackupsDeps = BackupSetsDeps & RestoreDrillsDeps & AgentSnapshotsDep
 
 export function createBackups(deps: BackupsDeps): Backups {
   const sets = createBackupSets(deps);
-  const drills = createRestoreDrills(deps);
   const snapshots = createAgentSnapshots(deps);
+  // Start the recurring drill only after the other children have been built.
+  const drills = createRestoreDrills(deps);
   return {
     sets, drills, snapshots,
     stop: () => { drills.stop(); },

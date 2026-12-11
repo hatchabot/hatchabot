@@ -2,13 +2,15 @@ import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { Store } from '../../src/store/store.js';
-import { registerAuth, _resetLoginThrottle } from '../../src/api/signIn/auth.js';
+import { _resetLoginThrottle } from '../../src/api/signIn/auth.js';
 import { hashPassword } from '../../src/api/signIn/accountsAuth.js';
-import { registerRoutes, type RoutesHandle } from '../../src/api/routes.js';
-import { MockProvider } from '../../src/providers/mockProvider.js';
+import { registerInstallSignIn, type RoutesHandle } from '../../src/api/routes.js';
+import type { MockProvider } from '../../src/providers/mockProvider.js';
+import type { SecretStore } from '../../src/secrets/secretStore.js';
 import { totp, base32Decode } from '../../src/api/signIn/totp.js';
 import type { PublicProbes } from '../../src/api/publicAccess.js';
 import { freePort, portTaken } from './ports.js';
+import { testWorld, type RegisterDeps } from './testWorld.js';
 
 export { freePort };
 
@@ -41,7 +43,11 @@ export class Jar {
   header(): string { return [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; '); }
 }
 
+type Sessions = Awaited<ReturnType<typeof registerInstallSignIn>>['sessions'];
+
 export interface PublicAppOptions {
+  /** Bind the listener directly to a kernel-assigned loopback port. */
+  port?: 0;
   mode?: 'accounts' | 'identity' | 'password';
   /** Register every route of the app (slower), not just sign-in. */
   fullRoutes?: boolean;
@@ -50,15 +56,23 @@ export interface PublicAppOptions {
   /** Leave public access off (the listener is not opened). */
   off?: boolean;
   verifier?: unknown;
-  /** With fullRoutes: dependencies of the routes to replace (a secret store that answers, a stand-in for fetch). */
-  routeDeps?: Record<string, unknown>;
+  /**
+   * With fullRoutes: dependencies of the routes to replace (a stand-in for fetch, the public address), as
+   * the test world's register() takes them: its secret store, store and machines are this helper's own options.
+   */
+  routeDeps?: RegisterDeps;
+  /** With fullRoutes: the secret store (the test world's in memory unless given: one that answers, say). */
+  secrets?: SecretStore;
+  /** With fullRoutes: the machine (a MockProvider of the test's own). */
+  provider?: MockProvider;
   /** Add routes before the app is ready. */
-  extra?: (app: FastifyInstance, store: Store) => void;
+  extra?: (app: FastifyInstance, store: Store, sessions: Sessions) => void;
   /** The database of an app closed before: this one is that app after a restart. */
   store?: Store;
 }
 
 export interface PublicApp {
+  sessions: Sessions;
   app: FastifyInstance;
   /** What registerRoutes handed back, with `fullRoutes` (its services: a test's reset of a limit). */
   routes?: RoutesHandle;
@@ -77,10 +91,10 @@ export interface PublicApp {
 
 export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp> {
   const saved = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
-  let port = await freePort();
+  let port = opts.port ?? await freePort();
   for (const k of ENV_KEYS) delete process.env[k];
   Object.assign(process.env, {
-    HATCHABOT_PUBLIC_PORT: String(port),
+    ...(port ? { HATCHABOT_PUBLIC_PORT: String(port) } : {}),
     HATCHABOT_PUBLIC_INVITED_ONLY: '1',
     HATCHABOT_PUBLIC_ACCESS_URL: PUBLIC_URL,
     ...(opts.off ? {} : { HATCHABOT_PUBLIC_ACCESS: 'funnel' }),
@@ -92,19 +106,16 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
   const secret = Buffer.alloc(32, 9);
   const store = opts.store ?? new Store(new Database(':memory:'));
   const app = Fastify();
-  await registerAuth(app, {
+  let routes: RoutesHandle | undefined;
+  const auth = await registerInstallSignIn(app, {
     password: mode === 'password' ? 'shared-pw' : undefined, secret, mode, store, verifier: opts.verifier as never,
     cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t),
   });
-  let routes: RoutesHandle | undefined;
+  const { sessions } = auth;
   if (opts.fullRoutes) {
-    routes = await registerRoutes(app, {
-      store, secrets: { put: async () => {}, get: async () => '', delete: async () => {} } as never,
-      providers: new Map([['mock', new MockProvider()]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-      authMode: mode,
-      ...(opts.routeDeps ?? {}),
-    } as never);
+    // Every route, as the test world's builder makes them (test/helpers/testWorld.ts), on this app and store.
+    const world = testWorld({ store, app, provider: opts.provider, secrets: opts.secrets });
+    routes = await world.register({ ...auth, authMode: mode, ...(opts.routeDeps ?? {}) });
   } else {
     app.get('/', async (_req, reply) => reply.type('text/html').send('<html>app</html>'));
     app.get('/v1/config', async () => ({ authMode: mode }));
@@ -115,8 +126,8 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
     app.get('/v1/unclassified-thing', async () => ({ leaked: true }));
     app.post('/v1/agents/:id/message', async () => ({ leaked: true }));
   }
-  opts.extra?.(app, store);
-  app.publicAccess!.setProbes({
+  opts.extra?.(app, store, sessions);
+  sessions.publicAccess.setProbes({
     autoUpgrade: async () => ({ ok: true }),
     // With a tailscale shim named, Funnel's target is read from the shim (reachRoutes.ts); otherwise it is "not on the private port".
     ...(opts.fullRoutes && process.env.HATCHABOT_TAILSCALE_BIN ? {} : { funnelOnPrivatePort: async () => false }),
@@ -147,7 +158,13 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
   if (!opts.off) {
     // The port was chosen before the listener opens it (ports.ts): if something took it in between, choose again.
     for (let i = 0; i < 5; i++) {
-      const r = await app.publicAccess!.syncListener();
+      const r = await sessions.publicAccess.syncListener(opts.port);
+      if (opts.port === 0) {
+        if (!r.listening || !r.port) throw new Error(r.error ?? 'Public listener did not open');
+        port = r.port;
+        process.env.HATCHABOT_PUBLIC_PORT = String(port);
+        break;
+      }
       if (r.listening || !portTaken(r.error) || opts.env?.HATCHABOT_PUBLIC_PORT) break;
       port = await freePort();
       process.env.HATCHABOT_PUBLIC_PORT = String(port);
@@ -188,7 +205,7 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
   };
 
   return {
-    app, routes, store, secret, pub, addAccount, signIn,
+    app, routes, sessions, store, secret, pub, addAccount, signIn,
     get port() { return port; },
     set port(p: number) { port = p; process.env.HATCHABOT_PUBLIC_PORT = String(p); },
     close: async () => {

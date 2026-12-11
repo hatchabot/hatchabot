@@ -11,6 +11,7 @@ import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { type ProvisionedChannel, ChannelSetupRequired } from '../../channels/channel.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { noteFilesReplacing } from '../coordination/operations.js';
+import { DockerHeldError, dockerHoldLeft, SETUP_PURGED, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 import { syncModelReviewCron } from '../usage/modelReview.js';
 import { syncContextCap } from '../memory/compaction.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
@@ -19,6 +20,7 @@ import { verifyAgentAccess } from '../google/accessOverview.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import type { Agent } from '../../domain/types.js';
 import { slugify } from '../../domain/slug.js';
+import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import { applyPendingSchedules } from '../schedules/templateTasks.js';
 import { syncGitDataSources, scrubRemovedDataSources } from '../apps/gitDataSources.js';
 import { syncDataSourceDocs, syncInstallDocs } from '../files/agentsMd.js';
@@ -189,6 +191,34 @@ async function runProvisionStepsInner(
 
   let agent = store.getAgent(agentId);
   if (!agent) throw new Error(`No such agent: ${agentId}`);
+  // Held while this machine's Docker has none of its agents (HB-1733), or
+  // its own volume is not there while it had one (HB-1739, asked here once:
+  // a first setup is not): its provision would make an empty volume under
+  // its name there. Nothing is done, and it shows the words (a Retry, the
+  // boot's resumed setup, a restore from the archive).
+  // A Docker that did not answer is a failed setup (review 1 #7): FAILED
+  // with the words, and an answered step no longer waiting (a held token
+  // stays held for the Retry), so neither stays PROVISIONING with nothing to
+  // run it. One parked on its bot and held keeps its step: the hold's notice
+  // shows, and the sweep that lets it go queues its setup.
+  {
+    const held = await volumeHoldLeft(store, provider, agentId);
+    if (held) {
+      const now = store.getAgent(agentId) ?? agent;
+      if (held.why === 'unanswered') {
+        if (now.state === 'FAILED' || now.state === 'PROVISIONING') {
+          store.transact(() => {
+            store.setAgentState(agentId, 'FAILED', held.words);
+            if (store.getAgent(agentId)?.pendingAction?.received) store.setAgentPendingAction(agentId, null);
+          });
+        }
+      } else if (now.state === 'FAILED' || (now.state === 'PROVISIONING' && !now.pendingAction)) {
+        if (now.stateReason !== held.words) store.setAgentState(agentId, 'FAILED', held.words);
+      }
+      log('provision.held', { agentId, why: held.why });
+      return { agent: store.getAgent(agentId) ?? now };
+    }
+  }
   if (agent.state === 'FAILED') {
     agent = store.setAgentState(agentId, 'PROVISIONING'); // retry path
   }
@@ -234,7 +264,8 @@ async function runProvisionStepsInner(
           const pool = (channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
           if (pool?.returnUnused && pool.owns(result.accountId)) pool.returnUnused(result.accountId, agentId);
           throw new ChannelConflictError(
-            `@${result.accountId} already belongs to "${clash.name}". Each agent needs its ` +
+            // Shown to the agent's owner, whose setup it is: an agent they may not see is not named (wearerWords).
+            `@${result.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}. Each agent needs its ` +
               `own bot — create another with @BotFather and paste that token instead.`,
           );
         }
@@ -289,6 +320,9 @@ async function runProvisionStepsInner(
     // agent's memory permanently, turning a transient failure (slow boot,
     // port clash, image missing) into irreversible loss.
     const createdStorage = !spec.previousRef;
+    // Held since this setup began (the sweep found this Docker without any of
+    // the agents while it waited on its bot): no volume made (HB-1733).
+    { const held = await dockerHoldLeft(store, provider, agentId); if (held) throw new DockerHeldError(held.words); }
     let runtimeRef: string;
     try {
       ({ runtimeRef } = await provider.provision(spec));
@@ -296,20 +330,39 @@ async function runProvisionStepsInner(
       // provision() makes the volume before its seed or its container can
       // fail: with no ref, nothing purged it and Delete, finding none, left it
       // behind (audit #101). Its name is known; one that cannot be removed now
-      // is kept on the agent, so Delete finishes the job.
+      // is kept on the agent, so Delete finishes the job. Kept with the mark
+      // of its own failed first setup's purge (HB-1739 review 1 #1): its
+      // volume may never have been made (Docker not started yet), and its
+      // Retry is a first setup again, not one whose volume is elsewhere. One
+      // whose volume is there loses the mark at a sweep or its next provision.
       const made = createdStorage ? provider.runtimeRefFor({ agentId, slug: agent.slug }) : undefined;
       if (made) {
         rollback.push(Object.assign(async () => {
           try { await provider.destroy(made, { purge: true }); }
-          catch (cleanupErr) { store.setAgentRuntimeRef(agentId, made); throw cleanupErr; }
+          catch (cleanupErr) {
+            store.transact(() => {
+              store.setAgentHold(agentId, SETUP_PURGED, new Date().toISOString());
+              store.setAgentRuntimeRef(agentId, made);
+            });
+            throw cleanupErr;
+          }
         }, { holdsBot: true }));
       }
       throw err;
     }
+    // Its volume is on this Docker now: a purge mark and an empty-here hold go (HB-1733).
+    volumeMade(store, agentId);
     forgetDmPolicy(agentId); // the seed wrote the channel config afresh
     recordApplied(store, agentId, spec);
     store.recordAppliedPeers(agentId); // the sync below installs the tool for this grant
-    rollback.push(Object.assign(() => provider.destroy(runtimeRef, { purge: createdStorage }), { holdsBot: true }));
+    rollback.push(Object.assign(async () => {
+      // Its runtime ref stays, its volume gone: marked, so its Retry is not
+      // taken for an agent whose volume is on another Docker (HB-1733 review 1).
+      // Before the purge, so no sweep finds it without its volume and unmarked
+      // (review 2); a purge that fails leaves the volume, and a sweep the mark.
+      if (createdStorage) store.setAgentHold(agentId, SETUP_PURGED, new Date().toISOString());
+      await provider.destroy(runtimeRef, { purge: createdStorage });
+    }, { holdsBot: true }));
     store.setAgentRuntimeRef(agentId, runtimeRef);
     log('runtime.provisioned', { agentId, runtimeRef });
 

@@ -5,6 +5,7 @@ import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const worlds: World[] = [];
 afterEach(async () => {
@@ -110,7 +111,7 @@ describe('per-agent curated skills', () => {
   it.each(['PROVISIONING', 'REBUILDING', 'ARCHIVED', 'lock', 'operation'] as const)('keeps %s read-only', async (kind) => {
     const w = await ready();
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true }).hold('recovery', { actions: [] });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true }).hold('recovery', { actions: [] });
     else state(w, kind);
     const before = w.store.getAgent('a1');
     expect((await read(w)).json()).toMatchObject({ canEdit: false });

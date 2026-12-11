@@ -1,4 +1,5 @@
-import type { FastifyRequest } from 'fastify';
+import type { Trace } from '../../orchestrator/coordination/trace.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
 import type { ChangeMeta } from '../../orchestrator/usage/modelLedger.js';
@@ -66,4 +67,26 @@ export function createRequestLedger(deps: RequestLedgerDeps): RequestLedger {
     recordLedger: (req, source, before) => { ledger.recordSince(before, () => ledgerMeta(req, source)); },
     ledgered: (req, source, agentIds, change) => ledger.ledgered(agentIds, change, () => ledgerMeta(req, source)),
   };
+}
+
+export function registerRecommendationTrace(app: FastifyInstance, store: RequestLedgerDeps['store'], trace: Trace): void {
+  // A Recommended item's button (recommendations.ts) calls the same route its
+  // card would; each one that went through is a line on the agent's timeline.
+  // As the answer is sent, not once it has reached the page (onResponse): a
+  // page that hung up first, the change made all the same, left no line
+  // (HB-1405 review, as HB-0630 and HB-1405 found for the holds and the
+  // open consoles).
+  app.addHook('onSend', async (req, reply, payload) => {
+    const rec = req.headers['x-hatchabot-recommendation'];
+    if (typeof rec !== 'string' || !rec || reply.statusCode >= 400 || req.method === 'GET') return payload;
+    try {
+      const route = req.routeOptions?.url ?? '';
+      const params = (req.params ?? {}) as { id?: string };
+      const agentId = route.startsWith('/v1/agents/:id') ? params.id
+        : route === '/v1/proposals/:id/:verb' ? store.getMgmtProposal<PendingConfirm>(String(params.id ?? ''))?.resolved?.agentId
+        : undefined;
+      trace(agentId || 'admin')('recommendation.acted', { item: rec.slice(0, 200), route: `${req.method} ${route}`, ...(agentId ? { agentId } : {}) });
+    } catch (err) { app.log.warn({ err }, 'recommendation.trace_failed'); } // the answer stands: its line is only a line
+    return payload;
+  });
 }

@@ -87,6 +87,24 @@ export interface UsageResult {
   byModel: Array<{ model: string; tokens: number }>;
 }
 
+/** GET /v1/runtime/images, the parts the management tools read. */
+export interface BaseImages {
+  default: string;
+  defaultInfo: { openclawVersion?: string; resolvesTo?: string[] } | null;
+  building?: { base: { version?: string } | null };
+  tags: Array<{
+    tag: string;
+    exists: boolean;
+    isDefault: boolean;
+    isLatest: boolean;
+    openclawVersion?: string;
+    relation: string;
+    derived: unknown | null;
+    pinned: Array<{ id: string; name: string; state?: string }>;
+    blockers?: Array<{ kind: string; name: string; label: string; fix: string }>;
+  }>;
+}
+
 /** The owner-scoped /v1 client the broker drives. Every call already carries the
  *  owner's bearer token, so results are inherently scoped to that account. */
 export interface ApiClient {
@@ -128,7 +146,7 @@ export interface ApiClient {
   rebuildImage(name: string, base?: string): Promise<void>;
   removeImage(name: string): Promise<void>;
   // Base-image candidates (optional so older fakes/clients still type-check).
-  listBaseImages?(): Promise<import('./apiClient.js').BaseImages>;
+  listBaseImages?(): Promise<BaseImages>;
   baseBuild?(): Promise<{ running?: boolean; version?: string; candidate?: boolean; ok?: boolean; error?: string; log?: string }>;
   buildBaseCandidate?(version?: string, packages?: string[]): Promise<void>;
   setAgentImage?(id: string, image: string | null): Promise<void>;

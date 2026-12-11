@@ -65,7 +65,7 @@ CDPATH= cd -- "$PROD"
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port), schema_work_wait (a start busy with the database).
 HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
-SERVICE_ENV_BLOB=5a7faf67c5ed2ca2ff3ca2dc8ce2b9e590378d99
+SERVICE_ENV_BLOB=9892cb7390d0342a9a8b39dcd15c25fa5a577381
 # Read once, to the byte (the x keeps the newlines a $(…) drops at its end),
 # and those bytes judged by their id before they are run.
 for lib in "upgrade-helpers.sh $HELPERS_BLOB upgrade_helpers_end" "service-env.sh $SERVICE_ENV_BLOB service_env_end"; do

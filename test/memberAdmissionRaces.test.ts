@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Fastify from 'fastify';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { IdentityVerifier } from '../src/api/signIn/identity.js';
 import { isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { checkInvite, createInvite } from '../src/orchestrator/members/invite.js';
@@ -17,9 +16,10 @@ async function fixture(identity = false) {
   worlds.push(w);
   if (identity) {
     await w.f.close();
-    w.f = Fastify();
+    const { f, register } = testWorld({ store: w.store, machine: w });
+    w.f = f;
     const verifier = { verify: async () => ({ sub: 'guest', email: 'guest@example.com', emailVerified: true, expMs: Date.now() + 60_000 }) } as unknown as IdentityVerifier;
-    await registerRoutes(w.f, { store: w.store, secrets: w.secrets, providers: w.providers, channel: w.channel, authMode: 'identity', verifier });
+    await register({ authMode: 'identity', verifier });
   }
   await seedRunningAgent(w);
   await seedRunningAgent(w, { id: 'a2', slug: 'second', accountId: 'secondbot', members: [{ userId: 'user-guest', displayName: 'Guest', channelUserId: '555' }] });

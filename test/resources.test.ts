@@ -1,10 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
 import { parseByteSize } from '../src/providers/provider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { as, seedRunningAgent } from './support/world.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
 
@@ -23,10 +19,9 @@ describe('parseByteSize', () => {
 
 describe('GET /v1/resources', () => {
   async function box() {
-    const store = new Store(new Database(':memory:'));
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-    const provider = new MockProvider();
     const agent = (id: string, ownerId: string, extra: Record<string, unknown> = {}) => store.insertAgent({
       id, ownerId, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://hatchabot-${id}-1234`,
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra,
@@ -41,8 +36,7 @@ describe('GET /v1/resources', () => {
       { name: 'hatchabot-embed-door', cpuPct: 0, memBytes: 18e6, memLimitBytes: 128e6, pids: 7 },
       { name: 'hatchabot-doorman-abc', cpuPct: 0, memBytes: 12e6, memLimitBytes: 128e6, pids: 5 },
     ];
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
     return f;
   }
 

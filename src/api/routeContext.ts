@@ -1,3 +1,4 @@
+import type { AgentView } from '../orchestrator/lifecycle/agentView.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
@@ -38,7 +39,8 @@ import type { AgentEdits } from '../orchestrator/lifecycle/agentEdits.js';
 import type { RuntimeProvider } from '../providers/provider.js';
 import type { SecretStore } from '../secrets/secretStore.js';
 import type { Store } from '../store/store.js';
-import type { ApiDeps } from './routes.js';
+import type { BackgroundRunner } from '../orchestrator/coordination/operations.js';
+import type { ApiDeps } from './apiDeps.js';
 
 /**
  * What route handlers share (HB-0806).
@@ -49,7 +51,7 @@ import type { ApiDeps } from './routes.js';
  *   export function registerXRoutes(app: FastifyInstance, ctx: RouteContext): void
  *
  * A feature file is written against this type and its own imports, and never
- * imports routes.ts for a value. `src/api/agents/inspectRoutes.ts` is the first;
+ * imports routes.ts. `src/api/agents/inspectRoutes.ts` is the first;
  * `src/api/agents/classRoutes.ts` and `src/api/agents/modelRoutes.ts` are the first with a
  * service behind them (HB-0807); `src/api/usage/aiSourceRoutes.ts` and
  * `src/api/chat/channelRoutes.ts`, `src/api/data/backupRoutes.ts`, `src/api/data/appRoutes.ts`,
@@ -83,6 +85,8 @@ export interface RouteContext {
   /** `deps.store` and `deps.secrets`, by the names every handler uses. */
   store: Store;
   secrets: SecretStore;
+  /** A long change run in the background (a move, an import, a restore), recorded by the services' recorder (operations.ts runInBackground). */
+  runInBackground: BackgroundRunner;
 
   // ---- the two things nearly every handler asks for -----------------------
   /**
@@ -118,7 +122,7 @@ export interface RouteContext {
    */
   capRowMade: (req: FastifyRequest) => void;
   /** The only shape an Agent leaves this process in (no gateway token; less for a member). */
-  publicAgent: (agent: Agent, extra?: Record<string, unknown>) => Record<string, unknown>;
+  publicAgent: AgentView['publicAgent'];
   /**
    * The agent, when the caller owns it and it is running. Otherwise answered
    * here and undefined: 404, or 409 "Start the agent to <action>." (asleep:
@@ -137,6 +141,8 @@ export interface RouteContext {
    * `deleting`: a Delete goes through a hold it ends (operations.ts holdDeleteEnds).
    */
   busyNow: (agent: Agent, reply: FastifyReply, opts?: { deleting?: boolean }) => boolean;
+  /** 409 with the hold's words while this machine's Docker has none of its agents (HB-1733); `wake`: a "Rebuild here, empty" not made yet too. */
+  heldOnDocker: (agent: Agent, reply: FastifyReply, asked?: 'wake') => boolean;
   /** Is an archive of this agent under way? (busyNow's last check, for a route that words its own refusal.) */
   isArchiving: (agentId: string) => boolean;
   /**
@@ -216,7 +222,7 @@ export interface RouteContext {
   /** `?wait=1` (or true, yes): answer when it is over, as older CLIs and scripts expect, not 202. */
   waitAsked: (req: FastifyRequest) => boolean;
   /** The 202: the operation as the page shows it, and its agent when there is one. */
-  accepted: (reply: FastifyReply, opId: string) => FastifyReply;
+  accepted: (reply: FastifyReply, opId: string, extra?: Record<string, unknown>) => FastifyReply;
   /** What a background operation threw (runInBackground's onError): its outcome is on its row; the journal gets the rest. */
   backgroundError: (err: unknown, opId: string) => void;
 
@@ -250,6 +256,7 @@ export interface RouteContext {
    * sweep's timers.
    */
   channels: Channels;
+  botTokenThrottle: import('./publicAccess.js').PublicAccessApi['throttle'];
   /**
    * Backups, snapshots and restores: an agent's snapshots (`snapshots`), the
    * backup sets and a restore from one (`sets`), recovery readiness and the
@@ -469,10 +476,10 @@ export const HOST_PATH_DENIED =
   'Ask them to share the folder with your agent, or import an exported agent instead.';
 
 /** The answer while a runner is being removed: nothing is created, imported or moved onto it. */
-export const HOST_GOING = 'That host is being removed.';
+export { HOST_GOING } from '../orchestrator/machines/hostProviders.js';
 
 /** An import whose body carries a template's setup answers ahead of the file (HB-0093). */
-export const IMPORT_WITH_VALUES = 'application/vnd.hatchabot.import';
+export { IMPORT_WITH_VALUES } from './httpPolicy.js';
 /** The most the answers' line may take: 24 answers of 2,000 characters, each escaped at worst. */
 export const IMPORT_HEAD_MAX_BYTES = 512 * 1024;
 
@@ -512,9 +519,7 @@ export function queryLimit(raw: unknown, def: number, max: number): number {
   return Number.isFinite(n) && n >= 1 ? Math.min(max, n) : def;
 }
 
-/** Text made safe to put in a small HTML page Hatchabot writes itself (the console's "machine away", Google's consent pages). */
-export const escapeHtml = (s: string) =>
-  s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+export { escapeHtml } from '../util/escapeHtml.js';
 
 /** Zod issues render as "Request failed" in the app; send a sentence. */
 export function zodMessage(err: z.ZodError): string {

@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { pickAutoRebuilds } from '../src/domain/rebuildPolicy.js';
 
@@ -15,22 +11,24 @@ const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function box() {
-  const store = new Store(new Database(':memory:'));
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-  const provider = new MockProvider();
   const provision = vi.spyOn(provider, 'provision');
-  const f = Fastify();
-  const routes = await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+  const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
   const svc = routes.services.memorySearch.local;
   Object.defineProperty(svc, 'enabled', { value: true }); // the owner turned the service on
   // …and it is running: provisioning must never reach for the model or the key file here.
   svc.status = async () => ({ embedder: 'running', door: 'running', doorAddress: '172.17.0.1:8093', enabled: true, modelPresent: true });
   svc.syncKeys = () => {};
-  const agent = (id: string, state = 'RUNNING') => store.insertAgent({
-    id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
-    persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
-  } as never);
+  const agent = (id: string, state = 'RUNNING') => {
+    store.insertAgent({
+      id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
+      persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
+    } as never);
+    // Its volume on this Docker, where a rebuild's first look asks for it (HB-1739).
+    provider.seedVolume(`docker://${id}`);
+  };
   return { store, provider, provision, f, agent, routes };
 }
 

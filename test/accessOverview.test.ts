@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { createHash } from 'node:crypto';
 import { Store } from '../src/store/store.js';
 import { MockProvider, importsTook } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { Agent } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
 import { accessAlertOf, accessOverview, accessProbeScript, REPLACED_WHILE_CHECKED, verifyAgentAccess } from '../src/orchestrator/google/accessOverview.js';
@@ -23,13 +21,6 @@ import nodeCrypto from 'node:crypto';
  * reach, intended against last verified, pending removals, and the limits.
  * gog and the in-container probe are faked at the provider's execShell.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const OTHER = 'user-other';
@@ -100,9 +91,7 @@ function runProbeInVm(script: string, c: VmInside): string {
 }
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  const secrets = new MemSecrets();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Household AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAIProfile({ id: 'p2', ownerId: OTHER, name: 'Other AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p2', createdAt: 'now' });
@@ -174,12 +163,10 @@ async function world() {
     return { code: 0, stdout: '', stderr: '' };
   }) as typeof provider.execShell;
 
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets, providers: new Map([['mock', provider]]),
+  await register({
     channel: { pool: { availableCount: () => 0, owns: () => false }, release: async () => {} } as never,
     oauthFetch: telegramRefuses, // the bots' names on the agent list
-  } as never);
+  });
   const deps = { store, secrets, provider };
   const rows = (a: string) => accessOverview(store, store.getAgent(a)!).groups.flatMap((g) => g.rows);
   const row = (a: string, kind: string, subject: string) => rows(a).find((r) => r.kind === kind && r.subject === subject);

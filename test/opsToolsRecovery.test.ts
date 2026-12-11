@@ -71,6 +71,20 @@ describe('manager tools recovery keeps its ownership through final writes', () =
     expect(hold(w)).toBeUndefined();
   });
 
+  it('forced (the boot\'s door opened only once Docker answered, HB-1718): restarts a running manager whose tools are current, through the same hold, and never a stopped one', async () => {
+    const w = world();
+    expect(await w.refresh()).toBe(true);
+    expect(await refreshOpsAgentTools(w.store, w.providerFor, 'ops1', 'new-tools', { force: true })).toBe(true);
+    expect(w.provider.stop).toHaveBeenCalledTimes(2);
+    expect(w.provider.start).toHaveBeenCalledTimes(2);
+    expect(hold(w)).toBeUndefined();
+    // A Stop the owner pressed is still theirs.
+    w.status = { phase: 'stopped' };
+    w.store.setAgentState('ops1', 'STOPPED');
+    expect(await refreshOpsAgentTools(w.store, w.providerFor, 'ops1', 'new-tools', { force: true })).toBe(false);
+    expect(w.provider.start).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['RUNNING', 'STOPPED'] as const)('does not start a deliberately stopped container with a %s record and no owed restart', async (state) => {
     const w = world();
     w.status = { phase: 'stopped' };

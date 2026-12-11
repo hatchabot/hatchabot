@@ -21,6 +21,8 @@ import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'acl-adopt-'));
 const cfgPath = join(tmp, 'openclaw.json');
@@ -634,7 +636,7 @@ describe('an adopt\'s writes and reads in the files turn (HB-0629)', () => {
     await read.reached;
     const adopting = Promise.resolve(w.f.inject({ method: 'POST', url: '/v1/agents/a1/adopt-workspace', headers: as(), payload: { path: wsTech } }));
     await ticks();
-    await moveAgentToHost({ store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, 'a1', 'h2');
+    await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, 'a1', 'h2');
     expect(w.store.getAgent('a1')!.hostId).toBe('h2');
     read.release();
     // The snapshot by hand saw the move replace its files, and says so.

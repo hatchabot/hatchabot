@@ -16,6 +16,38 @@ describe('writeEnvVar', () => {
     expect(out).toContain('# HATCHABOT_AGENT_MEMORY=3g');
     expect(out).toContain('OTHER=1');
   });
+  it.each([
+    ['double quotes', '"first\nHATCHABOT_PUBLIC_INVITED_ONLY=1\nlast"'],
+    ['quote after an escaped space and hash', 'prefix\\ #"first\r\nHATCHABOT_PUBLIC_INVITED_ONLY=1\r\nlast"'],
+    ['CRLF double quotes', '"first\r\nHATCHABOT_PUBLIC_INVITED_ONLY=1\r\nlast"'],
+    ['ANSI quotes', "$'first\\'s line\nHATCHABOT_PUBLIC_INVITED_ONLY=1\nlast'"],
+  ])('preserves multiline %s when clearing a pair of switch names', async (_style, value) => {
+    const f = join(mkdtempSync(join(tmpdir(), 'hb-env-')), 'settings');
+    const text = 'OTHER=' + value + '\nAGENTCLAW_PUBLIC_INVITED_ONLY=1\n';
+    writeFileSync(f, text);
+    expect(await unsetEnvVar(f, 'HATCHABOT_PUBLIC_INVITED_ONLY', 'AGENTCLAW_PUBLIC_INVITED_ONLY')).toMatchObject({ ok: false });
+    expect(readFileSync(f, 'utf8')).toBe(text);
+  });
+  it('can edit a file whose single-line value ends in an escaped space', async () => {
+    const f = join(mkdtempSync(join(tmpdir(), 'hb-env-')), 'settings');
+    const other = 'OTHER=one\\ \n';
+    writeFileSync(f, other + 'SWITCH=1\n');
+    expect(await unsetEnvVar(f, 'SWITCH')).toMatchObject({ ok: true });
+    expect(readFileSync(f, 'utf8')).toBe(other + '# SWITCH=1\n');
+    expect(await writeEnvVar(f, 'OTHER', 'two', () => true)).toMatchObject({ ok: true, replaced: true });
+    expect(readFileSync(f, 'utf8')).toBe('OTHER=two\n# SWITCH=1\n');
+  });
+  it('refuses a write to either assignment of a shared export and can still edit an unrelated line', async () => {
+    const f = join(mkdtempSync(join(tmpdir(), 'hb-env-')), 'settings');
+    const shared = 'export PORT=8181 "SWITCH=1"\r\n';
+    writeFileSync(f, shared + 'OTHER=0\n');
+    for (const name of ['PORT', 'SWITCH']) {
+      expect(await writeEnvVar(f, name, '2', () => true)).toMatchObject({ ok: false, error: expect.stringMatching(/export/i) });
+      expect(readFileSync(f, 'utf8')).toBe(shared + 'OTHER=0\n');
+    }
+    expect(await writeEnvVar(f, 'OTHER', '2', () => true)).toMatchObject({ ok: true });
+    expect(readFileSync(f, 'utf8')).toBe(shared + 'OTHER=2\n');
+  });
   it('with only a commented example, fills that line in; with nothing, appends', async () => {
     const f = join(mkdtempSync(join(tmpdir(), 'hb-env-')), '.env');
     writeFileSync(f, '# HATCHABOT_EMBEDDER_MEMORY=2g\n');

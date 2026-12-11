@@ -61,7 +61,7 @@ DIR="$PWD"
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port).
 HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
-SERVICE_ENV_BLOB=5a7faf67c5ed2ca2ff3ca2dc8ce2b9e590378d99
+SERVICE_ENV_BLOB=9892cb7390d0342a9a8b39dcd15c25fa5a577381
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
   # the cd above moved from there (a relative one not from the install, as
@@ -1136,6 +1136,20 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
     [ -n "${!set_in:-}" ] || continue
     if [ -n "${!val}" ]; then export "$v=${!val}"; else unset "$v"; fi
   done
+  # And the Docker the service runs its agents on, as the nightly backup
+  # finds it: the context its start wrote down beside its database
+  # (service_docker_context, from scripts/service-env.sh), unless .env names
+  # DOCKER_HOST or DOCKER_CONTEXT. The check followed the docker CLI's
+  # current context: after Docker Desktop opened on Linux it looked for, and
+  # fetched, the image there, while the restart above kept the service on
+  # the recorded one (HB-1728, HB-1732). The database is found as the
+  # service finds it (rolled_back_note); a record it does not use is said,
+  # and the check goes on as the service does (service_docker_context). Only
+  # with .env read through (or none): else the database is not known.
+  if [ -n "$ENV_READ" ]; then
+    SERVICE_DB="$(rolled_back_note "$DIR")"; SERVICE_DB="${SERVICE_DB#*:}"; SERVICE_DB="${SERVICE_DB%.rolled-back}"
+    [ -z "$SERVICE_DB" ] || service_docker_context "$SERVICE_DB" || true
+  fi
   WANT="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime | sed -n 1p)"
   IMAGE="${HATCHABOT_IMAGE:-hatchabot-runtime:latest}"
   # The fetch moves :latest of the image's repository (build-runtime-image.sh,

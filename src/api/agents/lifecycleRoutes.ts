@@ -1,15 +1,15 @@
+import type { PublicAccessApi } from '../publicAccess.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
 import { REBUILD_MAX_AGE_MOST, REBUILD_POLICIES, rebuildMaxAgeDays, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { canTransition } from '../../domain/stateMachine.js';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
-import { machineTz, monthKey, startedOverCutOffPause } from '../../orchestrator/usage/budgets.js';
 import { NoLongerSleepy } from '../../orchestrator/lifecycle/hibernate.js';
 import { AgentEditBody } from '../../orchestrator/lifecycle/agentEdits.js';
 import { MAX_REBUILD_CONCURRENCY } from '../../orchestrator/lifecycle/rebuildQueue.js';
 import { snapshotModels } from '../../orchestrator/usage/modelLedger.js';
-import { publicOperation, settleStartsOwedOn } from '../../orchestrator/coordination/operations.js';
+import { publicOperation } from '../../orchestrator/coordination/operations.js';
 import { RecoverError } from '../../orchestrator/lifecycle/operationsResume.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, queryLimit, zodMessage, type RouteContext } from '../routeContext.js';
@@ -22,6 +22,8 @@ import { isPublic } from '../trust.js';
  * is a plain rebuild (HB-0814).
  */
 const RebuildBody = z.object({ checkpoint: z.boolean().nullish(), stoppedWaits: z.boolean().nullish() }).nullish();
+/** POST /v1/agents/:id/rebuild-empty: the owner's yes, said in the body (HB-1733). */
+const RebuildEmptyBody = z.object({ confirm: z.literal(true) });
 /** POST /v1/operations/:id/recover: the owner's choice, one of the operation's recovery actions. */
 const RecoverBody = z.object({ action: z.string().min(1).max(32) });
 
@@ -54,9 +56,9 @@ const CreateAgent = z.object({
  * are the agent edits service's (src/orchestrator/lifecycle/agentEdits.ts,
  * `ctx.agentEdits`).
  */
-export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, trace, ownedAgent, visibleAgent, ownsLocalHost, movedAway, busyNow, publicAgent, capProblem, capRowMade, holdOnce, kickProvision, kickRebuild, oweRebuild, recordLedger } = ctx;
-  const { startStopped, stopRunning, hibernate, wake, sleepView } = ctx.lifecycle.power;
+export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext, api: Pick<PublicAccessApi, 'stepUpRefusal'> | undefined): void {
+  const { store, trace, ownedAgent, visibleAgent, ownsLocalHost, movedAway, busyNow, heldOnDocker, publicAgent, capProblem, capRowMade, holdOnce, kickProvision, kickRebuild, oweRebuild, recordLedger } = ctx;
+  const { startStopped, stopRunning, hibernate, wake, sleepView, allowEmptyHere } = ctx.lifecycle.power;
   const { records } = ctx.lifecycle;
 
   // ---- agents ---------------------------------------------------------------
@@ -80,7 +82,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     // Its row counts itself now, not beside the request's place (HB-1121).
     capRowMade(req);
     if (!made.ok) return reply.code(made.status).send({ error: made.error });
-    return reply.code(202).send(made.agent);
+    return reply.code(202).send(publicAgent(made.agent, ownerId));
   });
 
   app.get<{ Querystring: { all?: string } }>('/v1/agents', async (req, reply) => {
@@ -98,13 +100,11 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     const channel = store.getChannelForAgent(agent.id);
     const role = store.accessRole(agent.id, ownerIdOf(req));
-    return publicAgent(agent, {
+    return publicAgent(agent, ownerIdOf(req), {
       role,
       deepLink: channel?.deepLink,
       // As the list says it: the CLI names the bot an agent is on.
       botUsername: channel?.accountId,
-      // Members see declarations, never the owner's applied answers.
-      ...(role === 'owner' ? {} : { paramValues: undefined }),
     });
   });
 
@@ -129,7 +129,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     const archived = await records.archive(agent, { checkpoint, requestedBy: ownerIdOf(req) }, ({ checkpointWarning, botReturn }) =>
       // Done: the marker (cleared below) is not part of the answer. Where its
       // bot went, as it happened (HB-0476): null when it had none to give back.
-      ({ ...publicAgent(store.getAgent(agent.id)!), archiving: undefined, checkpointWarning, botReturn }));
+      ({ ...publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)), archiving: undefined, checkpointWarning, botReturn }));
     return archived.ok ? archived.value : reply.code(archived.status).send({ error: archived.error });
   });
 
@@ -147,9 +147,10 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     if (agent.state !== 'ARCHIVED') {
       return reply.code(409).send({ error: 'That agent is not archived.' });
     }
+    if (heldOnDocker(agent, reply)) return reply;
     if (!holdOnce(req, `restore:${agent.id}`)) return reply.code(409).send({ error: 'It is already being brought back.' });
     // Its parked bots, PROVISIONING, then setup (agentRecords.ts restore).
-    const restored = await records.restore(agent, () => publicAgent(store.getAgent(agent.id)!));
+    const restored = await records.restore(agent, () => publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)));
     // Counted by its own row again, not beside the request's place (HB-1121).
     capRowMade(req);
     return reply.code(202).send(restored);
@@ -177,7 +178,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     // An adopt held on a torn copy is not one: its files go with the volume.
     if (busyNow(agent, reply, { deleting: true })) return reply;
     // The waits, the teardown and the tombstone (agentRecords.ts remove).
-    const gone = await records.remove(agent, { recycleBot: req.query.recycleBot }, (tombstone) => publicAgent(tombstone));
+    const gone = await records.remove(agent, { recycleBot: req.query.recycleBot }, (tombstone) => publicAgent(tombstone, ownerIdOf(req)));
     return gone.ok ? gone.value : reply.code(gone.status).send({ error: gone.error });
   };
 
@@ -256,7 +257,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     try {
       const after = await ctx.lifecycle.operations.recover(op.id, action.data.action);
       const agent = store.getAgent(op.agentId!);
-      return { operation: publicOperation(after), agent: agent ? publicAgent(agent) : undefined };
+      return { operation: publicOperation(after), agent: agent ? publicAgent(agent, ownerIdOf(req)) : undefined };
     } catch (err) {
       if (err instanceof RecoverError) return reply.code(err.status).send({ error: err.userMessage, operation: publicOperation(store.getOperation(op.id)) });
       throw err;
@@ -289,6 +290,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
         oweRebuild(agent.id);
         return reply.code(202).send({ rebuilding: false, atNextStart: true });
       }
+      if (heldOnDocker(agent, reply)) return reply;
       if (!kickRebuild(agent.id, { checkpoint })) {
         return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
       }
@@ -305,8 +307,31 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
     if (busyNow(agent, reply)) return reply;
+    // A Retry while this machine's Docker has none of its agents would make an empty volume under its name (HB-1733).
+    if (heldOnDocker(agent, reply)) return reply;
     kickProvision(agent.id);
-    return reply.code(202).send(publicAgent(store.getAgent(agent.id)!));
+    return reply.code(202).send(publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)));
+  });
+
+  /**
+   * "Rebuild here, empty" (HB-1733): an agent held while this machine's
+   * Docker has none of its agents, whose data is gone on purpose (its
+   * volume removed by hand), set up again here with a new, empty volume.
+   * Its owner's yes is in the body. A stopped one is rebuilt, a failed one
+   * set up again; an archived one is let go for its Restore.
+   */
+  app.post<{ Params: { id: string } }>('/v1/agents/:id/rebuild-empty', async (req, reply) => {
+    const agent = ownedAgent(req, req.params.id);
+    if (!agent) return reply.code(404).send({ error: 'Not found' });
+    if (movedAway(agent, reply)) return reply;
+    if (busyNow(agent, reply)) return reply;
+    if (!RebuildEmptyBody.safeParse(req.body).success) {
+      return reply.code(400).send({ error: 'Say yes in the body ({ "confirm": true }): its next setup or rebuild makes a new, empty volume here, and what was in its volume is not brought back.' });
+    }
+    if (!allowEmptyHere(agent.id)) return reply.code(409).send({ error: 'It is not held: Hatchabot\'s Docker has its volume, or it was never held. Use Retry or Rebuild.' });
+    const kicked = agent.state === 'RUNNING' || agent.state === 'STOPPED' ? kickRebuild(agent.id)
+      : agent.state === 'FAILED' || agent.state === 'PROVISIONING' ? (kickProvision(agent.id), true) : false;
+    return reply.code(202).send({ ...publicAgent(ownedAgent(req, agent.id) ?? agent, ownerIdOf(req)), rebuilding: kicked });
   });
 
   app.post<{ Params: { id: string } }>('/v1/agents/:id/stop', async (req, reply) => {
@@ -321,7 +346,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     // made while the lock is held, and the starts a restart left owed on it
     // are settled there too (HB-0980): stopped on purpose, they are not to undo it.
     try {
-      const stopped = await stopRunning(agent.id, (now: Agent) => publicAgent(now));
+      const stopped = await stopRunning(agent.id, (now: Agent) => publicAgent(now, ownerIdOf(req)));
       if (!stopped.ok) return reply.code(409).send({ error: stopped.error });
       return stopped.value;
     } catch (err) {
@@ -338,26 +363,10 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     if (agent.state !== 'STOPPED') {
       return reply.code(409).send({ error: `Cannot start while ${agent.state}` });
     }
+    if (heldOnDocker(agent, reply)) return reply;
     const r = await startStopped(agent, { ownerAsked: true });
     if (!r.ok || !r.agent) return reply.code(409).send({ error: r.error ?? 'It could not be started just now — try again shortly.' });
-    // Its owner's Start is the start a restart left owed, if any (HB-0980).
-    settleStartsOwedOn(store, agent.id, 'owner-start');
-    // Started by hand while a budget has it paused: it runs on until the 1st (budgets.ts).
-    // A cheaper model a budget chose is not a pause: Start leaves its model, and the
-    // budget still puts its own back on the 1st.
-    // A pause of a month that is over, whose start on the 1st has not happened
-    // yet, is ended by this start too: before, only this month's was, and the
-    // passes went on owing it a start (HB-1011).
-    const month = monthKey(Date.now(), machineTz()), at = new Date().toISOString();
-    // A budget stop a restart cut off before its pause was recorded (its hold
-    // only) is the pause this Start ends, as the owner's (HB-1406).
-    if (startedOverCutOffPause(store, agent.id, at) === month) trace(agent.id)('budget.started_by_hand', {});
-    for (const pause of store.openBudgetPauses(agent.id)) {
-      if (pause.kind !== 'pause' || pause.month > month) continue;
-      store.resumeBudgetPause(agent.id, pause.month, at, 'owner');
-      if (pause.month === month) trace(agent.id)('budget.started_by_hand', {});
-    }
-    return r.rebuilding ? reply.code(202).send({ ...publicAgent(r.agent), rebuilding: true }) : publicAgent(r.agent);
+    return r.rebuilding ? reply.code(202).send({ ...publicAgent(r.agent, ownerIdOf(req)), rebuilding: true }) : publicAgent(r.agent, ownerIdOf(req));
   });
 
   // ---- Hibernation (src/orchestrator/lifecycle/hibernate.ts) ------------------------
@@ -376,7 +385,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     // (hibernateAgent): read here first, a task added meanwhile was put to
     // sleep with it (audit #055).
     try {
-      return publicAgent(await hibernate(agent, 'by hand'));
+      return publicAgent(await hibernate(agent, 'by hand'), ownerIdOf(req));
     } catch (err) {
       if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
       if (!(err instanceof NoLongerSleepy)) throw err;
@@ -392,7 +401,9 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
     if (movedAway(agent, reply)) return reply;
     if (busyNow(agent, reply)) return reply;
     if (!agent.hibernatedAt) return reply.code(409).send({ error: 'It is not asleep.' });
-    return publicAgent(await wake(agent, 'by hand'));
+    // A "Rebuild here, empty" not made yet is refused too: wakeAgent wakes no held agent (HB-1733 review 2).
+    if (heldOnDocker(agent, reply, 'wake')) return reply;
+    return publicAgent(await wake(agent, 'by hand'), ownerIdOf(req));
   });
   /** What the idle rule would do with this agent now — for the app's "Asleep" explanations. */
   app.get<{ Params: { id: string } }>('/v1/agents/:id/hibernate', async (req, reply) => {
@@ -421,7 +432,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext)
         ownsLocalHost: () => ownsLocalHost(req),
         holdName: (key) => holdOnce(req, key),
         stepUp: () => {
-          const again = app.publicAccess ? app.publicAccess.stepUpRefusal(req) : isPublic(req) ? { code: 403, body: { error: 'Not at the public address.' } } : undefined;
+          const again = api ? api.stepUpRefusal(req) : isPublic(req) ? { code: 403, body: { error: 'Not at the public address.' } } : undefined;
           if (!again) return undefined;
           const { error, ...extra } = again.body;
           return { ok: false, status: again.code, error: String(error), extra };

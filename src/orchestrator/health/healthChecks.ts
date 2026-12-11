@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { writeFile as writeFileAsync } from 'node:fs/promises';
 import { agentMemoryLimits, COMPRESSED_SWAP_FIX, limitsDrift, wantedLimits, type LimitsCheckSummary } from '../../domain/swap.js';
 import type { Agent } from '../../domain/types.js';
@@ -57,6 +58,7 @@ export interface HealthChecks {
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface HealthChecksDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -214,7 +216,10 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
           startedAt: op.requestedAt, finishedAt: op.finishedAt ?? null, outcome: op.outcome ?? undefined, steps: [] },
       };
     });
-    return [...rows, ...machine].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+    const inbox = store.inbox.legacyImportOutcomes(callerId, limit).map(row => ({
+      ...row, agentName: 'Inbox', event: 'inbox.import_rolled_back',
+    }));
+    return [...rows, ...machine, ...inbox].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
   };
 
   /**
@@ -352,10 +357,10 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
 
   // The check's first run after the start, and every ten minutes after (HATCHABOT_SWAP_BOOT_MS, HATCHABOT_SWAP_PROBE_MS).
   const firstCheck = deps.limitsTimers
-    ? setTimeout(() => { void limitsCheck().catch((err) => deps.warn({ err: String(err) }, 'limits check failed')); }, deps.limitsTimers.bootMs).unref()
+    ? setTimeout(servicePass(deps.shutdown, () => limitsCheck().catch((err) => deps.warn({ err: String(err) }, 'limits check failed'))), deps.limitsTimers.bootMs).unref()
     : undefined;
   const everyCheck = deps.limitsTimers
-    ? setInterval(() => { void limitsCheck().catch((err) => deps.warn({ err: String(err) }, 'limits check failed')); }, deps.limitsTimers.everyMs).unref()
+    ? setInterval(servicePass(deps.shutdown, () => limitsCheck().catch((err) => deps.warn({ err: String(err) }, 'limits check failed'))), deps.limitsTimers.everyMs).unref()
     : undefined;
 
   return {

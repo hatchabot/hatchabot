@@ -96,3 +96,24 @@ describe('HB-1410: a live retry cannot overtake a budget cancelling its deferred
     else expect(h.store.getBudgetPause(AGENT, '2026-10')).toBeUndefined();
   });
 });
+
+it('waits for a provisioning agent to have a runtime before opening its machine-budget switch', async () => {
+  const h = await house();
+  const id = 'garden';
+  h.store.insertAgent({ id, ownerId: OWNER, name: 'Garden', slug: id, state: 'PROVISIONING', aiProfileId: 'source-cloud',
+    hostId: 'host-home', persona: 'Helps garden.', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
+  h.store.setBudget(MACHINE, OWNER, 20, 'cheaper', new Date(NOW).toISOString());
+  await h.budgets.runPass();
+  expect(h.store.getBudgetPause(id, '2026-10')).toBeUndefined();
+  expect(h.store.getAgent(id)?.model).toBeUndefined();
+  expect(h.store.agentHold(id, 'model-apply')).toBeUndefined();
+
+  const { runtimeRef } = await h.provider.provision({ agentId: id, slug: id,
+    workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} });
+  await h.provider.start(runtimeRef);
+  h.store.setAgentRuntimeRef(id, runtimeRef);
+  h.store.setAgentState(id, 'RUNNING');
+  await h.budgets.runPass();
+  expect(h.store.openCheaperPause(id)).toMatchObject({ scope: MACHINE, toModel: CHEAPER });
+  expect(h.store.getAgent(id)).toMatchObject({ model: CHEAPER, appliedModel: CHEAPER });
+});

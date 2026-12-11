@@ -1,25 +1,18 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk, msToEvery } from '../src/orchestrator/schedules/crons.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Scheduled tasks are driven entirely through the in-container `openclaw cron`
  * CLI (via provider.exec), so the MockProvider's execResponses stand in for the
  * gateway. CRON_JSON is the real `cron list --json` shape (2026.6.11).
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
@@ -41,7 +34,7 @@ const CRON_JSON = JSON.stringify({
 });
 
 async function seedRuntime(p: MockProvider, slug = 'kitchen', agentId = 'a1') {
-  const { runtimeRef } = await p.provision({
+  const { runtimeRef } = await provisionRunning(p, {
     agentId, slug,
     workspace: { files: {}, configPatch: { agentId: slug, authMode: 'api-key' } },
     env: {},
@@ -139,15 +132,13 @@ describe('crons helpers', () => {
 });
 
 async function world(state = 'RUNNING') {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const runtimeRef = await seedRuntime(provider);
+  if (state !== 'RUNNING') await provider.stop(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: state as any, aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
-  const f = Fastify();
-  const routes = await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  const routes = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
   return { store, provider, f, routes };
 }
 
@@ -378,7 +369,7 @@ describe('POST /v1/agents/:id/crons (create — the verb no interface had)', () 
   it('refuses while the agent is being moved or exported, like the other task changes (#65)', async () => {
     const { beginOperation } = await import('../src/orchestrator/coordination/operations.js');
     const { provider, f, store } = await world();
-    beginOperation(store, 'migrate', 'a1', {});
+    beginOperation(quietOperations(store), 'migrate', 'a1', {});
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/crons', headers: as, payload: { name: 'x', message: 'y', everyMinutes: 60 } });
     expect(res.statusCode).toBe(409);
     expect(provider.execLog.some((c) => c[0] === 'cron' && c[1] === 'add')).toBe(false);
@@ -804,7 +795,7 @@ describe('a task an agent makes in its chat is re-pointed within minutes, cheapl
     const { pendingRetarget, cronStoreReadShell } = await import('../src/orchestrator/schedules/crons.js');
     const p = new MockProvider();
     const ref = await seedRuntime(p);
-    p.execResponses.set('sh', storeRead([
+    p.shellAnswers.set('readCronStore', storeRead([
       // A stored delivery with no mode is announce to the gateway.
       { ...madeInChat, delivery: {} },
       { id: 'j2', enabled: true, sessionTarget: 'current', sessionKey: 'agent:kitchen:main', delivery: { mode: 'announce' }, updatedAtMs: 1 },
@@ -817,13 +808,13 @@ describe('a task an agent makes in its chat is re-pointed within minutes, cheapl
     expect(cronStoreReadShell('kitchen')).toContain('/home/node/.openclaw/state/openclaw.sqlite');
     expect(cronStoreReadShell('kitchen')).toMatch(/from cron_jobs .* kitchen 2>\/dev\/null/);
     // A held task is due once there is someone to post to.
-    p.execResponses.set('sh', storeRead([{ id: 'h', enabled: true, delivery: { mode: 'none' }, updatedAtMs: 5 }]));
+    p.shellAnswers.set('readCronStore', storeRead([{ id: 'h', enabled: true, delivery: { mode: 'none' }, updatedAtMs: 5 }]));
     expect((await pendingRetarget(p, ref, 'kitchen', undefined, ['h']))!.ids).toEqual([]);
     expect((await pendingRetarget(p, ref, 'kitchen', { channel: 'telegram', to: TG_ID }, ['h']))!.ids).toEqual(['h']);
     // No store (an older OpenClaw), a failed read, or a bad slug: unknown, not "nothing due".
-    p.execResponses.set('sh', { code: 0, stderr: '', stdout: '' });
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: '' });
     expect(await pendingRetarget(p, ref, 'kitchen', undefined)).toBeUndefined();
-    p.execResponses.set('sh', { code: 0, stderr: '', stdout: 'not json' });
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: 'not json' });
     expect(await pendingRetarget(p, ref, 'kitchen', undefined)).toBeUndefined();
     expect(await pendingRetarget(p, ref, "x'; rm -rf /", undefined)).toBeUndefined();
   });
@@ -836,11 +827,11 @@ describe('a task an agent makes in its chat is re-pointed within minutes, cheapl
     const quick = routes.services.schedules.sweeps.quickCronRetarget;
     const cli = () => provider.execLog.filter((a) => a[0] === 'cron');
     // Nothing due: one read, no CLI.
-    provider.execResponses.set('sh', storeRead([{ ...madeInChat, sessionTarget: 'current', sessionKey: 'agent:kitchen:main' }]));
+    provider.shellAnswers.set('readCronStore', storeRead([{ ...madeInChat, sessionTarget: 'current', sessionKey: 'agent:kitchen:main' }]));
     await quick();
     expect(cli()).toEqual([]);
     // The agent made the task in its chat: pointed at its web chat on this pass.
-    provider.execResponses.set('sh', storeRead([madeInChat]));
+    provider.shellAnswers.set('readCronStore', storeRead([madeInChat]));
     provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [madeInChat] }) });
     await quick();
     expect(cli().filter((a) => a[1] === 'edit')).toEqual([
@@ -852,7 +843,7 @@ describe('a task an agent makes in its chat is re-pointed within minutes, cheapl
     await quick();
     expect(cli()).toEqual([]);
     // Once it changes, it is looked at again.
-    provider.execResponses.set('sh', storeRead([{ ...madeInChat, updatedAtMs: 2000 }]));
+    provider.shellAnswers.set('readCronStore', storeRead([{ ...madeInChat, updatedAtMs: 2000 }]));
     await quick();
     expect(cli().map((a) => a.slice(0, 2).join(' '))).toEqual(['cron list', 'cron edit']);
     // An agent that is not running is not read at all.
@@ -933,14 +924,14 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
     const target = { channel: 'telegram' as const, to: TG_ID };
     expect(await retargetImplicitCrons(p, ref, 'kitchen', target, [], ['telegram'])).toEqual({ changed: 0, failed: 0, held: [] });
     expect(edits()).toEqual([]);
-    p.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
     expect((await pendingRetarget(p, ref, 'kitchen', target, [], ['telegram']))!.ids).toEqual([]);
   });
 
   it('the quick check finds it, so a removal reaches the task within minutes', async () => {
     const { pendingRetarget } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref } = await runtime([]);
-    p.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
     expect(await pendingRetarget(p, ref, 'kitchen', CONSOLE, [], [])).toEqual({ ids: ['j1'], sig: 'j1@1000' });
   });
 
@@ -948,7 +939,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
     const { provider, f, store, routes } = await world();
     const ref = store.getAgent('a1')!.runtimeRef!;
     provider.infoOverride.set(ref, { openclawVersion: '2026.9.8' });
-    provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
+    provider.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
     provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
     await routes.services.schedules.sweeps.quickCronRetarget();
     expect(provider.execLog.filter((a) => a[0] === 'cron' && a[1] === 'edit')[0]).toEqual(expect.arrayContaining(['--session-key', 'agent:kitchen:main', '--clear-channel', '--clear-to']));
@@ -958,7 +949,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
     const { provider, f, store, routes } = await world();
     const ref = store.getAgent('a1')!.runtimeRef!;
     provider.infoOverride.set(ref, { openclawVersion: '2026.9.8' });
-    provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
+    provider.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
     provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
     vi.spyOn(store, 'listAdoptPending').mockReturnValue([{ agentId: 'a1', path: '/made/up' }] as never);
     await routes.services.schedules.sweeps.retargetCronSweep();

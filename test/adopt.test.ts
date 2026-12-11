@@ -10,6 +10,7 @@ import {
   botPollState,
   packWorkspace,
 } from '../src/orchestrator/transfer/adopt.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 let ws: string;
 beforeAll(() => {
@@ -259,7 +260,7 @@ describe('applyWorkspace', () => {
     } else {
       await provider.start(runtimeRef);
     }
-    const deps = { store, provider, secrets: {} as any, channel: {} as any };
+    const deps = { store, operations: quietOperations(store), provider, secrets: {} as any, channel: {} as any };
     return { store, provider, runtimeRef, deps };
   }
 

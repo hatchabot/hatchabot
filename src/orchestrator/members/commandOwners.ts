@@ -10,7 +10,7 @@ import type { Store } from '../../store/store.js';
  * yet: a placeholder that matches no one, because an EMPTY list lets OpenClaw
  * make the first person approved the owner (2026-09-29).
  */
-export function commandOwnersFor(store: Store, agent: { id: string; ownerId: string }): string[] {
+export function commandOwnersFor(store: Pick<Store, 'memberIdentities' | 'knownChannelUserId'>, agent: { id: string; ownerId: string }): string[] {
   const ids = store.memberIdentities(agent.id, agent.ownerId);
   const out: string[] = [];
   const tg = ids.telegram ?? store.knownChannelUserId(agent.ownerId);

@@ -15,6 +15,8 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { isDiskFull, OneShotNotGoneError, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
 import { Store } from '../src/store/store.js';
 import { makeWorld, seedRunningAgent } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { dockerHoldOf, dockerHoldWords, SETUP_PURGED, volumeGoneWords } from '../src/orchestrator/coordination/dockerHold.js';
 
 /**
  * A copy of a volume goes through a private file, not one Buffer: a restore
@@ -59,7 +61,7 @@ fi
 exit 0
 `, { mode: 0o755 });
   chmodSync(bin, 0o755);
-  return { p: new LocalDockerProvider({ docker: bin, image: 'test-image:latest' }), argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
+  return { p: new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' }), argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
 }
 
 /**
@@ -197,7 +199,7 @@ describe('exportStateToFile', () => {
     const bin = join(d, 'docker');
     const log = join(d, 'argv.log');
     writeFileSync(bin, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nif [ "$1" = volume ]; then echo "get x-vol: no such volume" >&2; exit 1; fi\nexit 0\n`, { mode: 0o755 });
-    await expect(new LocalDockerProvider({ docker: bin }).exportStateToFile(REF, join(d, 'copy.tgz'))).rejects.toBeInstanceOf(VolumeGoneError);
+    await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: bin }).exportStateToFile(REF, join(d, 'copy.tgz'))).rejects.toBeInstanceOf(VolumeGoneError);
     expect(readFileSync(log, 'utf8')).not.toMatch(/^run /m);
   });
 });
@@ -238,7 +240,7 @@ exec sh -c "$script"
     const file = archive(d, false);
     const tryWith = async (run: string, ownCopy = false) => {
       const s = cidDocker(fresh(), { run });
-      const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', file, { ownCopy }).catch((e) => e);
+      const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', file, { ownCopy }).catch((e) => e);
       return { err, argv: s.argv(), left: s.left().length > 0 };
     };
     // Made, then lost while it may be extracting (the daemon restarted, a runner's link dropped).
@@ -274,7 +276,7 @@ exec sh -c "$script"
     for (const ownCopy of [false, true]) {
       const d = fresh();
       const s = cidDocker(d, { run: NO_START });
-      const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false), { ownCopy }).catch((e) => e);
+      const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false), { ownCopy }).catch((e) => e);
       expect(err).toBeInstanceOf(VolumeUntouchedError);
       expect(isDiskFull(err)).toBe(true);
       expect(s.left()).toEqual([]);
@@ -284,7 +286,7 @@ exec sh -c "$script"
   it('a finished import removes its own one-shot, without holding the caller', async () => {
     const d = fresh();
     const s = cidDocker(d, { run: 'made exited; cat >/dev/null' });
-    await new LocalDockerProvider({ docker: s.bin }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
     for (let i = 0; i < 100 && s.left().length; i++) await new Promise((r) => setTimeout(r, 20));
     expect(s.left()).toEqual([]);
     expect(s.argv()).toMatch(/^rm -f hatchabot-io-/m);
@@ -296,7 +298,7 @@ exec sh -c "$script"
       const d = fresh();
       const landed = join(d, 'landed');
       const s = cidDocker(d, { run: `if [ -n "$cid" ]; then echo "docker: failed to create the container ID file: open $cid: ${why}" >&2; exit ${code}; fi; cat >/dev/null; touch ${JSON.stringify(landed)}` });
-      await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
+      await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
       expect(existsSync(landed)).toBe(true);
       const runs = s.argv().split('\n').filter((l) => l.startsWith('run '));
       expect(runs).toHaveLength(2);
@@ -313,8 +315,8 @@ exec sh -c "$script"
       const d = fresh();
       const s = cidDocker(d, { run: DROP, rm: DOWN, inspect: DOWN });
       const p = runner
-        ? new LocalDockerProvider({ docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => true })
-        : new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 });
+        ? new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => true })
+        : new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 });
       const err = await p.importStateFromFile(REF, archive(d, false)).catch((e) => e);
       expect(err).toBeInstanceOf(VolumeUntouchedError);
       expect(err).not.toBeInstanceOf(OneShotNotGoneError);
@@ -328,7 +330,7 @@ exec sh -c "$script"
       inspect: 'if [ -f "$M/looked" ]; then echo "running|2026-11-06T08:00:01.000000000Z"; else touch "$M/looked"; echo "created|0001-01-01T00:00:00Z"; fi',
       rm: 'if [ -f "$M/tried" ]; then dflt_rm "$@"; else touch "$M/tried"; echo "error during connect" >&2; exit 1; fi',
     });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false)).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect(err).not.toBeInstanceOf(VolumeUntouchedError);
   });
@@ -340,15 +342,15 @@ exec sh -c "$script"
     const bin = sandboxed(d, vol);
     const junk = join(d, 'junk.tgz');
     writeFileSync(junk, 'not a gzip');
-    await expect(new LocalDockerProvider({ docker: bin }).importStateFromFile('kitchen-helper-df918a55', junk)).rejects.toThrow(/volume import failed/);
-    await new LocalDockerProvider({ docker: bin }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
+    await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: bin }).importStateFromFile('kitchen-helper-df918a55', junk)).rejects.toThrow(/volume import failed/);
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: bin }).importStateFromFile('kitchen-helper-df918a55', archive(d, false));
     expect(readdirSync(d).filter((f) => f.startsWith('s.'))).toEqual([]);
   });
 
   it('a listing that fails once is asked again, not taken as a refusal', async () => {
     const d = fresh();
     const s = cidDocker(d, { run: 'cat >/dev/null', ps: 'if [ -f "$M/listed" ]; then dflt_ps "$@"; else touch "$M/listed"; echo "error during connect" >&2; exit 1; fi' });
-    expect(await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).stopVolumeWriters(REF)).toBeUndefined();
+    expect(await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).stopVolumeWriters(REF)).toBeUndefined();
     expect(s.argv().match(/^ps /gm)).toHaveLength(2);
   });
 
@@ -359,7 +361,7 @@ exec sh -c "$script"
       inspect: `if [ -f "$M/looked" ]; then ${NO_DAEMON}; else touch "$M/looked"; echo "created|0001-01-01T00:00:00Z"; fi`,
       rm: 'if [ -f "$M/tried" ]; then dflt_rm "$@"; else touch "$M/tried"; echo "error during connect" >&2; exit 1; fi',
     });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false)).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect(err).not.toBeInstanceOf(VolumeUntouchedError);
   });
@@ -369,7 +371,7 @@ exec sh -c "$script"
     const file = archive(d, false);
     // The set goes while an earlier copy is being looked for.
     const s = cidDocker(d, { run: 'cat >/dev/null', ps: `rm -f ${JSON.stringify(file)}; dflt_ps "$@"` });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, file).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile(REF, file).catch((e) => e);
     expect(err).toBeInstanceOf(VolumeUntouchedError);
     expect(err.userMessage).toMatch(/no longer on disk.*nothing was changed/);
     expect(s.argv()).not.toMatch(/^run /m);
@@ -385,7 +387,7 @@ exec sh -c "$script"
     s.seed('hatchabot-io-0c0c0c0c0c0c', 'exited', vol, true); // finished, never removed
     s.seed('hatchabot-io-0d0d0d0d0d0d', 'running', 'hatchabot-garden-0e0e0e0e-vol', true); // another agent's
     s.seed('other-io-0f0f0f0f0f0f', 'running', vol, true, 'hatchabot.oneshot=other'); // another install's
-    expect(await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).stopVolumeWriters(REF)).toBeUndefined();
+    expect(await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).stopVolumeWriters(REF)).toBeUndefined();
     for (let i = 0; i < 100 && s.left().includes('hatchabot-io-0c0c0c0c0c0c'); i++) await new Promise((r) => setTimeout(r, 20));
     expect(s.left().sort()).toEqual(['hatchabot-bk-4242-17', 'hatchabot-fs-0a0a0a0a0a0a', 'hatchabot-io-0d0d0d0d0d0d', 'other-io-0f0f0f0f0f0f']);
   });
@@ -393,7 +395,7 @@ exec sh -c "$script"
   it('a runner that does not answer starts nothing, and says the volume is untouched (HB-0384)', async () => {
     const d = fresh();
     const s = cidDocker(d, { run: 'cat >/dev/null' });
-    const p = new LocalDockerProvider({ docker: s.bin, host: 'ssh://runner.invalid', reachProbe: async () => false });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reachProbe: async () => false });
     const err = await p.importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(VolumeUntouchedError);
     expect(err.userMessage).toMatch(/isn't answering/);
@@ -403,7 +405,7 @@ exec sh -c "$script"
   it('a failed one-shot that cannot be shown gone is said so, after trying again (HB-0385)', async () => {
     const d = fresh();
     const s = cidDocker(d, { run: LOST, rm: NO_DAEMON, inspect: NO_DAEMON });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(OneShotNotGoneError);
     const name = /--name (\S+)/.exec(s.argv())![1]!;
     expect(err.oneShot).toBe(name);
@@ -418,7 +420,7 @@ exec sh -c "$script"
       rm: 'echo "Error response from daemon: removal of container f00d is already in progress" >&2; exit 1',
       inspect: '[ ! -f "$M/seen" ] || gone "$@"; touch "$M/seen"; echo "removing|2026-11-06T08:00:00Z"',
     });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect(err).not.toBeInstanceOf(OneShotNotGoneError);
     expect(s.argv().match(/^rm -f /gm)).toHaveLength(1);
@@ -427,7 +429,7 @@ exec sh -c "$script"
   it('one that could not be removed but has finished writes nothing more: not "not gone" (HB-0385)', async () => {
     const d = fresh();
     const s = cidDocker(d, { run: 'made exited; cat >/dev/null; exit 1', rm: NO_DAEMON });
-    const err = await new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 }).importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect(err).not.toBeInstanceOf(OneShotNotGoneError);
     expect(err).not.toBeInstanceOf(VolumeUntouchedError);
@@ -443,7 +445,7 @@ exec sh -c "$script"
     let skew = 0;
     const now = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + skew);
     try {
-      const p = new LocalDockerProvider({ docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => answers[probes++] ?? true });
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => answers[probes++] ?? true });
       const call = p.importStateFromFile('kitchen-helper-df918a55', archive(d, false)).catch((e) => e);
       // A long extract: the "answers" it remembered has run out by the time it fails.
       for (let i = 0; i < 200 && !existsSync(join(d, 'ran')); i++) await new Promise((r) => setTimeout(r, 10));
@@ -462,7 +464,7 @@ exec sh -c "$script"
     const ps = `echo "${stale}|running"`;
     // It cannot be removed: the import does not begin, and says why.
     const stuck = cidDocker(d, { run: 'cat >/dev/null', ps, rm: NO_DAEMON, inspect: 'echo "running|2026-11-06T08:00:00Z"' });
-    const err = await new LocalDockerProvider({ docker: stuck.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false), { ownCopy: true }).catch((e) => e);
+    const err = await new LocalDockerProvider({ volumeEvent: () => {}, docker: stuck.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d, false), { ownCopy: true }).catch((e) => e);
     expect(err).toBeInstanceOf(VolumeUntouchedError);
     expect(err.userMessage).toContain(stale);
     expect(stuck.argv()).toMatch(/^ps -a --filter volume=hatchabot-kitchen-helper-df918a55-vol --filter label=hatchabot\.oneshot=hatchabot /m);
@@ -470,7 +472,7 @@ exec sh -c "$script"
     // Removed: then the import goes ahead.
     const d2 = fresh();
     const freed = cidDocker(d2, { run: 'cat >/dev/null', ps, inspect: 'echo "running|2026-11-06T08:00:00Z"' });
-    await new LocalDockerProvider({ docker: freed.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d2, false));
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker: freed.bin, reapRetryMs: 10 }).importStateFromFile(REF, archive(d2, false));
     const log = freed.argv();
     expect(log.indexOf(`rm -f ${stale}`)).toBeGreaterThan(-1);
     expect(log.indexOf(`rm -f ${stale}`)).toBeLessThan(log.search(/^run /m));
@@ -481,7 +483,7 @@ exec sh -c "$script"
     const vol = join(d, 'vol');
     mkdirSync(vol);
     const bin = sandboxed(d, vol);
-    const p = new LocalDockerProvider({ docker: bin });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin });
     await p.importStateFromFile('kitchen-helper-df918a55', archive(d, false));
     expect(readFileSync(join(vol, '.openclaw', 'openclaw.json'), 'utf8')).toBe('{}');
   });
@@ -495,7 +497,7 @@ exec sh -c "$script"
     vi.resetModules();
     try {
       const { LocalDockerProvider: Fresh } = await import('../src/providers/localDockerProvider.js');
-      const p = new Fresh({ docker: sandboxed(d, vol) });
+      const p = new Fresh({ volumeEvent: () => {}, docker: sandboxed(d, vol) });
       const file = archive(d, true);
       await expect(p.importStateFromFile('kitchen-helper-df918a55', file)).rejects.toThrow(/\(3\): archive expands past the size limit/);
       expect(readFileSync(join(vol, 'old.md'), 'utf8')).toBe('old');
@@ -529,7 +531,7 @@ exec sh -c "$script"
     writeFileSync(join(vol, 'old.md'), 'old');
     const file = join(d, 'junk.tgz');
     writeFileSync(file, 'not a gzip');
-    await expect(new LocalDockerProvider({ docker: sandboxed(d, vol) }).importStateFromFile('kitchen-helper-df918a55', file)).rejects.toThrow(/volume import failed/);
+    await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: sandboxed(d, vol) }).importStateFromFile('kitchen-helper-df918a55', file)).rejects.toThrow(/volume import failed/);
     expect(readFileSync(join(vol, 'old.md'), 'utf8')).toBe('old');
   });
 
@@ -587,7 +589,7 @@ describe('a restore keeps its safety copy on disk', () => {
       held = { mode: statSync(join(restoreSafetyDir(), safety)).mode & 0o777, dir: statSync(restoreSafetyDir()).mode & 0o777, part: safety.endsWith('.part') };
       return importFile(r, file, o);
     };
-    await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-01');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-01');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('that-night');
     expect(held).toEqual({ mode: 0o600, dir: 0o700, part: false });
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -602,7 +604,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (owns.length === 1) throw new Error('torn');
       return importFile(r, file, o);
     };
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-02').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-02').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(owns).toEqual([undefined, true]);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
@@ -614,7 +616,7 @@ describe('a restore keeps its safety copy on disk', () => {
       writeFileSync(`${file}.part`, 'half');
       throw new ProviderError('saving the volume export failed: ENOSPC', 'disk');
     };
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-03').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-03').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is too full.*nothing was changed.*Free some space/s);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
@@ -631,7 +633,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (calls === 1) throw new Error('volume import failed (1): cat: write error: No space left on device');
       return importFile(r, f, o);
     };
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-04').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-04').catch((e) => e);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
   });
@@ -647,7 +649,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (o?.ownCopy) throw new Error('volume import failed (5): cat: write error: No space left on device');
       throw new VolumeUntouchedError('volume import failed (5): cat: write error: No space left on device', 'full');
     };
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-06').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-06').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(err.userMessage).not.toMatch(/half-restored/);
@@ -663,10 +665,10 @@ describe('a restore keeps its safety copy on disk', () => {
     // The restore's import goes through the real provider, to a docker that
     // refuses every one-shot at create: the backup's and the rollback's alike.
     const s = cidDocker(fresh(), { run: NO_SPACE });
-    const local = new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 });
+    const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-11').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-11').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(s.argv().match(/^run /gm)).toHaveLength(1); // nothing to put back, so no rollback
@@ -694,11 +696,11 @@ describe('a restore keeps its safety copy on disk', () => {
       rm: `${asleep} || { ${NO_DAEMON}; }; dflt_rm "$@"`,
       inspect: `${asleep} || { ${NO_DAEMON}; }; dflt_inspect "$@"`,
     });
-    const local = new LocalDockerProvider({ docker: s.bin, reapRetryMs: 10 });
+    const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     Object.assign(provider, { oneShots: { sweepOneShots: async () => 0, stopVolumeWriters: (r: string) => local.stopVolumeWriters(r), forgetVolumeWriters: () => {} } });
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-12').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-12').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/could not be confirmed gone, so putting it back did not begin/);
     expect(err.userMessage).not.toMatch(/left as it was/);
@@ -714,7 +716,7 @@ describe('a restore keeps its safety copy on disk', () => {
     expect(store.getOperation(opId)?.status).toBe('failed');
 
     // Restore again while that one is still there and cannot be removed: nothing begins.
-    const again = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-12').catch((e) => e);
+    const again = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
     expect(again).toBeInstanceOf(RestoreError);
     expect(again.userMessage).toMatch(/did not begin — nothing was changed/);
     expect(again.userMessage).toContain(stale);
@@ -723,7 +725,7 @@ describe('a restore keeps its safety copy on disk', () => {
 
     // Its machine answers: the one left is removed first, then the restore goes ahead.
     writeFileSync(awake, '');
-    await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-12');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12');
     const log = s.argv();
     expect(log.lastIndexOf(`rm -f ${stale}`)).toBeLessThan(log.lastIndexOf('\nrun '));
     expect(store.getAgent('a1')!.stateReason).toMatch(/Restored from the 2026-09-12 backup — tap Retry/);
@@ -733,11 +735,11 @@ describe('a restore keeps its safety copy on disk', () => {
   it('a runner that stops answering before the import: memory as it was, and it says the agent is stopped (HB-0384)', async () => {
     const { store, provider, runtimeRef } = await agent('2026-09-13');
     const s = cidDocker(fresh(), { run: 'cat >/dev/null' });
-    const local = new LocalDockerProvider({ docker: s.bin, host: 'ssh://runner.invalid', reachProbe: async () => false });
+    const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reachProbe: async () => false });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     provider.start = async () => { throw new ProviderError('remote docker host unreachable', "Its machine isn't answering — it may be asleep or offline."); };
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-13').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-13').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/left as it was\. It could not be started again \(remote docker host unreachable\), so it is stopped: start it once its machine answers/);
     expect(s.argv()).not.toMatch(/(^| )run /m);
@@ -757,7 +759,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const calls: string[] = [];
     provider.exportStateToFile = async () => { calls.push('copy'); };
     try {
-      const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-14').catch((e) => e);
+      const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-14').catch((e) => e);
       expect(err).toBeInstanceOf(RestoreError);
       expect(err.userMessage).toMatch(/A backup is being made right now.*nothing was changed/);
       expect(calls).toEqual([]);
@@ -769,7 +771,7 @@ describe('a restore keeps its safety copy on disk', () => {
     writeFileSync(join(lock, 'pid'), '2147483646');
     try {
       provider.exportStateToFile = async (_r, file) => { writeFileSync(file, 'current-memory', { mode: 0o600 }); };
-      await expect(restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-14')).resolves.toMatchObject({ date: '2026-09-14' });
+      await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-14')).resolves.toMatchObject({ date: '2026-09-14' });
     } finally { rmSync(join(base, today), { recursive: true, force: true }); }
   });
 
@@ -823,9 +825,9 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-16');
     const DOWN = 'echo "error during connect: command [ssh ...] has exited with exit status 255" >&2; exit 1';
     const s = cidDocker(fresh(), { run: `cat >/dev/null; ${DOWN}`, rm: DOWN, inspect: DOWN });
-    const local = new LocalDockerProvider({ docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => true });
+    const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => true });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-16').catch((e) => e);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-16').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/the agent was left as it was/);
     expect(err.userMessage).not.toMatch(/half-restored|docker rm -f/);
@@ -843,30 +845,56 @@ describe('a restore keeps its safety copy on disk', () => {
     let reached = () => {};
     const waiting = new Promise<void>((r) => { reached = r; });
     b.provider.exportStateToFile = async (ref, file) => { reached(); await gate; await exportB(ref, file); };
-    const slow = restoreAgentFromBackup({ store: b.store, provider: b.provider }, 'a1', '2026-09-08');
+    const slow = restoreAgentFromBackup({ store: b.store, operations: quietOperations(b.store), provider: b.provider }, 'a1', '2026-09-08');
     await waiting; // its folder is made, its file is not
-    await restoreAgentFromBackup({ store: a.store, provider: a.provider }, 'a1', '2026-09-07');
+    await restoreAgentFromBackup({ store: a.store, operations: quietOperations(a.store), provider: a.provider }, 'a1', '2026-09-07');
     expect(existsSync(restoreSafetyDir())).toBe(true);
     release();
     await expect(slow).resolves.toBeTruthy();
     expect(existsSync(restoreSafetyDir())).toBe(false);
   });
 
-  it('a volume that is gone is named, not put down to the disk', async () => {
+  it('a volume that is gone is named, not put down to the disk: the agent, which had one, is held by itself, and its way here is "Rebuild here, empty", not a Retry or Rebuild it would refuse (HB-1739)', async () => {
     const { store, provider, runtimeRef } = await agent('2026-09-05');
+    provider.context = 'desktop-linux';
     provider.goneVolumes.add(runtimeRef);
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-05').catch((e) => e);
-    expect(err.userMessage).toMatch(/volume is gone.*nothing was changed.*Rebuild the agent.*then restore this backup/s);
-    expect(err.userMessage).not.toMatch(/disk/);
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-05').catch((e) => e);
+    expect(err.userMessage).toContain(volumeGoneWords({ context: 'desktop-linux', volume: provider.volumeName(runtimeRef) }));
+    expect(err.userMessage).toMatch(/volume is gone.*nothing was changed.*To restore this backup here instead, choose "Rebuild here, empty" first, which makes a new, empty volume, then restore this backup\.$/s);
+    // Its words name the playbook's file (docker-disk-and-memory.md), which is no word of the disk.
+    expect(err.userMessage.replace('docs/troubleshooting/docker-disk-and-memory.md', '')).not.toMatch(/disk|Tap Retry|Rebuild the agent/);
+    expect(dockerHoldOf(store, 'a1')).toMatchObject({ context: 'desktop-linux', alone: true });
   });
 
-  it('a volume that is gone on a FAILED agent points at Retry, since Rebuild refuses it', async () => {
+  it('a volume that is gone after its own failed first setup purged it points at Retry, which makes its first volume, and holds nothing; a FAILED one has Retry, since Rebuild refuses it', async () => {
     const { store, provider, runtimeRef } = await agent('2026-09-10');
     provider.goneVolumes.add(runtimeRef);
     store.setAgentState('a1', 'FAILED');
-    const err = await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-10').catch((e) => e);
+    store.setAgentHold('a1', SETUP_PURGED, '2026-12-10T03:00:00.000Z');
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-10').catch((e) => e);
     expect(err.userMessage).toMatch(/Tap Retry on the agent.*then restore this backup/s);
-    expect(err.userMessage).not.toMatch(/Rebuild the agent/);
+    expect(err.userMessage).not.toMatch(/Rebuild the agent|Held/);
+    expect(dockerHoldOf(store, 'a1')).toBeUndefined();
+  });
+
+  it('a volume that is gone on an agent whose owner chose "Rebuild here, empty" points at the Rebuild that makes it', async () => {
+    const { store, provider, runtimeRef } = await agent('2026-09-12');
+    provider.goneVolumes.add(runtimeRef);
+    store.setAgentHold('a1', 'docker-elsewhere', JSON.stringify({ was: 'RUNNING', at: '2026-12-10T03:00:00.000Z', alone: true, here: true }));
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
+    expect(err.userMessage).toMatch(/Rebuild the agent, which makes a new, empty volume, then restore this backup/s);
+    expect(err.userMessage).not.toMatch(/Held/);
+  });
+
+  it('a volume that is gone on an agent held because its Docker has none of this machine\'s agents gives the hold\'s words and its way here, not a Retry it would refuse (HB-1733)', async () => {
+    const { store, provider, runtimeRef } = await agent('2026-09-11');
+    provider.goneVolumes.add(runtimeRef);
+    store.setAgentState('a1', 'FAILED');
+    store.setAgentHold('a1', 'docker-elsewhere', JSON.stringify({ was: 'FAILED', at: '2026-12-10T03:00:00.000Z', context: 'desktop-linux' }));
+    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-11').catch((e) => e);
+    expect(err.userMessage).toContain(dockerHoldWords('desktop-linux'));
+    expect(err.userMessage).toMatch(/nothing was changed.*To restore this backup here instead, choose "Rebuild here, empty" first, which makes a new, empty volume, then restore this backup\.$/s);
+    expect(err.userMessage).not.toMatch(/Tap Retry|Rebuild the agent/);
   });
 
   it('a restart while the copy was being written takes the part-written file away', async () => {
@@ -878,9 +906,9 @@ describe('a restore keeps its safety copy on disk', () => {
       writeFileSync(`${file}.part`, 'half');
       throw new SimulatedCrash();
     };
-    await expect(restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-06')).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-06')).rejects.toBeInstanceOf(SimulatedCrash);
     expect(existsSync(`${safetyFile}.part`)).toBe(true); // a dead process tidies nothing
-    await resumeBackupRestore({ store, provider }, opId);
+    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -892,12 +920,12 @@ describe('a restore keeps its safety copy on disk', () => {
     const seen: Array<boolean | undefined> = [];
     const importFile = provider.importStateFromFile.bind(provider);
     provider.importStateFromFile = async () => { throw new SimulatedCrash(); }; // dies with the volume in question
-    await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-07').catch(() => {});
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-07').catch(() => {});
     provider.importStateFromFile = async (r, f, o) => { seen.push(o?.ownCopy); return importFile(r, f, o); };
     provider.exportState = async () => { throw new Error('asked for a Buffer'); };
-    await resumeBackupRestore({ store, provider }, opId);
+    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
     expect(store.listOperations(['a1'])[0]!.status).toBe('held');
-    await recoverBackupRestore({ store, provider }, opId, 'put-back');
+    await recoverBackupRestore({ store, operations: quietOperations(store), provider }, opId, 'put-back');
     expect(seen).toEqual([true]);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -908,11 +936,11 @@ describe('a restore keeps its safety copy on disk', () => {
     let opId = '';
     const importFile = provider.importStateFromFile.bind(provider);
     provider.importStateFromFile = async () => { throw new SimulatedCrash(); };
-    await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-08').catch(() => {});
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-08').catch(() => {});
     provider.importStateFromFile = importFile;
-    await resumeBackupRestore({ store, provider }, opId);
+    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
     provider.start = async () => { throw new Error('its machine did not answer'); };
-    await recoverBackupRestore({ store, provider }, opId, 'put-back');
+    await recoverBackupRestore({ store, operations: quietOperations(store), provider }, opId, 'put-back');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('STOPPED');
     const op = store.getOperation(opId)!;
@@ -924,9 +952,9 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-09');
     let opId = '';
     provider.exportStateToFile = async () => { throw new SimulatedCrash(); };
-    await restoreAgentFromBackup({ store, provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-09').catch(() => {});
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-09').catch(() => {});
     provider.start = async () => { throw new Error('its machine did not answer'); };
-    await resumeBackupRestore({ store, provider }, opId);
+    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('STOPPED');
     const op = store.getOperation(opId)!;
@@ -941,7 +969,7 @@ describe('a restore keeps its safety copy on disk', () => {
   it('a review task made after the copy is made again by the next build, not kept as if the copy had it (HB-1123)', async () => {
     const { store, provider, runtimeRef } = await agent('2026-09-10');
     store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-made-later', '2026-10-01T09:00:00.000Z', reviewMessageHash());
-    await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-10');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-10');
     provider.execResponses.set('cron add', { code: 0, stdout: '{"id":"job-again"}', stderr: '' });
     const n = provider.execLog.length;
     expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe('created');
@@ -953,7 +981,7 @@ describe('a restore keeps its safety copy on disk', () => {
     for (const edit of [{ code: 0, stdout: '', stderr: '' }, { code: 1, stdout: '', stderr: 'job not found' }]) {
       const { store, provider, runtimeRef } = await agent('2026-09-11');
       store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-before', '2026-08-01T09:00:00.000Z', reviewMessageHash());
-      await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-11');
+      await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-11');
       provider.execResponses.set('cron edit', edit);
       const n = provider.execLog.length;
       expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe(edit.code === 0 ? 'updated' : 'kept');
@@ -970,7 +998,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-17');
     // Recorded when a build found it by its name, after the copy was made; the owner renamed it since.
     store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-in-copy', '2026-10-01T09:00:00.000Z', reviewMessageHash());
-    await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-17');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-17');
     provider.execResponses.set('cron list', listing([{ id: 'job-in-copy', name: 'Monday token look' }]));
     const n = provider.execLog.length;
     expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe('present');
@@ -998,7 +1026,7 @@ describe('a restore keeps its safety copy on disk', () => {
     for (const there of [true, false]) {
       const { store, provider, runtimeRef } = await agent('2026-09-18');
       store.setManagedCron('a1', MODEL_REVIEW_NAME, undefined, '2026-08-01T09:00:00.000Z', reviewMessageHash());
-      await restoreAgentFromBackup({ store, provider }, 'a1', '2026-09-18');
+      await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-18');
       provider.execResponses.set('cron list', listing(there ? [{ id: 'job-named', name: MODEL_REVIEW_NAME }] : [{ id: 'job-other', name: 'Water the plants' }]));
       const n = provider.execLog.length;
       expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe(there ? 'present' : 'kept');
@@ -1037,7 +1065,7 @@ describe('a move carries the volume in a private file', () => {
     const target = new MockProvider();
     w.provider.daemonId = async () => 'daemon-source';
     target.daemonId = async () => 'daemon-target';
-    const deps = { store: w.store, secrets: w.secrets, channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as never, source: w.provider, target, sleep: async () => {} };
+    const deps = { operations: quietOperations(w.store), store: w.store, secrets: w.secrets, channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as never, source: w.provider, target, sleep: async () => {} };
     return { w, target, deps };
   }
 

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { provisionRunning } from './helpers/provisionRunning.js';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { admitMember, AdmitError, announceToMembers, denyPairing, revokeMember, RevokeError, waitingInvitee } from '../src/orchestrator/members/members.js';
 import { execFileSync } from 'node:child_process';
@@ -15,7 +16,7 @@ async function setup(sharedMemory = true) {
   const db = new Database(':memory:');
   const store = new Store(db);
   const provider = new MockProvider();
-  const { runtimeRef } = await provider.provision({
+  const { runtimeRef } = await provisionRunning(provider, {
     agentId: 'a1',
     slug: 'a1',
     workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } },
@@ -232,20 +233,18 @@ describe('revokeMember', () => {
     expect(provider.execLog.length).toBe(callsAfterFirst);
   });
 
-  it('leaves the member active and retryable when the scrub fails', async () => {
-    const { store, provider } = await withMember();
-    provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'boom' });
-    await expect(revokeMember({ store, provider }, 'a1', 'u2')).rejects.toThrow(/still be able to chat/);
-    // NOT flipped: the scrub is the thing that revokes, so a failed scrub must
-    // leave the row active — otherwise "remove them again" hits the idempotent
-    // early-return and never retries (the member stays permanently allowed).
-    expect(store.getMembership('a1', 'u2')!.status).toBe('active');
-
-    // Retry now actually re-runs the scrub and succeeds.
-    provider.execResponses.delete('sh-volume');
-    await revokeMember({ store, provider }, 'a1', 'u2');
-    expect(store.getMembership('a1', 'u2')!.status).toBe('revoked');
-  });
+  it.each(['null', '[null]', '[{"channel":"telegram","acct":"default","id":"555"}]'])(
+    'leaves the member active and retryable when the scrub receives malformed targets %s', async targets => {
+      const { store, provider } = await withMember();
+      const run = provider.execShellOnVolume.bind(provider);
+      vi.spyOn(provider, 'execShellOnVolume').mockImplementationOnce((ref, script, opts) =>
+        run(ref, script.replace(/const targets = .*?;\n/, `const targets = ${targets};\n`), opts));
+      await expect(revokeMember({ store, provider }, 'a1', 'u2')).rejects.toThrow(/still be able to chat/);
+      expect(store.getMembership('a1', 'u2')!.status).toBe('active');
+      await revokeMember({ store, provider }, 'a1', 'u2');
+      expect(store.getMembership('a1', 'u2')!.status).toBe('revoked');
+    },
+  );
 
   it('scrubs BOTH the credentials file and openclaw.json config allowlist', async () => {
     const { store, provider } = await withMember();

@@ -236,3 +236,8 @@ export function identityConfigFromEnv(env = process.env): IdentityConfig {
     apiKey: env.HATCHABOT_IDENTITY_API_KEY,
   };
 }
+
+/** The install only needs a Google verifier when it accepts Google sign-ins. */
+export function createIdentityVerifier(mode: string | undefined, env?: NodeJS.ProcessEnv): IdentityVerifier | undefined {
+  return mode === 'identity' ? new IdentityVerifier(identityConfigFromEnv(env)) : undefined;
+}

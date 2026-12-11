@@ -15,17 +15,21 @@ import '../src/envCompat.js'; // first import: aliases AGENTCLAW_* env on load
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
+import { createOperationRecorder } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { renderSeedScript } from '../src/openclaw/seedScript.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { TelegramManualProvisioner, verifyBotToken } from '../src/channels/telegramManual.js';
 import { provisionAgent } from '../src/orchestrator/provisioning/setup.js';
 import { claudeAuthDir } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { claimFirstContact } from '../src/orchestrator/members/claim.js';
 import { existsSync } from 'node:fs';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
-const provider = new LocalDockerProvider({ image: process.env.HATCHABOT_IMAGE });
 const log = (event: string, detail: Record<string, unknown>) =>
   console.log(`  · ${event}`, JSON.stringify(detail));
+
+const provider = new LocalDockerProvider({ image: process.env.HATCHABOT_IMAGE, volumeEvent: log });
 
 const botToken = process.env.TELEGRAM_BOT_TOKEN;
 
@@ -39,6 +43,7 @@ if (!botToken) {
   console.log('▸ No TELEGRAM_BOT_TOKEN — runtime-only smoke test');
   const agentId = randomUUID();
   const { runtimeRef } = await provider.provision({
+    renderSeedScript,
     agentId,
     slug: 'smoke-agent',
     workspace: {
@@ -119,7 +124,7 @@ const wrapped = {
 };
 
 const result = await provisionAgent(
-  { store, secrets, provider, channel: wrapped, log },
+  { store, operations: createOperationRecorder(store, log), opsDoor: NO_OPS_DOOR, secrets, provider, channel: wrapped, log },
   { ownerId: 'test-owner', name: agentName, persona: 'You are a friendly smoke test.', aiProfileId: profileId, hostId },
 );
 

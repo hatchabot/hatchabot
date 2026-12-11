@@ -42,18 +42,44 @@ command -v docker >/dev/null || { echo "docker is required — install Docker En
 command -v node >/dev/null || { echo "node is required — install Node.js 22+."; exit 1; }
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' \
   || { echo "Node 22+ required (found $(node --version))."; exit 1; }
-if [ -f .env ]; then NAMED_IN=.env; env_named DOCKER_HOST
+DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+if [ -f .env ]; then NAMED_IN=.env; env_named $DAEMON_SETTINGS
 else
   NAMED_IN=HATCHABOT_SETUP_ENV; SETUP_DIR="$PWD"
   ENV_TMP="$(mktemp -d)" && printf '%s\n' "${HATCHABOT_SETUP_ENV:-}" > "$ENV_TMP/.env" || { echo "Could not write a temporary file to read HATCHABOT_SETUP_ENV from (a full disk?), so nothing was set up."; exit 1; }
   CDPATH= cd -- "$ENV_TMP"; env_named DOCKER_HOST; CDPATH= cd -- "$SETUP_DIR"; rm -rf "$ENV_TMP"
 fi
 [ -n "$ENV_READ" ] || echo "⚠ Could not read $NAMED_IN as the service reads it, so this shell's Docker daemon is checked, which may not be the service's."
+# A re-run on an install: the daemon is the service's alone, read from .env as
+# upgrade.sh reads it (HB-1354): this shell's daemon settings go once .env is
+# read through, and .env's are exported. Its DOCKER_CONTEXT went unread: set
+# there, a re-run still went to the record, and this shell's skipped it
+# (HB-1732 review 2).
+if [ "$NAMED_IN" = .env ] && [ -n "$ENV_READ" ]; then
+  for v in $DAEMON_SETTINGS; do
+    unset "$v"; set_in="ENVSET_$v"; val="ENV_$v"
+    if [ -n "${!set_in:-}" ] && [ -n "${!val}" ]; then export "$v=${!val}"; fi
+  done
+fi
 if [ -n "$ENVSET_DOCKER_HOST" ]; then
   DH="$ENV_DOCKER_HOST"
   if [ -n "$DH" ]; then export DOCKER_HOST="$DH"; else unset DOCKER_HOST; fi
   docker info >/dev/null 2>&1 || { echo "The Docker daemon $NAMED_IN names (DOCKER_HOST=$DH) is not reachable — start it, or correct DOCKER_HOST in $NAMED_IN, then re-run."; exit 1; }
 else
+  # A re-run on an install (one kept by uninstall.sh without --purge, which
+  # setup brings back): the Docker its service runs its agents on, the docker
+  # context its start wrote down beside its database (service_docker_context,
+  # as the nightly backup and upgrade.sh do), unless DOCKER_CONTEXT is set.
+  # After Docker Desktop opened on Linux, setup checked and fetched the
+  # runtime image on Desktop while the service stayed on Docker Engine
+  # (HB-1732 review). The database is found as the service finds it.
+  if [ "$NAMED_IN" = .env ] && [ -n "$ENV_READ" ]; then
+    SERVICE_DB="$(rolled_back_note "$PWD")"; SERVICE_DB="${SERVICE_DB#*:}"; SERVICE_DB="${SERVICE_DB%.rolled-back}"
+    [ -z "$SERVICE_DB" ] || service_docker_context "$SERVICE_DB" || true
+  fi
+  if [ -n "${DOCKER_CONTEXT:-}" ] && ! docker info >/dev/null 2>&1; then
+    echo "The Docker of the docker context $DOCKER_CONTEXT, the one Hatchabot's service runs its agents on, is not answering — start it, or set DOCKER_CONTEXT=<another context> in .env, then re-run."; exit 1
+  fi
   docker info >/dev/null 2>&1 || { echo "docker is installed but not usable by this user (try: sudo usermod -aG docker \$USER, then re-login)."; exit 1; }
 fi
 

@@ -1190,7 +1190,7 @@ describe('a new client secret', () => {
     const w = world({ sweepEveryMs: 10 * 60_000 });
     await w.secrets.put(GOOGLE_CLIENT_REF, JSON.stringify(CLIENT_A));
     let passes = 0;
-    w.store.connectionsOwedClientSecret = () => { passes++; throw new Error('made-up failure'); };
+    w.store.connections.connectionsOwedClientSecret = () => { passes++; throw new Error('made-up failure'); };
     await vi.advanceTimersByTimeAsync(9 * 60_000);
     expect(passes).toBe(0);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -1202,7 +1202,7 @@ describe('a new client secret', () => {
     // Off (tests, as before): no timer at all.
     const off = world({ sweepEveryMs: 0 });
     let offPasses = 0;
-    off.store.connectionsOwedClientSecret = () => { offPasses++; return []; };
+    off.store.connections.connectionsOwedClientSecret = () => { offPasses++; return []; };
     await off.secrets.put(GOOGLE_CLIENT_REF, JSON.stringify(CLIENT_A));
     await vi.advanceTimersByTimeAsync(30 * 60_000);
     expect(offPasses).toBe(0);

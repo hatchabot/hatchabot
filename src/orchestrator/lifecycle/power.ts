@@ -1,3 +1,4 @@
+import { recordOwnerStart, type OwnerStartIntent } from '../usage/budgets.js';
 import type { Agent } from '../../domain/types.js';
 import { rebuildPolicy } from '../../domain/rebuildPolicy.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -6,6 +7,7 @@ import { AgentBusyError, freedWithin, heldFor, isBusy, whileBusy, type Purpose }
 import { hibernateAgent, hibernateBlocker, wakeAgent, type HibernateDeps } from './hibernate.js';
 import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
 import { operationRefusal, settleStartsOwedOn } from '../coordination/operations.js';
+import { allowEmptyHere, dockerHoldRefusal } from '../coordination/dockerHold.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 
@@ -26,8 +28,10 @@ export interface Power {
    * `stillOwed`: a start an operation owes (operationsResume.ts), judged again once its checks are done, under
    * the agent's lock, and when it is refused, once a Start, Stop or budget pause that held the agent lets go;
    * one no longer owed is not made (`notOwed`), and nothing is said of it.
+   * `authorized`: a budget's resume (budgets.ts resumeStillAuthorized), judged under the write lock in the
+   * transaction that queues its rebuild, or right before its runtime starts; false starts nothing (HB-1709).
    */
-  startStopped(agent: Agent, opts?: { ownerAsked?: boolean; stillOwed?: () => boolean }): Promise<StartResult>;
+  startStopped(agent: Agent, opts?: StartOptions): Promise<StartResult>;
   /**
    * A person's Stop of a running agent, under its lifecycle lock. `answer` is
    * made from the stopped agent while the lock is still held, and the starts
@@ -41,6 +45,13 @@ export interface Power {
   wake(agent: Agent, why: string): Promise<Agent>;
   /** What the idle rule would do with this agent now: the app's "Asleep" explanations. */
   sleepView(agent: Agent): Promise<{ afterMs: number; asleep: boolean; policy: Agent['hibernate'] | null; blocker: string | undefined }>;
+  /**
+   * Its owner's "Rebuild here, empty" for an agent held while this machine's
+   * Docker has none of its agents (HB-1733, coordination/dockerHold.ts): its
+   * next setup or rebuild makes a new, empty volume here. False when it is
+   * not held.
+   */
+  allowEmptyHere(agentId: string): boolean;
   /** Ends the waits of owed starts held off by another holder (agentLifecycle.ts stop): each is left owed, for the next boot. */
   stop(): void;
 }
@@ -57,10 +68,11 @@ const TAKES_OVER: ReadonlySet<Purpose> = new Set<Purpose>(['start', 'stop', 'bud
 /**
  * What came of a start: `notOwed`, a start an operation owed that nobody owes
  * any more (its owner started or stopped the agent meanwhile); `leftOwed`, one
- * whose wait for another holder the process's stop ended: not made, and still
- * owed, for the next boot, as a death leaves it.
+ * deferred by a cut-off budget pause or shutdown while waiting for a holder: still owed, for the next boot, as a death leaves it.
  */
 export interface StartResult { ok: boolean; rebuilding?: boolean; agent?: Agent; error?: string; notOwed?: true; leftOwed?: true }
+export interface StartOptions { ownerAsked?: boolean; stillOwed?: () => boolean; authorized?: () => boolean }
+const NO_LONGER_AUTHORIZED = 'Its budget pause is in force again.';
 
 /** What it needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface PowerDeps {
@@ -70,7 +82,7 @@ export interface PowerDeps {
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** The queue's: rebuild in the background (false when it would not). */
-  kickRebuild: (agentId: string) => boolean;
+  kickRebuild: (agentId: string, acceptStart: () => boolean) => boolean;
   /** The queue's: a setup or rebuild in flight for the agent, waiting its turn included. */
   isInFlight: (agentId: string) => boolean;
   /** The auto rebuilds': why it needs a rebuild, if it does. */
@@ -108,6 +120,9 @@ export function createPower(deps: PowerDeps): Power {
     // A move or import interrupted by a restart, or held for the owner's
     // choice: starting it could put two copies on one bot (operations.ts).
     { const onDisk = operationRefusal(store, a.id); if (onDisk) return onDisk; }
+    // Held while this machine's Docker has none of its agents: a start that
+    // rebuilt it would make an empty volume under its name (HB-1733).
+    { const held = dockerHoldRefusal(store, a.id); if (held) return held; }
     if ((!holdingLock && isBusy(a.id)) || isArchiving(a.id)) return BUSY_MSG;
     // A rebuild in flight or waiting its turn (one follows every bot
     // handover): the container still holds the bot it gave back, and
@@ -137,11 +152,14 @@ export function createPower(deps: PowerDeps): Power {
     store.getAgent(agentId)?.rebuildOnStart ? 'a change made while it was down'
       : ownerAsked && !renderRefusedRecently(agentId) && peersNotInstalled(agentId) ? 'its peers changed while it was down'
       : undefined;
-  const startStopped = async (agent: Agent, opts: { ownerAsked?: boolean; stillOwed?: () => boolean } = {}): Promise<StartResult> => {
+  const startStopped = async (agent: Agent, opts: StartOptions = {}): Promise<StartResult> => {
     // Owed by an operation, and taken over since (its owner's Start or Stop,
     // a budget's pause, settleStartsOwedOn) during the checks below, which ask
     // the machine and may take a while: not made, and nothing said (HB-1252).
     const notOwed = (): boolean => !!opts.stillOwed && !opts.stillOwed();
+    // A failed settlement leaves the start owed. Check again after slow
+    // provider calls, including before a rebuild that would start the agent.
+    const pausePending = () => (!opts.ownerAsked || !!opts.stillOwed) && store.agentHold(agent.id, 'budget-pause') !== undefined;
     // Refused (`holder`: what holds the agent, when that is why). An owed
     // start taken over says nothing, whatever refused it: whoever took it over
     // wrote its words. One its owner's Start or Stop, or a budget's pause, held
@@ -159,8 +177,10 @@ export function createPower(deps: PowerDeps): Power {
           if (notOwed()) return { ok: false, notOwed: true };
         }
       }
+      if (pausePending()) return { ok: false, leftOwed: true };
       return { ok: false, error: why };
     };
+    if (pausePending()) return { ok: false, leftOwed: true };
     { const why = startRefusal(agent); if (why) return refused(why, why === BUSY_MSG ? heldFor(agent.id) : undefined); }
     // A stopped agent is never rebuilt on the machine's own initiative (a
     // rebuild starts it). Starting it is the moment: one that needs a
@@ -179,15 +199,28 @@ export function createPower(deps: PowerDeps): Power {
       if (need?.level === 'required') reasons.push(...need.reasons);
     }
     if (reasons.length) {
+      if (pausePending()) return { ok: false, leftOwed: true };
       if (notOwed()) return { ok: false, notOwed: true };
       // Judged again after that wait: an Archive or a Delete may have begun.
       const why = startRefusal(store.getAgent(agent.id));
       if (why) return refused(why, why === BUSY_MSG ? heldFor(agent.id) : undefined);
-      if (kickRebuild(agent.id)) {
+      let endedPause = false;
+      let unauthorized = false;
+      const queued = kickRebuild(agent.id, () => {
+        if (pausePending() || notOwed()) return false;
+        if (opts.authorized && !opts.authorized()) { unauthorized = true; return false; }
+        // In the transaction that queues its rebuild: a crash before the reply still leaves this month's pause ended.
+        if (opts.ownerAsked && !opts.stillOwed) endedPause = recordOwnerStart(store, agent.id, new Date().toISOString());
+        return true;
+      });
+      if (queued) {
+        if (endedPause) trace(agent.id)('budget.started_by_hand', {});
         trace(agent.id)('rebuild.on_start', { reasons });
-        if (opts.ownerAsked && !opts.stillOwed) settleStartsOwedOn(store, agent.id, 'owner-start');
         return { ok: true, rebuilding: true, agent: store.getAgent(agent.id)! };
       }
+      if (notOwed()) return { ok: false, notOwed: true };
+      if (pausePending()) return { ok: false, leftOwed: true };
+      if (unauthorized) return { ok: false, error: NO_LONGER_AUTHORIZED };
       // Never its old container in place of a rebuild that was owed: that may
       // still hold a bot it gave back (rebuildAfterHandover).
       if (store.getAgent(agent.id)?.rebuildOnStart) return { ok: false, error: BUSY_MSG };
@@ -209,13 +242,29 @@ export function createPower(deps: PowerDeps): Power {
         // Its cap and swap allowance as they are now, as a wake does (swap.ts).
         const provider = providerFor(now!.hostId);
         await inLimitsTurn(agent.id, () => applyCurrentLimits(agent.id));
+        if (notOwed()) return { ok: false, notOwed: true };
+        if (pausePending()) return { ok: false, leftOwed: true };
+        // A budget's resume, judged as it is now, after the checks' waits (HB-1709).
+        if (opts.authorized && !store.transact(opts.authorized, 'immediate')) return { ok: false, error: NO_LONGER_AUTHORIZED };
+        // Its owner's Start is kept before the runtime is asked: a restart
+        // after the container started and before the record below left a
+        // running agent whose budget pause the next pass enforced again. That
+        // pass settles one left against the runtime (budgets.ts, HB-1709). A
+        // start that throws leaves it too: the container may be up.
+        const askedAt = new Date().toISOString();
+        const ownerStart = opts.ownerAsked && !opts.stillOwed
+          ? JSON.stringify({ at: askedAt, ref: now!.runtimeRef!, host: now!.hostId } satisfies OwnerStartIntent) : undefined;
+        if (ownerStart) store.setAgentHold(agent.id, 'owner-start', ownerStart);
         await provider.start(now!.runtimeRef!);
-        store.setHibernated(agent.id, null);
-        const started = store.setAgentState(agent.id, 'RUNNING');
-        // The Start button's start is the one a restart left owed (HB-0980),
-        // settled before its lock is let go, as its route does after: an owed
-        // start this lock held off then finds it taken over (HB-1252 review).
-        if (opts.ownerAsked && !opts.stillOwed) settleStartsOwedOn(store, agent.id, 'owner-start');
+        // Recorded with the Start, in the transaction that says RUNNING: a crash before the reply still leaves this month's pause ended.
+        const { started, endedPause } = store.transact(() => {
+          store.setHibernated(agent.id, null);
+          const started = store.setAgentState(agent.id, 'RUNNING');
+          const endedPause = !!ownerStart && recordOwnerStart(store, agent.id, askedAt);
+          if (ownerStart) store.clearAgentHold(agent.id, 'owner-start', ownerStart);
+          return { started, endedPause };
+        }, 'immediate');
+        if (endedPause) trace(agent.id)('budget.started_by_hand', {});
         return { ok: true, agent: started };
       });
     } catch (err) {
@@ -274,6 +323,11 @@ export function createPower(deps: PowerDeps): Power {
       const afterMs = hibernateAfterMs();
       return { afterMs, asleep: !!agent.hibernatedAt, policy: agent.hibernate ?? null,
         blocker: afterMs ? await hibernateBlocker(deps.hibernateDeps(), agent, Date.now(), afterMs) : 'hibernation is off on this machine (HATCHABOT_HIBERNATE_AFTER)' };
+    },
+    allowEmptyHere: (agentId) => {
+      const allowed = allowEmptyHere(store, agentId);
+      if (allowed) trace(agentId)('docker.empty_here', {});
+      return allowed;
     },
   };
 }

@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { openclawAtLeast, subscriptionModelProblem } from '../src/domain/modelOptions.js';
 import { machineTz } from '../src/orchestrator/usage/budgets.js';
 
@@ -35,8 +31,7 @@ describe('POST /v1/agents/:id/model', () => {
   const OWNER = 'owner-1';
   const as = { 'x-hatchabot-owner': OWNER };
   async function app(version: string) {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     const models = ['claude-sonnet-5', 'claude-opus-5-5'];
     store.insertAIProfile({ id: 'plan', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', models, secretRef: 'ai/plan', createdAt: 'now' } as never);
@@ -46,8 +41,7 @@ describe('POST /v1/agents/:id/model', () => {
       store.insertAgent({ id, ownerId: OWNER, name: id, slug: id, state: 'STOPPED', runtimeRef: ref, aiProfileId: profile, hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
       provider.infoOverride.set(ref, { openclawVersion: version } as never);
     }
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } } as never);
+    await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
     return { f, store };
   }
   const set = (f: Awaited<ReturnType<typeof app>>['f'], id: string, model: string) =>
@@ -73,8 +67,7 @@ describe('the budget and a source switch go through the same check (HB-0425)', (
   const as = { 'x-hatchabot-owner': OWNER };
   const OPUS55 = 'claude-opus-5-5', FABLE = 'claude-fable-5-1', OPUS5 = 'claude-opus-5';
   async function app(version: string, opts: { planModels?: string[]; planDefault?: string; agent?: Record<string, unknown>; agentSource?: string } = {}) {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     provider.imageOpenclawVersion = version;
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     const planModels = opts.planModels ?? [FABLE, OPUS55];
@@ -85,8 +78,7 @@ describe('the budget and a source switch go through the same check (HB-0425)', (
     await provider.start(ref);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Garden Notes', slug: 'a1', state: 'RUNNING', runtimeRef: ref, aiProfileId: opts.agentSource ?? 'plan', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now', ...opts.agent } as never);
     provider.infoOverride.set(ref, { openclawVersion: version } as never);
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } } as never);
+    await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
     return { f, store, provider };
   }
   const overBudget = async (w: Awaited<ReturnType<typeof app>>) => {

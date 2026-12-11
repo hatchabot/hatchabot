@@ -1,27 +1,21 @@
-import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
+import { gate } from './support/patchWorld.js';
+import { provisionRunning } from './helpers/provisionRunning.js';
+import { describe, expect, it, vi } from 'vitest';
 import { gzipSync } from 'node:zlib';
+import { exportTemplate, importTemplate, parseTemplate } from '../src/orchestrator/transfer/template.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Sharing Phase 2a over HTTP: declaring setup fields on an agent, and filling
  * them on import — file path and inbox path. The core substitution rules are
  * pinned in template.test.ts; these pin the API boundary.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
@@ -36,21 +30,31 @@ const TEMPLATE = gzipSync(Buffer.from(JSON.stringify({
   ],
 })));
 
-async function world() {
-  const store = new Store(new Database(':memory:'));
+async function world(verifiedEmail?: string) {
+  const { store, secrets, provider, f, register } = testWorld();
+  if (verifiedEmail) f.addHook('onRequest', async req => {
+    req.principal = { ownerId: OWNER, via: 'identity', email: verifiedEmail };
+  });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Mine', slug: 'mine', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
-  const f = Fastify();
-  const provider = new MockProvider();
-  const secrets = new MemSecrets();
-  await registerRoutes(f, {
-    store, secrets,
-    providers: new Map([['mock', provider]]),
+  const routes = await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
   });
-  return { store, f, provider, secrets };
+  return { store, f, provider, secrets, routes };
 }
+
+it.each(['accept', 'dismiss'] as const)('%s settles an unbound share with a Unicode case difference in the verified address', async action => {
+  const { store, f, routes } = await world('person@éxample.test');
+  try {
+    store.insertShare({ id: 'sh-case', fromOwner: 'user-sender', toEmail: 'person@Éxample.test',
+      agentName: 'Stock Watcher', blob: TEMPLATE, createdAt: 'now' });
+    const res = await f.inject({ method: 'POST', url: `/v1/inbox/sh-case/${action}`, payload: { values: { style: 'growth' } } });
+    expect(res.statusCode, res.body).toBe(action === 'accept' ? 201 : 200);
+    expect(store.rawDb().prepare('SELECT status, to_owner FROM agent_shares WHERE id = ?').get('sh-case'))
+      .toEqual({ status: action === 'accept' ? 'accepted' : 'dismissed', to_owner: OWNER });
+  } finally { await routes.stop(); await f.close(); }
+});
 
 /**
  * The agent's core files as a map: a write (tmp + mv, base64) lands in it,
@@ -78,6 +82,70 @@ function fakeVolume(provider: MockProvider, files: Map<string, string>, opts: { 
   };
 }
 const STYLE = { key: 'style', label: 'Style', required: true, type: 'text' as const, target: 'soul' as const };
+
+it('exports only original training after declarations or answers change', async () => {
+  const { store, f, provider } = await world();
+  const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'mine',
+    workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {} });
+  store.setAgentRuntimeRef('a1', runtimeRef);
+  store.setAgentPersona('a1', 'Indexes {{style}}');
+  store.setAgentParameters('a1', [STYLE]);
+  const files = new Map([['SOUL.md', 'Search {{style}}'], ['AGENTS.md', 'Read {{style}}']]);
+  fakeVolume(provider, files);
+  const apply = async (style: string) => {
+    const res = await f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload: { values: { style } } });
+    expect(res.statusCode, res.body).toBe(200);
+  };
+  await apply('private-garden');
+  const share = async () => parseTemplate((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).data);
+  store.setAgentParameters('a1', null);
+  const clean = await share();
+  expect(clean.agent.persona).toBe('Indexes {{style}}');
+  expect(clean.files).toEqual({ 'SOUL.md': 'Search {{style}}', 'AGENTS.md': 'Read {{style}}' });
+  expect(JSON.stringify(clean)).not.toContain('private-garden');
+
+  store.setAgentParameters('a1', [STYLE]);
+  const edit = 'Still indexes private-garden';
+  const saved = await f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: H, payload: { persona: edit } });
+  expect(saved.statusCode, saved.body).toBe(200);
+  store.setAgentParamFile('a1', 'soul', edit);
+  await apply('private-orchard');
+  store.setAgentParamFile('a1', 'agents', undefined);
+  const edited = await share();
+  expect(edited.files).not.toHaveProperty('SOUL.md');
+  expect(edited.files).not.toHaveProperty('AGENTS.md');
+  expect(JSON.stringify(edited)).not.toMatch(/private-garden|private-orchard/);
+  expect(edited.agent.memberPersona).toBeNull();
+});
+
+it('keeps original training if recording the first applied description fails', async () => {
+  const { store, f, provider } = await world();
+  const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'mine',
+    workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {} });
+  store.setAgentRuntimeRef('a1', runtimeRef);
+  store.setAgentPersona('a1', 'Indexes {{style}}');
+  store.setAgentParameters('a1', [STYLE]);
+  const files = new Map([['SOUL.md', 'Search {{style}}'], ['AGENTS.md', 'Read {{style}}']]);
+  fakeVolume(provider, files);
+  vi.spyOn(store, 'setAgentPersona').mockImplementationOnce(() => { throw new Error('fixture disk full'); });
+  const failed = await f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload: { values: { style: 'private-garden' } } });
+  expect(failed.statusCode).toBe(500);
+  expect(files.get('SOUL.md')).toContain('private-garden');
+  const manifest = parseTemplate((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).data);
+  expect(manifest.files).toEqual({ 'SOUL.md': 'Search {{style}}', 'AGENTS.md': 'Read {{style}}' });
+  expect(JSON.stringify(manifest)).not.toContain('private-garden');
+});
+
+it.each(['setAgentSeed', 'setAgentParamState'] as const)('rolls back the complete template import when %s fails', async write => {
+  const { store, provider } = await world();
+  const manifest = parseTemplate(TEMPLATE);
+  manifest.agent.persona = 'Uses {{style}}';
+  vi.spyOn(store, write).mockImplementationOnce(() => { throw new Error('fixture disk full'); });
+  expect(() => importTemplate({ store, provider }, manifest, { ownerId: OWNER, values: { style: 'growth' } })).toThrow('fixture disk full');
+  expect(store.listAgents(OWNER).map(a => a.id)).toEqual(['a1']);
+  const retry = importTemplate({ store, provider }, manifest, { ownerId: OWNER, values: { style: 'value' } });
+  expect(store.getAgent(retry.agent.id)).toMatchObject({ persona: 'Uses value', paramValues: { style: 'value' } });
+});
 
 describe('PATCH /v1/agents/:id parameters', () => {
   it('declares, exposes on the agent, and clears with null', async () => {
@@ -110,11 +178,17 @@ describe('POST /v1/agents/import with values', () => {
     const { store, f } = await world();
     const res = await f.inject({
       method: 'POST',
-      url: `/v1/agents/import?values=${encodeURIComponent(JSON.stringify({ style: 'value' }))}`,
+      url: `/v1/agents/import?telegram=0&values=${encodeURIComponent(JSON.stringify({ style: 'value' }))}`,
       headers: { ...H, 'content-type': 'application/octet-stream' },
       payload: TEMPLATE,
     });
     expect(res.statusCode).toBe(201);
+    const detail = await f.inject({ url: `/v1/agents/${res.json().id}`, headers: H });
+    expect(detail.statusCode).toBe(200);
+    const committed = { webOnly: true, hasParamFiles: true, paramValues: { style: 'value' } };
+    expect(detail.json()).toMatchObject(committed);
+    expect(res.json()).toMatchObject(committed);
+    expect(res.json().parameters).toEqual(detail.json().parameters);
     const seeded = store.getAgentSeed(res.json().id);
     expect(seeded['SOUL.md']).toBe('A value advisor.');
   });
@@ -273,6 +347,28 @@ describe('env-target setup fields (sharing Phase 2b)', () => {
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toMatch(/reserved/);
   });
+
+  it('a field named as a docker client setting fills one line, and a line break in it is refused before anything is made (HB-1727)', async () => {
+    const { store, f } = await world();
+    const template = gzipSync(Buffer.from(JSON.stringify({
+      format: 'hatchabot-template', version: 1, exportedAt: 'now',
+      agent: { name: 'Registry', persona: 'p', sharedMemory: false },
+      files: { 'SOUL.md': 'A registry helper.', 'AGENTS.md': '# A' },
+      ai: { vendor: 'anthropic' }, dataNeeds: [], envNeeds: [],
+      parameters: [{ key: 'docker_host', label: 'Registry daemon', required: true, type: 'text', target: 'env' }],
+    })));
+    const importWith = (docker_host: string) => f.inject({
+      method: 'POST', url: `/v1/agents/import?values=${encodeURIComponent(JSON.stringify({ docker_host }))}`,
+      headers: { ...H, 'content-type': 'application/octet-stream' }, payload: template,
+    });
+    const refused = await importWith('tcp://fixture.invalid:2375\n');
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json().error).toMatch(/"DOCKER_HOST" can't have a line break.*Put it on one line, or give it a name that does not start with DOCKER_/);
+    expect(store.listAgents(OWNER).filter((a) => a.name === 'Registry')).toHaveLength(0);
+    const taken = await importWith('tcp://fixture.invalid:2375');
+    expect(taken.statusCode, taken.body).toBe(201);
+    expect(store.listAgentEnv(taken.json().id).map((e) => e.name)).toEqual(['DOCKER_HOST']);
+  });
 });
 
 describe('datasource-target setup fields (per-child repo bindings)', () => {
@@ -309,6 +405,39 @@ describe('datasource-target setup fields (per-child repo bindings)', () => {
     // split off like env: the binding record is the truth, not a setup value
     expect(store.getAgent(id)!.paramValues).toEqual({ building: 'Maple Court' });
     expect(JSON.stringify(store.getAgentSeed(id))).not.toContain('maple-court');
+  });
+
+  it('shares the repository question and folder basename with the next importer', async () => {
+    const { store, f, provider } = await world();
+    const res = await importWith(f, { building: 'Rose', docs_repo: 'https://example.org/private-team/private-manual' });
+    expect(res.statusCode, res.body).toBe(201);
+    const id = res.json().id;
+    const a = store.getAgent(id)!;
+    const { runtimeRef } = await provisionRunning(provider, { agentId: id, slug: a.slug,
+      workspace: { files: {}, configPatch: { agentId: a.slug, authMode: 'api-key' } }, env: {} });
+    if (a.state === 'FAILED') store.setAgentState(id, 'PROVISIONING');
+    store.setAgentRuntimeRef(id, runtimeRef);
+    store.setAgentState(id, 'RUNNING');
+    store.insertDataSource({ id: 'notes', agentId: id, kind: 'folder', access: 'ro', mountAtHostPath: true,
+      hostPath: '/srv/private-team/notes', mountName: 'srv-private-team-notes', createdAt: 'now' });
+    store.insertDataSource({ id: 'rules', agentId: id, kind: 'git', access: 'ro', mountName: 'rules',
+      repoUrl: 'https://example.org/shared/rules', createdAt: 'tomorrow' });
+    const { data } = await exportTemplate({ store, provider }, id, { includeMemory: false });
+    const manifest = parseTemplate(data);
+    expect(manifest.parameters).toContainEqual(expect.objectContaining({ key: 'docs_repo', target: 'datasource' }));
+    expect(manifest.dataNeeds).toEqual([{ kind: 'folder', access: 'ro', mountName: 'notes' },
+      { kind: 'git', access: 'ro', mountName: 'rules', repoUrl: 'https://example.org/shared/rules' }]);
+    expect(JSON.stringify(manifest)).not.toMatch(/private-team|private-manual/);
+    store.insertShare({ id: 'garden-share', fromOwner: 'sender', fromEmail: 'sender@example.org', toEmail: 'reader@example.org',
+      toOwner: OWNER, sourceAgentId: id, agentName: a.name, blob: data, createdAt: 'now' });
+    const accepted = await f.inject({ method: 'POST', url: '/v1/inbox/garden-share/accept', headers: H,
+      payload: { name: 'Another advisor', values: { building: 'Rose', docs_repo: 'https://example.org/reader/new-manual' } } });
+    expect(accepted.statusCode, accepted.body).toBe(201);
+    expect(accepted.json().needs.dataSources).toEqual(manifest.dataNeeds);
+    expect(accepted.body).not.toMatch(/private-team|private-manual/);
+    store.setAgentParameters(id, null);
+    const cleared = parseTemplate((await exportTemplate({ store, provider }, id, { includeMemory: false })).data);
+    expect(cleared.dataNeeds).toEqual(manifest.dataNeeds);
   });
 
   it('an unparsable URL, a reserved repo name, and a missing required binding all refuse before creating anything', async () => {
@@ -369,7 +498,7 @@ describe('inbox with parameters', () => {
     // to the owner — the routes under test are list + accept.
     store.insertShare({
       id: 's1', fromOwner: 'user-other', fromEmail: 'other@example.com', toEmail: 'me@example.com',
-      toOwner: OWNER, agentName: 'Stock Watcher', message: 'try it', blob: TEMPLATE,
+      toOwner: OWNER, sourceAgentId: 'a1', agentName: 'Stock Watcher', message: 'try it', blob: TEMPLATE,
       createdAt: new Date().toISOString(),
     });
 
@@ -383,6 +512,8 @@ describe('inbox with parameters', () => {
 
     const ok = await f.inject({ method: 'POST', url: '/v1/inbox/s1/accept', headers: H, payload: { values: { style: 'growth' } } });
     expect(ok.statusCode).toBe(201);
+    expect(ok.json()).toMatchObject({ parentAgentId: 'a1', hasParamFiles: true, paramValues: { style: 'growth' },
+      parameters: [{ key: 'style', label: 'Investment style', required: true, type: 'choice', options: ['value', 'growth'], target: 'soul' }] });
     expect(store.getAgentSeed(ok.json().id)['SOUL.md']).toBe('A growth advisor.');
   });
 });
@@ -406,7 +537,7 @@ describe('PUT /v1/agents/:id/params (edit values later)', () => {
     // The background kickProvision fails on the stub channel (→ FAILED), so
     // wait for it and walk the legal FAILED → PROVISIONING → RUNNING path.
     await new Promise((r) => setTimeout(r, 30));
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: id, slug: 'sb',
       workspace: { files: {}, configPatch: { agentId: 'sb', authMode: 'api-key' } }, env: {},
     } as any);
@@ -445,7 +576,7 @@ describe('PUT /v1/agents/:id/params (edit values later)', () => {
     expect(res.statusCode).toBe(201);
     const id = res.json().id as string;
     await new Promise((r) => setTimeout(r, 30));
-    const { runtimeRef } = await provider.provision({ agentId: id, slug: 'wide', workspace: { files: {}, configPatch: { agentId: 'wide', authMode: 'api-key' } }, env: {} } as any);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: id, slug: 'wide', workspace: { files: {}, configPatch: { agentId: 'wide', authMode: 'api-key' } }, env: {} } as any);
     store.setAgentRuntimeRef(id, runtimeRef);
     if (store.getAgent(id)!.state === 'FAILED') store.setAgentState(id, 'PROVISIONING');
     store.setAgentState(id, 'RUNNING');
@@ -476,7 +607,7 @@ describe('PUT /v1/agents/:id/params (edit values later)', () => {
   });
 
   async function runningMaster(store: Store, provider: MockProvider) {
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -641,7 +772,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
   async function masterWorld() {
     const { store, f, provider, secrets } = await world();
     // make a1 a RUNNING master with fields + placeholder-bearing files
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -669,13 +800,48 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     expect(store.listChildren('a1').map((c) => c.id)).toEqual([child.id]);
   });
 
+  it('pushes the verified master description to an ordinary clone and carries a later refusal', async () => {
+    const { store, f, provider } = await world();
+    store.setAgentPersona('a1', 'Records garden notes');
+    const runtime = async (id: string) => {
+      const a = store.getAgent(id)!;
+      const { runtimeRef } = await provisionRunning(provider, { agentId: id, slug: a.slug,
+        workspace: { files: {}, configPatch: { agentId: a.slug, authMode: 'api-key' } }, env: {} });
+      store.setAgentRuntimeRef(id, runtimeRef);
+      if (a.state === 'FAILED') store.setAgentState(id, 'PROVISIONING');
+      if (a.state !== 'RUNNING') store.setAgentState(id, 'RUNNING');
+    };
+    await runtime('a1');
+    provider.execResponses.set('sh', { code: 0, stdout: 'Garden instructions', stderr: '' });
+    const clone = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
+    expect(clone.statusCode, clone.body).toBe(201);
+    const id = clone.json().id;
+    await runtime(id);
+    store.insertMembership({ id: 'reader-seat', agentId: id, userId: 'reader', role: 'user', status: 'active' });
+    const push = async (expected: string) => {
+      const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
+      expect(res.json(), res.body).toMatchObject({ pushed: 1 });
+      const member = await f.inject({ url: '/v1/agents/' + id, headers: { 'x-hatchabot-owner': 'reader' } });
+      expect(member.json().persona).toBe(expected);
+    };
+    await push('Records garden notes');
+    const original = 'Records {{style}}';
+    store.setAgentParameters('a1', [STYLE], { carried: { template: original, layer: original } });
+    store.setAgentParamState('a1', { style: 'private' }, { soul: 'Garden', persona: original });
+    store.setAgentPersona('a1', 'Records private');
+    await push('Records …');
+    store.setAgentParameters('a1', [STYLE], { carried: null });
+    store.setAgentParamState('a1', { style: 'private' }, { soul: 'Garden', persona: 'Owner edit' });
+    await push('Shared agent');
+  });
+
   it('push-definition re-renders each child from the master, keeping child values; memory untouched', async () => {
     const { store, f, provider } = await masterWorld();
     await f.inject({ method: 'POST', url: '/v1/agents/a1/derive', headers: H, payload: { name: 'Building Two', values: { style: 'growth' } } });
     const child = store.listAgents(OWNER).find((x) => x.name === 'Building Two')!;
     // bring the child up (background provision fails on the stub channel)
     await new Promise((r) => setTimeout(r, 30));
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: child.id, slug: 'building-two',
       workspace: { files: {}, configPatch: { agentId: 'building-two', authMode: 'api-key' } }, env: {},
     } as any);
@@ -700,7 +866,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     await w.f.inject({ method: 'POST', url: '/v1/agents/a1/derive', headers: H, payload: { name: 'Building Two', values: { style: 'growth' } } });
     const child = w.store.listAgents(OWNER).find((x) => x.name === 'Building Two')!;
     await new Promise((r) => setTimeout(r, 30));
-    const { runtimeRef } = await w.provider.provision({
+    const { runtimeRef } = await provisionRunning(w.provider, {
       agentId: child.id, slug: child.slug,
       workspace: { files: {}, configPatch: { agentId: child.slug, authMode: 'api-key' } }, env: {},
     } as any);
@@ -973,7 +1139,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     await f.inject({ method: 'POST', url: '/v1/agents/a1/derive', headers: H, payload: { name: 'Building Three', values: { style: 'value' } } });
     const other = store.listAgents(OWNER).find((x) => x.name === 'Building Three')!;
     await new Promise((r) => setTimeout(r, 30));
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: other.id, slug: other.slug,
       workspace: { files: {}, configPatch: { agentId: other.slug, authMode: 'api-key' } }, env: {},
     } as any);
@@ -981,7 +1147,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     if (store.getAgent(other.id)!.state === 'FAILED') store.setAgentState(other.id, 'PROVISIONING');
     store.setAgentState(other.id, 'RUNNING');
     // The first child's restore is on disk and not over; the transient busy flag is empty (as after a restart).
-    const op = beginOperation(store, 'restore-snapshot', child.id, {});
+    const op = beginOperation(quietOperations(store), 'restore-snapshot', child.id, {});
     op.step('file-written');
     const layerBefore = store.getAgent(child.id)!.paramFiles;
     provider.execResponses.set('sh', { code: 0, stdout: 'IMPROVED {{style}} playbook v2.\n', stderr: '' });
@@ -995,7 +1161,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     expect(store.getAgent(other.id)!.paramFiles?.soul).toContain('IMPROVED {{style}}');
     expect(store.activeOperationFor(child.id)?.id).toBe(op.id);
     // The master itself mid-operation is refused up front.
-    beginOperation(store, 'restore-snapshot', 'a1', {}).step('file-written');
+    beginOperation(quietOperations(store), 'restore-snapshot', 'a1', {}).step('file-written');
     const busy = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
     expect(busy.statusCode).toBe(409);
     expect(busy.json().error).toMatch(/under way|wait/i);
@@ -1020,7 +1186,7 @@ describe('distillation: child→master proposals', () => {
   it('distill parks a proposal; merge appends to AGENTS.md with snapshot; push carries it to the child', async () => {
     const { store, f, provider } = await world();
     // master a1 RUNNING with a real mock runtime
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1034,7 +1200,7 @@ describe('distillation: child→master proposals', () => {
     await f.inject({ method: 'POST', url: '/v1/agents/a1/derive', headers: H, payload: { name: 'Kid', values: { style: 'calm' } } });
     const child = store.listAgents(OWNER).find((x) => x.name === 'Kid')!;
     await new Promise((r) => setTimeout(r, 30));
-    const kid = await provider.provision({
+    const kid = await provisionRunning(provider, {
       agentId: child.id, slug: 'kid',
       workspace: { files: {}, configPatch: { agentId: 'kid', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1068,7 +1234,7 @@ describe('distillation: child→master proposals', () => {
 
   it('distill refuses an agent with no master; dismiss closes without touching files', async () => {
     const { store, f, provider } = await world();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1212,7 +1378,7 @@ describe('10th audit regressions', () => {
 
   it('clone succeeds on a master with a required no-default datasource field', async () => {
     const { store, f, provider } = await world();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1226,8 +1392,14 @@ describe('10th audit regressions', () => {
     });
     store.setAgentParamState('a1', { style: 'calm' }, { soul: 'A {{style}} one.' });
     provider.execResponses.set('sh', { code: 0, stdout: 'A calm one.\n', stderr: '' });
-    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: {} });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
     expect(res.statusCode).toBe(201);
+    const detail = await f.inject({ url: `/v1/agents/${res.json().id}`, headers: H });
+    expect(detail.statusCode).toBe(200);
+    const committed = { webOnly: true, hasParamFiles: true, paramValues: { style: 'calm' }, parentAgentId: 'a1' };
+    expect(detail.json()).toMatchObject(committed);
+    expect(res.json()).toMatchObject(committed);
+    expect(res.json().parameters).toEqual(detail.json().parameters);
     const clone = store.listAgents(OWNER).find((a) => a.name === 'Mine (copy)')!;
     expect(clone).toBeTruthy();
     expect(clone.paramValues).toEqual({ style: 'calm' }); // source's own answers carried
@@ -1236,7 +1408,7 @@ describe('10th audit regressions', () => {
   it('distill refuses once 3 proposals are already pending from the same child', async () => {
     const { store, f, provider } = await world();
     store.insertAgent({ id: 'kid1', ownerId: OWNER, name: 'Kid', slug: 'kid1', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
-    const kid = await provider.provision({
+    const kid = await provisionRunning(provider, {
       agentId: 'kid1', slug: 'kid1',
       workspace: { files: {}, configPatch: { agentId: 'kid1', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1254,7 +1426,7 @@ describe('10th audit regressions', () => {
 
   it('a proposal merges exactly once — the second resolve 404s instead of double-appending', async () => {
     const { store, f, provider } = await world();
-    const { runtimeRef } = await provider.provision({
+    const { runtimeRef } = await provisionRunning(provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1269,7 +1441,7 @@ describe('10th audit regressions', () => {
 
   async function mergeWorld(files: Map<string, string>, opts: Parameters<typeof fakeVolume>[2] = {}) {
     const w = await world();
-    const { runtimeRef } = await w.provider.provision({
+    const { runtimeRef } = await provisionRunning(w.provider, {
       agentId: 'a1', slug: 'mine',
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
@@ -1279,6 +1451,28 @@ describe('10th audit regressions', () => {
     const merge = () => w.f.inject({ method: 'POST', url: '/v1/agents/a1/proposals/pm1/resolve', headers: H, payload: { action: 'merge' } });
     return { ...w, merge };
   }
+
+  it('lets an admitted playbook write finish before reopening interrupted merges', async () => {
+    const files = new Map([['AGENTS.md', '# Playbook']]);
+    const w = await mergeWorld(files);
+    w.store.insertProposal({ id: 'cut-off', masterAgentId: 'a1', childAgentId: 'kidY', childName: 'Kid', text: 'Earlier lesson' });
+    expect(w.store.resolveProposal('a1', 'cut-off', 'merging')).toBe(true);
+    const write = gate();
+    const shell = w.provider.execShell.bind(w.provider);
+    w.provider.execShell = async (...args) => {
+      if (args[1].includes('base64 -d')) { write.reach(); await write.held; }
+      return shell(...args);
+    };
+    const merging = Promise.resolve(w.merge());
+    await write.reached;
+    const stop = w.routes.stop();
+    expect(w.store.listProposals('a1')).toEqual([]);
+    write.open();
+    expect((await merging).json()).toMatchObject({ merged: true });
+    await stop;
+    expect(files.get('AGENTS.md')).toContain('(proposal pm1)');
+    expect(w.store.listProposals('a1').map((p) => p.id)).toEqual(['cut-off']);
+  });
 
   it("a master playbook that cannot be read refuses the merge and keeps the proposal, never writing the lesson alone (audit #018)", async () => {
     const files = new Map([['AGENTS.md', '# Playbook\nEvery rule the copies follow.\n']]);

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { routesWorld } from './helpers/routesWorld.js';
 
 /** Command-line tokens: what a scoped one opens, and the shape of a request for a new one. */
@@ -11,7 +11,7 @@ describe('a rehost-scoped token', () => {
   it('opens the move routes and nothing else', async () => {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
     f.get('/v1/agents', async () => []);
     f.post('/v1/agents/preflight', async () => ({ ok: true }));
     f.get('/v1/cli-tokens', async () => []);

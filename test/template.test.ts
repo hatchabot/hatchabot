@@ -1,10 +1,11 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { gzipSync } from 'node:zlib';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { exportTemplate, importTemplate, parseTemplate, resolveParamValues } from '../src/orchestrator/transfer/template.js';
-import { TemplateParamSchema } from '../src/domain/templateParams.js';
+import { templateFileHashes, TemplateParamSchema } from '../src/domain/templateParams.js';
 import { buildWorkspaceSeed } from '../src/openclaw/workspace.js';
 
 /**
@@ -20,7 +21,7 @@ async function world() {
   store.insertHost({ id: 'h1', ownerId: 'owner-a', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'pa', ownerId: 'owner-a', name: 'A-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pa', createdAt: 'now' });
   store.insertAIProfile({ id: 'pb', ownerId: 'owner-b', name: 'B-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pb', createdAt: 'now' });
-  const { runtimeRef } = await provider.provision({
+  const { runtimeRef } = await provisionRunning(provider, {
     agentId: 'a1', slug: 'advisor', workspace: { files: {}, configPatch: { agentId: 'advisor', authMode: 'api-key' } }, env: {},
   } as any);
   store.insertAgent({ id: 'a1', ownerId: 'owner-a', name: 'Advisor', slug: 'advisor', state: 'RUNNING', aiProfileId: 'pa', hostId: 'h1', runtimeRef, persona: 'a wise advisor', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
@@ -346,7 +347,7 @@ describe('template parameters (sharing Phase 2a)', () => {
     const provider = new MockProvider();
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p', createdAt: 'now' });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'adv', workspace: { files: {}, configPatch: { agentId: 'adv', authMode: 'api-key' } }, env: {} } as any);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'adv', workspace: { files: {}, configPatch: { agentId: 'adv', authMode: 'api-key' } }, env: {} } as any);
     store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Adv', slug: 'adv', state: 'RUNNING', aiProfileId: 'p', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     store.setAgentParameters('a1', [
       { key: 'style', label: 'Investment style', required: true, type: 'choice', options: ['value', 'growth'], target: 'soul' },
@@ -430,9 +431,8 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     // The live files are rendered with this agent's own answer…
     provider.execResponses.set('sh', { code: 0, stdout: 'A calm advisor.', stderr: '' });
     // …the layer keeps the placeholders (and, from a master's first edit, the managed sections).
-    store.setAgentParamState('a1', { style: 'calm' }, {
-      soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n\n## Memory policy\n- shared\n', persona: 'a {{style}} one',
-    });
+    const layer = { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n\n## Memory policy\n- shared\n', persona: 'a {{style}} one' };
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: templateFileHashes(layer) }, layer.persona);
     const { data } = await exportTemplate({ store, provider }, 'a1', { includeMemory: false });
     const m = parseTemplate(data);
     expect(m.files['SOUL.md']).toBe('A {{style}} advisor.');
@@ -446,7 +446,8 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
   it('a configured copy whose AGENTS.md was changed outside the Files editor says so: the copy carries the layer without it (HB-0117)', async () => {
     const { store, provider } = await world();
     store.setAgentParameters('a1', [{ key: 'style', label: 'Style', required: true, type: 'choice', options: ['calm', 'brisk'], target: 'soul' }]);
-    store.setAgentParamState('a1', { style: 'calm' }, { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n' });
+    const layer = { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n' };
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: templateFileHashes(layer) });
     const live: Record<string, string> = {
       'SOUL.md': 'A calm advisor.',
       // What the layer renders, plus what Hatchabot writes for this machine and some spacing: not an edit.
@@ -466,10 +467,11 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     // Still the layer, placeholders and all (#164).
     expect(parseTemplate(out.data).files['AGENTS.md']).toBe('Answer in a {{style}} voice.\n');
     // A code fence above that does not close the way it opens: the "Scheduled results" Hatchabot wrote is still not an edit (ninth review).
-    store.setAgentParamState('a1', { style: 'calm' }, { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n```bash\nls\n````\n' });
+    const fenced = { ...layer, agents: 'Answer in a {{style}} voice.\n```bash\nls\n````\n' };
+    store.setAgentParamState('a1', { style: 'calm' }, { ...fenced, originalHashes: templateFileHashes(fenced) });
     live['AGENTS.md'] = 'Answer in a calm voice.\n```bash\nls\n````\n\n## Scheduled results\n- web chat\n';
     expect((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).edited).toEqual([]);
-    // An agent with no setup layer exports its live files: nothing to say.
+    // Removing the last declaration preserves the verified layer.
     store.setAgentParameters('a1', null);
     expect((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).edited).toEqual([]);
   });

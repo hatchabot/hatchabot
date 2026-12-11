@@ -1,3 +1,4 @@
+import { stopEach } from '../../util/appShutdown.js';
 import { createMonthlyBudgets, type MonthlyBudgets, type MonthlyBudgetsDeps } from './monthlyBudgets.js';
 import { createRecommended, type Recommended, type RecommendedDeps } from './recommended.js';
 import { createUsageReadings, type UsageReadings, type UsageReadingsDeps } from './usageReadings.js';
@@ -50,6 +51,6 @@ export function createUsageAndBudgets(deps: UsageAndBudgetsDeps): UsageAndBudget
     budgets,
     readings: createUsageReadings(deps),
     recommended: createRecommended(deps),
-    stop: () => { sampler.stop(); budgets.stop(); },
+    stop: () => { stopEach(() => sampler.stop(), () => budgets.stop()); },
   };
 }

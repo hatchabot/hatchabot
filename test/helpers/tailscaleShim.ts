@@ -20,8 +20,10 @@ export interface Shim {
   setStatus(patch: Record<string, unknown>): void;
   /** Make `funnel --bg …` fail with this output (Tailscale's own refusal, with its link). */
   failFunnel(message: string | null): void;
-  /** Make `funnel … off` fail. */
-  failOff(on: boolean): void;
+  /** Make `funnel … off` fail: every one, or only the one for this HTTPS port. */
+  failOff(on: boolean | number): void;
+  /** Make `funnel --bg …` change the configuration and then fail with this output (a command that timed out after tailscaled applied it). */
+  failFunnelAfterApplying(message: string | null): void;
   /** Make `serve --bg …` fail with this output (a Linux user who is not Tailscale's operator: access denied). */
   failServe(message: string | null): void;
   cleanup(): void;
@@ -100,7 +102,7 @@ if (args[0] === 'funnel') {
   const hp = dns + ':' + https;
   const cfg = read('serve.json', {});
   if (args.includes('off')) {
-    if (fs.existsSync(path.join(dir, 'fail-off'))) { console.error('error: access denied: serve config denied'); process.exit(1); }
+    if (fs.existsSync(path.join(dir, 'fail-off')) && ['1', https].includes(fs.readFileSync(path.join(dir, 'fail-off'), 'utf8'))) { console.error('error: access denied: serve config denied'); process.exit(1); }
     if (cfg.AllowFunnel) delete cfg.AllowFunnel[hp];
     if (cfg.Web) delete cfg.Web[hp];
     if (cfg.TCP) delete cfg.TCP[https];
@@ -112,6 +114,7 @@ if (args[0] === 'funnel') {
   cfg.Web = { ...(cfg.Web || {}), [hp]: { Handlers: { '/': { Proxy: target } } } };
   cfg.AllowFunnel = { ...(cfg.AllowFunnel || {}), [hp]: true };
   write('serve.json', cfg);
+  if (fs.existsSync(path.join(dir, 'fail-funnel-after'))) { console.error(fs.readFileSync(path.join(dir, 'fail-funnel-after'), 'utf8')); process.exit(1); }
   console.log('Available on the internet:\nhttps://' + hp + '/');
   process.exit(0);
 }
@@ -140,7 +143,8 @@ export function tailscaleShim(): Shim {
     setConfig: (cfg) => writeFileSync(join(dir, 'serve.json'), JSON.stringify(cfg)),
     setStatus: (patch) => writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...read('status.json', {}), ...patch })),
     failFunnel: (message) => { if (message === null) rmSync(join(dir, 'fail-funnel'), { force: true }); else writeFileSync(join(dir, 'fail-funnel'), message); },
-    failOff: (on) => { if (on) writeFileSync(join(dir, 'fail-off'), '1'); else rmSync(join(dir, 'fail-off'), { force: true }); },
+    failOff: (on) => { if (on !== false) writeFileSync(join(dir, 'fail-off'), on === true ? '1' : String(on)); else rmSync(join(dir, 'fail-off'), { force: true }); },
+    failFunnelAfterApplying: (message) => { if (message === null) rmSync(join(dir, 'fail-funnel-after'), { force: true }); else writeFileSync(join(dir, 'fail-funnel-after'), message); },
     failServe: (message) => { if (message === null) rmSync(join(dir, 'fail-serve'), { force: true }); else writeFileSync(join(dir, 'fail-serve'), message); },
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };

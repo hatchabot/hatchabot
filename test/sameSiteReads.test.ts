@@ -1,18 +1,16 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import Fastify, { type FastifyInstance } from 'fastify';
-import Database from 'better-sqlite3';
+import type { FastifyInstance } from 'fastify';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
 import { foreignRead } from '../src/api/requestOrigin.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { MemSecrets, seedRunningAgent, type World } from './support/world.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { seedRunningAgent, type World } from './support/world.js';
+import { testWorld } from './helpers/testWorld.js';
 import { urlIs } from './helpers/urlHost.js';
 
 /**
@@ -26,7 +24,7 @@ import { urlIs } from './helpers/urlHost.js';
  *
  *  - GET /v1/agents/:id/backup STOPS a running agent (an export quiesces it
  *    and leaves it stopped) and holds it busy while the volume is tarred;
- *  - GET (any path) under /v1/agents/:id/ui/ wakes a sleeping agent and
+ *  - GET (any path) under /v1/agents/:id/console-ui/ wakes a sleeping agent and
  *    reaches its OpenClaw gateway as the owner, whatever that gateway does
  *    on a GET; the proxy also relayed the gateway's CORS headers;
  *  - GET /signin/link with junk charged the visitor's address with a sign-in
@@ -66,10 +64,7 @@ afterEach(() => {
 
 /** A real installation: accounts sign-in, the real routes, a mock runtime; the owner signed in. */
 async function signedInWorld(opts: { oauthFetch?: typeof fetch } = {}) {
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { db, store, secrets, provider, providers, f, channel, register } = testWorld();
   const ownerId = `acct-${randomUUID()}`;
   const { hash, salt } = await hashPassword(pw('owner'));
   store.insertLocalAccount({ id: ownerId, username: 'owner', pwHash: hash, pwSalt: salt, hostOwner: true, disabled: false, createdAt: new Date().toISOString() });
@@ -79,17 +74,15 @@ async function signedInWorld(opts: { oauthFetch?: typeof fetch } = {}) {
   store.insertHost({ id: 'h1', ownerId, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', 'sk-test');
-  const f = Fastify();
   const gets: string[] = [];
   f.addHook('onRoute', (r) => {
     const methods = Array.isArray(r.method) ? r.method : [r.method];
     if (methods.includes('GET')) gets.push(r.url);
   });
-  await registerAuth(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
-  const channel = { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false, list: () => [] }, release: async () => {}, discardPending: () => {} } as any;
+  const auth = await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
   const oauthFetch = opts.oauthFetch ?? ((async () => new Response('{"ok":true,"result":[]}', { headers: { 'content-type': 'application/json' } })) as typeof fetch);
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel, oauthFetch });
-  const world: World = { store, secrets, provider, providers: new Map([['mock', provider]]), f, owner: ownerId, channel };
+  await register({ ...auth, oauthFetch });
+  const world: World = { store, secrets, provider, providers, f, owner: ownerId, channel };
   await seedRunningAgent(world);
   const signIn = async (who: string, headers: Record<string, string> = {}) => {
     const res = await f.inject({ method: 'POST', url: '/v1/login', headers, payload: { username: who, password: pw(who) } });
@@ -112,7 +105,7 @@ describe('which browser reads are refused (foreignRead)', () => {
     for (const h of [NEIGHBOUR_IMG, NEIGHBOUR_NAV, NEIGHBOUR_FETCH, { 'sec-fetch-site': 'cross-site' }]) {
       expect(r('GET', '/v1/agents/a1/backup', h)).toMatch(/sec-fetch-site/);
       expect(r('HEAD', '/v1/agents/a1/backup', h)).toMatch(/sec-fetch-site/);
-      expect(r('GET', '/v1/agents/a1/ui/', h)).toMatch(/sec-fetch-site/);
+      expect(r('GET', '/v1/agents/a1/console-ui/', h)).toMatch(/sec-fetch-site/);
       expect(r('GET', '/v1/config', h)).toMatch(/sec-fetch-site/);
     }
   });
@@ -188,11 +181,11 @@ describe('a neighbour\'s page and the owner\'s cookie', () => {
     const { f, db, cookie } = await signedInWorld();
     db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run((gw.address() as any).port, 'gw-token', 'a1');
     for (const headers of [NEIGHBOUR_IMG, NEIGHBOUR_FETCH, NEIGHBOUR_NAV]) {
-      const res = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/api/sessions', headers: { cookie, ...headers } });
+      const res = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/api/sessions', headers: { cookie, ...headers } });
       expect(res.statusCode).toBe(403);
     }
     expect(seen).toEqual([]);
-    const mine = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/api/sessions', headers: { cookie, ...SAME_ORIGIN } });
+    const mine = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/api/sessions', headers: { cookie, ...SAME_ORIGIN } });
     expect(mine.statusCode).toBe(200);
     expect(seen).toHaveLength(1);
     // Hatchabot sends no CORS headers of its own, and relays none of the gateway's.
@@ -202,7 +195,7 @@ describe('a neighbour\'s page and the owner\'s cookie', () => {
   it('other methods the console proxy accepts (OPTIONS and the like) are judged like writes', async () => {
     const { f, cookie } = await signedInWorld();
     for (const method of ['OPTIONS', 'PATCH'] as const) {
-      expect((await f.inject({ method, url: '/v1/agents/a1/ui/x', headers: { cookie, ...NEIGHBOUR_FETCH } })).statusCode).toBe(403);
+      expect((await f.inject({ method, url: '/v1/agents/a1/console-ui/x', headers: { cookie, ...NEIGHBOUR_FETCH } })).statusCode).toBe(403);
     }
   });
 });

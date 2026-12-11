@@ -20,6 +20,9 @@ export interface Principal {
   email?: string;
 }
 
+/** Resolve a WebSocket or join request's raw cookie using the installed sign-in mode. */
+export type PrincipalFromCookieHeader = (header: string | undefined, https: boolean) => Principal | undefined;
+
 /** The single owner of a password-mode installation. */
 export const LOCAL_OWNER = 'dev-owner';
 

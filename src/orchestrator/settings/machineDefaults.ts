@@ -1,3 +1,4 @@
+import { readSetting } from '../../config/liveSettings.js';
 /**
  * Defaults for this machine, set in the app (Settings → Hosts → Defaults for
  * this machine) instead of by editing .env. They ARE .env lines — the app
@@ -138,9 +139,9 @@ export const MACHINE_DEFAULTS: DefaultSpec[] = [
 export const defaultSpec = (key: string): DefaultSpec | undefined => MACHINE_DEFAULTS.find((d) => d.key === key);
 
 /** Every default as the page shows it: what it is now and whether .env set it. */
-export function readMachineDefaults(env: NodeJS.ProcessEnv = process.env) {
+export function readMachineDefaults(env?: NodeJS.ProcessEnv) {
   return MACHINE_DEFAULTS.map((d) => {
-    const raw = env[d.env];
+    const raw = readSetting(d.env, env);
     const set = raw !== undefined && raw.trim() !== '';
     return { key: d.key, label: d.label, help: d.help, applies: d.applies, fallback: d.fallback, value: set ? raw!.trim() : d.fallback, set };
   });

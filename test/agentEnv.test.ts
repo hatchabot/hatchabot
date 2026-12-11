@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Per-agent environment variables. Values are secrets: they go to the
@@ -12,24 +7,15 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * var can't shadow the agent's managed AI auth or runtime PATH/PYTHONPATH.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, secrets, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+
+  await register();
   return { store, secrets, f };
 }
 
@@ -70,6 +56,21 @@ describe('POST /v1/agents/:id/env', () => {
       expect(res.statusCode, name).toBe(400);
     }
     expect(store.listAgentEnv('a1')).toHaveLength(0);
+  });
+
+  it('takes the docker client\'s names on one line, and refuses one with a line break, saying what to do (HB-1727)', async () => {
+    const { store, f } = await world();
+    for (const [name, value] of [['DOCKER_PASSWORD', 'fixture-registry-secret'], ['DOCKER_HOST', 'tcp://fixture.invalid:2375'], ['DOCKER_CONFIG', '/fixture/docker-config'], ['GOMAXPROCS', '2']] as const) {
+      expect((await addEnv(f, { name, value })).statusCode, name).toBe(200);
+    }
+    for (const [name, value, rename] of [['DOCKER_CONTEXT', 'fixture-engine\n', 'does not start with DOCKER_'], ['GOMEMLIMIT', '1GiB\r', 'is not GOMEMLIMIT'], ['DISPLAY', ':0\n', 'is not DISPLAY']] as const) {
+      const res = await addEnv(f, { name, value });
+      expect(res.statusCode, name).toBe(400);
+      expect(res.json().error, name).toBe(`The value of "${name}" can't have a line break: under that name the docker client that builds the agent would take it as its own setting. Put it on one line, or give it a name that ${rename}.`);
+    }
+    expect(store.listAgentEnv('a1').map((e) => e.name).sort()).toEqual(['DOCKER_CONFIG', 'DOCKER_HOST', 'DOCKER_PASSWORD', 'GOMAXPROCS']);
+    // The Go runtime's own names only: another name that starts with GO is the agent's.
+    expect((await addEnv(f, { name: 'GOOD_NOTES', value: 'line one\nline two' })).statusCode).toBe(200);
   });
 
   it('still allows a benign, non-credential variable', async () => {

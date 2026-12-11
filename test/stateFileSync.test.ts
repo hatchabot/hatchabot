@@ -36,7 +36,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const docker = join(dir, 'docker');
 writeFileSync(docker, '#!/usr/bin/env bash\nif [ "$1" = run ]; then printf archive; fi\nexit 0\n', { mode: 0o755 });
 chmodSync(docker, 0o755);
-const provider = new LocalDockerProvider({ docker, image: 'test-image:latest' });
+const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' });
 const REF = 'docker://hatchabot-kitchen-helper-df918a55';
 let n = 0;
 const nextCopy = () => join(dir, `copy-${n++}.tgz`);

@@ -162,7 +162,7 @@
         eq('titled with the agent', document.getElementById('consoleTitle').textContent, A.name);
         release();
         await opening;
-        ok('the frame now points at the console', (document.getElementById('consoleFrame').getAttribute('src') || '').includes('/v1/agents/' + A.id + '/ui/chat'));
+        ok('the frame now points at the console', (document.getElementById('consoleFrame').getAttribute('src') || '').includes('/v1/agents/' + A.id + '/console-ui/chat'));
       } finally {
         window.fetch = realFetch;
         if (consoleDlg.open) closeConsole();

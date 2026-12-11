@@ -1,3 +1,4 @@
+import { envSettings } from '../../config/envCatalog.js';
 import { lastOkFrom, type Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Agent } from '../../domain/types.js';
@@ -58,10 +59,9 @@ export function slotOf(iso: string): string {
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-export /** How many agents to sample at once, and how long one whole pass may take. */
-// A blank or non-numeric knob is the default, not zero workers and no budget (30th audit).
-const PASS_CONCURRENCY = Math.max(1, Number(process.env.HATCHABOT_USAGE_CONCURRENCY) || 6);
-const PASS_BUDGET_MS = Math.max(10_000, Number(process.env.HATCHABOT_USAGE_PASS_MS) || 5 * 60_000);
+/** Both sampling limits are fixed when the module loads. */
+export const PASS_CONCURRENCY = envSettings.usageConcurrency.read();
+const PASS_BUDGET_MS = envSettings.usagePassMs.read();
 const RETAIN_MS = 8 * DAY;
 /** The changes of source an agent ran on: as long as the hour buckets a month's spend is charted from (HB-1180). */
 const SOURCE_CHANGES_RETAIN_MS = 31 * DAY;
@@ -348,7 +348,9 @@ export async function sampleSourceUsage(deps: SampleDeps, now = Date.now()): Pro
       await one(a);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(PASS_CONCURRENCY, queue.length) }, worker));
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(PASS_CONCURRENCY, queue.length) }, worker));
+  const failure = workers.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
   if (queue.length) deps.log?.('usage.sample_incomplete', { remaining: queue.length });
   store.pruneSourceUsage(new Date(now - RETAIN_MS).toISOString(), new Date(now - SOURCE_CHANGES_RETAIN_MS).toISOString());
   store.pruneSearchHours(new Date(now - SEARCH_RETAIN_MS).toISOString());

@@ -5,6 +5,7 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { applyWorkspace, botPollState, findExistingBot, inspectWorkspace } from './adopt.js';
 import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
+import type { OperationRecorder } from '../coordination/operations.js';
 import { listCrons } from '../schedules/crons.js';
 import { discoverOpenclawAgents, quiesceOpenclawBots, restartByHand } from './openclawImport.js';
 import { autoSnapshot } from '../files/snapshots.js';
@@ -16,6 +17,7 @@ import {
   selfPathReplacements,
 } from './cronImport.js';
 import { scanWorkspacePaths } from './dataPaths.js';
+import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
 /**
  * What an adopt says about the source's scheduled tasks. `changed`: carried
@@ -87,6 +89,8 @@ export interface Adopts {
 /** What the adopts need from the process they run in. Functions only, so a test hands them fakes. */
 export interface AdoptsDeps {
   store: Store;
+  /** Who records an adopt's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -357,7 +361,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
 
     adoptInto: async (agent, path) => {
       const res = await applyWorkspace(
-        { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
+        { store, operations: deps.operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
           log: trace(agent.id) },
         agent.id,
         path,

@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { urlHost } from './helpers/urlHost.js';
-import { SecretNotFoundError } from '../src/secrets/secretStore.js';
 
 /**
  * An agent's channel cards (GET /v1/agents/:id/channels): what each card
@@ -16,18 +11,6 @@ import { SecretNotFoundError } from '../src/secrets/secretStore.js';
 const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
-class MemSecrets {
-  map = new Map<string, string>();
-  /** Refs whose read fails as a store that did not answer, the token there all the same. */
-  failing = new Set<string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) {
-    if (this.failing.has(r)) throw new Error('made-up read failure');
-    const v = this.map.get(r); if (v === undefined) throw new SecretNotFoundError(r); return v;
-  }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 /** Each bot's display name, by token, as Telegram's getMe answers it. */
 const tgNames = new Map<string, string>();
 /** What getMe answers for a token instead, when set: its status and raw body. */
@@ -36,16 +19,22 @@ let getMes = 0;
 afterEach(() => { vi.restoreAllMocks(); tgNames.clear(); tgAnswers.clear(); getMes = 0; });
 
 async function world(pool: Record<string, unknown> = {}) {
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-    if (urlHost(input as string) !== 'api.telegram.org') return new Response('{}', { status: 404 });
+  const oauthFetch = vi.fn<typeof fetch>(async (input) => {
+    if (urlHost(input) !== 'api.telegram.org') return new Response('{}', { status: 404 });
     const token = /\/bot([^/]+)\/getMe/.exec(String(input))?.[1] ?? '';
     getMes++;
     const given = tgAnswers.get(token);
     if (given) return new Response(given.body, { status: given.status });
     return new Response(JSON.stringify({ ok: true, result: { first_name: tgNames.get(token) ?? 'Fresh Bot', can_join_groups: true, can_read_all_group_messages: true } }), { status: 200, headers: { 'content-type': 'application/json' } });
   });
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, channel, f, register } = testWorld();
+  // A store read can fail even when the token is still present.
+  const failing = new Set<string>();
+  const read = secrets.get.bind(secrets);
+  vi.spyOn(secrets, 'get').mockImplementation(async (ref) => {
+    if (failing.has(ref)) throw new Error('made-up read failure');
+    return read(ref);
+  });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({
@@ -53,11 +42,10 @@ async function world(pool: Record<string, unknown> = {}) {
     persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now',
   } as never);
   store.insertMembership({ id: 'm1', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active' });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: secrets as never, providers: new Map([['mock', new MockProvider()]]),
-    channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, ...pool } } as never,
-  } as never);
+  await register({
+    channel: { ...channel, pool: { ...channel.pool, ...pool } } as never,
+    oauthFetch,
+  });
   const telegram = async (accountId: string, token: string) => {
     const ref = `telegram/bot/${accountId}`;
     await secrets.put(ref, token);
@@ -68,7 +56,7 @@ async function world(pool: Record<string, unknown> = {}) {
     expect(r.statusCode, r.body).toBe(200);
     return (r.json().channels as Array<Record<string, unknown>>).find((c) => c.kind === kind)!;
   };
-  return { store, secrets, f, telegram, card };
+  return { store, secrets, failing, f, telegram, card };
 }
 
 describe('the Telegram card\'s file limit (HB-1036)', () => {
@@ -269,7 +257,7 @@ describe('the bot inventory while Telegram is not answering properly (HB-1261)',
       expect(again.find((b) => b.username === 'sparebot')).toMatchObject({ alive: true });
       expect(again.find((b) => b.username === 'sparebot')).not.toHaveProperty('tokenMissing');
       // A read that failed is not a token gone: said as such, with nothing offered that would scrub it (HB-1384 review).
-      w.secrets.failing.add(spare.secretRef);
+      w.failing.add(spare.secretRef);
       const asked = getMes;
       const unread = await inventory(w) as Array<{ username: string; alive?: boolean; tokenMissing?: boolean; tokenUnreadable?: boolean }>;
       expect(getMes).toBe(asked);

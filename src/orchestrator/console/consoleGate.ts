@@ -78,7 +78,7 @@ export function createConsoleGate(deps: ConsoleGateDeps): ConsoleGate {
   const { store, providerFor, trace, ensureAwake } = deps;
   /** Where an agent's gateway answers: its loopback-published port. A jailed
    *  management agent publishes nothing itself — its doorman publishes that
-   *  same port and forwards into the jail (src/ops/doorman.ts). */
+   *  same port and forwards into the jail (src/providers/doorman.ts). */
   const gatewayAddr = async (agentIn: Agent): Promise<{ host: string; port: number } | undefined> => {
     // Opening a sleeping agent's console is a reason to wake it (hibernate.ts).
     const agent = agentIn.hibernatedAt && agentIn.state === 'STOPPED' ? await ensureAwake(agentIn, 'its console was opened') : agentIn;
@@ -172,6 +172,6 @@ export function createConsoleGate(deps: ConsoleGateDeps): ConsoleGate {
       consoleSockets.sweep((s) => (s.ownerId === ownerId && (!opts.publicOnly || s.public) ? 'second factor changed' : undefined),
         (s, why) => deps.warn({ agent: s.agentId, ownerId: s.ownerId, public: s.public, why }, 'console.socket_closed')),
     socketCount: () => consoleSockets.size(),
-    stop: () => { clearInterval(consoleSweep); },
+    stop: () => { clearInterval(consoleSweep); consoleSockets.sweep(() => 'shutdown'); consoleAccess.stop(); },
   };
 }

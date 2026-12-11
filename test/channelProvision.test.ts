@@ -5,15 +5,9 @@ import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /** A Slack or Discord row becomes config on the next build, when the image can carry it. */
-
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 async function setup(imageChannels: string[] = ['slack', 'discord']) {
   const store = new Store(new Database(':memory:'));

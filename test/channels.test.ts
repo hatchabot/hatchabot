@@ -7,20 +7,10 @@ import type { TelegramManualProvisioner } from '../src/channels/telegramManual.j
 import { verifyBotToken, InvalidBotTokenError, TelegramUnavailableError } from '../src/channels/telegramManual.js';
 import { setTelegramDisplayName } from '../src/channels/telegramName.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /** Leasing renames the bot via Telegram (setMyName) — keep tests offline. */
 const stubFetch = (async () => new Response('{"ok":true}')) as unknown as typeof fetch;
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 const REQ = { agentId: 'a1', agentName: 'Kitchen', slug: 'kitchen' };
 

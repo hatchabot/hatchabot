@@ -23,7 +23,7 @@ case "$1" in
     echo 'bbbbbbbbbbbb0123456789abcdef0123456789abcdef0123456789abcdef0123|0001-01-01T00:00:00Z' ;;
 esac
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
     const rows = await p.stats();
     expect(rows.map((r) => [r.name, r.startedAt])).toEqual([['hatchabot-pantry', '2026-10-25T08:00:00.123Z'], ['hatchabot-garden', undefined]]);
     const { readFileSync } = await import('node:fs');

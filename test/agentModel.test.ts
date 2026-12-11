@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Per-agent model override: an agent may run any model on its source's menu,
@@ -13,27 +8,11 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * the override on null. See src/domain/sourceRules.ts modelOverrideProblem.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error('missing');
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world(profile: Partial<{ vendor: string; models: string[] }> = {}) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  store.insertHost({
-    id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock',
-    name: 'box', settings: {}, createdAt: 'now',
-  });
+  const { store, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({
     id: 'p1', ownerId: OWNER, name: 'AI',
     vendor: (profile.vendor ?? 'anthropic') as any, kind: 'api_key',
@@ -52,13 +31,8 @@ async function world(profile: Partial<{ vendor: string; models: string[] }> = {}
     aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true,
     createdAt: 'now', updatedAt: 'now',
   });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-  });
+
+  await register();
   return { store, f };
 }
 

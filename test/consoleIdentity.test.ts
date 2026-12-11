@@ -5,6 +5,7 @@ import {
   guestConsoleSessionKey, isConsoleIdentity, supportsConsoleIdentity, NO_PROXY_YET,
 } from '../src/openclaw/consoleIdentity.js';
 import { batchConfigCommands, buildConfigCommands } from '../src/openclaw/configWriter.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /** A gateway secret made at run time: tests never carry a real-looking token. */
 const secret = () => randomBytes(16).toString('hex');
@@ -149,11 +150,10 @@ describe('which builds get it (buildRuntimeSpec)', () => {
     const { buildRuntimeSpec } = await import('../src/orchestrator/provisioning/runtimeSpec.js');
     const db = new Database(':memory:');
     const store = new Store(db);
-    const map = new Map<string, string>();
-    const secrets = { put: async (r: string, v: string) => { map.set(r, v); }, get: async (r: string) => map.get(r) ?? '', delete: async (r: string) => { map.delete(r); } };
+    const secrets = new MemSecrets();
     const provider = new MockProvider();
     provider.imageOpenclawVersion = version;
-    provider.hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, hostAddressForAgents: async () => undefined, agentProxySource: async () => '172.18.0.1' };
+    provider.hostAddresses = { hostGatewayAddress: async () => undefined, desktop: async () => false, loopbackPeers: async () => ({ rootless: false, desktop: false }), hostAddressForAgents: async () => undefined, agentProxySource: async () => '172.18.0.1' };
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'sk-test');

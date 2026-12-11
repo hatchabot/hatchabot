@@ -76,7 +76,7 @@ export const LIVE_TESTS = [
     name: 'runner-scenarios', cmd: ['node', 'scripts/runner-scenarios.mjs'], against: 'install', minutes: '20–40', aiTurns: false,
     needs: 'a runner (Settings → Hosts); pass -- --runner "<name>", and --old-image <a pre-2026.8 image on it> once it is current',
     proves: 'moves and rebuilds between this machine and a runner across OpenClaw versions; each machine\'s memory search; Install image',
-    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/domain/dockerNames.ts', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
+    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/domain/dockerNames.ts', 'src/domain/embedding.ts', 'src/domain/runtimeHost.ts', 'src/domain/seedOutput.ts', 'src/openclaw/seedScript.ts', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
       { path: ROUTES, near: /'\/v1\/agents\/:id\/(rebuild|events)'/ }, { path: 'src/api/machine/embedderRoutes.ts', near: /'\/v1\/(embedder|embed-)/ }, { path: 'src/api/machine/machineRoutes.ts', near: /'\/v1\/hosts/ }, { path: 'src/api/machine/healthRoutes.ts', near: /'\/v1\/agents\/:id\/events'/ },
       // Move-host's route and its rules moved to the moves, import and export service (HB-0808 step 12).
       'src/orchestrator/transfer/moves.ts', { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/:id\/move-host'/ },
@@ -88,7 +88,7 @@ export const LIVE_TESTS = [
     needs: 'room for 3 agents under the account\'s agent limit; Hatchabot 2.150.0+ (web-only clones)',
     proves: 'clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning',
     // Clone, export, download, import and restore are the moves, import and export service's (HB-0808 step 12).
-    area: ['src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/template.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
+    area: ['src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
       { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/(:id\/)?(clone|export|backup|import|restore)'/ }, { path: CLI, near: /case '(clone|share|export|import|download|backup|restore)'/ }],
   },
   {
@@ -109,7 +109,7 @@ export const LIVE_TESTS = [
     name: 'browser', cmd: ['node', 'scripts/browser-scenarios.mjs'], against: 'install', minutes: '11–16', aiTurns: false,
     needs: 'room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
     proves: 'an agent\'s own browser: off by default, switched on it opens and reads a real page, holds none of the agent\'s files, refuses scripts and private addresses, can be signed in to a site through the sign-in panel (the agent then carries on signed in), keeps that sign-in through a restart with Keep its logins on and loses it after Forget logins, follows an agent restart, and is removed when switched off, its kept logins with it',
-    area: ['src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
+    area: ['src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
       { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/provisioning/', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
   },
   {
@@ -188,7 +188,7 @@ export const LIVE_TESTS = [
     needs: 'nothing (a throwaway control plane on its own ports); -- --with-telegram also takes over a bot from .env.smoke',
     proves: 'switching to Hatchabot: an OpenClaw agent is found and adopted web-only, its workspace and tasks arrive, its console answers, its data folder mounts',
     // The adopt routes and the deferred adopts are the moves, import and export service's (HB-0808 step 12).
-    area: ['src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts'],
+    area: ['src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/botPollState.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts', 'scripts/smoke-adopt-scenario.ts', 'scripts/smoke-service.ts', 'scripts/service-loader.mjs', 'src/util/appShutdown.ts'],
   },
   {
     name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'checkout', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',

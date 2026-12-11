@@ -1,4 +1,25 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { InboxStore, shareEmailMatches } from './inboxStore.js';
+import { ModelLedgerStore } from './modelLedgerStore.js';
+import { MemoryProposalStore } from './memoryProposalStore.js';
+import { AgentCallStore } from './agentCallStore.js';
+import { AppPendingStore } from './appPendingStore.js';
+import { ProblemReportStore } from './problemReportStore.js';
+import { CronMarkStore } from './cronMarkStore.js';
+import { forgetOwnerRows } from './ownerCleanup.js';
+export type { ProblemReportRow } from './problemReportStore.js';
+import { hashToken } from './tokenHash.js';
+export type { ModelChangeRow } from './modelLedgerStore.js';
+import { CommitEffects } from './commitEffects.js';
+import { AiSourceStore } from './aiSourceStore.js';
+import { expectedHandle, MemberStore, pairingSeat } from './memberStore.js';
+export { expectedHandle, handleText, HANDLE_MAX, NAMES_NOBODY, normalizeHandle } from './memberStore.js';
+import { BudgetStore, type BudgetPauseRow } from './budgetStore.js';
+export type { BudgetPauseRow } from './budgetStore.js';
+import { AccountStore, rowToLocalAccount, rowToSecondFactor, type LocalAccountRow, type SecondFactorRow } from './accountStore.js';
+export type { SecondFactorKind, SecondFactorRow } from './accountStore.js';
+import { ConsoleImageDigests } from './consoleImageDigests.js';
+import { PublicCleanupStore } from './publicCleanupStore.js';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {
   Agent,
@@ -23,6 +44,10 @@ import { assertTransition } from '../domain/stateMachine.js';
 import { SCHEMA_STEPS, applySchemaSteps, checkSchemaVersion, type SchemaStanding, type SchemaStep } from './schemaVersion.js';
 import { beginSchemaWork, copyBeforeSchemaSteps, type FolderRoom, type SchemaWork } from './schemaCopy.js';
 import { machineOwners } from './machineOwner.js';
+import { ConnectionStore } from './connectionStore.js';
+export { REMOVED_OWNER, type ConnectionCleanup } from './connectionStore.js';
+import { UsageStore } from './usageStore.js';
+export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } from './usageStore.js';
 
 /**
  * What is kept for an agent across a restart (the `agent_holds` table,
@@ -70,51 +95,21 @@ import { machineOwners } from './machineOwner.js';
  *    `resumeKnockDoors`, HB-1264);
  *  - `ops-tools-restart`: the manager container and host whose tool-list
  *    refresh owes a start, kept before stopping it and until its applied
- *    tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478).
+ *    tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478);
+ *  - `owner-start`: its owner's Start, kept before the runtime is asked to
+ *    start and until the Start is recorded, as JSON (when it was asked): a
+ *    restart in between left a running agent whose budget pause the next
+ *    pass enforced again; that pass settles it against the runtime
+ *    (lifecycle/power.ts, usage/budgets.ts `settleOwnerStarts`, HB-1709);
+ *  - `docker-elsewhere`: held while this machine's Docker has none of its
+ *    agents, its state then, as JSON (coordination/dockerHold.ts, HB-1733);
+ *  - `setup-purged`: its own failed first setup purged its volume, until a
+ *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`).
  */
-export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'bot-handover';
+export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
-
-interface LocalAccountRow {
-  id: string;
-  username: string;
-  display_name: string | null;
-  pw_hash: string;
-  pw_salt: string;
-  host_owner: number;
-  disabled: number;
-  created_at: string;
-  claim_code: string | null;
-  claim_expires: string | null;
-  recovery_hash?: string | null;
-  recovery_salt?: string | null;
-  recovery_created?: string | null;
-}
-
-function rowToLocalAccount(r: LocalAccountRow): LocalAccount {
-  return {
-    id: r.id,
-    username: r.username,
-    displayName: r.display_name ?? undefined,
-    pwHash: r.pw_hash,
-    pwSalt: r.pw_salt,
-    hostOwner: !!r.host_owner,
-    disabled: !!r.disabled,
-    createdAt: r.created_at,
-    claimCode: r.claim_code ?? undefined,
-    claimExpires: r.claim_expires ?? undefined,
-    recoveryHash: r.recovery_hash ?? undefined,
-    recoverySalt: r.recovery_salt ?? undefined,
-    recoveryCreatedAt: r.recovery_created ?? undefined,
-  };
-}
-
-/** Attachments owed a client's last saved secret (kind, client id): never imported, or imported before it (HB-0463). */
-const OWED_CLIENT_SECRET = `agent_connections ac JOIN connections c ON c.id = ac.connection_id JOIN agents a ON a.id = ac.agent_id
-       WHERE c.kind = ? AND c.client_id = ? AND c.client_secret_at IS NOT NULL
-         AND (ac.materialized_at IS NULL OR ac.materialized_at < c.client_secret_at)`;
 
 /**
  * An agent's peers as a rebuild installs them, sorted and comma-joined: the
@@ -151,66 +146,8 @@ export class ChannelTakenError extends Error {
   }
 }
 
-/**
- * How many tokens one sample adds over the one before. The counter is a SUM
- * over the agent's sessions, so a drop (one session reset or removed) says
- * nothing about use: counting the new total, as this once did, counted every
- * other session's lifetime again as fresh use (night review, 2026-09-27).
- */
-/**
- * A zero right after a real reading is a read that caught the container
- * stopping, not every session erased: kept as the baseline, the next reading
- * counted the agent's whole history as new use (one agent, 72K tokens
- * "used" on a day it did nothing, 2026-09-28). A new agent's first zero is
- * real and stays.
- */
-function zeroAfterReading(prev: { agent_id: string; total: number } | undefined, r: { agent_id: string; total: number }): boolean {
-  return r.total === 0 && !!prev && prev.agent_id === r.agent_id && prev.total > 0;
-}
-
-/**
- * Where a window's token readings start: the last real reading before it, so
- * its first rise counts. Zeros are passed over (see zeroAfterReading) — but
- * when no reading before the window is above zero, its last zero is a new
- * agent's real start, and a window without it lost that agent's first
- * spending (#177). Bound three times to the window's start.
- */
-const BASELINE_AT = `COALESCE(
-  (SELECT MAX(t2.at) FROM token_samples t2 WHERE t2.agent_id = token_samples.agent_id AND t2.at < ? AND t2.total > 0),
-  (SELECT MAX(t3.at) FROM token_samples t3 WHERE t3.agent_id = token_samples.agent_id AND t3.at < ?),
-  ?)`;
-
-/**
- * A deleted source's tombstone that something it is read for still names
- * (Store.formerAIProfile, HB-1179): a reading here, a change of source from
- * or to it, a practice run on it, or an agent not deleted that runs it.
- * A condition on the row of ai_profile_tombstones at hand; pruneSourceUsage
- * says why these and no others.
- *
- * `exceptAgentsOf`: the readings and practice runs of the agents of the
- * account `@owner` do not count. Its removal (deleteLocalAccount) comes after
- * its agents are deleted, and those two outlive an agent (scrubAgentResidue
- * keeps them for the daily cost): counted, the account's own tombstones
- * outlived it, as nobody's (review of HB-1179). The other tables are cleared
- * with the agent.
- */
-function tombstoneStillNamed(exceptAgentsOf = false): string {
-  const notTheirs = (t: string) => (exceptAgentsOf ? ` AND ${t}.agent_id NOT IN (SELECT id FROM agents WHERE owner_id = @owner)` : '');
-  return `(EXISTS (SELECT 1 FROM agents a WHERE a.state != 'DELETED' AND ai_profile_tombstones.id IN (a.applied_profile_id, a.ai_profile_id))
-  OR EXISTS (SELECT 1 FROM applied_source_changes c WHERE ai_profile_tombstones.id IN (c.from_profile, c.to_profile))
-  OR EXISTS (SELECT 1 FROM practice_usage p WHERE p.profile_id = ai_profile_tombstones.id${notTheirs('p')})
-  OR EXISTS (SELECT 1 FROM model_call_hours h WHERE h.profile_id = ai_profile_tombstones.id)
-  OR EXISTS (SELECT 1 FROM model_call_slots s WHERE s.profile_id = ai_profile_tombstones.id)
-  OR EXISTS (SELECT 1 FROM limit_hits l WHERE l.profile_id = ai_profile_tombstones.id)
-  OR EXISTS (SELECT 1 FROM token_samples t WHERE t.profile_id = ai_profile_tombstones.id${notTheirs('t')}))`;
-}
-
 /** The highest TCP port. */
 const MAX_PORT = 65535;
-
-export function tokenRise(prev: number, next: number): number {
-  return next > prev ? next - prev : 0;
-}
 
 /** An app installed in an agent (orchestrator/apps/apps.ts). */
 export interface AgentApp {
@@ -248,7 +185,8 @@ export interface OwnerPrefs {
  * Google connection): it moves when any of the account's agents uses it, and
  * stays only when agents left behind alone use it — they are the rare,
  * passing case, and the owner is told to rename and restart.
- * test/ownerAdoption.test.ts checks both against the schema.
+ * test/ownerAdoption.test.ts checks both against the schema. What deleting
+ * an account does to each column: OWNER_CLEANUP (src/store/ownerCleanup.ts).
  */
 export const OWNER_COLUMNS: ReadonlyArray<{
   table: string; column: string; how: 'move' | 'keep-old' | 'keep-new' | 'keep-new-drop' | 'own-step' | 'stays'; why?: string; agent?: string;
@@ -322,20 +260,51 @@ export const OWNER_COLUMNS: ReadonlyArray<{
   { table: 'ai_profile_tombstones', column: 'owner_id', how: 'stays', why: 'a deleted source, read by its id alone for its readings, and pruned with them; it counts for no hand-over' },
 ];
 
-export class Store {
-  /**
-   * `steps`: this release's schema steps; a test gives a list with more, and
-   * `copy.statfs`, the room its folder has for the copy before them.
-   */
-  constructor(private readonly db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, copy: { statfs?: FolderRoom } = {}) {
-    this.#migrate(steps, copy);
-  }
+interface StoreOpenOptions {
+  /** Available space for a pre-migration copy, supplied by schema tests. */
+  statfs?: FolderRoom;
+  /** A service startup check after schema compatibility and before the first migration write. */
+  beforeMigrate?: (db: Database.Database) => void;
+}
 
-  #migrate(steps: readonly SchemaStep[], copy: { statfs?: FolderRoom }): void {
+export class Store {
+  readonly cronMarks: CronMarkStore;
+  readonly problemReports: ProblemReportStore;
+  readonly appPending: AppPendingStore;
+  readonly agentCalls: AgentCallStore;
+  readonly memoryProposals: MemoryProposalStore;
+  readonly modelLedger: ModelLedgerStore;
+  readonly inbox: InboxStore;
+  readonly aiSources: AiSourceStore;
+  readonly members: MemberStore;
+  readonly budgets: BudgetStore;
+  readonly accounts: AccountStore;
+  readonly connections: ConnectionStore;
+  readonly consoleImageDigests: ConsoleImageDigests;
+  readonly publicCleanup: PublicCleanupStore;
+  readonly usage: UsageStore;
+
+  constructor(private readonly db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, options: StoreOpenOptions = {}) {
+    this.cronMarks = new CronMarkStore(db);
+    this.problemReports = new ProblemReportStore(db);
+    this.appPending = new AppPendingStore(db);
+    this.agentCalls = new AgentCallStore(db);
+    this.memoryProposals = new MemoryProposalStore(db);
+    this.modelLedger = new ModelLedgerStore(db);
+    this.inbox = new InboxStore(db);
+    this.aiSources = new AiSourceStore(db, ownerId => this.listAIProfiles(ownerId));
+    this.members = new MemberStore(db);
+    this.budgets = new BudgetStore(db);
+    this.accounts = new AccountStore(db, (ownerId) => forgetOwnerRows(this, ownerId));
+    this.connections = new ConnectionStore(db);
+    this.consoleImageDigests = new ConsoleImageDigests(db);
+    this.publicCleanup = new PublicCleanupStore(db);
+    this.usage = new UsageStore(db);
     // Before anything here touches it: a database a newer release changed in
     // a way this one cannot work with stops the start (SchemaTooNewError);
     // one newer by additive steps only is warned of once (schemaVersion.ts).
     const schema = checkSchemaVersion(this.db, steps);
+    options.beforeMigrate?.(this.db);
     // Then, before anything changes it either: a copy of it, when a step due
     // here is one a release before this cannot read. Not made, the start
     // stops with nothing changed (SchemaCopyError; schemaCopy.ts, HB-1634).
@@ -344,7 +313,7 @@ export class Store {
     // health waits of restart.sh and deploy-release.sh know the start is busy.
     const work = beginSchemaWork(this.db, schema.kind === 'behind' ? steps : []);
     try {
-      if (work) copyBeforeSchemaSteps(this.db, steps, copy);
+      if (work) copyBeforeSchemaSteps(this.db, steps, options);
       this.#migrateTables(schema, steps, work);
     } finally {
       work?.end();
@@ -831,6 +800,8 @@ export class Store {
       -- here so the next process takes it up (the agent settings service at
       -- its start, a resumed rebuild). One row per agent and kind; the value
       -- is the kind's own. Never a secret.
+      CREATE TABLE IF NOT EXISTS console_image_digests (image_id TEXT PRIMARY KEY, digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS public_cleanup (id INTEGER PRIMARY KEY CHECK (id = 1), targets TEXT NOT NULL, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agent_holds (
         agent_id TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL,
         PRIMARY KEY (agent_id, kind)
@@ -1467,8 +1438,8 @@ export class Store {
     // Tombstone hygiene: DELETED agents are kept as rows (slug bookkeeping),
     // but must not retain credential material or member PII. Older deletes
     // left gateway tokens and memberships behind (13 tokens / 24 membership
-    // rows found in prod, audit 2026-09-02); scrub them here once, and the
-    // delete path now scrubs going forward (scrubAgentResidue).
+    // rows found in prod, audit 2026-09-02), and grants and call tokens (HB-1661);
+    // scrub them here, and the delete path scrubs going forward (scrubAgentResidue).
     this.db.exec(`
       UPDATE agents SET gateway_token = NULL, gateway_port = NULL
         WHERE state = 'DELETED' AND (gateway_token IS NOT NULL OR gateway_port IS NOT NULL);
@@ -1478,6 +1449,8 @@ export class Store {
       DELETE FROM agent_env   WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
       DELETE FROM agent_seed  WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
       DELETE FROM agent_proposals WHERE master_agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
+      DELETE FROM agent_peers WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED') OR peer_id IN (SELECT id FROM agents WHERE state = 'DELETED');
+      DELETE FROM cli_tokens WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
       -- An app that never went in kept its values, secrets included, in plain JSON (2026-10-10).
       DELETE FROM agent_app_pending WHERE agent_id IN (SELECT id FROM agents WHERE state IN ('DELETED', 'ARCHIVED'));
     `);
@@ -1506,8 +1479,8 @@ export class Store {
    * Remove everything a tombstone must not keep: gateway credentials and the
    * child rows (memberships hold Telegram user IDs = PII; source/env/seed rows
    * would dangle). Secrets themselves are deleted by the caller first — this
-   * only clears rows and refs. Idempotent; also re-run for ALL tombstones by
-   * the migration above, so pre-fix deletes get cleaned too.
+   * only clears rows and refs. Idempotent. The start's sweep above clears some
+   * of these tables for every tombstone, not all: only those it names.
    */
   scrubAgentResidue(agentId: string): void {
     this.db.prepare(`DELETE FROM owner_prefs WHERE key = ?`).run(`voice-network:${agentId}`);
@@ -1623,106 +1596,26 @@ export class Store {
 
   // ---- AI profiles -------------------------------------------------------
 
-  insertAIProfile(p: AIProfile): void {
-    this.db
-      .prepare(
-        `INSERT INTO ai_profiles (id, owner_id, name, vendor, kind, model, models, base_url,
-                                  secret_ref, shared, created_at, sort_order)
-         VALUES (@id, @ownerId, @name, @vendor, @kind, @model, @models, @baseUrl,
-                 @secretRef, @shared, @createdAt,
-                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM ai_profiles))`,
-      )
-      .run({
-        secretRef: null,
-        baseUrl: null,
-        ...p,
-        models: p.models ? JSON.stringify(p.models) : null,
-        shared: p.shared ? 1 : 0,
-      });
+  insertAIProfile(...args: Parameters<AiSourceStore['insertAIProfile']>) {
+    return this.aiSources.insertAIProfile(...args);
   }
-
-  setAIProfileShared(id: string, shared: boolean): void {
-    this.db.prepare(`UPDATE ai_profiles SET shared = ? WHERE id = ?`).run(shared ? 1 : 0, id);
+  setAIProfileShared(...args: Parameters<AiSourceStore['setAIProfileShared']>) {
+    return this.aiSources.setAIProfileShared(...args);
   }
-
-  /** Single-select per owner: which source backs the management bot's LLM.
-   *  Pass null to clear the owner's pick entirely. One transaction: a clear
-   *  followed by a failed set (stale/foreign id) must not silently drop the
-   *  existing pick. */
-  setAIProfileMgmtLlm(ownerId: string, profileId: string | null): void {
-    this.db.transaction(() => {
-      this.db.prepare(`UPDATE ai_profiles SET mgmt_llm = 0 WHERE owner_id = ?`).run(ownerId);
-      if (profileId) {
-        const set = this.db
-          .prepare(`UPDATE ai_profiles SET mgmt_llm = 1 WHERE id = ? AND owner_id = ?`)
-          .run(profileId, ownerId);
-        // Roll the clear back too — a stale/foreign id must not eat the pick.
-        if (set.changes !== 1) throw new Error(`No AI profile ${profileId} owned by ${ownerId}`);
-      }
-    })();
+  setAIProfileMgmtLlm(...args: Parameters<AiSourceStore['setAIProfileMgmtLlm']>) {
+    return this.aiSources.setAIProfileMgmtLlm(...args);
   }
-
-  /** Single-select installation-wide: the default source for NEW agents.
-   *  Pass null to clear. Same transactional clear-then-set as mgmt_llm. */
-  setAIProfileDefault(profileId: string | null): void {
-    this.db.transaction(() => {
-      this.db.prepare(`UPDATE ai_profiles SET default_source = 0 WHERE default_source = 1`).run();
-      if (profileId) {
-        const set = this.db
-          .prepare(`UPDATE ai_profiles SET default_source = 1 WHERE id = ?`)
-          .run(profileId);
-        if (set.changes !== 1) throw new Error(`No AI profile ${profileId}`);
-        // The default belongs at the top of every list it appears in.
-        this.db
-          .prepare(
-            `UPDATE ai_profiles SET sort_order = (SELECT MIN(sort_order) - 1 FROM ai_profiles)
-              WHERE id = ?`,
-          )
-          .run(profileId);
-      }
-    })();
+  setAIProfileDefault(...args: Parameters<AiSourceStore['setAIProfileDefault']>) {
+    return this.aiSources.setAIProfileDefault(...args);
   }
-
-  /**
-   * Move a source one place up or down in the owner's list by swapping
-   * sort_order with the neighbour they can actually see — own profiles plus
-   * shared ones — so the arrows move what the list shows, not what the table
-   * happens to hold. Returns false at the ends. The order is one for the
-   * installation: moving past a shared neighbour moves it for its owner too.
-   */
-  moveAIProfile(ownerId: string, id: string, dir: 'up' | 'down'): boolean {
-    return this.db.transaction(() => {
-      const list = this.listAIProfiles(ownerId);
-      const i = list.findIndex((p) => p.id === id);
-      const j = dir === 'up' ? i - 1 : i + 1;
-      const me = list[i], neighbour = list[j];
-      if (!me || !neighbour) return false;
-      const read = this.db.prepare(`SELECT sort_order AS o FROM ai_profiles WHERE id = ?`);
-      const a = (read.get(me.id) as { o: number | null } | undefined)?.o ?? 0;
-      const b = (read.get(neighbour.id) as { o: number | null } | undefined)?.o ?? 0;
-      const write = this.db.prepare(`UPDATE ai_profiles SET sort_order = ? WHERE id = ?`);
-      // Equal keys (two rows backfilled the same) would make the swap a no-op,
-      // so separate them explicitly.
-      write.run(a === b ? (dir === 'up' ? b - 1 : b + 1) : b, me.id);
-      write.run(a, neighbour.id);
-      return true;
-    })();
+  moveAIProfile(...args: Parameters<AiSourceStore['moveAIProfile']>) {
+    return this.aiSources.moveAIProfile(...args);
   }
-
-  setAIProfileModel(id: string, model: string): void {
-    this.db.prepare(`UPDATE ai_profiles SET model = ? WHERE id = ?`).run(model, id);
+  setAIProfileModel(...args: Parameters<AiSourceStore['setAIProfileModel']>) {
+    return this.aiSources.setAIProfileModel(...args);
   }
-
-  deleteAIProfile(id: string): void {
-    this.db.transaction(() => {
-      // Its readings still name it: kept as they were paid for (HB-0931),
-      // with its account, whose removal takes it (HB-1179).
-      this.db.prepare(`INSERT OR REPLACE INTO ai_profile_tombstones (id, name, vendor, kind, model, deleted_at, owner_id)
-        SELECT id, name, vendor, kind, model, ?, owner_id FROM ai_profiles WHERE id = ?`).run(new Date().toISOString(), id);
-      this.db.prepare(`DELETE FROM ai_profiles WHERE id = ?`).run(id);
-      // A class naming it keeps its agents' own sources (night review).
-      this.db.prepare(`UPDATE agent_classes SET ai_profile_id = NULL WHERE ai_profile_id = ?`).run(id);
-    })();
+  deleteAIProfile(...args: Parameters<AiSourceStore['deleteAIProfile']>) {
+    return this.aiSources.deleteAIProfile(...args);
   }
 
   /** A deleted AI source, as it was: what its readings were paid by (usage, HB-0931). Never a source to use. */
@@ -1731,10 +1624,8 @@ export class Store {
     return r ? { id: r.id, name: r.name, vendor: r.vendor, kind: r.kind, model: r.model ?? '' } : undefined;
   }
 
-  setAIProfileModels(id: string, models: string[] | undefined): void {
-    this.db
-      .prepare(`UPDATE ai_profiles SET models = ? WHERE id = ?`)
-      .run(models ? JSON.stringify(models) : null, id);
+  setAIProfileModels(...args: Parameters<AiSourceStore['setAIProfileModels']>) {
+    return this.aiSources.setAIProfileModels(...args);
   }
 
   getAIProfile(id: string): AIProfile | undefined {
@@ -1744,7 +1635,7 @@ export class Store {
 
   /** Every profile on the installation — for the host owner's posture view only. */
   listAllAIProfiles(): AIProfile[] {
-    return (this.db.prepare(`SELECT * FROM ai_profiles ORDER BY sort_order, created_at`).all() as any[]).map(rowToAIProfile);
+    return (this.db.prepare(`SELECT * FROM ai_profiles ORDER BY sort_order, created_at, rowid`).all() as any[]).map(rowToAIProfile);
   }
 
   listAIProfiles(ownerId: string): AIProfile[] {
@@ -1752,7 +1643,7 @@ export class Store {
     // installation (see AIProfile.shared) — the shared-host counterpart for
     // credentials, opt-in instead of automatic because it is shared spend.
     const rows = this.db
-      .prepare(`SELECT * FROM ai_profiles WHERE owner_id = ? OR shared = 1 ORDER BY sort_order, created_at`)
+      .prepare(`SELECT * FROM ai_profiles WHERE owner_id = ? OR shared = 1 ORDER BY sort_order, created_at, rowid`)
       .all(ownerId) as any[];
     return rows.map(rowToAIProfile);
   }
@@ -1977,9 +1868,16 @@ export class Store {
     return (this.db.prepare(`SELECT COUNT(*) AS n FROM agents WHERE state NOT IN ('ARCHIVED', 'DELETED')`).get() as { n: number }).n;
   }
 
-  /** The owners with a deleted agent, for a day's usage to finish once the last agent is gone. */
+  /**
+   * The owners with a deleted agent, for a day's usage to finish once the last
+   * agent is gone. Not a removed account (an `acct-` id no account has): its
+   * trend went with it, and a pass over its agents' tombstones wrote it back
+   * (HB-1742 review). A Google or password-mode owner has no local account.
+   */
   deletedAgentOwners(): string[] {
-    return (this.db.prepare(`SELECT DISTINCT owner_id FROM agents WHERE state = 'DELETED'`).all() as Array<{ owner_id: string }>).map((r) => r.owner_id);
+    return (this.db.prepare(
+      `SELECT DISTINCT owner_id FROM agents WHERE state = 'DELETED' AND (owner_id NOT LIKE 'acct-%' OR owner_id IN (SELECT id FROM local_accounts))`,
+    ).all() as Array<{ owner_id: string }>).map((r) => r.owner_id);
   }
   /** An owner's deleted agents (the rows stay as tombstones), for what they used before they went. */
   listDeletedAgents(ownerId: string): Agent[] {
@@ -2146,19 +2044,18 @@ export class Store {
     // a start): a sleeper's mark left on a RUNNING agent showed it ASLEEP and
     // sent the next sweep to stop it again (30th audit).
     if (next === 'RUNNING' && agent.hibernatedAt) this.setHibernated(id, null);
-    // Gone for good: its count of model writes goes with it.
-    if (next === 'DELETED') this.#modelGens.delete(id);
     // Running again here: the downloaded copy is no longer the one that counts.
     if (next === 'RUNNING' && agent.exportedAt) this.setAgentExportedAt(id, null);
-    // A management agent that is put away or removed has no key any more.
-    if (agent.ops && (next === 'ARCHIVED' || next === 'DELETING' || next === 'DELETED')) this.deleteOpsToken(id);
-    // Its embed key dies with its state too (the door's file carries only live
-    // agents), and the door's file is told now, not at its next health tick:
-    // a container still running kept a working key for up to five minutes (HB-0027).
+    // Retire the keys at once. Waiting for the door's next health tick
+    // left a running container with access for up to five minutes (HB-0027).
     if (next === 'ARCHIVED' || next === 'DELETING' || next === 'DELETED') {
+      if (agent.ops) this.deleteOpsToken(id);
       const keyHost = this.embedTokenHost(id);
       this.deleteEmbedToken(id);
-      if (keyHost !== undefined) this.onEmbedKeyRetired?.(keyHost);
+      if (keyHost !== undefined) {
+        for (const notify of this.embedKeyListeners) notify(keyHost);
+        this.onEmbedKeyRetired?.(keyHost);
+      }
     }
     // A deleted agent leaves nothing behind: its unread marks and channel
     // identities go with it (the rows are keyed by agent id, which is never reused).
@@ -2376,62 +2273,38 @@ export class Store {
       .run({ channelUserId: null, invitedBy: null, joinedAt: null, displayName: null, ...m, webChat: m.webChat ? 1 : 0 });
   }
 
+  readonly #commitEffects = new CommitEffects();
+  afterCommit(effect: () => void): void { this.#commitEffects.afterCommit(effect); }
+
   /**
-   * docs/identity.md phase 3. A password-mode installation owns everything as
-   * the single LOCAL_OWNER; the first person to sign in with a real account
-   * adopts it. Guarded so it can only ever happen once: if any real account
-   * already owns data here, this is a no-op and the caller gets nothing.
-   *
-   * Returns the number of rows re-keyed (0 = nothing to adopt).
+   * Run a synchronous unit of work atomically. The callback must not await.
+   * Use immediate mode for read-then-write decisions that need SQLite's
+   * writer lock before the first SELECT establishes the transaction snapshot.
    */
-  /**
-   * Run a synchronous unit of work atomically. better-sqlite3 transactions
-   * are synchronous, so the callback must not await — used for multi-statement
-   * invariants like "burn the invite AND create the membership, or neither".
-   */
-  transact<T>(fn: () => T): T {
-    return this.db.transaction(fn)();
+  transact<T>(fn: () => T, mode: 'deferred' | 'immediate' = 'deferred'): T {
+    return this.#commitEffects.run(() => this.db.transaction(fn)[mode]());
   }
 
-  // ---- accounts (email <-> owner, for addressing shares) ------------------
+  // ---- local accounts -------------------------------------------------------
 
-  /** Record/refresh a signed-in account so shares can be addressed by email. */
-  // ---- accounts mode: local sign-in credentials -------------------------
-
-  countLocalAccounts(): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS n FROM local_accounts`).get() as { n: number }).n;
+  countLocalAccounts(...args: Parameters<AccountStore['countLocalAccounts']>) {
+    return this.accounts.countLocalAccounts(...args);
   }
-
-  /** Usernames are matched case-insensitively; stored as given for display. */
-  localAccountByUsername(username: string): LocalAccount | undefined {
-    const r = this.db
-      .prepare(`SELECT * FROM local_accounts WHERE lower(username) = lower(?)`)
-      .get(username) as LocalAccountRow | undefined;
-    return r ? rowToLocalAccount(r) : undefined;
+  localAccountByUsername(...args: Parameters<AccountStore['localAccountByUsername']>) {
+    return this.accounts.localAccountByUsername(...args);
   }
-
   localAccount(id: string): LocalAccount | undefined {
     const r = this.db.prepare(`SELECT * FROM local_accounts WHERE id = ?`).get(id) as
       | LocalAccountRow
       | undefined;
     return r ? rowToLocalAccount(r) : undefined;
   }
-
-  listLocalAccounts(): LocalAccount[] {
-    return (
-      this.db.prepare(`SELECT * FROM local_accounts ORDER BY host_owner DESC, created_at`).all() as LocalAccountRow[]
-    ).map(rowToLocalAccount);
+  listLocalAccounts(...args: Parameters<AccountStore['listLocalAccounts']>) {
+    return this.accounts.listLocalAccounts(...args);
   }
-
-  insertLocalAccount(a: LocalAccount): void {
-    this.db
-      .prepare(
-        `INSERT INTO local_accounts (id, username, display_name, pw_hash, pw_salt, host_owner, disabled, created_at, claim_code, claim_expires)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(a.id, a.username, a.displayName ?? null, a.pwHash, a.pwSalt, a.hostOwner ? 1 : 0, a.disabled ? 1 : 0, a.createdAt, a.claimCode ?? null, a.claimExpires ?? null);
+  insertLocalAccount(...args: Parameters<AccountStore['insertLocalAccount']>) {
+    return this.accounts.insertLocalAccount(...args);
   }
-
   /** The unclaimed account behind a claim code, if the code is live. */
   localAccountByClaim(code: string): LocalAccount | undefined {
     const r = this.db
@@ -2439,67 +2312,21 @@ export class Store {
       .get(code, new Date().toISOString()) as LocalAccountRow | undefined;
     return r ? rowToLocalAccount(r) : undefined;
   }
-
-  /** Claiming sets the password and burns the code in one step. */
-  claimLocalAccount(id: string, pwHash: string, pwSalt: string): void {
-    this.db
-      .prepare(`UPDATE local_accounts SET pw_hash = ?, pw_salt = ?, claim_code = NULL, claim_expires = NULL WHERE id = ?`)
-      .run(pwHash, pwSalt, id);
+  claimLocalAccount(...args: Parameters<AccountStore['claimLocalAccount']>) {
+    return this.accounts.claimLocalAccount(...args);
   }
-
-  /**
-   * Arm a one-time link for an EXISTING account: the reset path. It reuses the
-   * invitation mechanism — claiming sets the password and burns the code —
-   * and the current password keeps working until the link is used, so asking
-   * for a reset never locks anybody out on its own.
-   */
-  setLocalAccountClaim(id: string, code: string | null, expires: string | null): void {
-    this.db.prepare(`UPDATE local_accounts SET claim_code = ?, claim_expires = ? WHERE id = ?`).run(code, expires, id);
+  setLocalAccountClaim(...args: Parameters<AccountStore['setLocalAccountClaim']>) {
+    return this.accounts.setLocalAccountClaim(...args);
   }
-
-  /**
-   * With `ifHash`: only while the stored hash is still that one (the password
-   * the caller checked), as one compare-and-swap. A change proved with the
-   * old password must not overwrite a reset made while it was being checked
-   * (#199). False when it was not stored.
-   */
-  setLocalAccountPassword(id: string, pwHash: string, pwSalt: string, ifHash?: string): boolean {
-    // A new password makes any pending reset link moot (it outlived the change).
-    const sql = `UPDATE local_accounts SET pw_hash = ?, pw_salt = ?, claim_code = NULL, claim_expires = NULL WHERE id = ?`;
-    return ifHash === undefined
-      ? this.db.prepare(sql).run(pwHash, pwSalt, id).changes === 1
-      : this.db.prepare(`${sql} AND pw_hash = ?`).run(pwHash, pwSalt, id, ifHash).changes === 1;
+  setLocalAccountPassword(...args: Parameters<AccountStore['setLocalAccountPassword']>) {
+    return this.accounts.setLocalAccountPassword(...args);
   }
-
-  /**
-   * Recovery with a code, as one compare-and-swap: the new password and the
-   * new recovery code are stored only if the code that was checked is still
-   * the account's (and the account is not disabled), and that spends it. Two
-   * requests with one code at once: exactly one gets true (#8).
-   */
-  recoverLocalAccount(id: string, spentRecoveryHash: string, pw: { hash: string; salt: string }, recovery: { hash: string; salt: string }): boolean {
-    return this.db
-      .prepare(
-        `UPDATE local_accounts SET pw_hash = ?, pw_salt = ?, claim_code = NULL, claim_expires = NULL,
-           recovery_hash = ?, recovery_salt = ?, recovery_created = ?
-         WHERE id = ? AND recovery_hash = ? AND disabled = 0`,
-      )
-      .run(pw.hash, pw.salt, recovery.hash, recovery.salt, new Date().toISOString(), id, spentRecoveryHash).changes === 1;
+  recoverLocalAccount(...args: Parameters<AccountStore['recoverLocalAccount']>) {
+    return this.accounts.recoverLocalAccount(...args);
   }
-
-  /**
-   * Replace (or, with null, remove) an account's recovery code hash. With
-   * `ifPwHash`: only while the password is still the one the caller checked
-   * (#199). False when it was not stored.
-   */
-  setLocalAccountRecovery(id: string, hash: string | null, salt: string | null, ifPwHash?: string): boolean {
-    const sql = `UPDATE local_accounts SET recovery_hash = ?, recovery_salt = ?, recovery_created = ? WHERE id = ?`;
-    const created = hash ? new Date().toISOString() : null;
-    return ifPwHash === undefined
-      ? this.db.prepare(sql).run(hash, salt, created, id).changes === 1
-      : this.db.prepare(`${sql} AND pw_hash = ?`).run(hash, salt, created, id, ifPwHash).changes === 1;
+  setLocalAccountRecovery(...args: Parameters<AccountStore['setLocalAccountRecovery']>) {
+    return this.accounts.setLocalAccountRecovery(...args);
   }
-
   setLocalAccountDisabled(id: string, disabled: boolean): void {
     this.db.prepare(`UPDATE local_accounts SET disabled = ? WHERE id = ?`).run(disabled ? 1 : 0, id);
     // Disabling ends their sessions for good: without a bump, re-enabling the
@@ -2525,6 +2352,37 @@ export class Store {
     };
   }
 
+  // ---- what is only a deleted account's, gone with it: steps of OWNER_CLEANUP (src/store/ownerCleanup.ts, HB-1742) ----
+  /**
+   * Its classes. An agent still naming one (another account's, a row an older
+   * release left) is left with none, as deleteAgentClass leaves it, but keeps
+   * the class's memory cap and swap allowance as its own where it had none, as
+   * an export does: they are read live, and it would drop to the default
+   * untold (HB-1742 review).
+   */
+  forgetAgentClasses(ownerId: string): number {
+    this.db.prepare(
+      `UPDATE agents SET
+         memory_cap = COALESCE(memory_cap, (SELECT c.memory_cap FROM agent_classes c WHERE c.id = agents.class_id)),
+         swap_allowance = COALESCE(swap_allowance, (SELECT c.swap_allowance FROM agent_classes c WHERE c.id = agents.class_id)),
+         class_id = NULL
+       WHERE class_id IN (SELECT id FROM agent_classes WHERE owner_id = ?)`,
+    ).run(ownerId);
+    return this.db.prepare(`DELETE FROM agent_classes WHERE owner_id = ?`).run(ownerId).changes;
+  }
+  forgetOperatorProfile(ownerId: string): number { return this.db.prepare(`DELETE FROM operator_profile WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetPostureSnapshots(ownerId: string): number { return this.db.prepare(`DELETE FROM posture_snapshots WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetAgentTodos(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_todos WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetGroupOrder(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_group_order WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetMgmtHeartbeat(ownerId: string): number { return this.db.prepare(`DELETE FROM mgmt_heartbeat WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetMgmtProposals(ownerId: string): number { return this.db.prepare(`DELETE FROM mgmt_proposals WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetSeenMarks(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_seen WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetTelegramUnlinks(ownerId: string): number { return this.db.prepare(`DELETE FROM telegram_unlinks WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetOwnerPrefs(ownerId: string): number { return this.db.prepare(`DELETE FROM owner_prefs WHERE owner_id = ?`).run(ownerId).changes; }
+  forgetRecommendationDismissals(ownerId: string): number { return this.db.prepare(`DELETE FROM recommendation_dismissals WHERE owner_id = ?`).run(ownerId).changes; }
+  /** Its agents' token actions (every one deleted: the delete refuses a live one), and the words given for them. */
+  forgetTokenActions(ownerId: string): number { return this.db.prepare(`DELETE FROM token_actions WHERE owner_id = ?`).run(ownerId).changes; }
+
   // ---- second factors, known devices, the security record (docs/public-access.md) ----
 
   /** The database itself, for the one reader shared with `hatchabot doctor` (safeguards.ts adminAccounts). */
@@ -2548,66 +2406,39 @@ export class Store {
     return false;
   }
 
-  insertSecondFactor(f: { id: string; ownerId: string; kind: SecondFactorKind; label?: string; credentialId?: string; rpId?: string; data: string; signCount?: number; confirmed?: boolean }): void {
-    const now = new Date().toISOString();
-    this.db.prepare(
-      `INSERT INTO second_factors (id, owner_id, kind, label, credential_id, rp_id, data, sign_count, created_at, confirmed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(f.id, f.ownerId, f.kind, f.label ?? null, f.credentialId ?? null, f.rpId ?? null, f.data, f.signCount ?? 0, now, f.confirmed === false ? null : now);
+  insertSecondFactor(...args: Parameters<AccountStore['insertSecondFactor']>) {
+    return this.accounts.insertSecondFactor(...args);
   }
-  /** A person's factors. Unfinished enrolments only when asked for. */
-  listSecondFactors(ownerId: string, opts: { kind?: SecondFactorKind; unconfirmed?: boolean } = {}): SecondFactorRow[] {
-    const rows = this.db.prepare(
-      `SELECT * FROM second_factors WHERE owner_id = ?${opts.kind ? ' AND kind = ?' : ''}${opts.unconfirmed ? '' : ' AND confirmed_at IS NOT NULL'} ORDER BY created_at`,
-    ).all(...(opts.kind ? [ownerId, opts.kind] : [ownerId])) as any[];
-    return rows.map(rowToSecondFactor);
+  listSecondFactors(...args: Parameters<AccountStore['listSecondFactors']>) {
+    return this.accounts.listSecondFactors(...args);
   }
   secondFactorByCredential(credentialId: string): SecondFactorRow | undefined {
     const r = this.db.prepare(`SELECT * FROM second_factors WHERE credential_id = ? AND confirmed_at IS NOT NULL`).get(credentialId) as any;
     return r ? rowToSecondFactor(r) : undefined;
   }
-  confirmSecondFactor(id: string): void {
-    this.db.prepare(`UPDATE second_factors SET confirmed_at = ? WHERE id = ?`).run(new Date().toISOString(), id);
+  confirmSecondFactor(...args: Parameters<AccountStore['confirmSecondFactor']>) {
+    return this.accounts.confirmSecondFactor(...args);
   }
-  /** After a good passkey sign-in: its counter and when. */
-  touchPasskey(id: string, signCount: number): void {
-    this.db.prepare(`UPDATE second_factors SET sign_count = ?, last_used_at = ? WHERE id = ?`).run(signCount, new Date().toISOString(), id);
+  touchPasskey(...args: Parameters<AccountStore['touchPasskey']>) {
+    return this.accounts.touchPasskey(...args);
   }
-  /**
-   * Record the TOTP step a code was accepted for, only if it is later than
-   * the last one: false means that code (or a later one) was already used.
-   */
-  advanceTotpStep(id: string, step: number): boolean {
-    const r = this.db.prepare(`UPDATE second_factors SET last_step = ?, last_used_at = ? WHERE id = ? AND (last_step IS NULL OR last_step < ?)`)
-      .run(step, new Date().toISOString(), id, step);
-    return r.changes === 1;
+  advanceTotpStep(...args: Parameters<AccountStore['advanceTotpStep']>) {
+    return this.accounts.advanceTotpStep(...args);
   }
-  /** Spend a backup code: true only for the one request that deletes its row. */
-  spendBackupCode(ownerId: string, hash: string): boolean {
-    return this.db.prepare(`DELETE FROM second_factors WHERE owner_id = ? AND kind = 'backup' AND data = ?`).run(ownerId, hash).changes === 1;
+  spendBackupCode(...args: Parameters<AccountStore['spendBackupCode']>) {
+    return this.accounts.spendBackupCode(...args);
   }
-  /**
-   * A new set of backup codes in place of the old, in one transaction: a
-   * failure part-way leaves the saved set whole (B094).
-   */
-  replaceBackupCodes(ownerId: string, hashes: string[]): void {
-    this.db.transaction(() => {
-      this.deleteSecondFactors(ownerId, 'backup');
-      for (const data of hashes) this.insertSecondFactor({ id: `sf-${randomUUID()}`, ownerId, kind: 'backup', data });
-    })();
+  replaceBackupCodes(...args: Parameters<AccountStore['replaceBackupCodes']>) {
+    return this.accounts.replaceBackupCodes(...args);
   }
-  deleteSecondFactor(ownerId: string, id: string): boolean {
-    return this.db.prepare(`DELETE FROM second_factors WHERE owner_id = ? AND id = ?`).run(ownerId, id).changes === 1;
+  deleteSecondFactor(...args: Parameters<AccountStore['deleteSecondFactor']>) {
+    return this.accounts.deleteSecondFactor(...args);
   }
-  deleteSecondFactors(ownerId: string, kind?: SecondFactorKind, opts: { unconfirmedOnly?: boolean } = {}): number {
-    return this.db.prepare(`DELETE FROM second_factors WHERE owner_id = ?${kind ? ' AND kind = ?' : ''}${opts.unconfirmedOnly ? ' AND confirmed_at IS NULL' : ''}`)
-      .run(...(kind ? [ownerId, kind] : [ownerId])).changes;
+  deleteSecondFactors(...args: Parameters<AccountStore['deleteSecondFactors']>) {
+    return this.accounts.deleteSecondFactors(...args);
   }
-
-  /** The generation of this person's second factors a public pass must carry; 0 until the first bump. */
-  secondFactorGeneration(ownerId: string): number {
-    const row = this.db.prepare(`SELECT gen FROM second_factor_generations WHERE owner_id = ?`).get(ownerId) as { gen: number } | undefined;
-    return row?.gen ?? 0;
+  secondFactorGeneration(...args: Parameters<AccountStore['secondFactorGeneration']>) {
+    return this.accounts.secondFactorGeneration(...args);
   }
   /** Their factors were reset or one was removed: every second factor given before now stops counting. Returns the new generation. */
   bumpSecondFactorGeneration(ownerId: string): number {
@@ -2643,19 +2474,11 @@ export class Store {
     return (this.db.prepare(`SELECT label, source, first_seen, last_seen FROM known_devices WHERE owner_id = ? ORDER BY last_seen DESC LIMIT 50`).all(ownerId) as any[])
       .map((r) => ({ label: r.label ?? undefined, source: r.source ?? undefined, firstSeen: r.first_seen, lastSeen: r.last_seen }));
   }
-  /** "Sign out everywhere" forgets the browsers too: the next sign-in from each is announced again. */
-  forgetDevices(ownerId: string): void {
-    this.db.prepare(`DELETE FROM known_devices WHERE owner_id = ?`).run(ownerId);
+  forgetDevices(...args: Parameters<AccountStore['forgetDevices']>) {
+    return this.accounts.forgetDevices(...args);
   }
-
-  recordSecurity(kind: string, ownerId: string | undefined, detail: Record<string, unknown> = {}): void {
-    this.db.prepare(`INSERT INTO security_log (at, kind, owner_id, detail) VALUES (?, ?, ?, ?)`)
-      .run(new Date().toISOString(), kind, ownerId ?? null, JSON.stringify(detail).slice(0, 2000));
-    // A year of record, and never more than 20,000 rows: a flood of failures must not fill the disk.
-    if (Math.random() < 0.02) {
-      this.db.prepare(`DELETE FROM security_log WHERE at < ?`).run(new Date(Date.now() - 365 * 86_400_000).toISOString());
-      this.db.prepare(`DELETE FROM security_log WHERE id <= (SELECT MAX(id) FROM security_log) - 20000`).run();
-    }
+  recordSecurity(...args: Parameters<AccountStore['recordSecurity']>) {
+    return this.accounts.recordSecurity(...args);
   }
   listSecurityLog(limit = 200, ownerId?: string): Array<{ id: number; at: string; kind: string; ownerId?: string; detail: Record<string, unknown> }> {
     const rows = this.db.prepare(`SELECT * FROM security_log${ownerId ? ' WHERE owner_id = ?' : ''} ORDER BY id DESC LIMIT ?`)
@@ -2672,10 +2495,9 @@ export class Store {
     return (this.db.prepare(`SELECT * FROM security_notices WHERE owner_id = ?${opts.unseenOnly ? ' AND seen_at IS NULL' : ''} ORDER BY at DESC LIMIT 50`).all(ownerId) as any[])
       .map((r) => ({ id: r.id, at: r.at, kind: r.kind, aboutOwner: r.about_owner ?? undefined, text: r.text, seenAt: r.seen_at ?? undefined }));
   }
-  markSecurityNoticeSeen(ownerId: string, id: string): boolean {
-    return this.db.prepare(`UPDATE security_notices SET seen_at = ? WHERE owner_id = ? AND id = ? AND seen_at IS NULL`).run(new Date().toISOString(), ownerId, id).changes === 1;
+  markSecurityNoticeSeen(...args: Parameters<AccountStore['markSecurityNoticeSeen']>) {
+    return this.accounts.markSecurityNoticeSeen(...args);
   }
-
   /** The sign-in generation a session of this owner must carry; 0 until the first bump. */
   sessionEpoch(ownerId: string): number {
     const row = this.db.prepare(`SELECT epoch FROM session_epochs WHERE owner_id = ?`).get(ownerId) as { epoch: number } | undefined;
@@ -2737,19 +2559,9 @@ export class Store {
     ).all(prefix, prefix, nowMs) as Array<{ bucket: string; n: number; until: number }>;
   }
 
-  /**
-   * Spend a sign-in link's nonce: true the first time, false ever after (a
-   * replay). One INSERT, so two requests racing with the same link cannot
-   * both win. Rows past keep_until are pruned here.
-   */
-  spendSigninNonce(nonce: string, sub: string, keepUntilMs: number, now = Date.now()): boolean {
-    this.db.prepare(`DELETE FROM signin_links WHERE keep_until < ?`).run(now);
-    const r = this.db
-      .prepare(`INSERT OR IGNORE INTO signin_links (nonce, sub, used_at, keep_until) VALUES (?, ?, ?, ?)`)
-      .run(nonce, sub.slice(0, 200), new Date(now).toISOString(), keepUntilMs);
-    return r.changes === 1;
+  spendSigninNonce(...args: Parameters<AccountStore['spendSigninNonce']>) {
+    return this.accounts.spendSigninNonce(...args);
   }
-
   /** Recent sign-ins by link, newest first: who (as the link named them) and when. */
   recentSigninLinks(limit = 50): Array<{ sub: string; usedAt: string }> {
     return (this.db.prepare(`SELECT sub, used_at FROM signin_links ORDER BY used_at DESC LIMIT ?`).all(limit) as Array<{ sub: string; used_at: string }>)
@@ -2763,105 +2575,30 @@ export class Store {
       .get(email.trim()) as { owner_id: string } | undefined;
     return r?.owner_id;
   }
-
   /** The email recorded for an owner, if any. */
   emailForOwner(ownerId: string): string | undefined {
     const r = this.db.prepare(`SELECT email FROM accounts WHERE owner_id = ?`).get(ownerId) as { email: string | null } | undefined;
     return r?.email ?? undefined;
   }
-
-  /** End every session this owner has, everywhere: cookies minted under an older epoch are refused. Returns the new epoch. */
-  bumpSessionEpoch(ownerId: string): number {
-    const row = this.db
-      .prepare(
-        `INSERT INTO session_epochs (owner_id, epoch, bumped_at) VALUES (?, 1, ?)
-         ON CONFLICT(owner_id) DO UPDATE SET epoch = session_epochs.epoch + 1, bumped_at = excluded.bumped_at
-         RETURNING epoch`,
-      )
-      .get(ownerId, new Date().toISOString()) as { epoch: number };
-    return row.epoch;
+  bumpSessionEpoch(...args: Parameters<AccountStore['bumpSessionEpoch']>) {
+    return this.accounts.bumpSessionEpoch(...args);
   }
-
-  deleteLocalAccount(id: string): void {
-    // Their CLI tokens must die with them: ownerForCliToken only checks the
-    // hash and expiry, so a leftover row would keep authenticating as an owner
-    // who no longer exists (audit 2026-09-16).
-    this.db.transaction(() => {
-      // …and their browser sessions, by generation rather than by the row's
-      // absence alone (review, 2026-09-29).
-      this.bumpSessionEpoch(id);
-      this.db.prepare(`DELETE FROM cli_tokens WHERE owner_id = ?`).run(id);
-      // Their account-level Telegram link too: kept, it made a re-created
-      // account unable to link the same Telegram ever again (night review).
-      this.db.prepare(`DELETE FROM accounts WHERE owner_id = ?`).run(id);
-      // Their second factors and remembered browsers: a re-created account of
-      // the same name must not inherit them.
-      this.db.prepare(`DELETE FROM second_factors WHERE owner_id = ?`).run(id);
-      this.db.prepare(`DELETE FROM known_devices WHERE owner_id = ?`).run(id);
-      this.db.prepare(`DELETE FROM security_notices WHERE owner_id = ?`).run(id);
-      // Their notices of Google access to remove by hand: nobody is left to read them (HB-1336).
-      this.db.prepare(`DELETE FROM connection_cleanups WHERE owner_id = ? AND given_up_at IS NOT NULL`).run(id);
-      // Their tokens still being ended: the pass goes on asking Google, with
-      // nobody to tell or to show it to when it gives up (REMOVED_OWNER), so
-      // such a one is then dropped, not kept as a notice.
-      this.db.prepare(`UPDATE connection_cleanups SET owner_id = ? WHERE owner_id = ?`).run(REMOVED_OWNER, id);
-      // The names and kinds of the sources they deleted (HB-1179), but for
-      // one that another account's usage still names: a source they shared
-      // that another account's agent ran on is billed by it there (as a
-      // plan's, not API) until that usage goes. That one is nobody's now, and
-      // the prune gives it up with that usage (review). Their own deleted
-      // agents' readings keep none (review).
-      this.db.prepare(`DELETE FROM ai_profile_tombstones WHERE owner_id = @owner AND NOT ${tombstoneStillNamed(true)}`).run({ owner: id });
-      this.db.prepare(`UPDATE ai_profile_tombstones SET owner_id = NULL WHERE owner_id = ?`).run(id);
-      this.db.prepare(`DELETE FROM local_accounts WHERE id = ?`).run(id);
-    })();
+  deleteLocalAccount(...args: Parameters<AccountStore['deleteLocalAccount']>) {
+    return this.accounts.deleteLocalAccount(...args);
   }
-
-  recordAccount(ownerId: string, email?: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO accounts (owner_id, email, last_seen) VALUES (?, ?, ?)
-         ON CONFLICT(owner_id) DO UPDATE SET
-           email = COALESCE(excluded.email, accounts.email),
-           last_seen = excluded.last_seen`,
-      )
-      .run(ownerId, email ?? null, new Date().toISOString());
+  recordAccount(...args: Parameters<AccountStore['recordAccount']>) {
+    return this.accounts.recordAccount(...args);
   }
-
   /** The verified identity behind an email; password usernames never qualify. */
   ownerForEmail(email: string): string | undefined {
     return this.identityOwnerForEmail(email);
   }
-
-  /** Known accounts other than `exceptOwner` — the recipient picker for a share. */
-  listAccounts(exceptOwner?: string): Array<{ ownerId: string; email?: string }> {
-    return (
-      this.db
-        .prepare(`SELECT owner_id, email FROM accounts WHERE email IS NOT NULL AND owner_id LIKE 'user-%' ORDER BY email`)
-        .all() as Array<{ owner_id: string; email: string | null }>
-    )
-      .filter((r) => r.owner_id !== exceptOwner)
-      .map((r) => ({ ownerId: r.owner_id, email: r.email ?? undefined }));
+  listAccounts(...args: Parameters<AccountStore['listAccounts']>) {
+    return this.accounts.listAccounts(...args);
   }
-
-  /**
-   * The accounts one person already has a reason to know: whoever they have
-   * sent an agent to or received one from, plus any owners named in `also`
-   * (the machine's owner). A member listing every signed-in address was an
-   * enumeration of the household (review, 2026-09-29).
-   */
-  listRelatedAccounts(ownerId: string, also: string[] = []): Array<{ ownerId: string; email?: string }> {
-    const partners = this.db
-      .prepare(
-        `SELECT to_owner AS o FROM agent_shares WHERE from_owner = ? AND to_owner IS NOT NULL
-         UNION SELECT from_owner AS o FROM agent_shares WHERE to_owner = ?`,
-      )
-      .all(ownerId, ownerId) as Array<{ o: string }>;
-    const wanted = new Set([...partners.map((r) => r.o), ...also]);
-    wanted.delete(ownerId);
-    return this.listAccounts(ownerId).filter((a) => wanted.has(a.ownerId));
+  listRelatedAccounts(...args: Parameters<AccountStore['listRelatedAccounts']>) {
+    return this.accounts.listRelatedAccounts(...args);
   }
-
   /**
    * Everyone who can sign in here, marked which way: Google accounts by the
    * email their last sign-in recorded, password accounts by username. A Google
@@ -2882,95 +2619,17 @@ export class Store {
 
   // ---- agent shares (the inbox) -------------------------------------------
 
-  insertShare(s: {
-    id: string;
-    fromOwner: string;
-    fromEmail?: string;
-    toEmail: string;
-    toOwner?: string;
-    agentName: string;
-    message?: string;
-    blob: Buffer;
-    createdAt: string;
-    /** Lineage: which agent this share was cut from (same installation). */
-    sourceAgentId?: string;
-    /** Its template's setup fields, as its file reads (HB-0960); left out, the inbox reads them once from the file. */
-    parameters?: TemplateParam[];
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO agent_shares
-           (id, from_owner, from_email, to_email, to_owner, agent_name, message, blob, status, created_at, source_agent_id, parameters)
-         VALUES (@id, @fromOwner, @fromEmail, @toEmail, @toOwner, @agentName, @message, @blob, 'pending', @createdAt, @sourceAgentId, @parameters)`,
-      )
-      .run({
-        id: s.id, fromOwner: s.fromOwner, fromEmail: s.fromEmail ?? null,
-        toEmail: s.toEmail, toOwner: s.toOwner ?? null, agentName: s.agentName,
-        message: s.message ?? null, blob: s.blob, createdAt: s.createdAt,
-        sourceAgentId: s.sourceAgentId ?? null,
-        parameters: s.parameters ? JSON.stringify(s.parameters) : null,
-      });
+  insertShare(...args: Parameters<InboxStore['insertShare']>) {
+    return this.inbox.insertShare(...args);
   }
-
-  /** A share's template's setup fields, kept once read from its file (the inbox's list, HB-0960). */
-  setShareParameters(id: string, parameters: TemplateParam[]): void {
-    this.db.prepare(`UPDATE agent_shares SET parameters = ? WHERE id = ?`).run(JSON.stringify(parameters), id);
+  setShareParameters(...args: Parameters<InboxStore['setShareParameters']>) {
+    return this.inbox.setShareParameters(...args);
   }
-
-  /**
-   * Pending shares addressed to this owner (by bound owner OR their email),
-   * newest first. `parameters`: its template's setup fields where they were
-   * kept (none kept, or unreadable: undefined). Never the file.
-   * `page`: no more than `limit` of them, from just after `after`, the last
-   * one of the page before by its created_at and id (HB-1167). A position,
-   * not a count of rows: a share sent or settled meanwhile makes the next page
-   * neither repeat one nor skip one. Left out: every one.
-   */
-  listInbox(ownerId: string, email?: string, page?: { limit: number; after?: { createdAt: string; id: string } }): Array<{
-    id: string; fromEmail?: string; agentName: string; message?: string; createdAt: string; parameters?: TemplateParam[];
-  }> {
-    if (!ownerId.startsWith('user-')) return [];
-    // Found through the two indexes (INBOX_ROWS), never a walk of every share:
-    // each row's blob comes before its status, so a scan reads every file.
-    const rows = this.db
-      .prepare(
-        `SELECT id, from_email, agent_name, message, created_at, parameters FROM agent_shares
-         WHERE rowid IN (${INBOX_ROWS})
-           AND (@at IS NULL OR created_at < @at OR (created_at = @at AND id < @id))
-         ORDER BY created_at DESC, id DESC
-         LIMIT @limit`,
-      )
-      .all({
-        owner: ownerId, email: email ?? '\u0000',
-        at: page?.after?.createdAt ?? null, id: page?.after?.id ?? null,
-        limit: page ? Math.max(0, Math.floor(page.limit)) : -1,
-      }) as Array<any>;
-    const kept = (text: string | null): TemplateParam[] | undefined => {
-      if (text == null) return undefined;
-      try { const v: unknown = JSON.parse(text); return Array.isArray(v) ? v as TemplateParam[] : undefined; } catch { return undefined; }
-    };
-    return rows.map((r) => {
-      const parameters = kept(r.parameters);
-      return {
-        id: r.id, fromEmail: r.from_email ?? undefined, agentName: r.agent_name,
-        message: r.message ?? undefined, createdAt: r.created_at, ...(parameters ? { parameters } : {}),
-      };
-    });
+  listInbox(...args: Parameters<InboxStore['listInbox']>) {
+    return this.inbox.listInbox(...args);
   }
-
-  /**
-   * How many shares wait in this owner's inbox (listInbox's, all of them): the
-   * inbox's badge (HB-1167). Each half counted on its own index, as
-   * INBOX_ROWS finds them; the two never hold the same share.
-   */
-  countInbox(ownerId: string, email?: string): number {
-    if (!ownerId.startsWith('user-')) return 0;
-    return (this.db
-      .prepare(
-        `SELECT (SELECT COUNT(*) FROM agent_shares WHERE to_owner = @owner AND status = 'pending')
-              + (SELECT COUNT(*) FROM agent_shares WHERE to_owner IS NULL AND to_email = @email COLLATE NOCASE AND status = 'pending') AS n`,
-      )
-      .get({ owner: ownerId, email: email ?? '\u0000' }) as { n: number }).n;
+  countInbox(...args: Parameters<InboxStore['countInbox']>) {
+    return this.inbox.countInbox(...args);
   }
 
   /** A share the given owner may act on (theirs by owner or unclaimed email). */
@@ -2986,25 +2645,17 @@ export class Store {
       )
       .get(id) as any;
     if (!r || r.status !== 'pending') return undefined;
-    const mine = r.to_owner === ownerId || (r.to_owner == null && email && r.to_email?.toLowerCase() === email.toLowerCase());
+    const mine = r.to_owner === ownerId || (r.to_owner == null && shareEmailMatches(r.to_email, email));
     return mine
       ? { blob: r.blob as Buffer, agentName: r.agent_name, sourceAgentId: r.source_agent_id ?? undefined }
       : undefined;
   }
 
-  /**
-   * Settle a pending share. True when THIS call settled it: two Accepts (a
-   * double-click, two tabs) both passed the pending check and made two
-   * agents, and a Dismiss during an Accept was overwritten (night review).
-   */
-  setShareStatus(id: string, status: 'accepted' | 'dismissed', ownerId: string): boolean {
-    return this.db
-      .prepare(`UPDATE agent_shares SET status = ?, to_owner = COALESCE(to_owner, ?) WHERE id = ? AND status = 'pending'`)
-      .run(status, ownerId, id).changes === 1;
+  setShareStatus(...args: Parameters<InboxStore['setShareStatus']>) {
+    return this.inbox.setShareStatus(...args);
   }
-  /** An Accept that failed after claiming its share puts it back. */
-  reopenShare(id: string): void {
-    this.db.prepare(`UPDATE agent_shares SET status = 'pending' WHERE id = ? AND status = 'accepted'`).run(id);
+  reopenShare(...args: Parameters<InboxStore['reopenShare']>) {
+    return this.inbox.reopenShare(...args);
   }
 
   /** On sign-in, bind any email-addressed pending shares to this owner. */
@@ -3019,6 +2670,7 @@ export class Store {
       .run(ownerId, email.trim()).changes;
   }
 
+  /** Hand the password-mode installation to its first account. Returns the number of rows re-keyed. */
   adoptLocalOwnerData(newOwnerId: string, localOwner = 'dev-owner', opts: { pinned?: boolean } = {}): number {
     if (newOwnerId === localOwner) return 0;
     const adopt = this.db.transaction((owner: string) => {
@@ -3074,15 +2726,15 @@ export class Store {
   }
 
   /**
-   * Was the old owner's data handed over before pins existed? An account that
-   * could have taken it (not `except`) owns an agent, a source or a host. A
-   * member's own (an accounts-mode account that is not the host owner) says
-   * nothing: one who signed in first and added a source did not take the
-   * fleet, and the owner's hand-over is still due.
+   * Before pins, a prior recipient could own an agent, a source or a host.
+   * Ignore the requester, local members and deleted identity-owned agents
+   * kept for usage history when looking for evidence of that hand-over.
    */
   #adoptedAlready(localOwner: string, except?: string): boolean {
     return !!this.db.prepare(
-      `SELECT 1 FROM (SELECT owner_id FROM agents UNION ALL SELECT owner_id FROM ai_profiles UNION ALL SELECT owner_id FROM hosts) o
+      `SELECT 1 FROM (SELECT owner_id FROM agents WHERE state <> 'DELETED' OR owner_id NOT GLOB 'user-*'
+                     UNION ALL SELECT owner_id FROM ai_profiles
+                     UNION ALL SELECT owner_id FROM hosts) o
        WHERE o.owner_id NOT IN (?, ?)
          AND o.owner_id NOT IN (SELECT id FROM local_accounts WHERE host_owner = 0) LIMIT 1`,
     ).get(localOwner, except ?? localOwner);
@@ -3238,7 +2890,7 @@ export class Store {
   installOwner(mode: string, localOwner = 'dev-owner', ownerEmail?: string): string {
     if (mode === 'accounts') {
       const r = this.db.prepare(`SELECT id FROM local_accounts WHERE host_owner = 1 ORDER BY created_at LIMIT 1`).get() as { id: string } | undefined;
-      if (r) return r.id;
+      return r?.id ?? localOwner;
     }
     if (mode === 'password') return localOwner;
     return this.db.transaction(() => {
@@ -3282,35 +2934,29 @@ export class Store {
       a.previousManifest ? JSON.stringify(a.previousManifest) : null, a.installedAt, a.testOk === undefined ? null : a.testOk ? 1 : 0);
   }
 
-  /** `gen`: which request it is (a new one each time it is saved; null: saved before v2.170.0). */
-  getAppPending(agentId: string): { source: string; ref: string; values: Record<string, unknown>; createdAt: string; error?: string; gen: string | null } | undefined {
-    const r = this.db.prepare(`SELECT * FROM agent_app_pending WHERE agent_id = ?`).get(agentId) as Record<string, any> | undefined;
-    return r ? { source: r.source, ref: r.ref, values: JSON.parse(r.vals), createdAt: r.created_at, error: r.error ?? undefined, gen: r.gen ?? null } : undefined;
+  // ---- An app install waiting for its agent: AppPendingStore's (appPendingStore.ts) ----
+  getAppPending(...args: Parameters<AppPendingStore['getAppPending']>) {
+    return this.appPending.getAppPending(...args);
+  }
+  setAppPending(...args: Parameters<AppPendingStore['setAppPending']>) {
+    return this.appPending.setAppPending(...args);
+  }
+  listAppPendingRows(...args: Parameters<AppPendingStore['listAppPendingRows']>) {
+    return this.appPending.listAppPendingRows(...args);
+  }
+  replaceAppPendingValues(...args: Parameters<AppPendingStore['replaceAppPendingValues']>) {
+    return this.appPending.replaceAppPendingValues(...args);
+  }
+  setAppPendingError(...args: Parameters<AppPendingStore['setAppPendingError']>) {
+    return this.appPending.setAppPendingError(...args);
+  }
+  deleteAppPending(...args: Parameters<AppPendingStore['deleteAppPending']>) {
+    return this.appPending.deleteAppPending(...args);
   }
 
-  /** Save the waiting install, replacing any before it; its new `gen`. */
-  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown> }): string {
-    const gen = randomUUID();
-    this.db.prepare(`INSERT INTO agent_app_pending (agent_id, source, ref, vals, created_at, error, gen) VALUES (?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(agent_id) DO UPDATE SET source=excluded.source, ref=excluded.ref, vals=excluded.vals, created_at=excluded.created_at, error=NULL, gen=excluded.gen`)
-      .run(agentId, p.source, p.ref, JSON.stringify(p.values), new Date().toISOString(), gen);
-    return gen;
-  }
-
-  /** Agents with an app waiting to go in that has not failed (the boot sweep runs them). */
+  /** Agents with an app waiting to go in that has not failed (the boot sweep runs them; bootRecovery.ts). */
   listAppPendingAgents(): string[] {
     return (this.db.prepare(`SELECT agent_id FROM agent_app_pending WHERE error IS NULL`).all() as Array<{ agent_id: string }>).map((r) => r.agent_id);
-  }
-
-  /** Every waiting app install, its values as stored (the boot's secrets migration). */
-  listAppPendingRows(): Array<{ agentId: string; source: string; ref: string; vals: string }> {
-    return (this.db.prepare(`SELECT agent_id, source, ref, vals FROM agent_app_pending`).all() as Array<{ agent_id: string; source: string; ref: string; vals: string }>)
-      .map((r) => ({ agentId: r.agent_id, source: r.source, ref: r.ref, vals: r.vals }));
-  }
-
-  /** Its values rewritten, only while the row still holds `was`; its age and error are kept. */
-  replaceAppPendingValues(agentId: string, was: string, values: Record<string, unknown>): boolean {
-    return this.db.prepare(`UPDATE agent_app_pending SET vals = ? WHERE agent_id = ? AND vals = ?`).run(JSON.stringify(values), agentId, was).changes > 0;
   }
 
   /** A one-time migration that runs outside the store (async): has it finished? */
@@ -3320,20 +2966,6 @@ export class Store {
 
   recordStoreMigration(name: string): void {
     this.db.prepare(`INSERT OR IGNORE INTO store_migrations (name, at) VALUES (?, ?)`).run(name, new Date().toISOString());
-  }
-
-  /** With `gen`: only while the row is still that request (a newer one keeps no error of an older run's). */
-  setAppPendingError(agentId: string, error: string | null, gen?: string | null): boolean {
-    return (gen === undefined
-      ? this.db.prepare(`UPDATE agent_app_pending SET error = ? WHERE agent_id = ?`).run(error, agentId)
-      : this.db.prepare(`UPDATE agent_app_pending SET error = ? WHERE agent_id = ? AND gen IS ?`).run(error, agentId, gen)).changes > 0;
-  }
-
-  /** With `gen`: only while the row is still that request. */
-  deleteAppPending(agentId: string, gen?: string | null): boolean {
-    return (gen === undefined
-      ? this.db.prepare(`DELETE FROM agent_app_pending WHERE agent_id = ?`).run(agentId)
-      : this.db.prepare(`DELETE FROM agent_app_pending WHERE agent_id = ? AND gen IS ?`).run(agentId, gen)).changes > 0;
   }
 
   deleteAgentApp(agentId: string): void {
@@ -3569,14 +3201,14 @@ export class Store {
   /**
    * The agent's operation that is not over (queued, running, interrupted or
    * held), if any: what keeps it from being started. A rebuild or a setup
-   * queued or running in this process is not one: its guard is in memory
-   * (the rebuild queue, the busy flag), as it always was — only one a restart
+   * running in this process, or a queued rebuild, is guarded in memory
+   * (the rebuild queue, the busy flag). A queued provision or one a restart
    * cut off (interrupted) counts here (operations.ts, BACKGROUND_KINDS).
    */
   activeOperationFor(agentId: string): OperationRow | undefined {
     const r = this.db
       .prepare(`SELECT * FROM operations WHERE agent_id = ? AND (status IN ('interrupted', 'held')
-          OR (status IN ('queued', 'running') AND kind NOT IN ('rebuild', 'provision')))
+          OR (status = 'queued' AND kind = 'provision') OR (status IN ('queued', 'running') AND kind NOT IN ('rebuild', 'provision')))
         ORDER BY requested_at DESC, rowid DESC LIMIT 1`)
       .get(agentId);
     return r ? operationFromRow(r) : undefined;
@@ -3706,7 +3338,6 @@ export class Store {
     return { id, token, expiresAt };
   }
 
-  /** The owner this token belongs to, or undefined. Records the use. */
   // ---- embed keys: one per agent, for the embedding service's door ----------
   /**
    * A new key for the agent (minted on every build). The old one stays valid
@@ -3749,8 +3380,8 @@ export class Store {
   commitEmbedToken(agentId: string): void {
     this.db.prepare(`UPDATE embed_tokens SET prev_token_hash = NULL WHERE agent_id = ?`).run(agentId);
   }
-  /** Called when archive or delete drops an agent's embed key: the machine whose door had it (routes.ts rewrites that door's file). */
   onEmbedKeyRetired?: (hostId: string | null) => void;
+  readonly embedKeyListeners = new Set<(hostId: string | null) => void>();
   deleteEmbedToken(agentId: string): void {
     this.db.prepare(`DELETE FROM embed_tokens WHERE agent_id = ?`).run(agentId);
   }
@@ -3807,68 +3438,14 @@ export class Store {
     }));
   }
 
-  /**
-   * "Sign out on every device" ends the person's own command-line sign-ins
-   * too (2026-09-30): a 90-day token checks no session epoch, so it outlived
-   * the sign-out it was supposed to be part of. Only full personal tokens —
-   * a peer server's rehost token and the agents' call tokens are plumbing,
-   * and ending them would break moves and consults, not sign anyone out.
-   */
-  revokePersonalCliTokens(ownerId: string): number {
-    return this.db
-      .prepare(`DELETE FROM cli_tokens WHERE owner_id = ? AND agent_id IS NULL AND scope IS NULL`)
-      .run(ownerId).changes;
+  revokePersonalCliTokens(...args: Parameters<AccountStore['revokePersonalCliTokens']>) {
+    return this.accounts.revokePersonalCliTokens(...args);
   }
 
   revokeCliToken(ownerId: string, id: string): boolean {
     return (
       this.db.prepare(`DELETE FROM cli_tokens WHERE id = ? AND owner_id = ? AND agent_id IS NULL`).run(id, ownerId).changes === 1
     );
-  }
-
-  // ---- Management-bot heartbeat ------------------------------------------
-
-  upsertMgmtHeartbeat(
-    ownerId: string,
-    hb: { botUsername: string; mode: string; llm?: string; allowlisted: number },
-  ): void {
-    this.db
-      .prepare(
-        `INSERT INTO mgmt_heartbeat (owner_id, bot_username, mode, llm, allowlisted, seen_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner_id) DO UPDATE SET bot_username = excluded.bot_username,
-           mode = excluded.mode, llm = excluded.llm,
-           allowlisted = excluded.allowlisted, seen_at = excluded.seen_at`,
-      )
-      .run(ownerId, hb.botUsername, hb.mode, hb.llm ?? null, hb.allowlisted, new Date().toISOString());
-  }
-
-  getMgmtHeartbeat(
-    ownerId: string,
-  ): { botUsername: string; mode: string; llm?: string; allowlisted: number; seenAt: string } | undefined {
-    const r = this.db
-      .prepare(`SELECT bot_username, mode, llm, allowlisted, seen_at FROM mgmt_heartbeat WHERE owner_id = ?`)
-      .get(ownerId) as any;
-    if (!r) return undefined;
-    return {
-      botUsername: r.bot_username,
-      mode: r.mode,
-      llm: r.llm ?? undefined,
-      allowlisted: r.allowlisted,
-      seenAt: r.seen_at,
-    };
-  }
-
-  /** Forget a retired management bot, so the app stops offering to manage it. */
-  deleteMgmtHeartbeat(ownerId: string): boolean {
-    return this.db.prepare(`DELETE FROM mgmt_heartbeat WHERE owner_id = ?`).run(ownerId).changes > 0;
-  }
-
-  /** Tokens this owner minted under a label (the legacy bot's, when retiring it). */
-  revokeCliTokensByLabel(ownerId: string, label: string): number {
-    return this.db
-      .prepare(`DELETE FROM cli_tokens WHERE owner_id = ? AND agent_id IS NULL AND label = ?`)
-      .run(ownerId, label).changes;
   }
 
   /** Record that an agent's chat was reset (and how much went with it). */
@@ -3995,70 +3572,20 @@ export class Store {
 
   // ---- Invites -----------------------------------------------------------
 
-  insertInvite(i: {
-    id: string;
-    agentId: string;
-    code: string;
-    role: string;
-    createdBy: string;
-    createdAt: string;
-    expiresAt: string;
-    expectHandle?: string;
-    webChat?: boolean;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO invites (id, agent_id, code, role, created_by, created_at, expires_at, expect_handle, web_chat)
-         VALUES (@id, @agentId, @code, @role, @createdBy, @createdAt, @expiresAt, @expectHandle, @webChat)`,
-      )
-      .run({ ...i, expectHandle: expectedHandle(i.expectHandle) ?? null, webChat: i.webChat ? 1 : 0 });
+  insertInvite(...args: Parameters<MemberStore['insertInvite']>) {
+    return this.members.insertInvite(...args);
   }
 
-  getInviteByCode(code: string):
-    | {
-        id: string;
-        agentId: string;
-        code: string;
-        role: string;
-        expiresAt: string;
-        redeemedAt?: string;
-        expectHandle?: string;
-        webChat: boolean;
-      }
-    | undefined {
-    const r = this.db.prepare(`SELECT * FROM invites WHERE code = ?`).get(code) as any;
-    if (!r) return undefined;
-    return {
-      id: r.id,
-      agentId: r.agent_id,
-      code: r.code,
-      role: r.role,
-      expiresAt: r.expires_at,
-      // Read as it is matched: one kept by an older release as typed (a link) is its name, or names nobody.
-      expectHandle: expectedHandle(r.expect_handle),
-      redeemedAt: r.redeemed_at ?? undefined,
-      webChat: r.web_chat === 1,
-    };
+  getInviteByCode(...args: Parameters<MemberStore['getInviteByCode']>) {
+    return this.members.getInviteByCode(...args);
   }
 
-  /**
-   * Atomically claims a single-use invite. Returns false if already used.
-   * `at`: the redemption's time, which the seat's joined_at shares
-   * (redeemInvite; inviteJoinFor reads them together).
-   */
-  markInviteRedeemed(code: string, redeemedBy: string, at = new Date().toISOString()): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE invites SET redeemed_at = ?, redeemed_by = ?
-         WHERE code = ? AND redeemed_at IS NULL`,
-      )
-      .run(at, redeemedBy, code);
-    return res.changes === 1;
+  markInviteRedeemed(...args: Parameters<MemberStore['markInviteRedeemed']>) {
+    return this.members.markInviteRedeemed(...args);
   }
 
-  /** The ids of the invites to this agent that this person joined by (its knock windows are `knock:<id>`). */
-  inviteIdsRedeemedBy(agentId: string, userId: string): string[] {
-    return (this.db.prepare(`SELECT id FROM invites WHERE agent_id = ? AND redeemed_by = ?`).all(agentId, userId) as Array<{ id: string }>).map((r) => r.id);
+  inviteIdsRedeemedBy(...args: Parameters<MemberStore['inviteIdsRedeemedBy']>) {
+    return this.members.inviteIdsRedeemedBy(...args);
   }
 
   /** Burn every outstanding invite for an agent (used on delete). */
@@ -4177,12 +3704,8 @@ export class Store {
           AND a.state != 'DELETED' AND a.owner_id != ? AND COALESCE(a.ops, 0) = 0 LIMIT 1`, userId, userId);
   }
 
-  /** Turn web chat on or off for an active member. False when there is no such member. */
-  setMembershipWebChat(agentId: string, userId: string, on: boolean): boolean {
-    const res = this.db
-      .prepare(`UPDATE memberships SET web_chat = ? WHERE agent_id = ? AND user_id = ? AND status = 'active'`)
-      .run(on ? 1 : 0, agentId, userId);
-    return res.changes === 1;
+  setMembershipWebChat(...args: Parameters<MemberStore['setMembershipWebChat']>) {
+    return this.members.setMembershipWebChat(...args);
   }
 
   /**
@@ -4246,6 +3769,7 @@ export class Store {
       mountName: r.mount_name,
       hostPath: r.host_path ?? undefined,
       mountAtHostPath: !!r.mount_at_host_path,
+      setupBinding: r.setup_binding == null ? undefined : !!r.setup_binding,
       repoUrl: r.repo_url ?? undefined,
       secretRef: r.secret_ref ?? undefined,
       pubKey: r.pub_key ?? undefined,
@@ -4262,8 +3786,8 @@ export class Store {
   insertDataSource(d: DataSource): void {
     this.db
       .prepare(
-        `INSERT INTO data_sources (id, agent_id, kind, access, mount_name, host_path, mount_at_host_path, repo_url, secret_ref, pub_key, created_at)
-         VALUES (@id, @agentId, @kind, @access, @mountName, @hostPath, @mountAtHostPath, @repoUrl, @secretRef, @pubKey, @createdAt)`,
+        `INSERT INTO data_sources (id, agent_id, kind, access, mount_name, host_path, mount_at_host_path, setup_binding, repo_url, secret_ref, pub_key, created_at)
+         VALUES (@id, @agentId, @kind, @access, @mountName, @hostPath, @mountAtHostPath, @setupBinding, @repoUrl, @secretRef, @pubKey, @createdAt)`,
       )
       .run({
         hostPath: null,
@@ -4272,6 +3796,7 @@ export class Store {
         pubKey: null,
         ...d,
         mountAtHostPath: d.mountAtHostPath ? 1 : 0,
+        setupBinding: d.setupBinding ? 1 : 0,
       });
   }
 
@@ -4356,212 +3881,185 @@ export class Store {
     );
   }
 
-  /** A configured copy's editable state: current values + the raw template
-   *  layer they render into. Set at import; values updated on later edits. */
-  insertProposal(p: { id: string; masterAgentId: string; childAgentId: string; childName: string; text: string }): void {
-    this.db
-      .prepare(
-        `INSERT INTO agent_proposals (id, master_agent_id, child_agent_id, child_name, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(p.id, p.masterAgentId, p.childAgentId, p.childName, p.text, new Date().toISOString());
+  // ---- a child's proposals to its master (memory/proposals.ts) -------------
+  insertProposal(...args: Parameters<MemoryProposalStore['insertProposal']>) {
+    return this.memoryProposals.insertProposal(...args);
+  }
+  listProposals(...args: Parameters<MemoryProposalStore['listProposals']>) {
+    return this.memoryProposals.listProposals(...args);
+  }
+  resolveProposal(...args: Parameters<MemoryProposalStore['resolveProposal']>) {
+    return this.memoryProposals.resolveProposal(...args);
+  }
+  finishProposalMerge(...args: Parameters<MemoryProposalStore['finishProposalMerge']>) {
+    return this.memoryProposals.finishProposalMerge(...args);
+  }
+  reopenProposal(...args: Parameters<MemoryProposalStore['reopenProposal']>) {
+    return this.memoryProposals.reopenProposal(...args);
+  }
+  reopenInterruptedMerges(...args: Parameters<MemoryProposalStore['reopenInterruptedMerges']>) {
+    return this.memoryProposals.reopenInterruptedMerges(...args);
   }
 
-  listProposals(masterAgentId: string): Array<{ id: string; childAgentId: string; childName: string; text: string; createdAt: string }> {
-    return (
-      this.db
-        .prepare(`SELECT * FROM agent_proposals WHERE master_agent_id = ? AND status = 'pending' ORDER BY created_at`)
-        .all(masterAgentId) as any[]
-    ).map((r) => ({ id: r.id, childAgentId: r.child_agent_id, childName: r.child_name, text: r.text, createdAt: r.created_at }));
+  // Existing callers enter through Store. UsageStore owns these operations and their signatures.
+  upsertUsageSnapshot(...args: Parameters<UsageStore['upsertUsageSnapshot']>) {
+    return this.usage.upsertUsageSnapshot(...args);
+  }
+  addUsageSnapshotIfMissing(...args: Parameters<UsageStore['addUsageSnapshotIfMissing']>) {
+    return this.usage.addUsageSnapshotIfMissing(...args);
+  }
+  setUsageUsed(...args: Parameters<UsageStore['setUsageUsed']>) {
+    return this.usage.setUsageUsed(...args);
+  }
+  setUsageCost(...args: Parameters<UsageStore['setUsageCost']>) {
+    return this.usage.setUsageCost(...args);
+  }
+  listUsageSnapshots(...args: Parameters<UsageStore['listUsageSnapshots']>) {
+    return this.usage.listUsageSnapshots(...args);
   }
 
-  /**
-   * A pending proposal resolved: dismissed, or claimed for a merge
-   * ('merging'), which `finishProposalMerge` makes 'merged' once its text is
-   * in the master's playbook. True when it was pending.
-   */
-  resolveProposal(masterAgentId: string, id: string, status: 'merging' | 'dismissed'): boolean {
-    return (
-      this.db
-        .prepare(`UPDATE agent_proposals SET status = ? WHERE id = ? AND master_agent_id = ? AND status = 'pending'`)
-        .run(status, id, masterAgentId).changes === 1
-    );
+  usageCursor(...args: Parameters<UsageStore['usageCursor']>) {
+    return this.usage.usageCursor(...args);
+  }
+  lastOkOn(...args: Parameters<UsageStore['lastOkOn']>) {
+    return this.usage.lastOkOn(...args);
+  }
+  setUsageCursor(...args: Parameters<UsageStore['setUsageCursor']>) {
+    return this.usage.setUsageCursor(...args);
+  }
+  setModelCallOk(...args: Parameters<UsageStore['setModelCallOk']>) {
+    return this.usage.setModelCallOk(...args);
+  }
+  callsThrough(...args: Parameters<UsageStore['callsThrough']>) {
+    return this.usage.callsThrough(...args);
+  }
+  noteUsageOk(...args: Parameters<UsageStore['noteUsageOk']>) {
+    return this.usage.noteUsageOk(...args);
+  }
+  addModelCallHours(...args: Parameters<UsageStore['addModelCallHours']>) {
+    return this.usage.addModelCallHours(...args);
+  }
+  addModelCallSlots(...args: Parameters<UsageStore['addModelCallSlots']>) {
+    return this.usage.addModelCallSlots(...args);
+  }
+  modelCallSlotsFor(...args: Parameters<UsageStore['modelCallSlotsFor']>) {
+    return this.usage.modelCallSlotsFor(...args);
+  }
+  modelCallSlotsForAgents(...args: Parameters<UsageStore['modelCallSlotsForAgents']>) {
+    return this.usage.modelCallSlotsForAgents(...args);
+  }
+  modelCallHoursForAgents(...args: Parameters<UsageStore['modelCallHoursForAgents']>) {
+    return this.usage.modelCallHoursForAgents(...args);
+  }
+  modelCallHoursFor(...args: Parameters<UsageStore['modelCallHoursFor']>) {
+    return this.usage.modelCallHoursFor(...args);
+  }
+  limitHitsForAgent(...args: Parameters<UsageStore['limitHitsForAgent']>) {
+    return this.usage.limitHitsForAgent(...args);
+  }
+  failedSlotsForAgent(...args: Parameters<UsageStore['failedSlotsForAgent']>) {
+    return this.usage.failedSlotsForAgent(...args);
+  }
+  addLimitHit(...args: Parameters<UsageStore['addLimitHit']>) {
+    return this.usage.addLimitHit(...args);
+  }
+  limitHitsFor(...args: Parameters<UsageStore['limitHitsFor']>) {
+    return this.usage.limitHitsFor(...args);
   }
 
-  /** A merge's text is in the master's playbook: 'merging' becomes 'merged'. */
-  finishProposalMerge(masterAgentId: string, id: string): void {
-    this.db
-      .prepare(`UPDATE agent_proposals SET status = 'merged' WHERE id = ? AND master_agent_id = ? AND status = 'merging'`)
-      .run(id, masterAgentId);
+  addTokenSample(...args: Parameters<UsageStore['addTokenSample']>) {
+    return this.usage.addTokenSample(...args);
+  }
+  firstTokenSample(...args: Parameters<UsageStore['firstTokenSample']>) {
+    return this.usage.firstTokenSample(...args);
+  }
+  firstTokenSampleAt(...args: Parameters<UsageStore['firstTokenSampleAt']>) {
+    return this.usage.firstTokenSampleAt(...args);
+  }
+  latestTokenTotalBefore(...args: Parameters<UsageStore['latestTokenTotalBefore']>) {
+    return this.usage.latestTokenTotalBefore(...args);
+  }
+  latestTokenTotal(...args: Parameters<UsageStore['latestTokenTotal']>) {
+    return this.usage.latestTokenTotal(...args);
+  }
+  tokenDeltas(...args: Parameters<UsageStore['tokenDeltas']>) {
+    return this.usage.tokenDeltas(...args);
+  }
+  tokenIncreasesByAgent(...args: Parameters<UsageStore['tokenIncreasesByAgent']>) {
+    return this.usage.tokenIncreasesByAgent(...args);
+  }
+  tokenIncreases(...args: Parameters<UsageStore['tokenIncreases']>) {
+    return this.usage.tokenIncreases(...args);
+  }
+  setAgentTokenRate(...args: Parameters<UsageStore['setAgentTokenRate']>) {
+    return this.usage.setAgentTokenRate(...args);
+  }
+  agentTokenRate(...args: Parameters<UsageStore['agentTokenRate']>) {
+    return this.usage.agentTokenRate(...args);
+  }
+  pruneSourceUsage(...args: Parameters<UsageStore['pruneSourceUsage']>) {
+    return this.usage.pruneSourceUsage(...args);
   }
 
-  /**
-   * At the start: a merge a restart cut off before it finished is waiting
-   * again (HB-0888). Its text may have landed; the merge's mark in the
-   * playbook keeps a retry from appending it twice. How many there were.
-   */
-  reopenInterruptedMerges(): number {
-    return this.db.prepare(`UPDATE agent_proposals SET status = 'pending' WHERE status = 'merging'`).run().changes;
+  setCostDays(...args: Parameters<UsageStore['setCostDays']>) {
+    return this.usage.setCostDays(...args);
+  }
+  unpricedBetween(...args: Parameters<UsageStore['unpricedBetween']>) {
+    return this.usage.unpricedBetween(...args);
+  }
+  costBetween(...args: Parameters<UsageStore['costBetween']>) {
+    return this.usage.costBetween(...args);
+  }
+  pruneCostDays(...args: Parameters<UsageStore['pruneCostDays']>) {
+    return this.usage.pruneCostDays(...args);
+  }
+  addPracticeUsage(...args: Parameters<UsageStore['addPracticeUsage']>) {
+    return this.usage.addPracticeUsage(...args);
+  }
+  practiceUsageFor(...args: Parameters<UsageStore['practiceUsageFor']>) {
+    return this.usage.practiceUsageFor(...args);
   }
 
-  // ---- usage snapshots (fleet cost/usage trend) ---------------------------
-
-  upsertUsageSnapshot(ownerId: string, s: {
-    day: string; totalTokens: number; byBilling: Record<string, number>;
-    costLow?: number | null; costHigh?: number | null;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO usage_snapshots (owner_id, day, total_tokens, by_billing, cost_low, cost_high, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner_id, day) DO UPDATE SET
-           total_tokens = excluded.total_tokens, by_billing = excluded.by_billing,
-           cost_low = COALESCE(excluded.cost_low, usage_snapshots.cost_low),
-           cost_high = COALESCE(excluded.cost_high, usage_snapshots.cost_high), captured_at = excluded.captured_at
-         WHERE excluded.total_tokens >= usage_snapshots.total_tokens`,
-      )
-      .run(ownerId, s.day, Math.round(s.totalTokens), JSON.stringify(s.byBilling),
-        s.costLow ?? null, s.costHigh ?? null, new Date().toISOString());
+  openTokenIncident(...args: Parameters<UsageStore['openTokenIncident']>) {
+    return this.usage.openTokenIncident(...args);
+  }
+  updateTokenIncident(...args: Parameters<UsageStore['updateTokenIncident']>) {
+    return this.usage.updateTokenIncident(...args);
+  }
+  clearTokenIncident(...args: Parameters<UsageStore['clearTokenIncident']>) {
+    return this.usage.clearTokenIncident(...args);
+  }
+  reopenTokenIncident(...args: Parameters<UsageStore['reopenTokenIncident']>) {
+    return this.usage.reopenTokenIncident(...args);
+  }
+  markTokenIncidentTold(...args: Parameters<UsageStore['markTokenIncidentTold']>) {
+    return this.usage.markTokenIncidentTold(...args);
+  }
+  listTokenIncidents(...args: Parameters<UsageStore['listTokenIncidents']>) {
+    return this.usage.listTokenIncidents(...args);
+  }
+  getTokenIncident(...args: Parameters<UsageStore['getTokenIncident']>) {
+    return this.usage.getTokenIncident(...args);
+  }
+  tokenIncidentsToldSince(...args: Parameters<UsageStore['tokenIncidentsToldSince']>) {
+    return this.usage.tokenIncidentsToldSince(...args);
+  }
+  pruneTokenIncidents(...args: Parameters<UsageStore['pruneTokenIncidents']>) {
+    return this.usage.pruneTokenIncidents(...args);
+  }
+  addUsageAlert(...args: Parameters<UsageStore['addUsageAlert']>) {
+    return this.usage.addUsageAlert(...args);
+  }
+  markUsageAlertTold(...args: Parameters<UsageStore['markUsageAlertTold']>) {
+    return this.usage.markUsageAlertTold(...args);
+  }
+  usageAlertsSince(...args: Parameters<UsageStore['usageAlertsSince']>) {
+    return this.usage.usageAlertsSince(...args);
+  }
+  dismissUsageAlerts(...args: Parameters<UsageStore['dismissUsageAlerts']>) {
+    return this.usage.dismissUsageAlerts(...args);
   }
 
-  /** A day's snapshot, only if it has none yet (an existing one is never replaced). */
-  addUsageSnapshotIfMissing(ownerId: string, s: { day: string; totalTokens: number; byBilling: Record<string, number> }): void {
-    this.db.prepare(`INSERT OR IGNORE INTO usage_snapshots (owner_id, day, total_tokens, by_billing, cost_low, cost_high, captured_at) VALUES (?, ?, ?, ?, NULL, NULL, ?)`)
-      .run(ownerId, s.day, Math.round(s.totalTokens), JSON.stringify(s.byBilling), new Date().toISOString());
-  }
-
-  // ---- AI-source usage ---------------------------------------------------------
-  usageCursor(agentId: string): { lastTs: string; lastOk?: string; lastLimited?: string; lastOkProfile?: string } | undefined {
-    const r = this.db.prepare(`SELECT last_ts, last_ok, last_limited, last_ok_profile FROM usage_cursor WHERE agent_id = ?`).get(agentId) as
-      { last_ts: string; last_ok: string | null; last_limited: string | null; last_ok_profile: string | null } | undefined;
-    return r ? { lastTs: r.last_ts, lastOk: r.last_ok ?? undefined, lastLimited: r.last_limited ?? undefined, lastOkProfile: r.last_ok_profile ?? undefined } : undefined;
-  }
-  /**
-   * The agent's newest success ON this source: one from before a switch is
-   * not (#114). A success recorded before the source was kept counts (legacy),
-   * unless `strict`: asked of a source the agent is no longer on, it could
-   * have been any source's.
-   */
-  lastOkOn(agentId: string, profileId: string, strict = false): string | undefined {
-    return lastOkFrom(this.usageCursor(agentId), profileId, strict);
-  }
-  setUsageCursor(agentId: string, lastTs: string, lastOk?: string, lastLimited?: string, profileId?: string): void {
-    this.db.prepare(
-      `INSERT INTO usage_cursor (agent_id, last_ts, last_ok, last_limited, last_ok_profile) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(agent_id) DO UPDATE SET last_ts = excluded.last_ts,
-         last_ok_profile = CASE WHEN excluded.last_ok IS NULL THEN usage_cursor.last_ok_profile ELSE excluded.last_ok_profile END,
-         last_ok = COALESCE(excluded.last_ok, usage_cursor.last_ok),
-         last_limited = COALESCE(excluded.last_limited, usage_cursor.last_limited)`,
-    ).run(agentId, lastTs, lastOk ?? null, lastLimited ?? null, lastOk ? profileId ?? null : null);
-  }
-  /**
-   * Successful calls from the transcripts, as absolute counts: each slot
-   * (and each hour, summed from its slots) from `fromSlot` on is set, not
-   * added to, so a reading can be repeated. The first time for an agent
-   * (`replaceAll`) its log-derived ok counts are cleared everywhere first:
-   * those missed every call under a second.
-   */
-  setModelCallOk(agentId: string, profileId: string, okBySlot: Map<string, number>, fromSlot: string, replaceAll: boolean): void {
-    const fromHour = fromSlot.slice(0, 13);
-    const hours = new Map<string, number>();
-    for (const [sl, n] of okBySlot) if (sl.slice(0, 13) >= fromHour) hours.set(sl.slice(0, 13), (hours.get(sl.slice(0, 13)) ?? 0) + n);
-    const slotUp = this.db.prepare(`INSERT INTO model_call_slots (agent_id, profile_id, slot, ok) VALUES (?, ?, ?, ?)
-      ON CONFLICT(agent_id, profile_id, slot) DO UPDATE SET ok = excluded.ok`);
-    const hourUp = this.db.prepare(`INSERT INTO model_call_hours (agent_id, profile_id, hour, ok) VALUES (?, ?, ?, ?)
-      ON CONFLICT(agent_id, profile_id, hour) DO UPDATE SET ok = excluded.ok`);
-    let newest = fromSlot;
-    this.db.transaction(() => {
-      if (replaceAll) {
-        this.db.prepare(`UPDATE model_call_slots SET ok = 0 WHERE agent_id = ?`).run(agentId);
-        this.db.prepare(`UPDATE model_call_hours SET ok = 0 WHERE agent_id = ?`).run(agentId);
-      } else {
-        // Slots in the rewritten range that no longer have calls go to zero on this source.
-        this.db.prepare(`UPDATE model_call_slots SET ok = 0 WHERE agent_id = ? AND profile_id = ? AND slot >= ?`).run(agentId, profileId, fromHour);
-        this.db.prepare(`UPDATE model_call_hours SET ok = 0 WHERE agent_id = ? AND profile_id = ? AND hour >= ?`).run(agentId, profileId, fromHour);
-      }
-      for (const [sl, n] of okBySlot) if (sl >= fromHour) { slotUp.run(agentId, profileId, sl, n); if (sl > newest) newest = sl; }
-      for (const [h, n] of hours) hourUp.run(agentId, profileId, h, n);
-      this.db.prepare(`INSERT INTO usage_calls_through (agent_id, slot) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET slot = excluded.slot`).run(agentId, newest);
-    })();
-  }
-  /** The newest slot an agent's transcript call counts were written through, if ever. */
-  callsThrough(agentId: string): string | undefined {
-    return (this.db.prepare(`SELECT slot FROM usage_calls_through WHERE agent_id = ?`).get(agentId) as { slot: string } | undefined)?.slot;
-  }
-  /** A success seen in the transcripts: the source is answering (moves last_ok forward only). */
-  noteUsageOk(agentId: string, at: string, profileId?: string): void {
-    this.db.prepare(`UPDATE usage_cursor SET last_ok = ?, last_ok_profile = ? WHERE agent_id = ? AND (last_ok IS NULL OR last_ok < ?)`).run(at, profileId ?? null, agentId, at);
-  }
-  addModelCallHours(agentId: string, profileId: string, buckets: Map<string, { ok: number; limited: number; failed: number }>): void {
-    const up = this.db.prepare(
-      `INSERT INTO model_call_hours (agent_id, profile_id, hour, ok, limited, failed) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(agent_id, profile_id, hour) DO UPDATE SET
-         ok = ok + excluded.ok, limited = limited + excluded.limited, failed = failed + excluded.failed`,
-    );
-    this.db.transaction(() => { for (const [h, b] of buckets) up.run(agentId, profileId, h, b.ok, b.limited, b.failed); })();
-  }
-  addModelCallSlots(agentId: string, profileId: string, buckets: Map<string, { ok: number; limited: number; failed: number }>): void {
-    const up = this.db.prepare(
-      `INSERT INTO model_call_slots (agent_id, profile_id, slot, ok, limited, failed) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(agent_id, profile_id, slot) DO UPDATE SET
-         ok = ok + excluded.ok, limited = limited + excluded.limited, failed = failed + excluded.failed`,
-    );
-    this.db.transaction(() => { for (const [sl, b] of buckets) up.run(agentId, profileId, sl, b.ok, b.limited, b.failed); })();
-  }
-  modelCallSlotsFor(profileId: string, fromSlot: string): Array<{ agentId: string; slot: string; ok: number; limited: number; failed: number }> {
-    return (this.db.prepare(`SELECT agent_id, slot, ok, limited, failed FROM model_call_slots WHERE profile_id = ? AND slot >= ?`).all(profileId, fromSlot) as
-      Array<{ agent_id: string; slot: string; ok: number; limited: number; failed: number }>).map((r) => ({ agentId: r.agent_id, slot: r.slot, ok: r.ok, limited: r.limited, failed: r.failed }));
-  }
-  /** Calls in five-minute slots for a set of agents (any source), from `fromSlot`. */
-  modelCallSlotsForAgents(agentIds: Set<string>, fromSlot: string): Array<{ agentId: string; slot: string; ok: number; limited: number; failed: number }> {
-    if (!agentIds.size) return [];
-    return (this.db.prepare(`SELECT agent_id, slot, ok, limited, failed FROM model_call_slots WHERE slot >= ? AND agent_id IN (${[...agentIds].map(() => '?').join(',')})`).all(fromSlot, ...agentIds) as
-      Array<{ agent_id: string; slot: string; ok: number; limited: number; failed: number }>).map((r) => ({ agentId: r.agent_id, slot: r.slot, ok: r.ok, limited: r.limited, failed: r.failed }));
-  }
-  /** Calls per hour for a set of agents (any source), from `fromHour`. */
-  modelCallHoursForAgents(agentIds: Set<string>, fromHour: string): Array<{ agentId: string; hour: string; ok: number; limited: number; failed: number }> {
-    if (!agentIds.size) return [];
-    return (this.db.prepare(`SELECT agent_id, hour, ok, limited, failed FROM model_call_hours WHERE hour >= ? AND agent_id IN (${[...agentIds].map(() => '?').join(',')})`).all(fromHour, ...agentIds) as
-      Array<{ agent_id: string; hour: string; ok: number; limited: number; failed: number }>).map((r) => ({ agentId: r.agent_id, hour: r.hour, ok: r.ok, limited: r.limited, failed: r.failed }));
-  }
-  /**
-   * Tokens consumed per sample since `fromIso`, per agent: each sample's rise
-   * over the previous one (a drop counts nothing: see tokenRise), stamped
-   * with the sample's time and the previous one's (`prevAt`: the rise
-   * happened somewhere between them) — what a usage chart bins by period.
-   */
-  tokenDeltas(agentIds: Set<string>, fromIso: string): Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string }> {
-    if (!agentIds.size) return [];
-    const rows = this.db.prepare(
-      `SELECT agent_id, profile_id, at, total FROM token_samples WHERE agent_id IN (${[...agentIds].map(() => '?').join(',')})
-         AND at >= ${BASELINE_AT}
-       ORDER BY agent_id, at`,
-    ).all(...agentIds, fromIso, fromIso, fromIso) as Array<{ agent_id: string; profile_id: string | null; at: string; total: number }>;
-    const out: Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string }> = [];
-    let prev: (typeof rows)[number] | undefined;
-    for (const r of rows) {
-      if (zeroAfterReading(prev, r)) continue;
-      if (prev && prev.agent_id === r.agent_id && r.at >= fromIso) {
-        const d = tokenRise(prev.total, r.total);
-        // The source the reading was taken on: what those tokens were billed to.
-        if (d > 0) out.push({ agentId: r.agent_id, at: r.at, delta: d, prevAt: prev.at, ...(r.profile_id ? { profileId: r.profile_id } : {}) });
-      }
-      prev = r;
-    }
-    // Its practice runs, which its transcripts do not hold (HB-0933): spent at the run's time, on its source.
-    const practice = this.practiceUsageFor(agentIds, fromIso);
-    if (!practice.length) return out;
-    for (const p of practice) {
-      const d = p.input + p.output + p.cacheRead + p.cacheWrite;
-      if (d > 0) out.push({ agentId: p.agentId, at: p.at, delta: d, prevAt: p.at, ...(p.profileId ? { profileId: p.profileId } : {}) });
-    }
-    return out.sort((x, y) => (x.agentId < y.agentId ? -1 : x.agentId > y.agentId ? 1 : x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
-  }
-  setAgentTokenRate(agentId: string, usdPerToken: number, partial: boolean, at: string): void {
-    this.db.prepare(`INSERT INTO agent_token_rates (agent_id, usd_per_token, partial, at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(agent_id) DO UPDATE SET usd_per_token = excluded.usd_per_token, partial = excluded.partial, at = excluded.at`)
-      .run(agentId, usdPerToken, partial ? 1 : 0, at);
-  }
   setModelProfile(agentId: string, profile: unknown, at: string): void {
     this.db.prepare(`INSERT INTO agent_model_profiles (agent_id, profile, at) VALUES (?, ?, ?)
       ON CONFLICT(agent_id) DO UPDATE SET profile = excluded.profile, at = excluded.at`).run(agentId, JSON.stringify(profile), at);
@@ -4576,65 +4074,41 @@ export class Store {
     return out;
   }
   // ---- the model-change ledger (modelLedger.ts) ---------------------------
-  /** False when a row with this id is already there (a backfill run twice). */
-  addModelChange(c: ModelChangeRow): boolean {
-    return this.db.prepare(
-      `INSERT OR IGNORE INTO model_changes (id, agent_id, owner_id, from_model, to_model, profile_id, at, by, via, source, why, proposal_id, approx, before, outcome)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-    ).run(c.id, c.agentId, c.ownerId, c.from ?? null, c.to, c.profileId ?? null, c.at, c.by, c.via, c.source, c.why ?? null, c.proposalId ?? null,
-      c.approx ? 1 : 0, c.before ? JSON.stringify(c.before) : null).changes === 1;
+  addModelChange(...args: Parameters<ModelLedgerStore['addModelChange']>) {
+    return this.modelLedger.addModelChange(...args);
+  }
+  listModelChanges(...args: Parameters<ModelLedgerStore['listModelChanges']>) {
+    return this.modelLedger.listModelChanges(...args);
+  }
+  getModelChange(...args: Parameters<ModelLedgerStore['getModelChange']>) {
+    return this.modelLedger.getModelChange(...args);
+  }
+  nextModelChange(...args: Parameters<ModelLedgerStore['nextModelChange']>) {
+    return this.modelLedger.nextModelChange(...args);
+  }
+  modelChangeForProposal(...args: Parameters<ModelLedgerStore['modelChangeForProposal']>) {
+    return this.modelLedger.modelChangeForProposal(...args);
+  }
+  setModelChangeOutcome(...args: Parameters<ModelLedgerStore['setModelChangeOutcome']>) {
+    return this.modelLedger.setModelChangeOutcome(...args);
+  }
+  setModelChangeBefore(...args: Parameters<ModelLedgerStore['setModelChangeBefore']>) {
+    return this.modelLedger.setModelChangeBefore(...args);
+  }
+  claimModelChangeGuard(...args: Parameters<ModelLedgerStore['claimModelChangeGuard']>) {
+    return this.modelLedger.claimModelChangeGuard(...args);
+  }
+  pruneModelChanges(...args: Parameters<ModelLedgerStore['pruneModelChanges']>) {
+    return this.modelLedger.pruneModelChanges(...args);
   }
   /**
-   * One owner's changes (newest first), or every owner's with ownerId undefined.
-   * `unguarded`: only those the quality guard has still to look at (an old
-   * model, no claim yet), picked before the limit so the ones it is done with
-   * cannot fill it (HB-1001).
+   * The guard's card for this change filed again (File it again, HB-1053): the ledger names the new card. True when it moved.
+   * The management cards' (orchestrator/ops/mgmtCards.ts), so it stays here while the rest of the ledger is ModelLedgerStore's.
    */
-  listModelChanges(opts: { ownerId?: string; agentId?: string; outcomes?: string[]; sinceIso?: string; unguarded?: boolean; limit?: number } = {}): ModelChangeRow[] {
-    const where: string[] = []; const args: unknown[] = [];
-    if (opts.unguarded) where.push('guard_proposal_id IS NULL AND from_model IS NOT NULL');
-    if (opts.ownerId !== undefined) { where.push('owner_id = ?'); args.push(opts.ownerId); }
-    if (opts.agentId !== undefined) { where.push('agent_id = ?'); args.push(opts.agentId); }
-    if (opts.outcomes?.length) { where.push(`outcome IN (SELECT value FROM json_each(?))`); args.push(JSON.stringify(opts.outcomes)); }
-    if (opts.sinceIso) { where.push('at >= ?'); args.push(opts.sinceIso); }
-    const rows = this.db.prepare(`SELECT * FROM model_changes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC, rowid DESC LIMIT ?`)
-      .all(...args, Math.max(1, Math.min(opts.limit ?? 500, 5000))) as any[];
-    return rows.map(rowToModelChange);
-  }
-  getModelChange(id: string): ModelChangeRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM model_changes WHERE id = ?`).get(id) as any;
-    return r ? rowToModelChange(r) : undefined;
-  }
-  /** The agent's change right after this one (by time, then as recorded), whatever the ledger holds of it (HB-1013). */
-  nextModelChange(id: string): ModelChangeRow | undefined {
-    const r = this.db.prepare(
-      `SELECT n.* FROM model_changes c JOIN model_changes n ON n.agent_id = c.agent_id AND (n.at > c.at OR (n.at = c.at AND n.rowid > c.rowid))
-       WHERE c.id = ? ORDER BY n.at, n.rowid LIMIT 1`,
-    ).get(id) as any;
-    return r ? rowToModelChange(r) : undefined;
-  }
-  /** Any change of this agent's from a proposal: a backfill's "already recorded". */
-  modelChangeForProposal(proposalId: string): ModelChangeRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM model_changes WHERE proposal_id = ? ORDER BY at LIMIT 1`).get(proposalId) as any;
-    return r ? rowToModelChange(r) : undefined;
-  }
-  setModelChangeOutcome(id: string, outcome: string, after: unknown, reasons: string[], at: string): void {
-    this.db.prepare(`UPDATE model_changes SET outcome = ?, after = ?, reasons = ?, outcome_at = ? WHERE id = ?`)
-      .run(outcome, after === undefined ? null : JSON.stringify(after), JSON.stringify(reasons), at, id);
-  }
-  /** Better figures for the old model than a backfill could have (its hour buckets, read later). */
-  setModelChangeBefore(id: string, before: unknown): void {
-    this.db.prepare(`UPDATE model_changes SET before = ? WHERE id = ?`).run(JSON.stringify(before), id);
-  }
-  /** Once per change: false when a guard card was already filed for it. */
-  claimModelChangeGuard(id: string, proposalId: string): boolean {
-    return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = ? WHERE id = ? AND guard_proposal_id IS NULL`).run(proposalId, id).changes === 1;
-  }
-  /** The guard's card for this change filed again (File it again, HB-1053): the ledger names the new card. True when it moved. */
   moveModelChangeGuard(id: string, from: string, to: string): boolean {
     return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = ? WHERE id = ? AND guard_proposal_id = ?`).run(to, id, from).changes === 1;
   }
-  /** Confirmed set_model cards (the start-up backfill reads them; a week is all the table keeps). */
+  /** Confirmed set_model cards, for the start-up backfill (a week is all the table keeps); the cards' table, so not ModelLedgerStore's. */
   confirmedModelProposals(): Array<{ id: string; ownerId: string; record: unknown; outcome?: string; resolvedAtMs?: number }> {
     const rows = this.db.prepare(`SELECT id, owner_id, record, outcome, resolved_at_ms FROM mgmt_proposals WHERE status = 'confirmed' ORDER BY resolved_at_ms`)
       .all() as Array<{ id: string; owner_id: string; record: string; outcome: string | null; resolved_at_ms: number | null }>;
@@ -4642,10 +4116,6 @@ export class Store {
       const record = safeJson<{ tool?: string } | undefined>(r.record, undefined);
       return record?.tool === 'set_model' ? [{ id: r.id, ownerId: r.owner_id, record, outcome: r.outcome ?? undefined, resolvedAtMs: r.resolved_at_ms ?? undefined }] : [];
     });
-  }
-  /** Ledger rows older than about 13 months go: the savings view counts months, not years. */
-  pruneModelChanges(beforeIso: string): number {
-    return this.db.prepare(`DELETE FROM model_changes WHERE at < ?`).run(beforeIso).changes;
   }
 
   /** `afterCopy`: recorded after the copy its volume was last replaced by, and not looked for since (matchManagedCronsToCopy). */
@@ -4704,44 +4174,27 @@ export class Store {
       .map((r) => ({ agentId: r.agent_id, path: r.path, at: r.at }));
   }
 
-  /** The agent's tasks made quiet for want of a recipient (crons.ts retargetImplicitCrons). */
-  quietedCrons(agentId: string): string[] {
-    return (this.db.prepare(`SELECT job_id FROM cron_quieted WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string }>).map((r) => r.job_id);
+  // ---- a schedule's quiet marks and phone notes: CronMarkStore's (cronMarkStore.ts) ----
+  quietedCrons(...args: Parameters<CronMarkStore['quietedCrons']>) {
+    return this.cronMarks.quietedCrons(...args);
   }
-  /** One task made quiet when it was created, for want of a recipient (crons.ts addCron). */
-  addQuietedCron(agentId: string, jobId: string, at: string): void {
-    this.db.prepare(`INSERT OR IGNORE INTO cron_quieted (agent_id, job_id, at) VALUES (?, ?, ?)`).run(agentId, jobId, at);
+  addQuietedCron(...args: Parameters<CronMarkStore['addQuietedCron']>) {
+    return this.cronMarks.addQuietedCron(...args);
   }
-  /**
-   * Replace that set: what a repair pass says is still waiting. `from`: the set
-   * the pass started from; only those it settled come off, so a task made quiet
-   * while it ran stays remembered (regression audit, 2026-10-22).
-   */
-  setQuietedCrons(agentId: string, jobIds: readonly string[], at: string, from?: readonly string[]): void {
-    this.db.transaction(() => {
-      const keep = new Set(jobIds);
-      for (const id of from ?? this.quietedCrons(agentId)) if (!keep.has(id)) this.db.prepare(`DELETE FROM cron_quieted WHERE agent_id = ? AND job_id = ?`).run(agentId, id);
-      for (const id of keep) this.db.prepare(`INSERT OR IGNORE INTO cron_quieted (agent_id, job_id, at) VALUES (?, ?, ?)`).run(agentId, id, at);
-    })();
+  setQuietedCrons(...args: Parameters<CronMarkStore['setQuietedCrons']>) {
+    return this.cronMarks.setQuietedCrons(...args);
   }
-
-  /** The agent's tasks whose runs are told on the owner's phone (HB-0537, taskNotes.ts). */
-  cronNotes(agentId: string): Array<{ jobId: string; sinceMs: number; seenRunMs?: number }> {
-    return (this.db.prepare(`SELECT job_id, since_ms, seen_run_ms FROM cron_notes WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string; since_ms: number; seen_run_ms: number | null }>)
-      .map((r) => ({ jobId: r.job_id, sinceMs: r.since_ms, ...(r.seen_run_ms !== null ? { seenRunMs: r.seen_run_ms } : {}) }));
+  cronNotes(...args: Parameters<CronMarkStore['cronNotes']>) {
+    return this.cronMarks.cronNotes(...args);
   }
-  /** Agents with any such task: the quick pass looks only at those. */
-  agentsWithCronNotes(): Set<string> {
-    return new Set((this.db.prepare(`SELECT DISTINCT agent_id FROM cron_notes`).all() as Array<{ agent_id: string }>).map((r) => r.agent_id));
+  agentsWithCronNotes(...args: Parameters<CronMarkStore['agentsWithCronNotes']>) {
+    return this.cronMarks.agentsWithCronNotes(...args);
   }
-  /** On: told from runs after `sinceMs` (already on, it keeps what it had). Off: forgotten. */
-  setCronNote(agentId: string, jobId: string, on: boolean, sinceMs: number): void {
-    if (on) this.db.prepare(`INSERT OR IGNORE INTO cron_notes (agent_id, job_id, since_ms) VALUES (?, ?, ?)`).run(agentId, jobId, sinceMs);
-    else this.db.prepare(`DELETE FROM cron_notes WHERE agent_id = ? AND job_id = ?`).run(agentId, jobId);
+  setCronNote(...args: Parameters<CronMarkStore['setCronNote']>) {
+    return this.cronMarks.setCronNote(...args);
   }
-  /** That run has been told (or was not one to tell): never again. */
-  markCronNoted(agentId: string, jobId: string, runMs: number): void {
-    this.db.prepare(`UPDATE cron_notes SET seen_run_ms = ? WHERE agent_id = ? AND job_id = ?`).run(runMs, agentId, jobId);
+  markCronNoted(...args: Parameters<CronMarkStore['markCronNoted']>) {
+    return this.cronMarks.markCronNoted(...args);
   }
 
   // ---- token health, loops and the token ledger (tokenHealth.ts, tokenWatch.ts, compaction.ts) ----
@@ -4785,47 +4238,6 @@ export class Store {
       if (d && typeof d.from === 'string') out.push({ to: r.agent_id, from: d.from, at: r.at });
     }
     return out;
-  }
-  openTokenIncident(i: TokenIncidentRow): void {
-    this.db.prepare(`INSERT INTO token_incidents (id, agent_id, owner_id, kind, key, opened_at, updated_at, cleared_at, told_at, count, first_at, last_at, text, fix)
-      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`)
-      .run(i.id, i.agentId, i.ownerId, i.kind, i.key, i.openedAt, i.updatedAt, i.count, i.firstAt ?? null, i.lastAt ?? null, i.text, i.fix ?? null);
-  }
-  updateTokenIncident(id: string, p: { updatedAt: string; count: number; firstAt?: string; lastAt?: string; text: string; fix?: string }): void {
-    this.db.prepare(`UPDATE token_incidents SET updated_at = ?, count = ?, first_at = ?, last_at = ?, text = ?, fix = ? WHERE id = ?`)
-      .run(p.updatedAt, p.count, p.firstAt ?? null, p.lastAt ?? null, p.text, p.fix ?? null, id);
-  }
-  clearTokenIncident(id: string, at: string): void {
-    this.db.prepare(`UPDATE token_incidents SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL`).run(at, id);
-  }
-  reopenTokenIncident(id: string): void {
-    this.db.prepare(`UPDATE token_incidents SET cleared_at = NULL WHERE id = ?`).run(id);
-  }
-  markTokenIncidentTold(id: string, at: string): void {
-    this.db.prepare(`UPDATE token_incidents SET told_at = ? WHERE id = ?`).run(at, id);
-  }
-  /** Newest first. open = only those not cleared; sinceIso = still open, or opened or cleared since. */
-  listTokenIncidents(opts: { ownerId?: string; agentIds?: string[]; open?: boolean; sinceIso?: string; limit?: number } = {}): TokenIncidentRow[] {
-    const where: string[] = []; const args: unknown[] = [];
-    if (opts.ownerId) { where.push('owner_id = ?'); args.push(opts.ownerId); }
-    if (opts.agentIds) { where.push('agent_id IN (SELECT value FROM json_each(?))'); args.push(JSON.stringify(opts.agentIds)); }
-    if (opts.open) where.push('cleared_at IS NULL');
-    if (opts.sinceIso) { where.push('(cleared_at IS NULL OR cleared_at >= ? OR opened_at >= ?)'); args.push(opts.sinceIso, opts.sinceIso); }
-    const rows = this.db.prepare(`SELECT * FROM token_incidents ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY opened_at DESC LIMIT ?`)
-      .all(...args, Math.min(Math.max(1, opts.limit ?? 200), 2000)) as any[];
-    return rows.map(rowToIncident);
-  }
-  /** One incident by its id, open or cleared, however many came after it (HB-1004). */
-  getTokenIncident(id: string): TokenIncidentRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM token_incidents WHERE id = ?`).get(id) as any;
-    return r ? rowToIncident(r) : undefined;
-  }
-  /** Incidents told to this owner since a time (the watcher's hourly cap). */
-  tokenIncidentsToldSince(ownerId: string, sinceIso: string): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS n FROM token_incidents WHERE owner_id = ? AND told_at >= ?`).get(ownerId, sinceIso) as { n: number }).n;
-  }
-  pruneTokenIncidents(beforeIso: string): number {
-    return this.db.prepare(`DELETE FROM token_incidents WHERE cleared_at IS NOT NULL AND cleared_at < ?`).run(beforeIso).changes;
   }
   getContextCap(agentId: string): { tokens?: number; appliedModel?: string; appliedAt?: string; setAt: string } | undefined {
     const r = this.db.prepare(`SELECT tokens, applied_model, applied_at, set_at FROM agent_context_caps WHERE agent_id = ?`).get(agentId) as
@@ -4874,81 +4286,17 @@ export class Store {
       ON CONFLICT(scope) DO UPDATE SET owner_id = excluded.owner_id, usd = excluded.usd, at_limit = excluded.at_limit, set_at = excluded.set_at, set_by = excluded.set_by`)
       .run(scope, ownerId, usd, atLimit, at, by ?? null);
   }
-  /**
-   * An agent's cost per day. `partialDay`: the day the read's window starts
-   * in, which it saw only part of: kept at the larger of the two.
-   * `unpriced`: that day's tokens on models with no known price.
-   */
-  setCostDays(agentId: string, days: Map<string, number>, partialDay?: string, unpriced?: Map<string, number>): void {
-    const put = this.db.prepare(`INSERT INTO agent_cost_days (agent_id, day, usd, unpriced_tokens) VALUES (?, ?, ?, ?) ON CONFLICT(agent_id, day) DO UPDATE SET usd = excluded.usd, unpriced_tokens = excluded.unpriced_tokens`);
-    const max = this.db.prepare(`INSERT INTO agent_cost_days (agent_id, day, usd, unpriced_tokens) VALUES (?, ?, ?, ?) ON CONFLICT(agent_id, day) DO UPDATE SET usd = MAX(usd, excluded.usd), unpriced_tokens = MAX(unpriced_tokens, excluded.unpriced_tokens)`);
-    this.db.transaction(() => { for (const [day, usd] of days) (day === partialDay ? max : put).run(agentId, day, usd, unpriced?.get(day) ?? 0); })();
+  addBudgetMark(...args: Parameters<BudgetStore['addBudgetMark']>) {
+    return this.budgets.addBudgetMark(...args);
   }
-  /**
-   * Each agent's tokens over [fromDay, toDay] on models with no known price;
-   * only agents that have any. Its practice runs' count too (HB-0933).
-   */
-  unpricedBetween(fromDay: string, toDay: string, agentIds?: string[]): Map<string, number> {
-    const days = `(SELECT agent_id, day, unpriced_tokens FROM agent_cost_days UNION ALL SELECT agent_id, day, unpriced_tokens FROM practice_usage)`;
-    const rows = (agentIds
-      ? this.db.prepare(`SELECT agent_id, SUM(unpriced_tokens) AS tokens FROM ${days} WHERE day >= ? AND day <= ? AND agent_id IN (SELECT value FROM json_each(?)) GROUP BY agent_id HAVING tokens > 0`).all(fromDay, toDay, JSON.stringify(agentIds))
-      : this.db.prepare(`SELECT agent_id, SUM(unpriced_tokens) AS tokens FROM ${days} WHERE day >= ? AND day <= ? GROUP BY agent_id HAVING tokens > 0`).all(fromDay, toDay)) as Array<{ agent_id: string; tokens: number }>;
-    return new Map(rows.map((r) => [r.agent_id, r.tokens]));
+  markBudgetTold(...args: Parameters<BudgetStore['markBudgetTold']>) {
+    return this.budgets.markBudgetTold(...args);
   }
-  /**
-   * Each agent's spend over [fromDay, toDay] (inclusive "YYYY-MM-DD"); every
-   * agent when agentIds is omitted. Its practice runs' count too: the
-   * budgets' totals are these (HB-0933).
-   */
-  costBetween(fromDay: string, toDay: string, agentIds?: string[]): Map<string, number> {
-    const days = `(SELECT agent_id, day, usd FROM agent_cost_days UNION ALL SELECT agent_id, day, usd FROM practice_usage)`;
-    const rows = (agentIds
-      ? this.db.prepare(`SELECT agent_id, SUM(usd) AS usd FROM ${days} WHERE day >= ? AND day <= ? AND agent_id IN (SELECT value FROM json_each(?)) GROUP BY agent_id`).all(fromDay, toDay, JSON.stringify(agentIds))
-      : this.db.prepare(`SELECT agent_id, SUM(usd) AS usd FROM ${days} WHERE day >= ? AND day <= ? GROUP BY agent_id`).all(fromDay, toDay)) as Array<{ agent_id: string; usd: number }>;
-    return new Map(rows.map((r) => [r.agent_id, r.usd]));
+  budgetMark(...args: Parameters<BudgetStore['budgetMark']>) {
+    return this.budgets.budgetMark(...args);
   }
-  /** Cost days, and practice runs, from before `beforeDay` go. */
-  pruneCostDays(beforeDay: string): number {
-    return this.db.prepare(`DELETE FROM agent_cost_days WHERE day < ?`).run(beforeDay).changes
-      + this.db.prepare(`DELETE FROM practice_usage WHERE day < ?`).run(beforeDay).changes;
-  }
-  // ---- what skill practice spent (practice_usage, HB-0933) ----------------
-  /** One practice run's calls, a row per model; a run written twice keeps its first. */
-  addPracticeUsage(rows: PracticeUsageRow[]): void {
-    const put = this.db.prepare(`INSERT OR IGNORE INTO practice_usage (agent_id, run, model, profile_id, at, day, skill, status, calls, input, output, cache_read, cache_write, usd, unpriced_tokens, refused)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    this.db.transaction(() => {
-      for (const r of rows) put.run(r.agentId, r.run, r.model, r.profileId ?? null, r.at, r.day, r.skill, r.status, r.calls, r.input, r.output, r.cacheRead, r.cacheWrite, r.usd, r.unpricedTokens, r.refused ?? 0);
-    })();
-  }
-  /** Practice runs' rows for these agents from `fromIso` (every one kept, when omitted), oldest first. */
-  practiceUsageFor(agentIds: Iterable<string>, fromIso = ''): PracticeUsageRow[] {
-    const ids = [...agentIds];
-    if (!ids.length) return [];
-    return (this.db.prepare(`SELECT * FROM practice_usage WHERE at >= ? AND agent_id IN (SELECT value FROM json_each(?)) ORDER BY agent_id, at, run, model`).all(fromIso, JSON.stringify(ids)) as Array<{
-      agent_id: string; run: string; model: string; profile_id: string | null; at: string; day: string; skill: string; status: string;
-      calls: number; input: number; output: number; cache_read: number; cache_write: number; usd: number; unpriced_tokens: number; refused: number;
-    }>).map((r) => ({ agentId: r.agent_id, run: r.run, model: r.model, ...(r.profile_id ? { profileId: r.profile_id } : {}), at: r.at, day: r.day, skill: r.skill, status: r.status,
-      calls: r.calls, input: r.input, output: r.output, cacheRead: r.cache_read, cacheWrite: r.cache_write, usd: r.usd, unpricedTokens: r.unpriced_tokens, ...(r.refused > 0 ? { refused: r.refused } : {}) }));
-  }
-  /** True when the mark is new. */
-  addBudgetMark(scope: string, month: string, level: number, usd: number, at: string): boolean {
-    return this.db.prepare(`INSERT OR IGNORE INTO budget_marks (scope, month, level, usd, at) VALUES (?, ?, ?, ?, ?)`).run(scope, month, level, usd, at).changes > 0;
-  }
-  markBudgetTold(scope: string, month: string, level: number, usd: number, at: string): void {
-    this.db.prepare(`UPDATE budget_marks SET told_at = ? WHERE scope = ? AND month = ? AND level = ? AND usd = ?`).run(at, scope, month, level, usd);
-  }
-  budgetMark(scope: string, month: string, level: number, usd: number): { at: string; toldAt?: string } | undefined {
-    const r = this.db.prepare(`SELECT at, told_at FROM budget_marks WHERE scope = ? AND month = ? AND level = ? AND usd = ?`).get(scope, month, level, usd) as { at: string; told_at: string | null } | undefined;
-    return r ? { at: r.at, ...(r.told_at ? { toldAt: r.told_at } : {}) } : undefined;
-  }
-  budgetMarks(month: string): Array<{ scope: string; level: number; usd: number; at: string; toldAt?: string }> {
-    return (this.db.prepare(`SELECT scope, level, usd, at, told_at FROM budget_marks WHERE month = ?`).all(month) as any[])
-      .map((r) => ({ scope: r.scope, level: r.level, usd: r.usd, at: r.at, ...(r.told_at ? { toldAt: r.told_at } : {}) }));
-  }
-  pruneBudgetMarks(beforeMonth: string): number {
-    return this.db.prepare(`DELETE FROM budget_marks WHERE month < ?`).run(beforeMonth).changes
-      + this.db.prepare(`DELETE FROM budget_pauses WHERE month < ? AND resumed_at IS NOT NULL`).run(beforeMonth).changes;
+  pruneBudgetMarks(...args: Parameters<BudgetStore['pruneBudgetMarks']>) {
+    return this.budgets.pruneBudgetMarks(...args);
   }
   listBudgetPauses(opts: { open?: boolean; month?: string } = {}): BudgetPauseRow[] {
     const where: string[] = []; const args: unknown[] = [];
@@ -4965,42 +4313,27 @@ export class Store {
     return (this.db.prepare(`SELECT * FROM budget_pauses WHERE agent_id = ? AND resumed_at IS NULL ORDER BY month, paused_at`).all(agentId) as any[])
       .map(rowToBudgetPause);
   }
-  /**
-   * Paused (again) this month: an earlier resume that was not the owner's own is replaced.
-   * `alreadyStopped`: the agent was stopped by hand when the limit came, so the budget
-   * stopped nothing and must start nothing (budgets.ts, review R11).
-   */
-  addBudgetPause(agentId: string, month: string, scope: string, at: string, cheaper?: { fromModel: string | null; toModel: string }, opts?: { alreadyStopped?: boolean }): void {
-    this.db.prepare(`INSERT INTO budget_pauses (agent_id, month, scope, paused_at, kind, from_model, to_model, already_stopped) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(agent_id, month) DO UPDATE SET scope = excluded.scope, paused_at = excluded.paused_at, kind = excluded.kind,
-        from_model = excluded.from_model, to_model = excluded.to_model, already_stopped = excluded.already_stopped, resumed_at = NULL, resumed_by = NULL`)
-      .run(agentId, month, scope, at, cheaper ? 'cheaper' : 'pause', cheaper?.fromModel ?? null, cheaper?.toModel ?? null, opts?.alreadyStopped ? 1 : 0);
+  addBudgetPause(...args: Parameters<BudgetStore['addBudgetPause']>) {
+    return this.budgets.addBudgetPause(...args);
   }
   listSpendAlerts(): SpendAlertRow[] {
     return (this.db.prepare(`SELECT * FROM spend_alerts`).all() as any[]).map((r) => ({ scope: r.scope, ownerId: r.owner_id, stepUsd: r.step_usd, setAt: r.set_at, ...(r.set_by ? { setBy: r.set_by } : {}) }));
   }
-  addProblemReport(r: ProblemReportRow): void {
-    this.db.prepare(`INSERT INTO problem_reports (id, owner_id, created_at, by, title, body, agent_id, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`)
-      .run(r.id, r.ownerId, r.createdAt, r.by, r.title, r.body, r.agentId ?? null);
-    // Drafts are notes, not an archive: the newest 30 per person.
-    this.db.prepare(`DELETE FROM problem_reports WHERE owner_id = ? AND id NOT IN (SELECT id FROM problem_reports WHERE owner_id = ? ORDER BY created_at DESC LIMIT 30)`).run(r.ownerId, r.ownerId);
+  // ---- "Report a problem" drafts: ProblemReportStore's (problemReportStore.ts) ----
+  addProblemReport(...args: Parameters<ProblemReportStore['addProblemReport']>) {
+    return this.problemReports.addProblemReport(...args);
   }
-  listProblemReports(ownerId: string): ProblemReportRow[] {
-    return (this.db.prepare(`SELECT * FROM problem_reports WHERE owner_id = ? ORDER BY created_at DESC`).all(ownerId) as any[]).map(problemRow);
+  listProblemReports(...args: Parameters<ProblemReportStore['listProblemReports']>) {
+    return this.problemReports.listProblemReports(...args);
   }
-  getProblemReport(ownerId: string, id: string): ProblemReportRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM problem_reports WHERE owner_id = ? AND id = ?`).get(ownerId, id) as any;
-    return r ? problemRow(r) : undefined;
+  getProblemReport(...args: Parameters<ProblemReportStore['getProblemReport']>) {
+    return this.problemReports.getProblemReport(...args);
   }
-  updateProblemReport(ownerId: string, id: string, patch: { title?: string; body?: string; sentAt?: string | null }): boolean {
-    const cur = this.getProblemReport(ownerId, id);
-    if (!cur) return false;
-    this.db.prepare(`UPDATE problem_reports SET title = ?, body = ?, sent_at = ? WHERE id = ? AND owner_id = ?`)
-      .run(patch.title ?? cur.title, patch.body ?? cur.body, patch.sentAt === undefined ? cur.sentAt ?? null : patch.sentAt, id, ownerId);
-    return true;
+  updateProblemReport(...args: Parameters<ProblemReportStore['updateProblemReport']>) {
+    return this.problemReports.updateProblemReport(...args);
   }
-  deleteProblemReport(ownerId: string, id: string): boolean {
-    return this.db.prepare(`DELETE FROM problem_reports WHERE owner_id = ? AND id = ?`).run(ownerId, id).changes > 0;
+  deleteProblemReport(...args: Parameters<ProblemReportStore['deleteProblemReport']>) {
+    return this.problemReports.deleteProblemReport(...args);
   }
   getSpendAlert(scope: string): SpendAlertRow | undefined {
     return this.listSpendAlerts().find((a) => a.scope === scope);
@@ -5011,37 +4344,23 @@ export class Store {
     this.db.prepare(`INSERT INTO spend_alerts (scope, owner_id, step_usd, set_at, set_by) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(scope) DO UPDATE SET owner_id = excluded.owner_id, step_usd = excluded.step_usd, set_at = excluded.set_at, set_by = excluded.set_by`).run(scope, ownerId, step, at, by ?? null);
   }
-  spendAlertState(scope: string, month: string): { stepUsd: number; kTold: number; toldAt?: string } | undefined {
-    const r = this.db.prepare(`SELECT step_usd, k_told, told_at FROM spend_alert_state WHERE scope = ? AND month = ?`).get(scope, month) as { step_usd: number; k_told: number; told_at: string | null } | undefined;
-    return r ? { stepUsd: r.step_usd, kTold: r.k_told, ...(r.told_at ? { toldAt: r.told_at } : {}) } : undefined;
+  spendAlertState(...args: Parameters<BudgetStore['spendAlertState']>) {
+    return this.budgets.spendAlertState(...args);
   }
-  setSpendAlertState(scope: string, month: string, stepUsd: number, kTold: number, toldAt: string | null): void {
-    this.db.prepare(`INSERT INTO spend_alert_state (scope, month, step_usd, k_told, told_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(scope, month) DO UPDATE SET step_usd = excluded.step_usd, k_told = excluded.k_told, told_at = excluded.told_at`).run(scope, month, stepUsd, kTold, toldAt);
+  setSpendAlertState(...args: Parameters<BudgetStore['setSpendAlertState']>) {
+    return this.budgets.setSpendAlertState(...args);
   }
-  pruneSpendAlertState(beforeMonth: string): number {
-    return this.db.prepare(`DELETE FROM spend_alert_state WHERE month < ?`).run(beforeMonth).changes;
+  pruneSpendAlertState(...args: Parameters<BudgetStore['pruneSpendAlertState']>) {
+    return this.budgets.pruneSpendAlertState(...args);
   }
-  /** The chats a paused agent's bot has answered: chat id → the newest update seen, and when it last replied. */
-  setBudgetPauseReplies(agentId: string, month: string, replies: Record<string, { u: number; at: number }>): void {
-    this.db.prepare(`UPDATE budget_pauses SET replies = ? WHERE agent_id = ? AND month = ?`).run(JSON.stringify(replies), agentId, month);
+  setBudgetPauseReplies(...args: Parameters<BudgetStore['setBudgetPauseReplies']>) {
+    return this.budgets.setBudgetPauseReplies(...args);
   }
-  /**
-   * Stopped by its owner with a pause still open (a rebuild had it up, and no pass
-   * had closed the pause yet): the stop is theirs now, so the end of the pause
-   * starts nothing, as when it was stopped by hand before the limit (budgets.ts,
-   * HB-0419). True when there was one.
-   */
-  disownBudgetPause(agentId: string): boolean {
-    return this.db.prepare(`UPDATE budget_pauses SET already_stopped = 1 WHERE agent_id = ? AND kind = 'pause' AND resumed_at IS NULL AND already_stopped = 0`).run(agentId).changes > 0;
+  disownBudgetPause(...args: Parameters<BudgetStore['disownBudgetPause']>) {
+    return this.budgets.disownBudgetPause(...args);
   }
-  /**
-   * An open switch to a cheaper model that did not take (its runtime refused
-   * it): as if it was never made. Only the one `scope`'s budget made: another
-   * budget's switch of that month was dropped with it (HB-1444).
-   */
-  dropCheaperPause(agentId: string, month: string, scope: string): void {
-    this.db.prepare(`DELETE FROM budget_pauses WHERE agent_id = ? AND month = ? AND scope = ? AND kind = 'cheaper' AND resumed_at IS NULL`).run(agentId, month, scope);
+  dropCheaperPause(...args: Parameters<BudgetStore['dropCheaperPause']>) {
+    return this.budgets.dropCheaperPause(...args);
   }
   /** Its open switch to a cheaper model, if any (any month: one stays open until a pass ends it). */
   openCheaperPause(agentId: string): BudgetPauseRow | undefined {
@@ -5105,36 +4424,6 @@ export class Store {
   deleteManagedCron(agentId: string, name: string): void {
     this.db.prepare(`DELETE FROM managed_crons WHERE agent_id = ? AND name = ?`).run(agentId, name);
   }
-  agentTokenRate(agentId: string): { usdPerToken: number; partial: boolean } | undefined {
-    const r = this.db.prepare(`SELECT usd_per_token, partial FROM agent_token_rates WHERE agent_id = ?`).get(agentId) as { usd_per_token: number; partial: number } | undefined;
-    return r ? { usdPerToken: r.usd_per_token, partial: !!r.partial } : undefined;
-  }
-  /** The oldest token reading of an agent, or of any agent: when measuring began. */
-  firstTokenSample(agentId?: string): string | undefined {
-    const r = (agentId
-      ? this.db.prepare(`SELECT MIN(at) at FROM token_samples WHERE agent_id = ?`).get(agentId)
-      : this.db.prepare(`SELECT MIN(at) at FROM token_samples`).get()) as { at: string | null } | undefined;
-    return r?.at ?? undefined;
-  }
-  addUsageAlert(a: { agentId: string; ownerId: string; at: string; tokens: number; usual: number; told: boolean; covered?: string }): void {
-    this.db.prepare(`INSERT OR REPLACE INTO usage_alerts (agent_id, owner_id, at, tokens, usual, told, covered) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(a.agentId, a.ownerId, a.at, Math.round(a.tokens), Math.round(a.usual), a.told ? 1 : 0, a.covered ?? null);
-  }
-  /**
-   * A warning that failed to send, or waited on a loop that ended untold,
-   * reached its owner on a later try: told on its own, so no loop's message
-   * covers it any more (HB-1006).
-   */
-  markUsageAlertTold(agentId: string, at: string): void {
-    this.db.prepare(`UPDATE usage_alerts SET told = 1, covered = NULL WHERE agent_id = ? AND at = ?`).run(agentId, at);
-  }
-  /** Warnings at or after `sinceIso`, newest first; for one owner, or one agent. */
-  usageAlertsSince(sinceIso: string, by: { ownerId?: string; agentId?: string; dismissed?: boolean }): Array<{ agentId: string; at: string; tokens: number; usual: number; told: boolean; covered?: string }> {
-    const rows = this.db.prepare(
-      `SELECT agent_id, at, tokens, usual, told, covered FROM usage_alerts WHERE at >= ? AND (? IS NULL OR owner_id = ?) AND (? IS NULL OR agent_id = ?) AND (? = 1 OR dismissed_at IS NULL) ORDER BY at DESC`,
-    ).all(sinceIso, by.ownerId ?? null, by.ownerId ?? null, by.agentId ?? null, by.agentId ?? null, by.dismissed ? 1 : 0) as Array<{ agent_id: string; at: string; tokens: number; usual: number; told: number; covered: string | null }>;
-    return rows.map((r) => ({ agentId: r.agent_id, at: r.at, tokens: r.tokens, usual: r.usual, told: !!r.told, ...(r.covered ? { covered: r.covered } : {}) }));
-  }
   /** Recommended's "Not now": the item's cause, as it was when put away (recommendations.ts). */
   dismissRecommendation(ownerId: string, itemId: string, fingerprint: string, at: string): void {
     this.db.prepare(`INSERT OR REPLACE INTO recommendation_dismissals (owner_id, item_id, fingerprint, at) VALUES (?, ?, ?, ?)`).run(ownerId, itemId, fingerprint, at);
@@ -5148,107 +4437,6 @@ export class Store {
     for (const [id] of this.recommendationDismissals(ownerId)) {
       if (!keepIds.has(id)) this.db.prepare(`DELETE FROM recommendation_dismissals WHERE owner_id = ? AND item_id = ? AND at < ?`).run(ownerId, id, beforeIso);
     }
-  }
-  /** Clear spike warnings from view: one (agent and time), or every one of this owner's. Returns how many. */
-  dismissUsageAlerts(ownerId: string, at: string, one?: { agentId: string; at: string }): number {
-    return one
-      ? this.db.prepare(`UPDATE usage_alerts SET dismissed_at = ? WHERE owner_id = ? AND agent_id = ? AND at = ? AND dismissed_at IS NULL`).run(at, ownerId, one.agentId, one.at).changes
-      : this.db.prepare(`UPDATE usage_alerts SET dismissed_at = ? WHERE owner_id = ? AND dismissed_at IS NULL`).run(at, ownerId).changes;
-  }
-  /** The newest token counter reading for an agent, if any. */
-  /** The newest reading before a time (a day's close, for a day snapshotted late). */
-  latestTokenTotalBefore(agentId: string, beforeIso: string): number | undefined {
-    const r = this.db.prepare(`SELECT total FROM token_samples WHERE agent_id = ? AND at < ? ORDER BY at DESC LIMIT 1`).get(agentId, beforeIso) as { total: number } | undefined;
-    return r?.total;
-  }
-  latestTokenTotal(agentId: string): number | undefined {
-    const r = this.db.prepare(`SELECT total FROM token_samples WHERE agent_id = ? ORDER BY at DESC LIMIT 1`).get(agentId) as { total: number } | undefined;
-    return r?.total;
-  }
-  /** This agent's refusals (429s) on a source after `afterIso`, oldest first — the health check's "refused since". */
-  limitHitsForAgent(agentId: string, profileId: string, afterIso: string): string[] {
-    return (this.db.prepare(`SELECT at FROM limit_hits WHERE agent_id = ? AND profile_id = ? AND at > ? ORDER BY at`).all(agentId, profileId, afterIso) as Array<{ at: string }>).map((r) => r.at);
-  }
-  /** The five-minute slots in which this agent's calls on a source failed (not refusals), after `afterSlot`, oldest first. */
-  failedSlotsForAgent(agentId: string, profileId: string, afterSlot: string): string[] {
-    return (this.db.prepare(`SELECT slot FROM model_call_slots WHERE agent_id = ? AND profile_id = ? AND failed > 0 AND slot > ? ORDER BY slot`).all(agentId, profileId, afterSlot) as Array<{ slot: string }>).map((r) => r.slot);
-  }
-  /** One refusal; `logKey` (docker's nanosecond stamp) keeps two in one millisecond apart, the same line read twice once. */
-  addLimitHit(agentId: string, profileId: string, at: string, model: string, logKey = ''): void {
-    this.db.prepare(`INSERT OR IGNORE INTO limit_hits (agent_id, profile_id, at, model, log_key) VALUES (?, ?, ?, ?, ?)`).run(agentId, profileId, at, model || null, logKey);
-  }
-  addTokenSample(agentId: string, profileId: string, at: string, total: number): void {
-    this.db.prepare(`INSERT OR REPLACE INTO token_samples (agent_id, profile_id, at, total) VALUES (?, ?, ?, ?)`).run(agentId, profileId, at, total);
-  }
-  modelCallHoursFor(profileId: string, fromHour: string): Array<{ agentId: string; hour: string; ok: number; limited: number; failed: number }> {
-    return (this.db.prepare(`SELECT agent_id, hour, ok, limited, failed FROM model_call_hours WHERE profile_id = ? AND hour >= ?`).all(profileId, fromHour) as
-      Array<{ agent_id: string; hour: string; ok: number; limited: number; failed: number }>).map((r) => ({ agentId: r.agent_id, hour: r.hour, ok: r.ok, limited: r.limited, failed: r.failed }));
-  }
-  limitHitsFor(profileId: string, fromIso: string): Array<{ agentId: string; at: string; model?: string }> {
-    return (this.db.prepare(`SELECT agent_id, at, model FROM limit_hits WHERE profile_id = ? AND at >= ? ORDER BY at`).all(profileId, fromIso) as
-      Array<{ agent_id: string; at: string; model: string | null }>).map((r) => ({ agentId: r.agent_id, at: r.at, model: r.model ?? undefined }));
-  }
-  /** Tokens consumed since `fromIso` per agent on a source: the sum of each agent's counter
-   *  increases. A drop counts nothing (see tokenRise). */
-  tokenIncreasesByAgent(profileId: string, fromIso: string, agentIds: Set<string>): Map<string, number> {
-    const out = new Map<string, number>();
-    if (!agentIds.size) return out;
-    const rows = this.db.prepare(
-      `SELECT agent_id, profile_id, at, total FROM token_samples WHERE agent_id IN (${[...agentIds].map(() => '?').join(',')})
-         AND at >= ${BASELINE_AT}
-       ORDER BY agent_id, at`,
-    ).all(...agentIds, fromIso, fromIso, fromIso) as Array<{ agent_id: string; profile_id: string | null; at: string; total: number }>;
-    let prev: (typeof rows)[number] | undefined;
-    for (const r of rows) {
-      if (zeroAfterReading(prev, r)) continue;
-      if (prev && prev.agent_id === r.agent_id && r.profile_id === profileId && prev.profile_id === profileId && r.at >= fromIso) {
-        out.set(r.agent_id, (out.get(r.agent_id) ?? 0) + tokenRise(prev.total, r.total));
-      }
-      prev = r;
-    }
-    // Its practice runs on this source, which its transcripts do not hold (HB-0933): a plan's tokens, as the agent's own are.
-    for (const p of this.practiceUsageFor(agentIds, fromIso)) {
-      if (p.profileId !== profileId) continue;
-      const d = p.input + p.output + p.cacheRead + p.cacheWrite;
-      if (d > 0) out.set(p.agentId, (out.get(p.agentId) ?? 0) + d);
-    }
-    return out;
-  }
-  tokenIncreases(profileId: string, fromIso: string, agentIds: Set<string>): number {
-    let n = 0;
-    for (const v of this.tokenIncreasesByAgent(profileId, fromIso, agentIds).values()) n += v;
-    return n;
-  }
-  /** When token counting began for these agents on a source (their earliest sample), if at all. */
-  firstTokenSampleAt(profileId: string, agentIds: Set<string>): string | undefined {
-    if (!agentIds.size) return undefined;
-    const r = this.db.prepare(`SELECT MIN(at) AS at FROM token_samples WHERE profile_id = ? AND agent_id IN (${[...agentIds].map(() => '?').join(',')})`)
-      .get(profileId, ...agentIds) as { at: string | null };
-    return r.at ?? undefined;
-  }
-  /**
-   * `changesBeforeIso`: the changes of source an agent ran on, kept as long
-   * as the hour buckets its spend is charted from (HB-1180).
-   *
-   * Then a deleted source's tombstone goes once nothing it is read for is
-   * left (formerAIProfile, HB-1179): no reading here (8 days), no change of
-   * source from or to it (31 days), no practice run on it (100 days, pruned
-   * with the cost days), and no agent not deleted that runs it (one
-   * archived, or not rebuilt since its switch: tokenHealth.ts
-   * runningModelOf). An agent's record of the source before its last
-   * change is not one: the change is in applied_source_changes as long as
-   * any hour it splits is charted. Never before `beforeIso`: kept at least
-   * as long as the readings. Before, every tombstone was kept for ever.
-   */
-  pruneSourceUsage(beforeIso: string, changesBeforeIso = beforeIso): void {
-    this.db.transaction(() => {
-      this.db.prepare(`DELETE FROM model_call_hours WHERE hour < ?`).run(beforeIso.slice(0, 13));
-      this.db.prepare(`DELETE FROM model_call_slots WHERE slot < ?`).run(beforeIso.slice(0, 16));
-      this.db.prepare(`DELETE FROM limit_hits WHERE at < ?`).run(beforeIso);
-      this.db.prepare(`DELETE FROM token_samples WHERE at < ?`).run(beforeIso);
-      this.db.prepare(`DELETE FROM applied_source_changes WHERE at < ?`).run(changesBeforeIso);
-      this.db.prepare(`DELETE FROM ai_profile_tombstones WHERE deleted_at < @before AND NOT ${tombstoneStillNamed()}`).run({ before: beforeIso });
-    })();
   }
 
   /**
@@ -5284,37 +4472,6 @@ export class Store {
   }
   pruneSearchHours(beforeIso: string): void {
     this.db.prepare(`DELETE FROM search_hours WHERE hour < ?`).run(beforeIso.slice(0, 13));
-  }
-
-  /** Record a day's own use (never lowered: a later, fuller count of the same day wins). */
-  setUsageUsed(ownerId: string, day: string, used: number): void {
-    this.db
-      .prepare(`UPDATE usage_snapshots SET used_tokens = MAX(COALESCE(used_tokens, 0), ?) WHERE owner_id = ? AND day = ?`)
-      .run(Math.max(0, Math.round(used)), ownerId, day);
-  }
-
-  /** Record a day's API cost, from that day's own use (null: nothing API-billed). A total
-   *  snapshot without a cost leaves it alone (review, 2026-09-29). */
-  setUsageCost(ownerId: string, day: string, low: number | null, high: number | null): void {
-    this.db.prepare(`UPDATE usage_snapshots SET cost_low = ?, cost_high = ? WHERE owner_id = ? AND day = ?`).run(low, high, ownerId, day);
-  }
-
-  listUsageSnapshots(ownerId: string, limit = 30): Array<{
-    day: string; totalTokens: number; byBilling: Record<string, number>;
-    costLow: number | null; costHigh: number | null;
-    /** The day's own use from counter rises; undefined for days recorded before it was kept. */
-    usedTokens?: number;
-  }> {
-    return (this.db
-      .prepare(`SELECT * FROM usage_snapshots WHERE owner_id = ? ORDER BY day DESC LIMIT ?`)
-      .all(ownerId, Math.min(Math.max(limit, 1), 365)) as any[])
-      .map((r) => ({
-        day: r.day, totalTokens: r.total_tokens,
-        byBilling: (() => { try { return JSON.parse(r.by_billing); } catch { return {}; } })(),
-        costLow: r.cost_low, costHigh: r.cost_high,
-        ...(typeof r.used_tokens === 'number' ? { usedTokens: r.used_tokens } : {}),
-      }))
-      .reverse(); // oldest → newest for charting
   }
 
   /** Secret refs by LIKE pattern — names only, never values (bot inventory).
@@ -5364,80 +4521,99 @@ export class Store {
     }
   }
 
-  // ---- platform-managed connections (Google via gog) ----------------------
-
-  insertConnection(c: { id: string; ownerId: string; kind: string; email: string; services: string[]; secretRef: string; clientId?: string | null }): void {
-    this.db
-      .prepare(
-        `INSERT INTO connections (id, owner_id, kind, email, services, secret_ref, created_at, client_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner_id, kind, email) DO UPDATE
-           SET services = excluded.services, secret_ref = excluded.secret_ref,
-               created_at = excluded.created_at, client_id = excluded.client_id`,
-      )
-      .run(c.id, c.ownerId, c.kind, c.email, JSON.stringify(c.services), c.secretRef, new Date().toISOString(), c.clientId ?? null);
+  // ---- Google connection management and shared connection reads ------------
+  insertConnection(...args: Parameters<ConnectionStore['insertConnection']>) {
+    return this.connections.insertConnection(...args);
   }
-
-  getConnection(id: string): { id: string; ownerId: string; kind: string; email: string; services: string[]; secretRef: string; createdAt: string; clientId: string | null } | undefined {
-    const r = this.db.prepare(`SELECT * FROM connections WHERE id = ?`).get(id) as any;
-    if (!r) return undefined;
-    return {
-      id: r.id, ownerId: r.owner_id, kind: r.kind, email: r.email,
-      services: JSON.parse(r.services ?? '[]'), secretRef: r.secret_ref, createdAt: r.created_at,
-      clientId: r.client_id ?? null,
-    };
+  getConnection(...args: Parameters<ConnectionStore['getConnection']>) {
+    return this.connections.getConnection(...args);
   }
-
-  /** Connections from before the issuing client was recorded were made with
-   *  `clientId` (the one configured now): record it, so a later change of
-   *  client can tell which tokens it breaks. */
-  adoptConnectionClient(kind: string, clientId: string): void {
-    this.db.prepare(`UPDATE connections SET client_id = ? WHERE kind = ? AND client_id IS NULL`).run(clientId, kind);
+  adoptConnectionClient(...args: Parameters<ConnectionStore['adoptConnectionClient']>) {
+    return this.connections.adoptConnectionClient(...args);
   }
-
-  /**
-   * A new secret was saved for this client: an agent that last imported one of
-   * its connections before `at` holds the old secret. Returns those connections.
-   */
-  markClientSecretChanged(kind: string, clientId: string, at: string): string[] {
-    this.db.prepare(`UPDATE connections SET client_secret_at = ? WHERE kind = ? AND client_id = ?`).run(at, kind, clientId);
-    return (this.db.prepare(`SELECT id FROM connections WHERE kind = ? AND client_id = ?`).all(kind, clientId) as Array<{ id: string }>).map((r) => r.id);
+  markClientSecretChanged(...args: Parameters<ConnectionStore['markClientSecretChanged']>) {
+    return this.connections.markClientSecretChanged(...args);
   }
-
-  /**
-   * Attachments of this client's connections from before its last saved
-   * secret: never imported, or imported before it. Who is still owed the new
-   * secret (HB-0463), and the Connections page's secretPending: with what
-   * the delivery judges each agent by, and only `ownerId`'s accounts when it
-   * is given.
-   */
-  connectionsOwedClientSecret(kind: string, clientId: string, opts: { ownerId?: string } = {}): Array<{ agentId: string; connectionId: string; state: Agent['state']; runtimeRef?: string; migratedTo?: string }> {
-    return (this.db.prepare(
-      `SELECT ac.agent_id, ac.connection_id, a.state, a.runtime_ref, a.migrated_to FROM ${OWED_CLIENT_SECRET}
-       ${opts.ownerId === undefined ? '' : 'AND c.owner_id = ?'}
-       ORDER BY ac.agent_id, ac.connection_id`,
-    ).all(kind, clientId, ...(opts.ownerId === undefined ? [] : [opts.ownerId])) as any[])
-      .map((r) => ({ agentId: r.agent_id, connectionId: r.connection_id, state: r.state, runtimeRef: r.runtime_ref ?? undefined, migratedTo: r.migrated_to ?? undefined }));
+  connectionsOwedClientSecret(...args: Parameters<ConnectionStore['connectionsOwedClientSecret']>) {
+    return this.connections.connectionsOwedClientSecret(...args);
   }
-  /** One attachment, when it is owed the secret (the same rule): when it was last imported, null for never. */
-  connectionOwedClientSecret(kind: string, clientId: string, agentId: string, connectionId: string): { materializedAt: string | null } | undefined {
-    const r = this.db.prepare(
-      `SELECT ac.materialized_at FROM ${OWED_CLIENT_SECRET} AND ac.agent_id = ? AND ac.connection_id = ?`,
-    ).get(kind, clientId, agentId, connectionId) as { materialized_at: string | null } | undefined;
-    return r ? { materializedAt: r.materialized_at } : undefined;
+  connectionOwedClientSecret(...args: Parameters<ConnectionStore['connectionOwedClientSecret']>) {
+    return this.connections.connectionOwedClientSecret(...args);
   }
-
-  /** How many connections, across every account, a client other than `clientId` issued. */
-  countConnectionsFromOtherClient(kind: string, clientId: string): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS n FROM connections WHERE kind = ? AND client_id IS NOT NULL AND client_id != ?`).get(kind, clientId) as { n: number }).n;
+  countConnectionsFromOtherClient(...args: Parameters<ConnectionStore['countConnectionsFromOtherClient']>) {
+    return this.connections.countConnectionsFromOtherClient(...args);
   }
-
-  /** A re-connect of the same account upserts — this finds the surviving row. */
-  findConnection(ownerId: string, kind: string, email: string): { id: string; secretRef: string } | undefined {
-    const r = this.db
-      .prepare(`SELECT id, secret_ref FROM connections WHERE owner_id = ? AND kind = ? AND email = ?`)
-      .get(ownerId, kind, email) as any;
-    return r ? { id: r.id, secretRef: r.secret_ref } : undefined;
+  findConnection(...args: Parameters<ConnectionStore['findConnection']>) {
+    return this.connections.findConnection(...args);
+  }
+  connectionClientsOf(...args: Parameters<ConnectionStore['connectionClientsOf']>) {
+    return this.connections.connectionClientsOf(...args);
+  }
+  addConnectionRemoval(...args: Parameters<ConnectionStore['addConnectionRemoval']>) {
+    return this.connections.addConnectionRemoval(...args);
+  }
+  allConnectionRemovals(...args: Parameters<ConnectionStore['allConnectionRemovals']>) {
+    return this.connections.allConnectionRemovals(...args);
+  }
+  recordAccessCheck(...args: Parameters<ConnectionStore['recordAccessCheck']>) {
+    return this.connections.recordAccessCheck(...args);
+  }
+  presentAccessChecks(...args: Parameters<ConnectionStore['presentAccessChecks']>) {
+    return this.connections.presentAccessChecks(...args);
+  }
+  forgetAccessCheck(...args: Parameters<ConnectionStore['forgetAccessCheck']>) {
+    return this.connections.forgetAccessCheck(...args);
+  }
+  clearConnectionRemoval(...args: Parameters<ConnectionStore['clearConnectionRemoval']>) {
+    return this.connections.clearConnectionRemoval(...args);
+  }
+  noteConnectionRemoved(...args: Parameters<ConnectionStore['noteConnectionRemoved']>) {
+    return this.connections.noteConnectionRemoved(...args);
+  }
+  connectionsRemovedFrom(...args: Parameters<ConnectionStore['connectionsRemovedFrom']>) {
+    return this.connections.connectionsRemovedFrom(...args);
+  }
+  deleteConnection(...args: Parameters<ConnectionStore['deleteConnection']>) {
+    return this.connections.deleteConnection(...args);
+  }
+  retireConnection(...args: Parameters<ConnectionStore['retireConnection']>) {
+    return this.connections.retireConnection(...args);
+  }
+  recordConnectionCleanup(...args: Parameters<ConnectionStore['recordConnectionCleanup']>) {
+    return this.connections.recordConnectionCleanup(...args);
+  }
+  connectionCleanup(...args: Parameters<ConnectionStore['connectionCleanup']>) {
+    return this.connections.connectionCleanup(...args);
+  }
+  connectionCleanups(...args: Parameters<ConnectionStore['connectionCleanups']>) {
+    return this.connections.connectionCleanups(...args);
+  }
+  connectionCleanupsOf(...args: Parameters<ConnectionStore['connectionCleanupsOf']>) {
+    return this.connections.connectionCleanupsOf(...args);
+  }
+  giveUpConnectionCleanup(...args: Parameters<ConnectionStore['giveUpConnectionCleanup']>) {
+    return this.connections.giveUpConnectionCleanup(...args);
+  }
+  dismissGivenUpCleanup(...args: Parameters<ConnectionStore['dismissGivenUpCleanup']>) {
+    return this.connections.dismissGivenUpCleanup(...args);
+  }
+  connectionCleanupFailed(...args: Parameters<ConnectionStore['connectionCleanupFailed']>) {
+    return this.connections.connectionCleanupFailed(...args);
+  }
+  settleConnectionCleanup(...args: Parameters<ConnectionStore['settleConnectionCleanup']>) {
+    return this.connections.settleConnectionCleanup(...args);
+  }
+  attachConnection(...args: Parameters<ConnectionStore['attachConnection']>) {
+    return this.connections.attachConnection(...args);
+  }
+  markConnectionMaterialized(...args: Parameters<ConnectionStore['markConnectionMaterialized']>) {
+    return this.connections.markConnectionMaterialized(...args);
+  }
+  detachConnection(...args: Parameters<ConnectionStore['detachConnection']>) {
+    return this.connections.detachConnection(...args);
+  }
+  listAgentsForConnection(...args: Parameters<ConnectionStore['listAgentsForConnection']>) {
+    return this.connections.listAgentsForConnection(...args);
   }
 
   listConnections(ownerId: string): Array<{ id: string; kind: string; email: string; services: string[]; createdAt: string; clientId: string | null; clientSecretAt: string | null }> {
@@ -5447,167 +4623,19 @@ export class Store {
     }));
   }
 
-  /**
-   * The OAuth clients every connection of this Google account is held with
-   * (null: not recorded), any account's: what a deleted connection's token,
-   * no longer anyone's row, is judged against before it is revoked
-   * (HB-0903, HB-1203). Those of the same Google Cloud project share one
-   * grant with it: revoking it would cut them off (googleConnections.ts,
-   * sameGoogleGrant).
-   */
-  connectionClientsOf(kind: string, email: string): Array<string | null> {
-    return (this.db.prepare(`SELECT client_id FROM connections WHERE kind = ? AND email = ? COLLATE NOCASE`).all(kind, email) as Array<{ client_id: string | null }>)
-      .map((r) => r.client_id ?? null);
-  }
-  addConnectionRemoval(agentId: string, email: string): void {
-    // INSERT OR IGNORE: a removal recorded again keeps its first time.
-    this.db.prepare(`INSERT OR IGNORE INTO connection_removals (agent_id, email, created_at) VALUES (?, ?, ?)`).run(agentId, email, new Date().toISOString());
-  }
   /** Pending removals with when each was first recorded (null: recorded before v2.157.0). */
   connectionRemovalsSince(agentId: string): Array<{ email: string; since: string | null }> {
     return (this.db.prepare(`SELECT email, created_at FROM connection_removals WHERE agent_id = ? ORDER BY email`).all(agentId) as Array<{ email: string; created_at: string | null }>)
       .map((r) => ({ email: r.email, since: r.created_at }));
   }
-  /** Every agent's pending removals (the agent list's Alerts read them once per request). */
-  allConnectionRemovals(): Array<{ agentId: string; email: string; since: string | null }> {
-    return (this.db.prepare(`SELECT agent_id, email, created_at FROM connection_removals`).all() as Array<{ agent_id: string; email: string; created_at: string | null }>)
-      .map((r) => ({ agentId: r.agent_id, email: r.email, since: r.created_at }));
-  }
 
-  // ---- access checks (orchestrator/google/accessOverview.ts) ----------------------
-
-  /** The newest result of one check: present true/false, or null when it could not run. */
-  recordAccessCheck(agentId: string, kind: string, subject: string, present: boolean | null, detail?: string, at = new Date().toISOString()): void {
-    this.db.prepare(
-      `INSERT INTO access_checks (agent_id, kind, subject, present, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(agent_id, kind, subject) DO UPDATE SET present = excluded.present, detail = excluded.detail, checked_at = excluded.checked_at`,
-    ).run(agentId, kind, subject, present === null ? null : present ? 1 : 0, detail ?? null, at);
-  }
   listAccessChecks(agentId: string): Array<{ kind: string; subject: string; present: boolean | null; detail: string | null; checkedAt: string }> {
     return (this.db.prepare(`SELECT * FROM access_checks WHERE agent_id = ? ORDER BY kind, subject`).all(agentId) as any[])
       .map((r) => ({ kind: r.kind, subject: r.subject, present: r.present === null ? null : r.present === 1, detail: r.detail ?? null, checkedAt: r.checked_at }));
   }
-  /** Checks that found something, every agent at once (the agent list's Alerts). */
-  presentAccessChecks(): Array<{ agentId: string; kind: string; subject: string; detail: string | null; checkedAt: string }> {
-    return (this.db.prepare(`SELECT agent_id, kind, subject, detail, checked_at FROM access_checks WHERE present = 1`).all() as any[])
-      .map((r) => ({ agentId: r.agent_id, kind: r.kind, subject: r.subject, detail: r.detail ?? null, checkedAt: r.checked_at }));
-  }
-  /** Forget one check (a thing no longer worth showing: absent and nobody intends it). */
-  forgetAccessCheck(agentId: string, kind: string, subject: string): void {
-    this.db.prepare(`DELETE FROM access_checks WHERE agent_id = ? AND kind = ? AND subject = ?`).run(agentId, kind, subject);
-  }
+
   connectionRemovals(agentId: string): string[] {
     return (this.db.prepare(`SELECT email FROM connection_removals WHERE agent_id = ?`).all(agentId) as Array<{ email: string }>).map((r) => r.email);
-  }
-  clearConnectionRemoval(agentId: string, email: string): void {
-    this.db.prepare(`DELETE FROM connection_removals WHERE agent_id = ? AND email = ?`).run(agentId, email);
-  }
-  /** An account verifiably taken off an agent, at `at`: the newest time kept, until the agent is deleted (HB-1085). */
-  noteConnectionRemoved(agentId: string, email: string, at = new Date().toISOString()): void {
-    this.db.prepare(
-      `INSERT INTO connection_removed (agent_id, email, removed_at) VALUES (?, ?, ?)
-       ON CONFLICT(agent_id, email) DO UPDATE SET removed_at = excluded.removed_at`,
-    ).run(agentId, email, at);
-  }
-  /** The accounts taken off an agent, and when each last was. */
-  connectionsRemovedFrom(agentId: string): Array<{ email: string; removedAt: string }> {
-    return (this.db.prepare(`SELECT email, removed_at FROM connection_removed WHERE agent_id = ? ORDER BY email`).all(agentId) as Array<{ email: string; removed_at: string }>)
-      .map((r) => ({ email: r.email, removedAt: r.removed_at }));
-  }
-
-  deleteConnection(id: string): void {
-    this.db.prepare(`DELETE FROM agent_connections WHERE connection_id = ?`).run(id);
-    this.db.prepare(`DELETE FROM connections WHERE id = ?`).run(id);
-  }
-
-  /**
-   * A connection deleted, and the record of its token still to end put in
-   * its place, in one transaction (HB-0901): from here no row names the
-   * token but that record, which goes only once the token is revoked (or
-   * kept for another account's grant) and out of the secret store.
-   * Undefined: no such connection.
-   */
-  retireConnection(id: string): ConnectionCleanup | undefined {
-    return this.db.transaction(() => {
-      const c = this.getConnection(id);
-      if (!c) return undefined;
-      const at = new Date().toISOString();
-      this.db.prepare(
-        `INSERT OR IGNORE INTO connection_cleanups (secret_ref, kind, owner_id, email, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(c.secretRef, c.kind, c.ownerId, c.email, c.clientId, at);
-      this.deleteConnection(id);
-      return this.connectionCleanup(c.secretRef);
-    })();
-  }
-  /**
-   * A token to end that is not a deleted connection's: the one a reconnect
-   * with another Google Cloud project's client replaced (HB-1396), under a
-   * secret ref of its own. Recorded before the reconnect's own revoke, which
-   * settles it or counts as its first try (`connectionCleanupFailed`).
-   */
-  recordConnectionCleanup(c: { secretRef: string; kind: string; ownerId: string; email: string; clientId: string | null }): void {
-    this.db.prepare(
-      `INSERT OR IGNORE INTO connection_cleanups (secret_ref, kind, owner_id, email, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(c.secretRef, c.kind, c.ownerId, c.email, c.clientId, new Date().toISOString());
-  }
-  /** One token still to end, or undefined once it has (or once the pass gave it up). */
-  connectionCleanup(secretRef: string): ConnectionCleanup | undefined {
-    const r = this.db.prepare(`SELECT * FROM connection_cleanups WHERE secret_ref = ? AND given_up_at IS NULL`).get(secretRef) as any;
-    return r ? cleanupOf(r) : undefined;
-  }
-  /** Every token still to end, the oldest first. */
-  connectionCleanups(): ConnectionCleanup[] {
-    return (this.db.prepare(`SELECT secret_ref FROM connection_cleanups WHERE given_up_at IS NULL ORDER BY created_at, secret_ref`).all() as Array<{ secret_ref: string }>)
-      .flatMap((r) => this.connectionCleanup(r.secret_ref) ?? []);
-  }
-  /**
-   * An account's tokens still to end and those the pass gave up (`givenUpAt`),
-   * the oldest first: the Connections page's list of access still being
-   * removed (HB-1336).
-   */
-  connectionCleanupsOf(ownerId: string): ConnectionCleanup[] {
-    return (this.db.prepare(`SELECT * FROM connection_cleanups WHERE owner_id = ? ORDER BY created_at, secret_ref`).all(ownerId) as any[]).map(cleanupOf);
-  }
-  /** The pass stopped asking: its token is deleted, the row kept as its owner's notice until they mark it done (HB-1336). */
-  giveUpConnectionCleanup(secretRef: string, error: string, at = new Date().toISOString()): void {
-    this.db.prepare(`UPDATE connection_cleanups SET given_up_at = ?, tries = tries + 1, tried_at = ?, error = ? WHERE secret_ref = ?`).run(at, at, error.slice(0, 300), secretRef);
-  }
-  /** Its owner marked a given-up one done. False: no such notice of theirs (one still being asked is not theirs to drop). */
-  dismissGivenUpCleanup(ownerId: string, secretRef: string): boolean {
-    return this.db.prepare(`DELETE FROM connection_cleanups WHERE owner_id = ? AND secret_ref = ? AND given_up_at IS NOT NULL`).run(ownerId, secretRef).changes === 1;
-  }
-  /** A try at ending it that did not finish, and why. */
-  connectionCleanupFailed(secretRef: string, error: string, at = new Date().toISOString()): void {
-    this.db.prepare(`UPDATE connection_cleanups SET tries = tries + 1, tried_at = ?, error = ? WHERE secret_ref = ?`).run(at, error.slice(0, 300), secretRef);
-  }
-  /** Ended: revoked or kept for another account, and out of the secret store. */
-  settleConnectionCleanup(secretRef: string): void {
-    this.db.prepare(`DELETE FROM connection_cleanups WHERE secret_ref = ?`).run(secretRef);
-  }
-
-  attachConnection(agentId: string, connectionId: string, gmailNoSend: boolean): void {
-    // attached_at is set on first link and preserved on re-attach (only
-    // gmail_no_send changes on conflict) — it records when this agent first
-    // gained the account, not the latest bookkeeping touch.
-    this.db
-      .prepare(
-        `INSERT INTO agent_connections (agent_id, connection_id, gmail_no_send, attached_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(agent_id, connection_id) DO UPDATE SET gmail_no_send = excluded.gmail_no_send`,
-      )
-      .run(agentId, connectionId, gmailNoSend ? 1 : 0, new Date().toISOString());
-  }
-
-  /** Record that an agent just pulled a connection's token into its container.
-   *  Compared against the connection's created_at to detect stale tokens. */
-  /** `at`: when the token it imported was read — what "stale" is measured by. */
-  markConnectionMaterialized(agentId: string, connectionId: string, at = new Date().toISOString()): void {
-    this.db
-      .prepare(`UPDATE agent_connections SET materialized_at = ? WHERE agent_id = ? AND connection_id = ?`)
-      .run(at, agentId, connectionId);
-  }
-
-  detachConnection(agentId: string, connectionId: string): void {
-    this.db.prepare(`DELETE FROM agent_connections WHERE agent_id = ? AND connection_id = ?`).run(agentId, connectionId);
   }
 
   listAgentConnections(agentId: string): Array<{ connectionId: string; gmailNoSend: boolean; attachedAt: string | null; materializedAt: string | null }> {
@@ -5617,55 +4645,40 @@ export class Store {
     }));
   }
 
-  /** Which agents a connection is attached to — the vault list shows reach. */
-  listAgentsForConnection(connectionId: string): string[] {
-    return (this.db.prepare(`SELECT agent_id FROM agent_connections WHERE connection_id = ?`).all(connectionId) as any[]).map((r) => r.agent_id);
+  // ---- agent-to-agent grants and call tokens (consult/peers.ts, consults.ts) --
+  // Existing callers enter through Store. AgentCallStore owns these operations and their signatures.
+  setAgentPeers(...args: Parameters<AgentCallStore['setAgentPeers']>) {
+    return this.agentCalls.setAgentPeers(...args);
+  }
+  setAgentPeerLink(...args: Parameters<AgentCallStore['setAgentPeerLink']>) {
+    return this.agentCalls.setAgentPeerLink(...args);
+  }
+  removeAgentPeerLink(...args: Parameters<AgentCallStore['removeAgentPeerLink']>) {
+    return this.agentCalls.removeAgentPeerLink(...args);
+  }
+  peerMayRequestActions(...args: Parameters<AgentCallStore['peerMayRequestActions']>) {
+    return this.agentCalls.peerMayRequestActions(...args);
+  }
+  agentMayCall(...args: Parameters<AgentCallStore['agentMayCall']>) {
+    return this.agentCalls.agentMayCall(...args);
+  }
+  createAgentCallToken(...args: Parameters<AgentCallStore['createAgentCallToken']>) {
+    return this.agentCalls.createAgentCallToken(...args);
+  }
+  agentCallTokenIs(...args: Parameters<AgentCallStore['agentCallTokenIs']>) {
+    return this.agentCalls.agentCallTokenIs(...args);
+  }
+  agentForCallToken(...args: Parameters<AgentCallStore['agentForCallToken']>) {
+    return this.agentCalls.agentForCallToken(...args);
+  }
+  hasAgentCallToken(...args: Parameters<AgentCallStore['hasAgentCallToken']>) {
+    return this.agentCalls.hasAgentCallToken(...args);
   }
 
-  // ---- agent-to-agent peers -------------------------------------------------
-
-  /** Replace the set of agents this agent may consult (owner-validated upstream). */
-  setAgentPeers(agentId: string, peerIds: string[], allowActions: string[] = []): void {
-    const act = new Set(allowActions);
-    this.transact(() => {
-      this.db.prepare(`DELETE FROM agent_peers WHERE agent_id = ?`).run(agentId);
-      const ins = this.db.prepare(`INSERT OR IGNORE INTO agent_peers (agent_id, peer_id, allow_actions) VALUES (?, ?, ?)`);
-      for (const p of peerIds) if (p && p !== agentId) ins.run(agentId, p, act.has(p) ? 1 : 0);
-    });
-  }
-
-  /**
-   * One link between two agents, in one transaction (HB-1582; owner-validated upstream):
-   * `agentId` may ask `peerId` (and ask it to act when `allowActions`), and `peerId` may
-   * ask `agentId` back when `asksBack`. A reverse grant that stays keeps its own act flag
-   * (set from the peer's own sheet); one taken away takes it. Every other grant of both
-   * agents is left as it is.
-   */
-  setAgentPeerLink(agentId: string, peerId: string, allowActions: boolean, asksBack: boolean): void {
-    if (!agentId || !peerId || agentId === peerId) return;
-    this.transact(() => {
-      this.db.prepare(`INSERT INTO agent_peers (agent_id, peer_id, allow_actions) VALUES (?, ?, ?)
-        ON CONFLICT (agent_id, peer_id) DO UPDATE SET allow_actions = excluded.allow_actions`).run(agentId, peerId, allowActions ? 1 : 0);
-      if (asksBack) this.db.prepare(`INSERT OR IGNORE INTO agent_peers (agent_id, peer_id, allow_actions) VALUES (?, ?, 0)`).run(peerId, agentId);
-      else this.db.prepare(`DELETE FROM agent_peers WHERE agent_id = ? AND peer_id = ?`).run(peerId, agentId);
-    });
-  }
-
-  /** The link between two agents taken away, both directions and their act flags; every other grant left (HB-1582). */
-  removeAgentPeerLink(agentId: string, peerId: string): void {
-    this.db.prepare(`DELETE FROM agent_peers WHERE (agent_id = ? AND peer_id = ?) OR (agent_id = ? AND peer_id = ?)`).run(agentId, peerId, peerId, agentId);
-  }
-
+  // What other features read of the grants stays here, for a later split.
   /** Peers this agent may ask to ACT, not merely to answer. */
   listAgentActionPeers(agentId: string): string[] {
     return (this.db.prepare(`SELECT peer_id FROM agent_peers WHERE agent_id = ? AND allow_actions = 1`).all(agentId) as any[]).map((r) => r.peer_id);
-  }
-
-  /** Has the owner authorized `agentId` to ask `peerId` to act? */
-  peerMayRequestActions(agentId: string, peerId: string): boolean {
-    return !!this.db
-      .prepare(`SELECT 1 FROM agent_peers WHERE agent_id = ? AND peer_id = ? AND allow_actions = 1`)
-      .get(agentId, peerId);
   }
 
   /** The agents that may consult this one, and whether each may ask it to act. */
@@ -5677,71 +4690,11 @@ export class Store {
     return (this.db.prepare(`SELECT peer_id FROM agent_peers WHERE agent_id = ?`).all(agentId) as any[]).map((r) => r.peer_id);
   }
 
-  /** True if `agentId` has been granted permission to consult `peerId`. */
-  agentMayCall(agentId: string, peerId: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM agent_peers WHERE agent_id = ? AND peer_id = ?`).get(agentId, peerId);
-  }
-
-  /** Mint (replacing any prior) the agent-scoped token that authenticates this
-   *  agent as a CALLER to the A2A /message endpoint. Long-lived; rotated by a
-   *  fresh mint. The raw token is returned once — store it in the SecretStore
-   *  for injection; only its hash is kept here for lookup. */
-  createAgentCallToken(agentId: string, ownerId: string, token = Store.mintAgentCallToken()): string {
-    this.db.prepare(`DELETE FROM cli_tokens WHERE agent_id = ?`).run(agentId);
-    this.db
-      .prepare(
-        `INSERT INTO cli_tokens (id, owner_id, token_hash, label, created_at, expires_at, agent_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(randomUUID(), ownerId, hashToken(token), 'a2a', new Date().toISOString(),
-        new Date(Date.now() + 3650 * 86_400_000).toISOString(), agentId);
-    return token;
-  }
-
-  /** A fresh A2A call token, not yet anyone's: the caller stores it as a
-   *  secret FIRST and only then makes it live with createAgentCallToken. */
-  static mintAgentCallToken(): string {
-    return `hatchabot_a2a_${randomBytes(32).toString('base64url')}`;
-  }
-
-  /** Is `token` this agent's live call token? (No use recorded: a check, not a call.) */
-  agentCallTokenIs(agentId: string, token: string): boolean {
-    return !!this.db
-      .prepare(`SELECT 1 FROM cli_tokens WHERE agent_id = ? AND token_hash = ? AND (expires_at IS NULL OR expires_at > ?)`)
-      .get(agentId, hashToken(token), new Date().toISOString());
-  }
-
-  /**
-   * Resolve an A2A caller token to its agent, or undefined. Records the use.
-   * Only an agent that is still here: deleted, being deleted, archived or
-   * moved away, its token calls no one, whatever row a race left (HB-0965).
-   */
-  agentForCallToken(token: string): { agentId: string; ownerId: string } | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT t.id, t.owner_id, t.agent_id FROM cli_tokens t JOIN agents a ON a.id = t.agent_id
-         WHERE t.token_hash = ? AND t.agent_id IS NOT NULL AND (t.expires_at IS NULL OR t.expires_at > ?)
-           AND a.state NOT IN ('DELETED', 'DELETING', 'ARCHIVED') AND a.migrated_to IS NULL`,
-      )
-      .get(hashToken(token), new Date().toISOString()) as { id: string; owner_id: string; agent_id: string } | undefined;
-    if (!row) return undefined;
-    this.db.prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`).run(new Date().toISOString(), row.id);
-    return { agentId: row.agent_id, ownerId: row.owner_id };
-  }
-
   /** Per-agent attach/materialize provenance for one connection (health view). */
   listConnectionAttachments(connectionId: string): Array<{ agentId: string; attachedAt: string | null; materializedAt: string | null }> {
     return (this.db.prepare(`SELECT * FROM agent_connections WHERE connection_id = ?`).all(connectionId) as any[]).map((r) => ({
       agentId: r.agent_id, attachedAt: r.attached_at ?? null, materializedAt: r.materialized_at ?? null,
     }));
-  }
-
-  /** Undo a merge claim whose file write failed — the proposal must stay
-   *  reviewable, not vanish as "merged" without its text landing anywhere. */
-  reopenProposal(masterAgentId: string, id: string): void {
-    this.db
-      .prepare(`UPDATE agent_proposals SET status = 'pending' WHERE id = ? AND master_agent_id = ? AND status = 'merging'`)
-      .run(id, masterAgentId);
   }
 
   setPendingSchedules(id: string, schedules: unknown[] | null): void {
@@ -5751,11 +4704,11 @@ export class Store {
   }
 
   /**
-   * Template tasks not yet added to the agent; `why` is the last attempt's
-   * reason (none before the first); `beside`, the tasks of its name the same
-   * import already added (templateTasks.ts applyPendingSchedules, HB-0962).
+   * Template tasks not yet added to the agent; `why` is the last attempt's reason (none before the first);
+   * `sentQuiet`, that attempt was sent quiet and cut off (HB-1660); `beside`, the tasks of its name
+   * the same import already added (templateTasks.ts applyPendingSchedules, HB-0962).
    */
-  getPendingSchedules(id: string): Array<{ name: string; message: string; cron?: string; everyMs?: number; tz?: string; announce?: boolean; why?: string; beside?: Array<{ message: string; cron?: string; everyMs?: number; tz?: string }> }> {
+  getPendingSchedules(id: string): Array<{ name: string; message: string; cron?: string; everyMs?: number; tz?: string; announce?: boolean; why?: string; sentQuiet?: true; beside?: Array<{ message: string; cron?: string; everyMs?: number; tz?: string }> }> {
     const r = this.db.prepare(`SELECT pending_schedules FROM agents WHERE id = ?`).get(id) as any;
     return r?.pending_schedules ? (safeJson(r.pending_schedules, []) as any[]) : [];
   }
@@ -6029,18 +4982,26 @@ export class Store {
   setAgentParamState(
     id: string,
     values: Record<string, string> | null,
-    files?: { soul?: string; agents?: string; persona?: string } | null,
+    files?: (NonNullable<Agent['paramFiles']> & { originalHashes?: Agent['templateFileHashes'] }) | null,
+    // The native agent's own layer on first Apply, before substitution.
+    originalDescription?: string,
   ): void {
-    if (files !== undefined) {
-      this.db
-        .prepare(`UPDATE agents SET param_values = ?, param_files = ?, updated_at = ? WHERE id = ?`)
-        .run(values ? JSON.stringify(values) : null, files ? JSON.stringify(files) : null,
-          new Date().toISOString(), id);
-    } else {
-      this.db
-        .prepare(`UPDATE agents SET param_values = ?, updated_at = ? WHERE id = ?`)
-        .run(values ? JSON.stringify(values) : null, new Date().toISOString(), id);
-    }
+    // Freeze the native author's layer on first Apply. No later write, including
+    // a reset or a restore with no files, can certify a rendered or edited layer.
+    this.db.prepare(`UPDATE agents SET param_values = @values,
+      param_files = CASE
+        WHEN NOT @setFiles THEN param_files
+        WHEN @files IS NULL OR json_type(@files, '$.originalHashes') IS NOT NULL THEN @files
+        WHEN json_type(param_files, '$.originalHashes') = 'object'
+          THEN json_set(@files, '$.originalHashes', json_extract(param_files, '$.originalHashes'))
+        ELSE @files END,
+      member_persona = CASE
+        WHEN @original IS NOT NULL AND json_extract(member_persona, '$.authoring') = 1 THEN json_object('template', @original)
+        ELSE COALESCE(json_remove(member_persona, '$.authoring'), 'null') END,
+      updated_at = @at WHERE id = @id`).run({
+      id, values: values && JSON.stringify(values), setFiles: files !== undefined ? 1 : 0,
+      files: files ? JSON.stringify(files) : null, original: originalDescription ?? null, at: new Date().toISOString(),
+    });
   }
 
   /**
@@ -6060,10 +5021,19 @@ export class Store {
   }
 
   /** Declare (or clear, with null) the agent's template setup fields. */
-  setAgentParameters(id: string, params: TemplateParam[] | null): void {
-    this.db
-      .prepare(`UPDATE agents SET params = ?, updated_at = ? WHERE id = ?`)
-      .run(params?.length ? JSON.stringify(params) : null, new Date().toISOString(), id);
+  setAgentParameters(id: string, params: TemplateParam[] | null, description: {
+    authored?: string; carried?: { template: string; layer: string } | null;
+  } = {}): void {
+    // An ordinary agent's first declaration precedes its answers. Older configured
+    // rows have no trusted source. Remember that even when clearing their last field.
+    this.db.prepare(`UPDATE agents SET params = @params,
+      member_persona = COALESCE(@carried, member_persona, CASE
+        WHEN params IS NOT NULL OR param_values IS NOT NULL OR param_files IS NOT NULL THEN 'null'
+        WHEN @params IS NOT NULL THEN json_object('template', COALESCE(@authored, persona), 'authoring', 1) END),
+      updated_at = @at WHERE id = @id`).run({
+      id, params: params?.length ? JSON.stringify(params) : null, at: new Date().toISOString(),
+      authored: description.authored ?? null, carried: JSON.stringify(description.carried) ?? null,
+    });
   }
 
   /** Pin (or clear, with null) the agent's runtime image. Takes effect on rebuild. */
@@ -6243,13 +5213,6 @@ export class Store {
     return v === 'own' || v === 'fleet' || v === 'none' ? v : undefined;
   }
 
-  /** True if the agent holds an (unexpired) A2A call token row. */
-  hasAgentCallToken(agentId: string): boolean {
-    return !!this.db
-      .prepare(`SELECT 1 FROM cli_tokens WHERE agent_id = ? AND (expires_at IS NULL OR expires_at > ?)`)
-      .get(agentId, new Date().toISOString());
-  }
-
   /** Owner-wide: which agents have a peer grant that differs from what was
    *  installed at their last rebuild. One query pair instead of two per agent. */
   agentsWithPeersPending(ownerId: string): Set<string> {
@@ -6298,8 +5261,8 @@ export class Store {
    * Per-agent model override; null clears it (agent follows the profile
    * default). `hatchabot`: a write Hatchabot makes on its own, not one asked
    * of it for this agent (the budget's switch down and its restore, the
-   * default-model sweep's hold of what it runs): it leaves modelGeneration
-   * as it was.
+   * default-model sweep's hold of what it runs): it leaves the model
+   * revision as it was (modelGeneration); any other write advances it.
    * `apply`: its runtime is to be told now (the caller goes on to
    * applyModelToRuntime). The ask is stored with the model, in this write
    * (agent_holds, 'model-apply'), so a restart between the two leaves it for
@@ -6315,12 +5278,11 @@ export class Store {
     this.transact(() => {
       const was = opts.apply ? undefined : (this.db.prepare(`SELECT model FROM agents WHERE id = ?`).get(id) as { model: string | null } | undefined);
       this.db
-        .prepare(`UPDATE agents SET model = ?, updated_at = ? WHERE id = ?`)
-        .run(model, new Date().toISOString(), id);
+        .prepare(`UPDATE agents SET model = ?, updated_at = ?, model_revision = model_revision + ? WHERE id = ?`)
+        .run(model, new Date().toISOString(), opts.hatchabot ? 0 : 1, id);
       if (opts.apply) this.setAgentHold(id, 'model-apply', typeof opts.apply === 'string' ? opts.apply : randomUUID());
       else if (was && (was.model ?? null) !== model) this.clearAgentHold(id, 'model-apply');
     });
-    if (!opts.hatchabot) this.#modelWritten(id);
   }
 
   // ---- the tasks an adopt carried (adopt_carried_tasks, HB-0985) ----------
@@ -6434,17 +5396,16 @@ export class Store {
   }
 
   /**
-   * How many times this agent's model has been written since the process
-   * started, the same value again included, by a change asked for it (its
-   * owner's, its class's), not one Hatchabot made on its own
-   * (setAgentModel's `hatchabot`): a writer that must undo only its own
-   * write (the budget's switch down, HB-0581) can tell whether one came
-   * after it, and a class change whether the agent changed its model
-   * itself since it was checked.
+   * The agent's model revision (agents.model_revision, HB-1709): how many
+   * times its model has been written, the same value again included, by a
+   * change asked for it (its owner's, its class's), not one Hatchabot made
+   * on its own (setAgentModel's `hatchabot`). It is written with the model,
+   * so every connection reads it and a rolled-back write takes it back: a
+   * writer that must undo only its own write (the budget's switch down and
+   * reapply, HB-0581) can tell whether one came after it, from this process
+   * or another, and a class change whether the agent changed its model itself.
    */
-  modelGeneration(id: string): number { return this.#modelGens.get(id) ?? 0; }
-  #modelGens = new Map<string, number>();
-  #modelWritten(id: string): void { this.#modelGens.set(id, this.modelGeneration(id) + 1); }
+  modelGeneration(id: string): number { return (this.db.prepare(`SELECT model_revision FROM agents WHERE id = ?`).pluck().get(id) as number | undefined) ?? 0; }
 
   /** One past the current max order in an owner's section (1 if empty), so a
    *  new or freshly-regrouped agent sorts strictly last there. */
@@ -6637,7 +5598,7 @@ export class Store {
     const notInMenu = validModels.length ? `AND model NOT IN (${placeholders})` : '';
     const cleared = this.db
       .prepare(
-        `UPDATE agents SET model = NULL, updated_at = ?
+        `UPDATE agents SET model = NULL, updated_at = ?, model_revision = model_revision + 1
          WHERE ai_profile_id = ? ${ownerId ? 'AND owner_id = ?' : ''}
            AND model IS NOT NULL ${notInMenu}
          RETURNING id`,
@@ -6648,7 +5609,6 @@ export class Store {
         ...(ownerId ? [ownerId] : []),
         ...validModels,
       ) as Array<{ id: string }>;
-    for (const { id } of cleared) this.#modelWritten(id);
     return cleared.length;
   }
 
@@ -6673,90 +5633,8 @@ export class Store {
     return { userId: r.user_id, role: r.role, displayName: r.display_name ?? undefined };
   }
 
-  /**
-   * People this owner has already admitted somewhere, with a Telegram id on
-   * file — the ones who can be added to another agent outright, with no
-   * invite link and no pairing. The owner is excluded (they are every agent's
-   * owner already), as is anyone already on the target agent.
-   */
-  knownPeopleFor(ownerId: string, exceptAgentId?: string): Array<{ userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>> }> {
-    // Everyone admitted to one of this owner's agents with an identity on any
-    // channel: Telegram on the seat, Slack/Discord beside it. One row per
-    // person, the newest id per channel.
-    const rows = this.db
-      .prepare(
-        `SELECT m.user_id, m.channel_user_id, MAX(m.display_name) AS name
-           FROM memberships m JOIN agents a ON a.id = m.agent_id
-          WHERE a.owner_id = ? AND m.status = 'active' AND m.user_id != ? AND m.role != 'owner'
-          GROUP BY m.user_id, m.channel_user_id`,
-      )
-      .all(ownerId, ownerId) as Array<{ user_id: string; channel_user_id: string | null; name: string | null }>;
-    const ids = this.db
-      .prepare(
-        `SELECT i.user_id, i.kind, i.channel_user_id FROM member_identities i JOIN agents a ON a.id = i.agent_id
-          WHERE a.owner_id = ? AND i.user_id != ? ORDER BY i.bound_at ASC`,
-      )
-      .all(ownerId, ownerId) as Array<{ user_id: string; kind: ChannelKind; channel_user_id: string }>;
-    const already = new Set(
-      exceptAgentId
-        ? (this.db
-            .prepare(`SELECT user_id FROM memberships WHERE agent_id = ? AND status = 'active'`)
-            .all(exceptAgentId) as Array<{ user_id: string }>).map((r) => r.user_id)
-        : [],
-    );
-    const people = new Map<string, { userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>> }>();
-    for (const r of rows) {
-      const p = people.get(r.user_id) ?? { userId: r.user_id, name: r.name || 'Member', identities: {} };
-      if (r.channel_user_id) { p.channelUserId = r.channel_user_id; p.identities.telegram = r.channel_user_id; }
-      if (r.name && p.name === 'Member') p.name = r.name;
-      people.set(r.user_id, p);
-    }
-    for (const i of ids) {
-      const p = people.get(i.user_id);
-      if (p) p.identities[i.kind] = i.channel_user_id;
-    }
-    // One PERSON, not one row per agent: before account links every approval
-    // minted its own member id, so the same Telegram id sat under three ids
-    // and the list showed the same person once per agent (2026-09-27). Two
-    // people who share an identity on any channel are one; the one with a
-    // real name keeps it, the identities are the union, the other ids ride
-    // along so "already on this agent" still sees them. One on two channels
-    // joins the two people met before on one each: they are all one, not
-    // only the first of them (HB-1137).
-    type Person = { userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>>; ids: string[] };
-    const byIdentity = new Map<string, Person>();
-    const merged: Person[] = [];
-    const absorb = (home: Person, p: Person) => {
-      home.ids.push(...p.ids);
-      if (home.name === 'Member' && p.name !== 'Member') { home.name = p.name; home.userId = p.userId; }
-      for (const [k, v] of Object.entries(p.identities)) home.identities[k as ChannelKind] ??= v;
-      home.channelUserId ??= p.channelUserId;
-    };
-    for (const p of people.values()) {
-      if (!Object.keys(p.identities).length) continue;
-      const keys = Object.entries(p.identities).map(([k, v]) => `${k}:${v}`);
-      const homes = [...new Set(keys.map((k) => byIdentity.get(k)).filter((h): h is Person => !!h))];
-      let home = homes[0];
-      if (!home) { home = { ...p, ids: [p.userId] }; merged.push(home); }
-      else {
-        for (const other of homes.slice(1)) {
-          absorb(home, other);
-          merged.splice(merged.indexOf(other), 1);
-          for (const [k, h] of byIdentity) if (h === other) byIdentity.set(k, home);
-        }
-        absorb(home, { ...p, ids: [p.userId] });
-      }
-      for (const k of keys) byIdentity.set(k, home);
-    }
-    // Already on the target agent under ANY of their ids or their Telegram id.
-    const alreadyTg = new Set(
-      exceptAgentId
-        ? (this.db.prepare(`SELECT channel_user_id FROM memberships WHERE agent_id = ? AND status = 'active' AND channel_user_id IS NOT NULL`).all(exceptAgentId) as Array<{ channel_user_id: string }>).map((r) => r.channel_user_id)
-        : [],
-    );
-    return merged
-      .filter((p) => !p.ids.some((id) => already.has(id)) && !(p.identities.telegram && alreadyTg.has(p.identities.telegram)))
-      .map(({ ids: _ids, ...p }) => p);
+  knownPeopleFor(...args: Parameters<MemberStore['knownPeopleFor']>) {
+    return this.members.knownPeopleFor(...args);
   }
 
   /** Put another bot on the same channel: the row changes, the people bound there stay (a swap, not a removal). */
@@ -6769,34 +5647,12 @@ export class Store {
     })();
   }
 
-  /** Which app a redeemed invite was used for (set by /v1/join). */
-  setInviteRedeemedVia(code: string, kind: string): void {
-    this.db.prepare(`UPDATE invites SET redeemed_via = ? WHERE code = ?`).run(kind, code.trim().toUpperCase());
+  setInviteRedeemedVia(...args: Parameters<MemberStore['setInviteRedeemedVia']>) {
+    return this.members.setInviteRedeemedVia(...args);
   }
 
-  /** The invite this person joined by: the @handle it named and the app they
-   *  chose, when known — what "Let them in again" may reopen (2026-09-30).
-   *  A web-chat invite is no way into a chat app: one that added web chat to
-   *  their seat later hid the app invite they came in by (HB-1136). And only
-   *  one of the seat as it is now, redeemed on or after its joined_at (a
-   *  redemption writes both at once): one from before a removal reopened
-   *  that app for whoever wrote first (HB-1136 review). Before that, a
-   *  redemption wrote its time a moment before the seat's, so a few seconds
-   *  earlier still count; a seat with no joined_at, or none that reads as a
-   *  time, is read as before. */
-  inviteJoinFor(agentId: string, userId: string): { handle?: string; via?: string; byAppInvite?: true } {
-    const r = this.db
-      .prepare(
-        `SELECT i.expect_handle h, i.redeemed_via v FROM invites i
-           LEFT JOIN memberships m ON m.agent_id = i.agent_id AND m.user_id = i.redeemed_by
-          WHERE i.agent_id = ? AND i.redeemed_by = ? AND i.web_chat = 0
-            AND (m.joined_at IS NULL OR julianday(m.joined_at) IS NULL
-                 OR julianday(i.redeemed_at) >= julianday(m.joined_at) - 5.0 / 86400)
-          ORDER BY i.redeemed_at DESC LIMIT 1`,
-      )
-      .get(agentId, userId) as { h: string | null; v: string | null } | undefined;
-    // `byAppInvite`: there is one, even when it names neither (joined before either was recorded).
-    return r ? { handle: expectedHandle(r.h), via: r.v ?? undefined, byAppInvite: true } : {};
+  inviteJoinFor(...args: Parameters<MemberStore['inviteJoinFor']>) {
+    return this.members.inviteJoinFor(...args);
   }
 
   /** Anyone who finds the bot may knock, instead of invitees and people the
@@ -6832,38 +5688,12 @@ export class Store {
     this.db.prepare(`UPDATE agents SET allow_knocks = ? WHERE id = ?`).run(on ? 1 : 0, agentId);
   }
 
-  /** The seat a window is for: one per person and channel, so two claims on one agent do not share a row. */
   static pairingSeat(kind: string | undefined, openedFor: string | undefined): string {
-    return `${kind ?? 'telegram'}:${openedFor ?? 'owner'}`;
+    return pairingSeat(kind, openedFor);
   }
 
-  /**
-   * Open the door on this agent until `until` — a claim window is running for
-   * this seat. `excludeIds`: whose knock is never the one it waits for (a
-   * join's: who had written to a sleeping agent's bot before it); a window
-   * written again without them (the owner's Reopen) has none. Kept with the
-   * generation they were written for, and read only while the row's is that
-   * one: an older release writes a window again without touching the column,
-   * and its Reopen, a window of its own, kept passing them over once this
-   * release ran again (HB-1221 review).
-   */
-  openPairingWindow(
-    agentId: string,
-    until: string,
-    openedFor?: string,
-    opts?: { expect?: string; kind?: string; generation?: string; excludeIds?: readonly string[] },
-  ): string {
-    const generation = opts?.generation ?? randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO pairing_windows (agent_id, seat, until, opened_for, expect, generation, exclude_ids)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(agent_id, seat) DO UPDATE SET until = excluded.until,
-             opened_for = excluded.opened_for, expect = excluded.expect, generation = excluded.generation, exclude_ids = excluded.exclude_ids`,
-      )
-      .run(agentId, Store.pairingSeat(opts?.kind, openedFor), until, openedFor ?? null, expectedHandle(opts?.expect) ?? null, generation,
-        opts?.excludeIds?.length ? JSON.stringify({ generation, ids: opts.excludeIds }) : null);
-    return generation;
+  openPairingWindow(...args: Parameters<MemberStore['openPairingWindow']>) {
+    return this.members.openPairingWindow(...args);
   }
 
   /** Every window still open on this agent. */
@@ -6940,31 +5770,12 @@ export class Store {
     this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ?`).run(agentId);
   }
 
-  revokeMembership(agentId: string, userId: string): void {
-    this.db
-      .prepare(`UPDATE memberships SET status = 'revoked' WHERE agent_id = ? AND user_id = ?`)
-      .run(agentId, userId);
+  revokeMembership(...args: Parameters<MemberStore['revokeMembership']>) {
+    return this.members.revokeMembership(...args);
   }
 
-  /**
-   * Re-admit a previously revoked member (a fresh invite they redeem again).
-   * Clears the old bound telegram id so they claim first contact anew — the
-   * person behind the account may have changed, and pairing re-binds it.
-   */
-  reactivateMembership(agentId: string, userId: string, displayName: string, webChat = false, at = new Date().toISOString()): void {
-    // web_chat is set from THIS invite: a web-chat right given before the
-    // removal does not come back with a plain chat-app invite (2026-09-29).
-    // Every re-admission path grants a user seat. A previous admin/owner role
-    // was revoked with that seat and must not return through a fresh invite.
-    this.db
-      .prepare(
-        `UPDATE memberships
-           SET status = 'active', role = 'user', display_name = ?, channel_user_id = NULL,
-               joined_at = ?, web_chat = ?
-         WHERE agent_id = ? AND user_id = ?`,
-      )
-      .run(displayName, at, webChat ? 1 : 0, agentId, userId);
-    this.clearMemberIdentities(agentId, userId);
+  reactivateMembership(...args: Parameters<MemberStore['reactivateMembership']>) {
+    return this.members.reactivateMembership(...args);
   }
 
   /**
@@ -7094,27 +5905,12 @@ export class Store {
     return r?.telegram_user_id ?? undefined;
   }
 
-  /**
-   * After a link: on every agent this owner has, bind their (unbound) owner
-   * seat to the linked Telegram id and absorb any duplicate MEMBER row that
-   * carries the same id — the "same person listed twice" a fresh account's
-   * first approval used to mint. Returns how many duplicates were absorbed.
-   */
-  absorbOwnerTelegram(ownerId: string, channelUserId: string): number {
-    this.db
-      .prepare(
-        `UPDATE memberships SET channel_user_id = ?
-         WHERE user_id = ? AND role = 'owner' AND channel_user_id IS NULL
-           AND agent_id IN (SELECT id FROM agents WHERE owner_id = ? AND state != 'DELETED')`,
-      )
-      .run(channelUserId, ownerId, ownerId);
-    return this.db
-      .prepare(
-        `DELETE FROM memberships
-         WHERE channel_user_id = ? AND role != 'owner' AND user_id != ?
-           AND agent_id IN (SELECT id FROM agents WHERE owner_id = ? AND state != 'DELETED')`,
-      )
-      .run(channelUserId, ownerId, ownerId).changes;
+  absorbOwnerTelegram(...args: Parameters<MemberStore['absorbOwnerTelegram']>) {
+    return this.members.absorbOwnerTelegram(...args);
+  }
+
+  canBindMemberIdentity(...args: Parameters<MemberStore['canBindMemberIdentity']>) {
+    return this.members.canBindMemberIdentity(...args);
   }
 
   /**
@@ -7122,17 +5918,6 @@ export class Store {
    * Telegram binding: never overwrite a different identity already bound to
    * this member, never take one that belongs to another active member.
    */
-  /** Would bindMemberIdentity succeed? Asked before anything is approved, so a refusal changes nothing. */
-  canBindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>, channelUserId: string): boolean {
-    const holder = this.getMemberByIdentity(agentId, kind, channelUserId);
-    if (holder && holder.userId !== userId) return false;
-    if (!this.db.prepare(`SELECT 1 FROM memberships WHERE agent_id = ? AND user_id = ? AND status = 'active'`).get(agentId, userId)) return false;
-    const mine = this.db
-      .prepare(`SELECT channel_user_id FROM member_identities WHERE agent_id = ? AND user_id = ? AND kind = ?`)
-      .get(agentId, userId, kind) as { channel_user_id: string } | undefined;
-    return !mine || mine.channel_user_id === channelUserId;
-  }
-
   bindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>, channelUserId: string): boolean {
     const holder = this.getMemberByIdentity(agentId, kind, channelUserId);
     if (holder && holder.userId !== userId) return false;
@@ -7150,25 +5935,11 @@ export class Store {
     return res.changes > 0;
   }
 
-  /**
-   * Is this channel id already somebody on this machine — any agent's member
-   * seat (Telegram) or bound identity (Slack/Discord), any owner? The owner
-   * claim refuses such an id: a known person's knock is never "the owner's
-   * first message".
-   */
-  /** Is this Telegram id somebody OTHER than this owner's: a member on another owner's agent, or another account's link? */
-  telegramBoundOutside(channelUserId: string, ownerId: string): boolean {
-    // A seat on someone else's agent held by THIS account (they joined it
-    // signed in) is still them, not somebody else (night review, 2026-09-27).
-    if (this.db.prepare(`SELECT 1 FROM memberships m JOIN agents a ON a.id = m.agent_id WHERE m.channel_user_id = ? AND a.owner_id != ? AND m.user_id != ? LIMIT 1`).get(channelUserId, ownerId, ownerId)) return true;
-    return !!this.db.prepare(`SELECT 1 FROM accounts WHERE telegram_user_id = ? AND owner_id != ? LIMIT 1`).get(channelUserId, ownerId);
+  telegramBoundOutside(...args: Parameters<MemberStore['telegramBoundOutside']>) {
+    return this.members.telegramBoundOutside(...args);
   }
-  channelUserBoundAnywhere(kind: ChannelKind, channelUserId: string): boolean {
-    if (kind === 'telegram') {
-      if (this.db.prepare(`SELECT 1 FROM memberships WHERE channel_user_id = ? LIMIT 1`).get(channelUserId)) return true;
-      return !!this.db.prepare(`SELECT 1 FROM accounts WHERE telegram_user_id = ? LIMIT 1`).get(channelUserId);
-    }
-    return !!this.db.prepare(`SELECT 1 FROM member_identities WHERE kind = ? AND channel_user_id = ? LIMIT 1`).get(kind, channelUserId);
+  channelUserBoundAnywhere(...args: Parameters<MemberStore['channelUserBoundAnywhere']>) {
+    return this.members.channelUserBoundAnywhere(...args);
   }
 
   /**
@@ -7183,31 +5954,16 @@ export class Store {
     return r?.channel_user_id;
   }
 
-  /** Forget a user's identity on a channel everywhere (the account-level unlink Telegram has). */
-  /** The agents this user's Slack/Discord identity is bound on. */
-  agentsWithIdentity(userId: string, kind: Exclude<ChannelKind, 'telegram'>): string[] {
-    return (this.db.prepare(`SELECT agent_id FROM member_identities WHERE user_id = ? AND kind = ?`).all(userId, kind) as Array<{ agent_id: string }>).map((r) => r.agent_id);
+  agentsWithIdentity(...args: Parameters<MemberStore['agentsWithIdentity']>) {
+    return this.members.agentsWithIdentity(...args);
   }
 
-  unbindIdentityEverywhere(userId: string, kind: Exclude<ChannelKind, 'telegram'>): number {
-    return this.db.prepare(`DELETE FROM member_identities WHERE user_id = ? AND kind = ?`).run(userId, kind).changes;
+  unbindMemberIdentity(...args: Parameters<MemberStore['unbindMemberIdentity']>) {
+    return this.members.unbindMemberIdentity(...args);
   }
 
-  /** Forget a user's identity on one channel on ONE agent (the account-level unlink, once that agent's allowlists are scrubbed). */
-  unbindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>): number {
-    return this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND user_id = ? AND kind = ?`).run(agentId, userId, kind).changes;
-  }
-
-  /** The active member bound to this Slack or Discord identity, if any. */
-  getMemberByIdentity(agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; role: string } | undefined {
-    const r = this.db
-      .prepare(
-        `SELECT m.user_id, m.role FROM member_identities i
-           JOIN memberships m ON m.agent_id = i.agent_id AND m.user_id = i.user_id AND m.status = 'active'
-         WHERE i.agent_id = ? AND i.kind = ? AND i.channel_user_id = ?`,
-      )
-      .get(agentId, kind, channelUserId) as { user_id: string; role: string } | undefined;
-    return r ? { userId: r.user_id, role: r.role } : undefined;
+  getMemberByIdentity(...args: Parameters<MemberStore['getMemberByIdentity']>) {
+    return this.members.getMemberByIdentity(...args);
   }
 
   /** A member's identities on every channel, Telegram included, keyed by kind. */
@@ -7223,9 +5979,8 @@ export class Store {
     return out;
   }
 
-  /** Forget a member's Slack/Discord identities (re-admission, removal). */
-  clearMemberIdentities(agentId: string, userId: string): void {
-    this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND user_id = ?`).run(agentId, userId);
+  clearMemberIdentities(...args: Parameters<MemberStore['clearMemberIdentities']>) {
+    return this.members.clearMemberIdentities(...args);
   }
 
   /** Active members' channel ids — this is what becomes the bot allowlist. */
@@ -7278,24 +6033,6 @@ export interface StoredSnapshot {
   params?: SnapshotParams | null;
 }
 
-/**
- * A deleted connection's refresh token still to end (`connection_cleanups`,
- * HB-0901): whose it was and what it was, to judge whether another
- * connection shares its grant; the last try that did not finish, and why.
- */
-export interface ConnectionCleanup {
-  secretRef: string; kind: string; ownerId: string; email: string; clientId: string | null; createdAt: string;
-  tries: number; triedAt: string | null; error: string | null;
-  /** When the pass gave up asking Google (its token deleted): a notice only (HB-1336). */
-  givenUpAt: string | null;
-}
-/** The owner of a token still to end whose account was removed (deleteLocalAccount): nobody signs in as it. */
-export const REMOVED_OWNER = '';
-const cleanupOf = (r: any): ConnectionCleanup => ({
-  secretRef: r.secret_ref, kind: r.kind, ownerId: r.owner_id, email: r.email, clientId: r.client_id ?? null, createdAt: r.created_at,
-  tries: r.tries, triedAt: r.tried_at ?? null, error: r.error ?? null, givenUpAt: r.given_up_at ?? null,
-});
-
 /** One row of `operations` (orchestrator/coordination/operations.ts has the meaning of each field). */
 export interface OperationRow {
   id: string;
@@ -7329,11 +6066,6 @@ function operationFromRow(r: any): OperationRow {
   };
 }
 
-/** Tokens are compared by hash, never stored in the clear. */
-function hashToken(token: string): string {
-  return createHash('sha256').update(token).digest('hex');
-}
-
 function safeParse(text: string): Record<string, unknown> | undefined {
   try {
     return JSON.parse(text);
@@ -7357,109 +6089,6 @@ function safeJson<T>(raw: unknown, fallback: T): T {
   }
 }
 
-/**
- * The rowids of the shares waiting in one owner's inbox (listInbox, HB-1167):
- * the ones bound to them, by shares_to_owner, and the ones to their address
- * that no one has claimed yet, by shares_to_email_nocase. Two halves that
- * never hold the same share (to_owner is set or it is not), each on its index.
- * As one OR the planner walked the whole table.
- */
-const INBOX_ROWS = `SELECT rowid FROM agent_shares WHERE to_owner = @owner AND status = 'pending'
-  UNION ALL
-  SELECT rowid FROM agent_shares WHERE to_owner IS NULL AND to_email = @email COLLATE NOCASE AND status = 'pending'`;
-
-/** A link to someone on Telegram (https://t.me/name, t.me/name, telegram.me/name): the name is after it. */
-const HANDLE_LINK = /^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i;
-
-/** A handle's longest, without its @ or the link it was pasted as (handleText): longer is refused (memberRoutes.ts). */
-export const HANDLE_MAX = 64;
-
-/**
- * A handle as it was given, without its @s (and the spaces among them) or the
- * Telegram link it was pasted as (and what follows the name in the link:
- * `/…`, `?start=…`, `#…`), its case kept (an answer's `for`). Nothing left:
- * an empty string. Never starts with an @ (NAMES_NOBODY does), and the same
- * read again gives the same (HB-1439 review: `@@name` was kept as `@name` and
- * expected as `name`; `@ @ @x` was `@x`, then `x`).
- */
-export function handleText(v: string | undefined | null): string {
-  let t = String(v ?? '').replace(/^[@\s]+/, '');
-  const link = HANDLE_LINK.exec(t);
-  if (link) t = t.slice(link[0].length).split(/[/?#]/, 1)[0]!;
-  return t.replace(/^[@\s]+/, '').trim();
-}
-
-/** A Telegram handle or numeric id, in one comparable shape: lower-case, no @, no t.me/ link before it. */
-export function normalizeHandle(v: string | undefined | null): string | undefined {
-  const t = handleText(v).toLowerCase();
-  return t || undefined;
-}
-
-/**
- * What a window or an invite expects when the handle it was given names
- * nobody: a bare `t.me/` an older release kept as typed. Unmatchable by
- * construction: what anyone's name or id is compared as (normalizeHandle)
- * never starts with an @, and this does; read again (expectedHandle) it is
- * itself. Two of them, not one: v2.192.0 strips one @ before it compares, so
- * after a downgrade this is the name `@`, which matches nobody there either,
- * where a lone `@` would be none there, and anyone (HB-1439 review).
- */
-export const NAMES_NOBODY = '@@';
-
-/**
- * The handle a window or an invite expects, as it is kept and as it is read
- * back: none when none was given; its name (normalizeHandle) when it names
- * someone; NAMES_NOBODY when one was given that names nobody. Never none for
- * one given: that let in whoever wrote first (HB-1439 review).
- */
-export function expectedHandle(v: string | undefined | null): string | undefined {
-  if (!String(v ?? '').trim()) return undefined;
-  return normalizeHandle(v) ?? NAMES_NOBODY;
-}
-
-/**
- * One model change in the ledger (modelLedger.ts). `by` is who decided:
- * the owner by hand, their management agent (a card the owner confirmed) or
- * Hatchabot (the quality guard's switch-back, confirmed by the owner). `via`
- * is how it arrived: the app, the API (a bearer token, the CLI), a proposal
- * card, the guard's card, or the start-up backfill. `source` is the kind of
- * change: model, default-model, class, source-switch, source-default.
- */
-/** A loop Hatchabot's watcher found on an agent (tokenWatch.ts). */
-export interface TokenIncidentRow {
-  id: string;
-  agentId: string;
-  ownerId: string;
-  /** channel-retry | compaction-failing | task-failing | consult-ping-pong | tool-loop | model-failing */
-  kind: string;
-  /** What it is about within the kind: the channel event, the task id, the peer pair. */
-  key: string;
-  openedAt: string;
-  updatedAt: string;
-  clearedAt?: string;
-  toldAt?: string;
-  count: number;
-  firstAt?: string;
-  lastAt?: string;
-  /** What the owner reads under Alerts ("Stuck: Telegram message retried 12 times since 08:19 — …"). */
-  text: string;
-  /** The suggested fix. */
-  fix?: string;
-}
-
-/** Store.lastOkOn's rule, on a cursor already read: its newest success, when it was on this source. */
-export function lastOkFrom(c: { lastOk?: string; lastOkProfile?: string } | undefined, profileId: string, strict = false): string | undefined {
-  return c?.lastOk && (c.lastOkProfile ? c.lastOkProfile === profileId : !strict) ? c.lastOk : undefined;
-}
-
-function rowToIncident(r: any): TokenIncidentRow {
-  return {
-    id: r.id, agentId: r.agent_id, ownerId: r.owner_id, kind: r.kind, key: r.key, openedAt: r.opened_at, updatedAt: r.updated_at,
-    ...(r.cleared_at ? { clearedAt: r.cleared_at } : {}), ...(r.told_at ? { toldAt: r.told_at } : {}),
-    count: r.count, ...(r.first_at ? { firstAt: r.first_at } : {}), ...(r.last_at ? { lastAt: r.last_at } : {}), text: r.text, ...(r.fix ? { fix: r.fix } : {}),
-  };
-}
-
 /** A module function, not a private method: tests wrap a store with Object.create(store), where a private method throws (HB-1274, as rowToIncident since HB-1004). */
 function rowToBudgetPause(r: any): BudgetPauseRow {
   return { agentId: r.agent_id, month: r.month, scope: r.scope, pausedAt: r.paused_at, kind: r.kind === 'cheaper' ? 'cheaper' as const : 'pause' as const,
@@ -7473,31 +6102,6 @@ function budgetRow(r: any): BudgetRow {
   return {
     scope: r.scope, ownerId: r.owner_id, usd: r.usd, atLimit: r.at_limit === 'pause' || r.at_limit === 'cheaper' ? r.at_limit : 'warn', setAt: r.set_at, ...(r.set_by ? { setBy: r.set_by } : {}),
   };
-}
-
-/**
- * What one practice run spent on one model (practice_usage, HB-0933): `run`
- * names the run, `profileId` the source it ran on, `day` its local day (the
- * machine's zone, as a cost day's), `usd` and `unpricedTokens` as priced then.
- */
-export interface PracticeUsageRow {
-  agentId: string;
-  run: string;
-  model: string;
-  profileId?: string;
-  at: string;
-  day: string;
-  skill: string;
-  status: string;
-  calls: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  usd: number;
-  unpricedTokens: number;
-  /** Calls its source refused (a rate limit), which answered nothing (HB-1497); none when 0. */
-  refused?: number;
 }
 
 /** A monthly budget (budgets.ts): scope is an agent's id, or 'machine'. */
@@ -7517,26 +6121,6 @@ export interface SpendAlertRow {
   setAt: string;
   setBy?: string;
 }
-/**
- * An agent a budget paused, or moved to a cheaper model (budgets.ts).
- * resumedBy: owner | new-month | budget-raised | budget-changed | started | gone | class-source (its class moved it to another source, budgets.ts CLASS_SOURCE) | class-source-cheapest (and judged there, nothing cheaper: CLASS_SOURCE_CHEAPEST).
- */
-export interface BudgetPauseRow {
-  agentId: string;
-  month: string;
-  scope: string;
-  pausedAt: string;
-  kind: 'pause' | 'cheaper';
-  /** pause: the agent was already stopped by hand when the limit came; the budget stopped nothing and starts nothing. */
-  alreadyStopped?: boolean;
-  /** cheaper: the agent's own model pin before the switch (null = its source's default). */
-  fromModel?: string | null;
-  /** cheaper: the model it was moved to. */
-  toModel?: string;
-  replies?: Record<string, { u: number; at: number }>;
-  resumedAt?: string;
-  resumedBy?: string;
-}
 
 /** A compaction or a context cap, recorded like a model change (compaction.ts). */
 export interface TokenActionRow {
@@ -7555,48 +6139,20 @@ export interface TokenActionRow {
   outcome: string;
 }
 
-export interface ModelChangeRow {
-  id: string;
-  agentId: string;
-  ownerId: string;
-  from?: string;
-  to: string;
-  profileId?: string;
-  at: string;
-  by: 'owner' | 'agent' | 'hatchabot';
-  via: 'app' | 'api' | 'proposal' | 'guard' | 'backfill' | 'budget' | 'recommendation';
-  source: string;
-  why?: string;
-  proposalId?: string;
-  /** The time is an estimate (a backfill that had to infer it). */
-  approx?: boolean;
-  /** Figures on the old model at the change (modelLedger.ts ModelFigures); undefined = unknown. */
-  before?: unknown;
-  after?: unknown;
-  outcome: 'pending' | 'kept-ok' | 'worse' | 'not-enough-data';
-  outcomeAt?: string;
-  reasons?: string[];
-  guardProposalId?: string;
-}
-
-function rowToModelChange(r: any): ModelChangeRow {
-  return {
-    id: r.id, agentId: r.agent_id, ownerId: r.owner_id,
-    ...(r.from_model ? { from: r.from_model } : {}), to: r.to_model,
-    ...(r.profile_id ? { profileId: r.profile_id } : {}),
-    at: r.at, by: r.by, via: r.via, source: r.source,
-    ...(r.why ? { why: r.why } : {}), ...(r.proposal_id ? { proposalId: r.proposal_id } : {}),
-    ...(r.approx ? { approx: true } : {}),
-    ...(r.before ? { before: safeJson(r.before, undefined) } : {}),
-    ...(r.after ? { after: safeJson(r.after, undefined) } : {}),
-    outcome: r.outcome,
-    ...(r.outcome_at ? { outcomeAt: r.outcome_at } : {}),
-    ...(r.reasons ? { reasons: safeJson<string[]>(r.reasons, []) } : {}),
-    ...(r.guard_proposal_id ? { guardProposalId: r.guard_proposal_id } : {}),
-  };
+/** Copies can carry a rendered layer beside the verified template. A later edit
+ * invalidates that match; it never becomes a new source for a shared reply. */
+type StoredPreview = { template: string; layer?: string; authoring?: number };
+function storedMemberTemplate(r: any, layer: string, preview: StoredPreview | null): string | null | undefined {
+  if (r.member_persona == null) return r.params || r.param_files || r.param_values ? null : undefined;
+  return typeof preview?.template === 'string' && (preview.layer ?? preview.template) === layer ? preview.template : null;
 }
 
 function rowToAgent(r: any): Agent {
+  const stored = safeJson<(NonNullable<Agent['paramFiles']> & { originalHashes?: Agent['templateFileHashes'] }) | null>(r.param_files, null);
+  const { originalHashes, ...files } = stored ?? {};
+  const paramFiles = stored ? files : undefined;
+  const preview = safeJson<StoredPreview | null>(r.member_persona, null);
+  const beforeSetup = !r.param_files && !r.param_values && (preview?.authoring === 1 || (r.member_persona == null && !r.params));
   return {
     id: r.id,
     ownerId: r.owner_id,
@@ -7608,6 +6164,8 @@ function rowToAgent(r: any): Agent {
     hostId: r.host_id,
     runtimeRef: r.runtime_ref ?? undefined,
     persona: r.persona,
+    memberPersona: storedMemberTemplate(r, paramFiles?.persona ?? r.persona, preview),
+    templateFileHashes: beforeSetup ? undefined : originalHashes ?? {},
     sharedMemory: !!r.shared_memory,
     allowKnocks: !!r.allow_knocks,
     model: r.model ?? undefined,
@@ -7631,7 +6189,7 @@ function rowToAgent(r: any): Agent {
     sortOrder: r.sort_order ?? undefined,
     parameters: r.params ? safeJson(r.params, undefined) : undefined,
     paramValues: r.param_values ? safeJson(r.param_values, undefined) : undefined,
-    paramFiles: r.param_files ? safeJson(r.param_files, undefined) : undefined,
+    paramFiles,
     groupAccess: r.group_access ? safeJson(r.group_access, undefined) : undefined,
     richMessages: r.rich_messages === null || r.rich_messages === undefined ? undefined : !!r.rich_messages,
     filesMaxMb: r.files_max_mb ?? undefined,
@@ -7665,19 +6223,6 @@ function rowToAgent(r: any): Agent {
   };
 }
 
-export type SecondFactorKind = 'passkey' | 'totp' | 'backup';
-export interface SecondFactorRow {
-  id: string; ownerId: string; kind: SecondFactorKind; label?: string; credentialId?: string; rpId?: string;
-  data: string; signCount: number; lastStep?: number; createdAt: string; confirmedAt?: string; lastUsedAt?: string;
-}
-function rowToSecondFactor(r: any): SecondFactorRow {
-  return {
-    id: r.id, ownerId: r.owner_id, kind: r.kind, label: r.label ?? undefined, credentialId: r.credential_id ?? undefined,
-    rpId: r.rp_id ?? undefined, data: r.data, signCount: r.sign_count ?? 0, lastStep: r.last_step ?? undefined,
-    createdAt: r.created_at, confirmedAt: r.confirmed_at ?? undefined, lastUsedAt: r.last_used_at ?? undefined,
-  };
-}
-
 function rowToAIProfile(r: any): AIProfile {
   return {
     id: r.id,
@@ -7694,13 +6239,4 @@ function rowToAIProfile(r: any): AIProfile {
     defaultSource: !!r.default_source,
     createdAt: r.created_at,
   };
-}
-
-export interface ProblemReportRow {
-  id: string; ownerId: string; createdAt: string; by: 'person' | 'agent';
-  title: string; body: string; agentId?: string; sentAt?: string;
-}
-function problemRow(r: any): ProblemReportRow {
-  return { id: r.id, ownerId: r.owner_id, createdAt: r.created_at, by: r.by === 'agent' ? 'agent' : 'person', title: r.title, body: r.body,
-    ...(r.agent_id ? { agentId: r.agent_id } : {}), ...(r.sent_at ? { sentAt: r.sent_at } : {}) };
 }

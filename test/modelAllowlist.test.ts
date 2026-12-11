@@ -1,11 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { foldDatedIds } from '../src/domain/modelOptions.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * HB-0666, HB-0668, HB-0669 (~/hbt_models_bug.md, 2026-11-10): on OpenClaw
@@ -13,21 +8,12 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * which Hatchabot never wrote; a source's list reached its agents only at a
  * rebuild; and the source's menu offered dated ids twice. Made-up data.
  */
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 const ALLOW = 'agents.defaults.modelPolicy.allow';
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, provider, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({
     id: 'p1', ownerId: OWNER, name: 'Cloud', vendor: 'anthropic', kind: 'api_key',
     model: 'claude-opus-4-8', models: ['claude-opus-4-8', 'claude-sonnet-5'], secretRef: 'ai/p1', createdAt: 'now',
@@ -44,8 +30,8 @@ async function world() {
     if (opts.version) provider.infoOverride.set(runtimeRef, { openclawVersion: opts.version });
     return runtimeRef;
   }
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+
+  await register();
   return { store, provider, f, seed };
 }
 
@@ -87,6 +73,17 @@ describe('a model change writes the allowlist first (HB-0666)', () => {
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/model', headers: as, payload: { model: 'claude-sonnet-5' } });
     expect(res.json()).toMatchObject({ failed: true });
     expect(provider.execLog.some((c) => c[0] === 'models' && c[1] === 'set')).toBe(false);
+  });
+
+  it.each(['2026.7.1', '2026.9.8'])('sets a stopped model with its apostrophe intact on %s', async (version) => {
+    const { f, provider, seed, store } = await world();
+    const model = "day's@v2";
+    store.setAIProfileModels('p1', [model]);
+    await seed('a1', 'one', 'p1', 'claude-opus-4-8', { version, state: 'STOPPED' });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/model', headers: as, payload: { model } });
+    expect(res.json()).toMatchObject({ staged: true });
+    const script = provider.execLog.find(call => call[0] === 'sh-volume')?.[1];
+    expect(script).toContain(String.raw`openclaw models set 'anthropic/day'\''s@v2' >/dev/null`);
   });
 
   it("a stopped agent's volume gets the list, then the model, in one script", async () => {

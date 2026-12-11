@@ -41,6 +41,8 @@ export interface SchemaStep {
   readonly additive: boolean;
   /** What it runs. One `ALTER TABLE … ADD COLUMN …` when it adds a column. */
   readonly sql: string;
+  /** Applied in the same transaction, including when the column was already present. */
+  readonly backfill?: string;
 }
 
 /**
@@ -361,6 +363,22 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   // none, or a row from before. Additive: an older release never reads it,
   // and a row it writes has none.
   { n: 121, additive: true, sql: `ALTER TABLE practice_usage ADD COLUMN refused INTEGER NOT NULL DEFAULT 0` },
+  // JSON with the original template, or JSON null for an unknown source. Persist the decision
+  // before an older binary can clear the last evidence of setup after rollback.
+  { n: 122, additive: true, sql: `ALTER TABLE agents ADD COLUMN member_persona TEXT CHECK (member_persona IS NULL OR json_valid(member_persona))`,
+    backfill: `UPDATE agents SET member_persona = 'null' WHERE member_persona IS NULL
+      AND (params IS NOT NULL OR param_files IS NOT NULL OR param_values IS NOT NULL)` },
+  // A repository supplied as a setup answer stays private when its agent is shared.
+  // NULL is a source from an older release, which did not record its origin.
+  { n: 123, additive: true, sql: `ALTER TABLE data_sources ADD COLUMN setup_binding INTEGER` },
+  // Older status writes can reuse a stale claim when the share is accepted again.
+  { n: 124, additive: false, sql: `ALTER TABLE agent_shares ADD COLUMN accept_claim TEXT` },
+  // The agent's model revision, written with each model write that is not
+  // Hatchabot's own (Store.setAgentModel), so every connection sees a newer
+  // choice of the same model (HB-1709). Additive: an older release never
+  // reads it, and its own writes leave it as it was, which a release that
+  // compares it reads as no newer choice, as that release itself did.
+  { n: 125, additive: true, sql: `ALTER TABLE agents ADD COLUMN model_revision INTEGER NOT NULL DEFAULT 0` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];
@@ -525,6 +543,7 @@ export function applySchemaSteps(db: Database.Database, steps: readonly SchemaSt
         // column: a malformed step (a typo, a missing table) must surface.
         if (!(ADD_COLUMN.test(step.sql) && /duplicate column name/i.test(String((e as Error)?.message ?? e)))) throw e;
       }
+      if (step.backfill) db.exec(step.backfill);
       record.run(step.n, step.additive ? 1 : 0, release, at);
     }
     db.pragma(`user_version = ${steps.length}`);
@@ -541,7 +560,7 @@ export function stepFingerprints(steps: readonly SchemaStep[] = SCHEMA_STEPS): s
   const out: string[] = [];
   let prev = '';
   for (const s of steps) {
-    prev = createHash('sha256').update(`${prev}\n${s.n}\n${s.additive ? 'additive' : 'not additive'}\n${s.sql}`).digest('hex').slice(0, 12);
+    prev = createHash('sha256').update(`${prev}\n${s.n}\n${s.additive ? 'additive' : 'not additive'}\n${s.sql}${s.backfill ? `\n${s.backfill}` : ''}`).digest('hex').slice(0, 12);
     out.push(prev);
   }
   return out;

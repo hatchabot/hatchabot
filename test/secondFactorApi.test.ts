@@ -26,14 +26,14 @@ describe('second factors: enrolment', () => {
     const start = (await call('POST', '/v1/second-factor/totp', { current: o.password })).json();
     expect(start.uri).toMatch(/^otpauth:\/\/totp\/Hatchabot%3Aowner\?secret=/);
     expect(start.qr).toContain('<svg');
-    expect(h.app.publicAccess!.secondFactorNeed(o.id)).toBe('missing'); // not confirmed: counts for nothing
+    expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('missing'); // not confirmed: counts for nothing
     expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: '000000' })).statusCode).toBe(401);
     const secret = base32Decode(start.secret);
     const done = (await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: totp(secret) })).json();
     expect(done.backupCodes).toHaveLength(10);
     // Whose they are (the account's id, as /v1/account names the person): the page keeps them for that person alone across a sign-in (HB-0500).
     expect(done.ownerId).toBe(o.id);
-    expect(h.app.publicAccess!.secondFactorNeed(o.id)).toBe('yes');
+    expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('yes');
     const st = (await call('GET', '/v1/second-factor')).json();
     expect(st.factors.map((f: any) => f.kind)).toEqual(['totp']);
     expect(st.backupCodes).toBe(10);
@@ -71,7 +71,7 @@ describe('second factors: enrolment', () => {
     const opts3 = (await call('POST', '/v1/second-factor/passkey/options', { current: o.password }, at)).json();
     expect(opts3.excludeCredentials).toHaveLength(1);
     expect((await call('POST', '/v1/second-factor/passkey', key.create({ challenge: opts3.challenge, origin: at.origin, rpId: PUBLIC_HOST }), at)).statusCode).toBe(409);
-    expect(h.app.publicAccess!.secondFactorNeed(o.id)).toBe('yes');
+    expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('yes');
     return { o, key };
   });
 });
@@ -86,8 +86,8 @@ describe('second factors: at the public address', () => {
     const opts = (await call('POST', '/v1/second-factor/passkey/options', { current: o.password }, at)).json();
     const key = new SoftAuthenticator('ES256');
     await call('POST', '/v1/second-factor/passkey', key.create({ challenge: opts.challenge, origin: at.origin, rpId: PUBLIC_HOST }), at);
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().serving).toBe(true);
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().serving).toBe(true);
 
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar });
@@ -124,7 +124,7 @@ describe('second factors: at the public address', () => {
     const start = (await call('POST', '/v1/second-factor/totp', { current: o.password })).json();
     const secret = base32Decode(start.secret);
     const { backupCodes } = (await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: totp(secret) })).json();
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const fresh = async () => { const jar = new Jar(); await h!.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar }); return jar; };
     const code = totp(secret, Date.now() + 30_000);
     const j1 = await fresh();
@@ -145,7 +145,7 @@ describe('second factors: at the public address', () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const o = await h.addAccount('member', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // A reset link (as Telegram recovery would send), used at the public address.
     h.store.setLocalAccountClaim(o.id, 'reset-code-123', new Date(Date.now() + 600_000).toISOString());
     const jar = new Jar();
@@ -157,7 +157,7 @@ describe('second factors: at the public address', () => {
     h = await publicApp({ env: { HATCHABOT_PUBLIC_STEPUP_MINUTES: '1' } });
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', o.password, { totpSecret: o.totpSecret });
     const realNow = Date.now;
     try {
@@ -197,7 +197,7 @@ describe('second factors: at the public address', () => {
   it('the owner\'s last factor cannot be removed while public access is on; a reset by the owner pauses public access at once', async () => {
     h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const call = await priv(h, 'owner', o.password);
     const id = h.store.listSecondFactors(o.id, { kind: 'totp' })[0]!.id;
     const no = await call('DELETE', `/v1/second-factor/${id}`, { current: o.password });
@@ -214,7 +214,7 @@ describe('second factors: at the public address', () => {
       expect((await call('POST', `/v1/second-factor/reset/${who}`, { current: 'not-the-password' })).statusCode, who).toBe(401);
     }
     expect(h.store.listSecondFactors(o.id)).not.toHaveLength(0);
-    expect(h.app.publicAccess!.status().serving).toBe(true);
+    expect(h.sessions.publicAccess.status().serving).toBe(true);
     const reset = await call('POST', '/v1/second-factor/reset/owner', { current: o.password });
     expect(reset.json()).toMatchObject({ ok: true, publicAccess: 'paused' });
     expect((await h.pub('/')).status).toBe(503);
@@ -229,9 +229,9 @@ describe('second factors: at the public address', () => {
     const o = await h.addAccount('owner', { owner: true });
     // A second authenticator row, so each removal on its own sees another factor left.
     const other = h.store.listSecondFactors(o.id, { kind: 'totp' })[0]!;
-    h.store.insertSecondFactor({ id: 'sf-second', ownerId: o.id, kind: 'totp', label: 'Authenticator app', data: other.data, confirmed: true });
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.config().on).toBe(true);
+    h.store.accounts.insertSecondFactor({ id: 'sf-second', ownerId: o.id, kind: 'totp', label: 'Authenticator app', data: other.data, confirmed: true });
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.config().on).toBe(true);
     const call = await priv(h, 'owner', o.password);
     const ids = h.store.listSecondFactors(o.id, { kind: 'totp' }).map((f) => f.id);
     expect(ids).toHaveLength(2);
@@ -239,7 +239,7 @@ describe('second factors: at the public address', () => {
     const codes = (await Promise.all(ids.map((id) => call('DELETE', `/v1/second-factor/${id}`, { current: o.password })))).map((r) => r.statusCode).sort();
     expect(codes).toEqual([200, 409]);
     expect(h.store.listSecondFactors(o.id, { kind: 'totp' })).toHaveLength(1);
-    expect(h.app.publicAccess!.secondFactorNeed(o.id)).toBe('yes');
+    expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('yes');
   });
 });
 
@@ -253,11 +253,11 @@ describe('new backup codes', () => {
     expect(backupCodes).toHaveLength(10);
     const before = h.store.listSecondFactors(o.id, { kind: 'backup' }).map((f) => f.data).sort();
     // The disk fills (say) on the fourth new code.
-    const insert = h.store.insertSecondFactor.bind(h.store);
+    const insert = h.store.accounts.insertSecondFactor.bind(h.store.accounts);
     let n = 0;
-    h.store.insertSecondFactor = (row) => { if (++n === 4) throw new Error('SQLITE_FULL: database or disk is full'); return insert(row); };
+    h.store.accounts.insertSecondFactor = (row) => { if (++n === 4) throw new Error('SQLITE_FULL: database or disk is full'); return insert(row); };
     expect((await call('POST', '/v1/second-factor/backup-codes', { current: o.password })).statusCode).toBe(500);
-    h.store.insertSecondFactor = insert;
+    h.store.accounts.insertSecondFactor = insert;
     expect(h.store.listSecondFactors(o.id, { kind: 'backup' }).map((f) => f.data).sort()).toEqual(before);
     // And a saved code still works.
     expect(h.store.spendBackupCode(o.id, backupCodeHash(h.secret, o.id, backupCodes[0]))).toBe(true);
@@ -277,13 +277,13 @@ describe('a new authenticator app in place of the old (HB-1089)', () => {
     const gen = h.store.secondFactorGeneration(o.id);
     const start = (await call('POST', '/v1/second-factor/totp', { current: o.password })).json();
     // The disk fills (say) as the new app is marked confirmed, after the old one was deleted.
-    const confirm = h.store.confirmSecondFactor.bind(h.store);
-    h.store.confirmSecondFactor = () => { throw new Error('SQLITE_FULL: database or disk is full'); };
+    const confirm = h.store.accounts.confirmSecondFactor.bind(h.store.accounts);
+    h.store.accounts.confirmSecondFactor = () => { throw new Error('SQLITE_FULL: database or disk is full'); };
     expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: totp(base32Decode(start.secret)) })).statusCode).toBe(500);
-    h.store.confirmSecondFactor = confirm;
+    h.store.accounts.confirmSecondFactor = confirm;
     expect(h.store.listSecondFactors(o.id, { kind: 'totp' }).map((f) => f.id)).toEqual([old.id]);
     expect(h.store.secondFactorGeneration(o.id)).toBe(gen); // nothing proved with the old app stopped counting
-    expect(h.app.publicAccess!.secondFactorNeed(o.id)).toBe('yes');
+    expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('yes');
     // The new app is still waiting, and confirming it again works.
     const next = totp(base32Decode(start.secret), Date.now() + 30_000);
     expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: next })).statusCode).toBe(200);
@@ -308,7 +308,7 @@ describe('passkey ceremonies', () => {
     expect((await call('POST', '/v1/second-factor/passkey', { label: 'Phone', ...k2.create({ challenge: tab2.challenge, origin: at.origin, rpId: PUBLIC_HOST }) }, at)).statusCode).toBe(200);
     // Each one is still single use.
     expect((await call('POST', '/v1/second-factor/passkey', k2.create({ challenge: tab2.challenge, origin: at.origin, rpId: PUBLIC_HOST }), at)).statusCode).toBe(409);
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
 
     // Signing in: two tabs ask; the first answers.
     const jar = new Jar();
@@ -368,7 +368,7 @@ describe('authenticator app enrolment and changes made meanwhile', () => {
     h = await publicApp({ off: true });
     const o = await h.addAccount('owner', { owner: true, totp: false });
     const call = await priv(h, 'owner', o.password);
-    const throttle = h.app.publicAccess!.throttle;
+    const throttle = h.sessions.publicAccess.throttle;
     const reserve = throttle.reserve!;
     // What happens during the check: the account's password is reset (its old hash goes).
     let during: (() => void) | undefined = () => { h!.store.setLocalAccountPassword(o.id, 'reset-hash', 'reset-salt'); };
@@ -410,7 +410,7 @@ describe('what a signed-in public session cannot read without the second factor 
   it('an agent\'s Files tab (its home holds its tokens), and pending invitation codes', async () => {
     h = await publicApp({ fullRoutes: true, env: { HATCHABOT_PUBLIC_STEPUP_MINUTES: '1' } });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     const login = await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'owner', password: owner.password } });
     const cookie = String(login.headers['set-cookie']).split(';')[0]!;
@@ -443,7 +443,7 @@ describe('what a signed-in public session cannot read without the second factor 
     const owner = await h.addAccount('owner', { owner: true });
     const bob = await h.addAccount('bob', { totp: true });
     const carol = await h.addAccount('carol', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Kitchen', slug: 'kitchen', state: 'STOPPED', aiProfileId: 'p1', hostId: 'host-local', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     const invite = () => createInvite(h!.store, 'a1', owner.id, undefined, { webChat: true }).code;
     // Bob has the password right and has NOT given his second factor.
@@ -467,15 +467,15 @@ describe('smaller things', () => {
 
   it('passkey origins are only addresses this Hatchabot is configured at', async () => {
     h = await publicApp({ off: true, env: { HATCHABOT_PUBLIC_URL: `https://${PUBLIC_HOST}`, HATCHABOT_PUBLIC_ACCESS_URL: `https://${PUBLIC_HOST}:8443` } });
-    expect(h.app.publicAccess!.origins().sort()).toEqual([`https://${PUBLIC_HOST}`, `https://${PUBLIC_HOST}:8443`]);
+    expect(h.sessions.publicAccess.origins().sort()).toEqual([`https://${PUBLIC_HOST}`, `https://${PUBLIC_HOST}:8443`]);
   });
 
   it('a member whose only passkey is for another address adds a factor here as a first one: a link, and the password', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    h.store.insertSecondFactor({ id: 'pk-elsewhere', ownerId: m.id, kind: 'passkey', credentialId: 'cred-x', rpId: 'localhost', data: '{}' });
-    await h.app.publicAccess!.evaluate();
+    h.store.accounts.insertSecondFactor({ id: 'pk-elsewhere', ownerId: m.id, kind: 'passkey', credentialId: 'cred-x', rpId: 'localhost', data: '{}' });
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password); // not asked for the passkey: it does not work here, so they have none that counts
     expect((await h.pub('/v1/agents', { jar })).json.secondFactor).toBe('enrol-link');
     // A passkey made elsewhere was never asked for here, so it proves nothing: this is a first factor (second review).

@@ -282,7 +282,7 @@ async function main() {
   try {
     // 1. The owner.
     const op = await openPage(cdp, 'owner', owner);
-    const ownerUrl = `${BROWSER_BASE}/v1/agents/${agent.id}/ui/chat?session=${encodeURIComponent(mainKey)}`;
+    const ownerUrl = `${BROWSER_BASE}/v1/agents/${agent.id}/console-ui/chat?session=${encodeURIComponent(mainKey)}`;
     await op.s('Page.navigate', { url: ownerUrl });
     const os = await waitConnected(op);
     await screenshot(op, 'console-owner');
@@ -334,7 +334,7 @@ async function main() {
     if (!check(gacc.json?.role === 'guest' && gacc.json?.console === 'identity' && /^agent:[^:]+:guest:/.test(guestKey ?? ''), `guest: offered OpenClaw's own chat (console/access: ${gacc.json?.console}${gacc.json?.reason ? ` — ${gacc.json.reason}` : ''})`)) return;
 
     const gp = await openPage(cdp, 'guest', guest);
-    await gp.s('Page.navigate', { url: `${BROWSER_BASE}/v1/agents/${agent.id}/ui/chat?session=${encodeURIComponent(guestKey)}` });
+    await gp.s('Page.navigate', { url: `${BROWSER_BASE}/v1/agents/${agent.id}/console-ui/chat?session=${encodeURIComponent(guestKey)}` });
     const gs = await waitConnected(gp);
     await sleep(10_000); // a reload, if their open caused one, lands within this
     await screenshot(gp, 'console-guest');
@@ -361,8 +361,8 @@ async function main() {
     check(!gh?.ok, `guest: the owner's conversation is refused (chat.history on ${mainKey}: ${gh?.ok ? `ANSWERED with ${(gh.r?.messages ?? []).length} messages` : short(`${gh?.code} ${gh?.msg}`, 120)})`);
     const gc = await evaluate(gp, rpc('config.get', {}));
     check(!gc?.ok && /not available to guests/i.test(gc?.msg ?? ''), `guest: an owner-only RPC is refused by the proxy (config.get: ${gc?.ok ? 'ANSWERED' : short(`${gc?.code} ${gc?.msg}`, 120)})`);
-    const gpage = await evaluate(gp, pageFetch(`/v1/agents/${agent.id}/ui/config`));
-    const ginvoke = await evaluate(gp, pageFetch(`/v1/agents/${agent.id}/ui/tools/invoke`, 'POST'));
+    const gpage = await evaluate(gp, pageFetch(`/v1/agents/${agent.id}/console-ui/config`));
+    const ginvoke = await evaluate(gp, pageFetch(`/v1/agents/${agent.id}/console-ui/tools/invoke`, 'POST'));
     check(gpage?.status === 403 && ginvoke?.status === 403, `guest: owner-only pages are refused (GET /config ${gpage?.status}, POST /tools/invoke ${ginvoke?.status})`);
     const ol2 = await evaluate(op, rpc('sessions.list', { limit: 100, includeGlobal: true }));
     check(sessionKeys(ol2).includes(guestKey), `owner: sees the guest's conversation in their own console`);
@@ -376,7 +376,7 @@ async function main() {
       if (after?.phase !== 'connected') break;
     }
     const acc2 = await api(`/v1/agents/${agent.id}/console/access`, { cookie: guest });
-    const ui2 = await api(`/v1/agents/${agent.id}/ui/`, { cookie: guest });
+    const ui2 = await api(`/v1/agents/${agent.id}/console-ui/`, { cookie: guest });
     const rpc2 = after?.phase === 'connected' ? await evaluate(gp, rpc('sessions.list', {})) : undefined;
     check(off.status === 200 && after?.phase !== 'connected' && acc2.status === 404 && ui2.status === 404,
       `guest: web chat turned off — their open console disconnects (phase ${after?.phase}${rpc2 ? `, sessions.list ${rpc2.ok ? 'still answered' : 'refused'}` : ''}) and the console answers ${ui2.status}`);

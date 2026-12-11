@@ -3,7 +3,7 @@
  * a long AI-source model id (#162), more variables than an import read (#141),
  * and a value Docker cannot be given (#142).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MAX_AGENT_ENV_VARS } from '../src/domain/envPolicy.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
@@ -14,7 +14,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const octet = (owner?: string) => ({ ...as(owner), 'content-type': 'application/octet-stream' });
 const addEnv = (w: Awaited<ReturnType<typeof makeWorld>>, name: string, value: string) =>
@@ -138,12 +140,82 @@ describe('a NUL in a variable is refused, not stored to break the next build (#1
   });
 });
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
+describe('the names the docker client reads, as Extra credentials (HB-1727)', () => {
+  const stored = async (w: Awaited<ReturnType<typeof makeWorld>>, name: string, value: string) => {
+    // As an older release could store it: straight into the store.
+    await w.secrets.put(`agent-env/old-${name}`, value);
+    w.store.insertAgentEnv({ id: `old-${name}`, agentId: 'a1', name, secretRef: `agent-env/old-${name}`, createdAt: 'now' });
+  };
+  const names = (w: Awaited<ReturnType<typeof makeWorld>>, id: string) => w.store.listAgentEnv(id).map((e) => e.name).sort();
+
+  it('on one line they are ordinary: added, carried by a Download, restored and built into the agent', async () => {
+    const src = await makeWorld();
+    await seedRunningAgent(src);
+    expect((await addEnv(src, 'DOCKER_PASSWORD', 'fixture-registry-secret')).statusCode).toBe(200);
+    expect((await addEnv(src, 'GODEBUG', 'madvdontneed=1')).statusCode).toBe(200);
+    const file = (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+    const dst = await makeWorld('owner-b');
+    const res = await dst.f.inject({ method: 'POST', url: '/v1/agents/restore', headers: octet('owner-b'), payload: file });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(res.json().envNotImported).toBeUndefined();
+    expect(names(dst, res.json().id)).toEqual(['DOCKER_PASSWORD', 'GODEBUG']);
+    expect(dst.provider.lastSpec!.env).toMatchObject({ DOCKER_PASSWORD: 'fixture-registry-secret', GODEBUG: 'madvdontneed=1' });
+  });
+
+  it('with a line break one is refused when set, saying what to do, and left out of an import, named in its answer and the agent\'s trail', async () => {
+    const src = await makeWorld();
+    await seedRunningAgent(src);
+    for (const [name, value, starts] of [
+      ['DOCKER_HOST', 'tcp://fixture.invalid:2375\n', 'does not start with DOCKER_'], ['GODEBUG', 'madvdontneed=1\r\n', 'is not GODEBUG'],
+      ['SSH_AUTH_SOCK', '/fixture/agent.sock\n', 'does not start with SSH_'], ['LOCALDOMAIN', 'fixture.invalid\n', 'is not LOCALDOMAIN'],
+    ] as const) {
+      const res = await addEnv(src, name, value);
+      expect(res.statusCode, name).toBe(400);
+      expect(res.json().error, name).toBe(`The value of "${name}" can't have a line break: under that name the docker client that builds the agent would take it as its own setting. Put it on one line, or give it a name that ${starts}.`);
+    }
+    expect(src.store.listAgentEnv('a1')).toEqual([]);
+    // Lower case is not a name the client reads: ordinary.
+    expect((await addEnv(src, 'docker_notes', 'line one\nline two')).statusCode).toBe(200);
+
+    await stored(src, 'DOCKER_HOST', 'tcp://fixture.invalid:2375\n');
+    await stored(src, 'GODEBUG', 'madvdontneed=1\n');
+    await stored(src, 'SERVICE_KEY_JSON', '{\n  "fixture": true\n}');
+    await stored(src, 'DOCKER_PASSWORD', 'fixture-registry-secret');
+    const file = (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+    for (const url of ['/v1/agents/restore', '/v1/agents/restore?async=1', '/v1/agents/import?wait=1']) {
+      const dst = await makeWorld('owner-b');
+      const res = await dst.f.inject({ method: 'POST', url, headers: octet('owner-b'), payload: file });
+      expect([201, 202], `${url}: ${res.body}`).toContain(res.statusCode);
+      expect(res.json().envNotImported, url).toEqual(['DOCKER_HOST', 'GODEBUG']);
+      const id = (res.json().id ?? res.json().agent?.id) as string;
+      await vi.waitFor(() => expect(dst.store.getAgent(id)?.state, url).toBe('RUNNING'));
+      expect(names(dst, id), url).toEqual(['DOCKER_PASSWORD', 'SERVICE_KEY_JSON', 'docker_notes']);
+      expect(dst.store.listEvents([id]).filter((e) => e.event === 'agent.import_env_left_out').map((e) => e.detail?.names), url).toEqual(['DOCKER_HOST, GODEBUG']);
+    }
+  });
+
+  it('a stored row with a line break the docker client must not take is left out of the build, its trail saying so, and the rest is built', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    vi.stubEnv('FIXTURE_SERVICE_SETTING', 'the service\'s own');
+    try {
+      // Rows an older release could hold: a name the agent may not have, one the client reads, one the client has.
+      await stored(w, 'HOME', '/fixture/home\n');
+      await stored(w, 'LD_PRELOAD', '/fixture/lib.so\n');
+      await stored(w, 'DOCKER_HOST', 'tcp://fixture.invalid:2375\n');
+      await stored(w, 'FIXTURE_SERVICE_SETTING', 'the agent\'s\nown');
+      await stored(w, 'SERVICE_KEY_JSON', '{\n}');
+      await stored(w, 'DOCKER_PASSWORD', 'fixture-registry-secret');
+      expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/rebuild', headers: as(), payload: {} })).statusCode).toBe(202);
+      await vi.waitFor(() => expect(w.store.listEvents(['a1']).some((e) => e.event === 'runtime.healthy')).toBe(true));
+      const env = w.provider.lastSpec!.env;
+      for (const name of ['HOME', 'LD_PRELOAD', 'DOCKER_HOST', 'FIXTURE_SERVICE_SETTING']) expect(env, name).not.toHaveProperty(name);
+      expect(env).toMatchObject({ SERVICE_KEY_JSON: '{\n}', DOCKER_PASSWORD: 'fixture-registry-secret' });
+      const left = w.store.listEvents(['a1']).filter((e) => e.event === 'runtime.env_left_out').map((e) => String(e.detail?.names).split(', ').sort());
+      expect(left).toEqual([['DOCKER_HOST', 'FIXTURE_SERVICE_SETTING', 'HOME', 'LD_PRELOAD']]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
 
 describe('data sources travel with an export (lifecycle #1) and a failed import leaves no volume (lifecycle #5)', () => {
   const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
@@ -154,7 +226,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
     store.insertHost({ id: 'h1', ownerId: owner, kind: hostKind as never, provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'sk-test');
-    const deps = { store, secrets, provider, channel: channelStub, sleep: async () => {} };
+    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
     return { store, secrets, provider, deps };
   }
   async function source(src: Awaited<ReturnType<typeof installation>>, folder: string) {

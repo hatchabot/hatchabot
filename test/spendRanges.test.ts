@@ -6,10 +6,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { HOUR_FIELDS } from '../src/orchestrator/usage/usage.js';
 import { isCostPeriod, isSpendRange, spendSeries, type SpendRange } from '../src/orchestrator/usage/agentCosts.js';
 
@@ -20,11 +18,10 @@ const as = (who: string) => ({ 'x-hatchabot-owner': who });
 const hour = (ms: number) => new Date(ms).toISOString().slice(0, 13);
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'home-server', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'Anthropic API (household)', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/key', createdAt: 'now' });
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
   for (const [id, name] of [['s-meals', 'Meal Planner'], ['s-budget', 'Budget Tracker']]) {
     store.insertAgent({ id, ownerId: OWNER, name, slug: id, state: 'RUNNING', aiProfileId: 'key', hostId: 'h1', runtimeRef: `mock://${id}`,
       persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now' } as never);

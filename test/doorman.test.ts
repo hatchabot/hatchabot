@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { firstThen, heldPort, onFreePort, TAKEN } from './helpers/ports.js';
 import { until } from './helpers/until.js';
-import { DOORMAN_CONSOLE_PORT, DOORMAN_DOOR_PORT, doormanRoutes, doormanScript, HOST_ALIAS } from '../src/ops/doorman.js';
+import { DOORMAN_CONSOLE_PORT, DOORMAN_DOOR_PORT, doormanRoutes, doormanScript, HOST_ALIAS } from '../src/providers/doorman.js';
 
 /**
  * The doorman is what makes the management agent's jail work the same on every
@@ -14,7 +14,7 @@ describe('what the doorman forwards', () => {
     const routes = doormanRoutes({ opsPort: 8091, agentContainer: 'hatchabot-manager-abc12345' });
     expect(routes).toEqual([
       // Docker's host alias points at this machine on every platform; the door
-      // binds whatever address that is (see ensureOpsServer).
+      // binds whatever address that is (see createOpsListener's open).
       { listen: DOORMAN_DOOR_PORT, host: HOST_ALIAS, port: 8091, signed: true, jailOnly: true },
       { listen: DOORMAN_CONSOLE_PORT, host: 'hatchabot-manager-abc12345', port: 18789 },
     ]);

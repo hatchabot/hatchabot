@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { z } from 'zod';
-import { LOCAL_OWNER, internalPrincipal, type Principal } from '../principal.js';
+import { LOCAL_OWNER, internalPrincipal, type Principal, type PrincipalFromCookieHeader } from '../principal.js';
 import { registerAccountRoutes, sessionAccount, signInLocalByLink } from './accountsAuth.js';
 import { registerSigninLink, SIGNIN_LINK_PATH, type LinkSignIn, type SigninLinkDeps } from './signinLink.js';
 import { clearSessionCookies, readSessionCookie, sessionValue, setSessionCookie, SIGN_OUT_NOT_SAVED, upgradeSessionCookie } from './sessionCookie.js';
@@ -10,23 +10,23 @@ import { safeEqual } from '../../util/safeEqual.js';
 import { underWay } from '../../util/queues.js';
 import { registerOriginCheck } from '../requestOrigin.js';
 import { addressBucket, forwardedBucket, isPublic, proxiedClientAddress, publicClientAddress } from '../trust.js';
-import { registerPublicAccess } from '../publicAccess.js';
+import type { PublicAccessApi, PublicFailureBurst } from '../publicAccess.js';
 import { publicConfig, SIGNIN_COUNTS_KEPT } from '../safeguards.js';
 import { registerSecondFactorRoutes } from './secondFactor.js';
 import type { Store } from '../../store/store.js';
-import { createSignIn, type SignIn } from '../../orchestrator/accounts/signInChanges.js';
+import type { SignIn } from '../../orchestrator/accounts/signInChanges.js';
 import type { Security } from '../../orchestrator/accounts/security.js';
 import {
-
-  identityConfigFromEnv,
   IdentityError,
   IdentityUnavailableError,
-  IdentityVerifier,
+  type IdentityVerifier,
   admittedPrincipal,
   allowedEmailProblem,
 } from './identity.js';
 import { routedPath } from '../routedPath.js';
-import { dockerDesktop } from '../../ops/opsServer.js';
+import { loopbackIsRemote, type SharedBucket } from './signInGuards.js';
+
+export { loopbackIsRemote, type SharedBucket };
 /**
  * POST /v1/login and POST /v1/session: the one field each reads, of any type
  * (HB-0814). Nothing here refuses: anything but text is a wrong password
@@ -76,7 +76,7 @@ function saveCount(prefix: string, k: string, v: { n: number; until: number } | 
   try { throttleStore?.setRateCount(prefix + k, v?.n ?? 0, v?.until ?? 0); }
   catch (err) { req?.log.warn({ err: String(err) }, 'signin.throttle_not_saved'); }
 }
-/** The store the counts are kept in, and what it holds read back (registerAuth, at the start). */
+/** The store the counts are kept in, and what it holds read back at startup. */
 function keepThrottleIn(store: Store | undefined, log: FastifyInstance['log']): void {
   throttleStore = store;
   if (!store) return;
@@ -87,28 +87,6 @@ function keepThrottleIn(store: Store | undefined, log: FastifyInstance['log']): 
     bound(failures, now);
     bound(strikes, now);
   } catch (err) { log.error({ err: String(err) }, 'signin.throttle_unread: sign-in limits start from nothing'); }
-}
-/**
- * Whom to count a failure against. Behind `tailscale serve` or a local reverse
- * proxy every client arrives from loopback, so counting the socket address
- * locked EVERYONE out after one person's ten misses (26th audit). On the
- * proxy's own listener (proxyListener.ts, where `tailscale serve` is
- * pointed) the address the proxy added to X-Forwarded-For names the real
- * client; everywhere else the peer's own address counts, whatever its
- * headers say (HB-1239: believed from any loopback peer, it let an agent's
- * container under a rootless daemon or Docker Desktop name a new address for
- * every try). The account being tried is a second bucket, so hopping
- * addresses does not help either.
- */
-/**
- * Containers reach this process from loopback: set at boot when the docker
- * daemon is rootless (index.ts), or by an operator; and on Docker Desktop,
- * where `host.docker.internal` is this machine's loopback, so an agent's
- * request looked typed on the machine and could create the first account
- * without the setup code (HB-0024).
- */
-export function loopbackIsRemote(): boolean {
-  return process.env.HATCHABOT_CONTAINERS_ON_LOOPBACK === '1' || dockerDesktop();
 }
 /**
  * The account a failure is counted against, as a key of bounded size: anyone
@@ -125,11 +103,17 @@ function accountKey(who: string): string {
   return w.length <= 64 && !w.startsWith('*') ? w : `#${createHash('sha256').update(w).digest('hex').slice(0, 32)}`;
 }
 /**
- * A bucket everyone's misses share (the one password, the first-run setup
- * code), counted as `user:*<name>*`. Never a name: a name someone typed goes
- * through accountKey, which never makes a `*…*` key (HB-1434).
+ * Whom to count a failure against. Behind `tailscale serve` or a local reverse
+ * proxy every client arrives from loopback, so counting the socket address
+ * locked EVERYONE out after one person's ten misses (26th audit). On the
+ * proxy's own listener (proxyListener.ts, where `tailscale serve` is
+ * pointed) the address the proxy added to X-Forwarded-For names the real
+ * client; everywhere else the peer's own address counts, whatever its
+ * headers say (HB-1239: believed from any loopback peer, it let an agent's
+ * container under a rootless daemon or Docker Desktop name a new address for
+ * every try). The account being tried is a second bucket, so hopping
+ * addresses does not help either.
  */
-export interface SharedBucket { readonly shared: string }
 function throttleKeys(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa'): string[] {
   const name = typeof who === 'object' ? `*${who.shared}*` : who ? accountKey(who) : undefined;
   // The public listener (trust.ts) counts apart from everything else, so a
@@ -234,7 +218,7 @@ export function reserve(req: FastifyRequest, who?: string | SharedBucket, scope?
  * which names are accounts; only how many such counts the store keeps is
  * bounded (`keep`, HB-1240).
  */
-export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa', opts: { typed?: boolean } = {}): void {
+export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa', opts: { typed?: boolean } = {}, failureBurst?: PublicFailureBurst): void {
   for (const k of throttleKeys(req, who, scope)) {
     const f = failures.get(k);
     const now = Date.now();
@@ -247,7 +231,7 @@ export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, sc
     // address a peer here made up (HB-1389 review).
     if (PUBLIC_KEY.test(k) && cur.n === limitFor(k)) {
       if (!CEILING_KEY.test(k)) cur.until = now + lockMsFor(k, req);
-      req.server.publicAccess?.failureBurst(req, k, cur.until);
+      failureBurst?.(req, k, cur.until);
     }
     keep(k, f, cur, now, req, opts.typed === true);
   }
@@ -410,6 +394,8 @@ export interface AuthOptions {
    *   docs/identity.md; the verifier lands in phase 2.
    */
   mode?: AuthMode;
+  mainPort?: () => number;
+  loopbackIsRemote?: () => boolean;
   /** Test seam / DI for identity mode. */
   verifier?: IdentityVerifier;
   /** Accounts mode keeps its credentials in the store. */
@@ -437,6 +423,10 @@ export function localAccountsEnabled(env = process.env): boolean {
   return env.HATCHABOT_LOCAL_ACCOUNTS === '1';
 }
 
+export function localAccountsForMode(mode: AuthMode | undefined): boolean {
+  return mode === 'accounts' || (mode === 'identity' && localAccountsEnabled());
+}
+
 export function authModeFromEnv(env = process.env): AuthMode {
   const raw = (env.HATCHABOT_AUTH ?? 'password').toLowerCase();
   if (raw === 'identity') return 'identity';
@@ -462,9 +452,9 @@ export function authIsEnabled(mode: AuthMode, password: string | undefined): boo
  * reach this process from loopback: under a rootless daemon, and on Docker
  * Desktop, where `host.docker.internal` is this machine's loopback (HB-0238).
  */
-export function noSignInRefusal(mode: AuthMode, password: string | undefined): string | undefined {
-  if (authIsEnabled(mode, password) || !loopbackIsRemote()) return undefined;
-  const where = process.env.HATCHABOT_CONTAINERS_ON_LOOPBACK === '1' ? 'rootless Docker' : 'Docker Desktop';
+export function noSignInRefusal(mode: AuthMode, password: string | undefined, env = process.env, remote = loopbackIsRemote(env)): string | undefined {
+  if (authIsEnabled(mode, password) || !remote) return undefined;
+  const where = env.HATCHABOT_CONTAINERS_ON_LOOPBACK === '1' ? 'rootless Docker' : 'Docker Desktop';
   return `Refusing to start: sign-in is off, and under ${where} every agent can reach this process as if it were on the machine. Set HATCHABOT_AUTH=accounts (or a HATCHABOT_PASSWORD) in .env.`;
 }
 
@@ -478,27 +468,6 @@ export function noSignInRefusal(mode: AuthMode, password: string | undefined): s
 export function bindHostFor(env: NodeJS.ProcessEnv, mode: AuthMode): string {
   if (env.HATCHABOT_BIND) return env.HATCHABOT_BIND;
   return authIsEnabled(mode, env.HATCHABOT_PASSWORD) ? '0.0.0.0' : '127.0.0.1';
-}
-
-/**
- * LAN-grade auth: one shared password, exchanged for a signed, httpOnly
- * session cookie. This is deliberately not accounts/identity — it is the
- * "don't let anyone on the wifi own my agents" lock. Real identity arrives
- * when Hatchabot leaves the LAN.
- *
- * The page itself (GET /) and /healthz stay open; every /v1/* call except
- * login requires the cookie. The app shows a password screen on 401.
- */
-declare module 'fastify' {
-  interface FastifyInstance {
-    /** Resolve a principal from a raw Cookie header — for a WebSocket upgrade,
-     *  which Fastify never sees and so has no `request.principal`. Returns
-     *  undefined when the caller is not authenticated. Same session logic as
-     *  the onRequest hooks; deliberately the ONLY seam, so the two can't drift.
-     *  `https`: whether that request came over HTTPS (sessionCookie.ts
-     *  requestIsHttps), which decides which cookie names count. */
-    principalFromCookieHeader?: (cookieHeader: string | undefined, https: boolean) => Principal | undefined;
-  }
 }
 
 /** The session value in a raw `Cookie:` header (a WebSocket upgrade's), by sessionCookie.ts's rules. */
@@ -515,7 +484,7 @@ function cookieValue(header: string | undefined, https: boolean): string | undef
  * 2026-09-29). Not auth-exempt: only a signed-in person ends their own.
  * Ending them is the accounts service's (`security.endSessions`).
  */
-function registerLogoutEverywhere(app: FastifyInstance, security: Pick<Security, 'endSessions'> | undefined, signsIn = true): void {
+function registerLogoutEverywhere(app: FastifyInstance, publicGate: PublicAccessApi, security: Pick<Security, 'endSessions'> | undefined, signsIn = true): void {
   app.post('/v1/logout/everywhere', async (req, reply) => {
     // The management agent's in-process reads never sign anyone out.
     if (internalPrincipal(req)) return reply.code(403).send({ error: 'Only the person themselves can sign out everywhere.' });
@@ -530,53 +499,61 @@ function registerLogoutEverywhere(app: FastifyInstance, security: Pick<Security,
     const cliTokens = security.endSessions(who);
     if (cliTokens) app.log.warn({ owner: who, revoked: cliTokens }, 'logout_everywhere.cli_tokens_revoked');
     // Every session has ended with the epoch, and every pass with its session.
-    clearSessionCookies(reply, req, true);
+    clearSessionCookies(publicGate, reply, req, true);
     return { ok: true, cliTokens };
   });
 }
 
 /** The console proxy: a browser reaches an agent's Control UI through here, with its cookie. */
-const CONSOLE_PATH = /^\/v1\/agents\/[^/]+\/ui(\/|$)/;
+const CONSOLE_PATH = /^\/v1\/agents\/[^/]+\/(?:ui|console-ui)(\/|$)/;
 
 /**
  * One-time sign-in links (docs/signin-links.md), when HATCHABOT_SIGNIN_KEY_FILE
  * is set: each mode says what "sign in as this account" means for it. Spent
  * nonces live in the store, so without one there are no links.
  */
-function linkRoute(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined, signIn: SigninLinkDeps['signIn']): void {
+function linkRoute(app: FastifyInstance, opts: AuthDeps, changes: SignIn | undefined, signIn: SigninLinkDeps['signIn']): void {
   if (!process.env.HATCHABOT_SIGNIN_KEY_FILE?.trim()) return;
   if (!opts.store || !changes) { app.log.error('signin_link: no database to record spent links in; sign-in links are off'); return; }
   // Its own count (throttleKeys): a link's misses are not the password form's.
-  registerSigninLink(app, { links: changes.security, guard: { throttled: (req) => throttled(req, undefined, 'link'), noteFailure: (req) => noteFailure(req, undefined, 'link') }, signIn });
+  registerSigninLink(app, { links: changes.security, guard: { throttled: (req) => throttled(req, undefined, 'link'), noteFailure: (req) => opts.guard.noteFailure(req, undefined, 'link') }, signIn });
 }
 
-export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Promise<void> {
-  await app.register(fastifyCookie);
-  keepThrottleIn(opts.store, app.log);
-  // Before any sign-in hook: a request a page on another site (a neighbouring
-  // tenant included) made the browser send changes nothing (requestOrigin.ts).
-  registerOriginCheck(app);
+export function createSignInThrottle(failureBurst: PublicFailureBurst) {
+  return {
+    throttled, reserve, clearFailures,
+    noteFailure: (req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa', opts?: { typed?: boolean }) =>
+      noteFailure(req, who, scope, opts, failureBurst),
+  };
+}
 
-  const mode: AuthMode = opts.mode ?? 'password';
-  // What the sign-in changes (accounts, second factors, the security record):
-  // the accounts service's, built here, where the sign-in is (HB-1621).
-  const changes = opts.store ? createSignIn({ store: opts.store, warn: (detail, msg) => app.log.warn(detail, msg) }) : undefined;
-  // The public address's gate (publicAccess.ts), in two halves around the
-  // sign-in hook: what is refused whoever asks comes before it, what depends
-  // on who is asking (the second factor, the idle limit) after it.
-  const publicGate = registerPublicAccess(app, { store: opts.store, secret: opts.secret, mode, throttle: { throttled, noteFailure, reserve } });
+type AuthDeps = AuthOptions & {
+  publicGate: PublicAccessApi;
+  guard: ReturnType<typeof createSignInThrottle>;
+  closePublicConsoles(ownerId: string): void;
+};
+
+export async function registerSignInPrelude(app: FastifyInstance, store: Store | undefined): Promise<void> {
+  await app.register(fastifyCookie);
+  keepThrottleIn(store, app.log);
+  registerOriginCheck(app);
+}
+
+export async function registerAuth(app: FastifyInstance, opts: AuthDeps, changes: SignIn | undefined): Promise<PrincipalFromCookieHeader> {
+  const mode = opts.mode ?? 'password';
+  const { publicGate } = opts;
   if (opts.store && changes && mode !== 'password') {
-    registerSecondFactorRoutes(app, { store: opts.store, secret: opts.secret, api: publicGate, factors: changes.secondFactors, security: changes.security });
+    registerSecondFactorRoutes(app, { store: opts.store, secret: opts.secret, api: publicGate, factors: changes.secondFactors, security: changes.security, closePublicConsoles: opts.closePublicConsoles });
   }
   if (mode === 'identity') {
-    await registerIdentityAuth(app, opts, changes);
-    publicGate.afterSignIn();
-    return;
+    const read = await registerIdentityAuth(app, opts, changes);
+    publicGate.afterSignIn(read);
+    return read;
   }
   if (mode === 'accounts') {
-    registerAccountsAuth(app, opts, changes);
-    publicGate.afterSignIn();
-    return;
+    const read = registerAccountsAuth(app, opts, changes);
+    publicGate.afterSignIn(read);
+    return read;
   }
   // Password mode: the public listener never serves (safeguard a), and the gate's first half refuses everything there.
 
@@ -621,7 +598,7 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
     if (!match) {
       // Flat-rate the brute-force path a little; real rate limiting can come
       // with real identity.
-      noteFailure(req, PASSWORD_BUCKET);
+      opts.guard.noteFailure(req, PASSWORD_BUCKET);
       await new Promise((r) => setTimeout(r, 400));
       return reply.code(401).send({ error: 'Wrong password' });
     }
@@ -630,7 +607,7 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
     // must not ride a forced plaintext request; plain-HTTP LAN installs
     // still work because the flag is only set when the request came in
     // encrypted. Same rule in every mode (sessionCookie.ts).
-    setSessionCookie(reply, req, `${exp}.${sign(exp)}`, TTL_MS / 1000);
+    setSessionCookie(opts.publicGate, reply, req, `${exp}.${sign(exp)}`, TTL_MS / 1000);
     return { ok: true };
   });
 
@@ -638,10 +615,10 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
   // who this tab is. Exempt from auth below — logging out with an already
   // dead session must succeed, not 401.
   app.post('/v1/logout', async (req, reply) => {
-    if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
+    if (!clearSessionCookies(opts.publicGate, reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, changes?.security, !!opts.password);
+  registerLogoutEverywhere(app, opts.publicGate, changes?.security, !!opts.password);
 
   // Password mode has one person: a link for "owner" is a password session,
   // and a link naming anyone else names nobody here.
@@ -649,17 +626,17 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
     if (!('owner' in who)) return { kind: 'refused', why: 'no-account' };
     if (opts.password) {
       const exp = Date.now() + TTL_MS;
-      setSessionCookie(reply, req, `${exp}.${sign(exp)}`, TTL_MS / 1000);
+      setSessionCookie(opts.publicGate, reply, req, `${exp}.${sign(exp)}`, TTL_MS / 1000);
     }
     return { kind: 'session', ownerId: LOCAL_OWNER };
   });
 
-  app.decorate('principalFromCookieHeader', (header: string | undefined, https: boolean): Principal | undefined => {
+  const read: PrincipalFromCookieHeader = (header, https) => {
     if (!opts.password) return { ownerId: LOCAL_OWNER, via: 'password' };
     return validSession(cookieValue(header, https))
       ? { ownerId: LOCAL_OWNER, via: 'password' }
       : undefined;
-  });
+  };
 
   app.addHook('onRequest', async (req, reply) => {
     { const internal = internalPrincipal(req); if (internal) { req.principal = internal; return; } }
@@ -703,6 +680,7 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
     }
     return reply.code(401).send({ error: 'auth required' });
   });
+  return read;
 }
 
 /**
@@ -711,29 +689,29 @@ export async function registerAuth(app: FastifyInstance, opts: AuthOptions): Pro
  * the other modes; the difference is that the cookie names WHICH account, and
  * every route then scopes to that owner id.
  */
-function registerAccountsAuth(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined): void {
+function registerAccountsAuth(app: FastifyInstance, opts: AuthDeps, changes: SignIn | undefined): PrincipalFromCookieHeader {
   const store = opts.store;
   if (!store || !changes) throw new Error('accounts mode needs a store (registerAuth opts.store)');
 
-  registerAccountRoutes(app, { store, accounts: changes.localAccounts, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner }, { throttled, noteFailure, clearFailures, reserve });
+  registerAccountRoutes(app, { store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner }, opts.guard);
 
   app.post('/v1/logout', async (req, reply) => {
-    if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
+    if (!clearSessionCookies(opts.publicGate, reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, changes.security);
+  registerLogoutEverywhere(app, opts.publicGate, changes.security);
 
   linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
     const account = 'owner' in who ? store.machineOwners().map((id) => store.localAccount(id)).find((a) => !!a) : store.localAccountByUsername(who.user);
-    const r = signInLocalByLink(store, changes.localAccounts, opts.secret, req, reply, account);
+    const r = signInLocalByLink(opts.publicGate, store, changes.localAccounts, opts.secret, req, reply, account);
     if (r.kind === 'session' && account) opts.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return r;
   });
 
-  app.decorate('principalFromCookieHeader', (header: string | undefined, https: boolean): Principal | undefined => {
+  const read: PrincipalFromCookieHeader = (header, https) => {
     const id = sessionAccount(store, opts.secret, cookieValue(header, https));
     return id ? { ownerId: id, via: 'password', subject: id } : undefined;
-  });
+  };
 
   app.addHook('onRequest', async (req, reply) => {
     { const internal = internalPrincipal(req); if (internal) { req.principal = internal; return; } }
@@ -781,6 +759,7 @@ function registerAccountsAuth(app: FastifyInstance, opts: AuthOptions, changes: 
     }
     return reply.code(401).send({ error: 'auth required' });
   });
+  return read;
 }
 
 /** With an allowlist set, is this Google owner still on it? True = refuse. */
@@ -797,8 +776,9 @@ function cliAllowlistProblem(opts: AuthOptions, ownerId: string): boolean {
  * to /v1/session). The control plane never sees a password — Google does the
  * authenticating, we do the verifying.
  */
-async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, changes: SignIn | undefined): Promise<void> {
-  const verifier = opts.verifier ?? new IdentityVerifier(identityConfigFromEnv());
+async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, changes: SignIn | undefined): Promise<PrincipalFromCookieHeader> {
+  const verifier = opts.verifier;
+  if (!verifier) throw new Error('identity mode needs a verifier');
   // HATCHABOT_LOCAL_ACCOUNTS=1 keeps local username/password accounts alongside
   // Google sign-in: the owner signs in with Google, everyone else gets an
   // invitation link — nobody else needs a cloud project to exist.
@@ -806,8 +786,8 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
   if (localAccounts && opts.store && changes) {
     registerAccountRoutes(
       app,
-      { store: opts.store, accounts: changes.localAccounts, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner },
-      { throttled, noteFailure, clearFailures, reserve },
+      { store: opts.store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner },
+      opts.guard,
       { bootstrap: false }, // the host owner is the Google account; nobody bootstraps
     );
   }
@@ -869,29 +849,29 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
       // installation has never met, and nobody invited, is a stranger. It
       // cannot become an account by signing in there (safeguard c).
       if (isPublic(req) && !(opts.store?.identityIsInvited(token.sub, token.email) ?? false)) {
-        noteFailure(req);
+        opts.guard.noteFailure(req);
         changes?.security.record('public.signin_refused', undefined, { why: 'not invited', from: publicClientAddress(req) });
         return reply.code(403).send({ error: 'Only people who were invited can sign in at this address. Ask whoever runs this Hatchabot for an invitation.' });
       }
       const exp = Date.now() + sessionTtlMs();
-      setSessionCookie(reply, req, mintSession(token.sub, exp, token.email), (exp - Date.now()) / 1000);
+      setSessionCookie(opts.publicGate, reply, req, mintSession(token.sub, exp, token.email), (exp - Date.now()) / 1000);
       opts.onAuthenticated?.(principal);
       return { ok: true, ownerId: principal.ownerId, email: principal.email };
     } catch (err) {
       // Could not check is not a guess: counted, an outage locked people out after it ended (HB-0424).
       if (err instanceof IdentityUnavailableError) return reply.code(503).header('retry-after', '60').send({ error: err.userMessage });
       if (err instanceof IdentityError && err.statusCode === 403) return reply.code(403).send({ error: err.userMessage });
-      noteFailure(req);
+      opts.guard.noteFailure(req);
       if (err instanceof IdentityError) return reply.code(401).send({ error: err.userMessage });
       throw err;
     }
   });
 
   app.post('/v1/logout', async (req, reply) => {
-    if (!clearSessionCookies(reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
+    if (!clearSessionCookies(opts.publicGate, reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
     return { ok: true };
   });
-  registerLogoutEverywhere(app, changes?.security);
+  registerLogoutEverywhere(app, opts.publicGate, changes?.security);
 
   // A link names the machine's owner or an email. A Google account is found
   // by the verified email its last sign-in recorded (so someone who never
@@ -905,7 +885,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
       const email = store.emailForOwner(ownerId);
       if (process.env.HATCHABOT_ALLOWED_EMAILS?.trim() && allowedEmailProblem(email)) return { kind: 'refused', why: 'not-allowed' };
       const exp = Date.now() + sessionTtlMs();
-      setSessionCookie(reply, req, mintSession(ownerId.slice('user-'.length), exp, email), (exp - Date.now()) / 1000);
+      setSessionCookie(opts.publicGate, reply, req, mintSession(ownerId.slice('user-'.length), exp, email), (exp - Date.now()) / 1000);
       opts.onAuthenticated?.({ ownerId, via: 'identity', subject: ownerId.slice('user-'.length), email });
       return { kind: 'session', ownerId };
     }
@@ -913,10 +893,10 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
     const account = 'owner' in who
       ? (ownerId ? store.localAccount(ownerId) : undefined)
       : store.localAccountByUsername(who.user);
-    return signInLocalByLink(store, changes!.localAccounts, opts.secret, req, reply, account);
+    return signInLocalByLink(opts.publicGate, store, changes!.localAccounts, opts.secret, req, reply, account);
   });
 
-  app.decorate('principalFromCookieHeader', (header: string | undefined, https: boolean): Principal | undefined => {
+  const read: PrincipalFromCookieHeader = (header, https) => {
     const session = readSession(cookieValue(header, https));
     if (session) return { ownerId: `user-${session.sub}`, via: 'identity', subject: session.sub, email: session.email };
     // A local account's session, as the request hook accepts it: without this
@@ -927,7 +907,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
       if (id && owner && !owner.disabled) return { ownerId: id, via: 'password', subject: id };
     }
     return undefined;
-  });
+  };
 
   app.addHook('onRequest', async (req, reply) => {
     { const internal = internalPrincipal(req); if (internal) { req.principal = internal; return; } }
@@ -1015,6 +995,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthOptions, cha
     }
     return reply.code(401).send({ error: 'auth required' });
   });
+  return read;
 }
 
 

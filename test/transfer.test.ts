@@ -6,23 +6,16 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportAgent, importAgent, MAX_RAW_STATE_BYTES, MAX_STATE_BYTES, packExport, peekFormat, stateAllowance, tooLarge, TransferError, unpackExport, type ExportManifest } from '../src/orchestrator/transfer/transfer.js';
+import { exportTemplate, importTemplate, readTemplate } from '../src/orchestrator/transfer/template.js';
+import { createAgentView } from '../src/orchestrator/lifecycle/agentView.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { TelegramUnavailableError } from '../src/channels/telegramManual.js';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
 
@@ -39,7 +32,7 @@ async function installation(owner = 'o') {
     model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now',
   });
   await secrets.put('ai/p1', 'sk-test');
-  const deps = { store, secrets, provider, channel: channelStub, sleep: async () => {} };
+  const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
   return { store, secrets, provider, deps };
 }
 
@@ -68,6 +61,59 @@ async function seedSourceAgent(src: Awaited<ReturnType<typeof installation>>) {
   provider.stateStore.set(runtimeRef, Buffer.from('the-agents-memory'));
   return runtimeRef;
 }
+
+it.each([
+  ['full', false], ['full', true], ['template', false], ['template', true],
+] as const)('carries the shared description through %s transfer after the last declaration is removed (edited: %s)', async (kind, edited) => {
+  const src = await installation();
+  await seedSourceAgent(src);
+  const template = 'Indexes {{folder}}';
+  const rendered = 'Indexes the private garden';
+  src.store.setAgentPersona('a1', template);
+  src.store.setAgentParameters('a1', [{ key: 'folder', label: 'Folder', type: 'text', required: true, target: 'soul' }]);
+  src.store.setAgentParamState('a1', { folder: 'the private garden' }, { persona: edited ? rendered : template }, template);
+  src.store.setAgentPersona('a1', rendered);
+  src.store.setAgentParameters('a1', null);
+
+  const dst = await installation('importer');
+  let id: string;
+  if (kind === 'full') {
+    const { data } = await exportAgent(src.deps, 'a1');
+    id = (await importAgent(dst.deps, data, { ownerId: 'importer' })).id;
+  } else {
+    const { data } = await exportTemplate(src.deps, 'a1');
+    const manifest = await readTemplate(data);
+    expect(JSON.stringify(manifest)).not.toContain('the private garden');
+    id = importTemplate(dst.deps, manifest, { ownerId: 'importer', values: { folder: 'our seedlings' } }).agent.id;
+  }
+  const committed = dst.store.getAgent(id)!;
+  const { publicAgent } = createAgentView({ store: dst.store, providerFor: () => dst.provider,
+    archivingNow: () => undefined, modelWaitingForImage: () => undefined });
+  if (kind === 'full' || edited) expect(committed.parameters).toBeUndefined();
+  else expect(committed.parameters).toMatchObject([{ key: 'folder' }]);
+  expect(publicAgent(committed, 'importer').persona).toBe(kind === 'full' ? rendered : edited ? '' : 'Indexes our seedlings');
+  expect(publicAgent(committed, 'reader').persona).toBe(edited ? 'Shared agent' : 'Indexes …');
+});
+
+it.each([true, false])('checks a literal word in a template preview against answers the copy can change (declared: %s)', async declared => {
+  const src = await installation();
+  await seedSourceAgent(src);
+  const original = 'Grow mint in {{folder}}';
+  src.store.setAgentPersona('a1', original);
+  src.store.setAgentParameters('a1', [{ key: 'folder', label: 'Folder', type: 'text', required: true, target: 'soul' }]);
+  src.store.setAgentParamState('a1', { folder: 'mint' }, { persona: original }, original);
+  src.store.setAgentPersona('a1', 'Grow mint in mint');
+  if (!declared) src.store.setAgentParameters('a1', null);
+  const { data } = await exportTemplate(src.deps, 'a1');
+  const dst = await installation('importer');
+  const template = await readTemplate(data);
+  const { agent } = importTemplate(dst.deps, template, { ownerId: 'importer', values: declared ? { folder: 'herbs' } : {} });
+  const { publicAgent } = createAgentView({ store: dst.store, providerFor: () => dst.provider,
+    archivingNow: () => undefined, modelWaitingForImage: () => undefined });
+  const row = dst.store.getAgent(agent.id)!;
+  expect(publicAgent(row, 'reader').persona).toBe(declared ? 'Grow mint in …' : 'Shared agent');
+  expect(publicAgent(row, 'importer').persona).toBe(declared ? 'Grow mint in herbs' : '');
+});
 
 describe('curated choices in full transfers', () => {
   it.each([undefined, [], ['gog', 'hatchabot-research']])('retains %j and reapplies it in the new runtime', async (selection) => {

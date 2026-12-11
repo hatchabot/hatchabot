@@ -155,7 +155,7 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
   app.get<{ Params: { id: string } }>('/v1/agents/:id/proposals', async (req, reply) => {
     const master = ownedAgent(req, req.params.id);
     if (!master) return reply.code(404).send({ error: 'Not found' });
-    return { proposals: store.listProposals(master.id) };
+    return { proposals: proposals.list(master) };
   });
 
   /** Owner's review verdict: merge appends to the master's AGENTS.md under a
@@ -171,10 +171,10 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
         return reply.code(400).send({ error: 'action must be "merge" or "dismiss".' });
       }
       const body = parsed.data;
-      const proposal = store.listProposals(master.id).find((p) => p.id === req.params.pid);
+      const proposal = proposals.list(master).find((p) => p.id === req.params.pid);
       if (!proposal) return reply.code(404).send({ error: 'No such pending proposal.' });
       if (body.action === 'dismiss') {
-        store.resolveProposal(master.id, req.params.pid, 'dismissed');
+        proposals.dismiss(master, req.params.pid);
         return { dismissed: true };
       }
       if (master.state !== 'RUNNING' || !master.runtimeRef) {

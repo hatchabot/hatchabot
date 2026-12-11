@@ -19,6 +19,7 @@ import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordin
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { TemplateParam } from '../src/domain/types.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /** MockProvider.execShell returns a canned 'sh' response; drive it per call. */
 function fileWorld(initial: Record<string, string>) {
@@ -47,7 +48,7 @@ function fileWorld(initial: Record<string, string>) {
   });
   store.setAgentRuntimeRef('a1', 'mock://a1');
   store.setAgentState('a1', 'RUNNING');
-  return { store, provider, files, deps: { store, provider } };
+  return { store, provider, files, deps: { store, operations: quietOperations(store), provider } };
 }
 
 const SEED = {

@@ -289,6 +289,15 @@ describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
     }
   });
 
+  it("the CLI's repository is HATCHABOT_IMAGE_REPO of the settings it hands in, else the image's; never the service's own environment (HB-1650)", () => {
+    vi.stubEnv('HATCHABOT_IMAGE_REPO', 'registry.example:5000/service/runtime');
+    try {
+      expect(baseBuildRepo('example-runtime:2026.9.8', {})).toBe('example-runtime');
+      expect(baseBuildRepo('example-runtime:2026.9.8', { HATCHABOT_IMAGE_REPO: 'registry.example:5000/shell/runtime' })).toBe('registry.example:5000/shell/runtime');
+      expect(baseBuildRepo('example-runtime:2026.9.8', { HATCHABOT_IMAGE_REPO: '' })).toBe('example-runtime');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("an install without HATCHABOT_IMAGE_REPO builds into the repository it always did when the app names the fleet's for the script (HB-1352)", () => {
     const w = world();
     const digest = `sha256:${'ef'.repeat(32)}`;

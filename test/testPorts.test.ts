@@ -59,7 +59,7 @@ describe('ports the test helpers choose', () => {
 
   it('the band is clear of the fixed ports of the live tests that share the machine', async () => {
     const { readFileSync } = await import('node:fs');
-    const smoke = readFileSync('scripts/smoke-adopt-full.ts', 'utf8');
+    const smoke = readFileSync('scripts/smoke-adopt-scenario.ts', 'utf8');
     const fixed = [...smoke.matchAll(/'(\d{4,5})'/g)].map((m) => Number(m[1])).filter((p) => p >= 1024);
     expect(fixed.length).toBeGreaterThan(0);
     // Below every one of them (the gateways count up from theirs), and above the agents' own gateways (19100 up).
@@ -71,7 +71,7 @@ describe('ports the test helpers choose', () => {
     taken.port = busy;
     const h = ctx.h = await publicApp();
     expect(h.port).not.toBe(busy);
-    expect(h.app.publicAccess!.status().listening).toBe(true);
+    expect(h.sessions.publicAccess.status().listening).toBe(true);
     expect((await h.pub('/v1/config')).status).toBe(503); // the gate answers on the new port (not serving: no owner yet)
   });
 
@@ -80,7 +80,7 @@ describe('ports the test helpers choose', () => {
     taken.port = busy; // world() starts with public access off and turns it on through the route
     const w = await world({}, { on: true });
     expect(w.h.port).not.toBe(busy);
-    expect(w.h.app.publicAccess!.status()).toMatchObject({ on: true, listening: true });
+    expect(w.h.sessions.publicAccess.status()).toMatchObject({ on: true, listening: true });
     expect((await w.h.pub('/v1/config')).status).toBe(200);
   }, 30_000);
 });

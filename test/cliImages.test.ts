@@ -436,6 +436,45 @@ echo "host=\${DOCKER_HOST:-default} context=\${DOCKER_CONTEXT:-none} tls=\${DOCK
     }
   }, 90_000);
 
+  it('the build and its tag go to the Docker the service pinned at its start, unless .env names one; a record naming a context the client no longer has leaves them on the current one, said (HB-1728)', async () => {
+    handler = (req) => (req.url?.startsWith('/v1/runtime/build/check?') ? { json: answered(req.url) } : undefined);
+    for (const [dotenv, record, want, to] of [
+      ['HATCHABOT_IMAGE=example-runtime:latest\n', 'default', 'host=default context=default', 'default'],
+      ['HATCHABOT_IMAGE=example-runtime:latest\nDOCKER_CONTEXT=made-up-engine\n', 'default', 'host=default context=made-up-engine', 'made-up-engine'],
+      ['HATCHABOT_IMAGE=example-runtime:latest\nDOCKER_HOST=unix:///made-up/engine.sock\n', 'default', 'host=unix:///made-up/engine.sock context=none', 'unix:///made-up/engine.sock'],
+      ['HATCHABOT_IMAGE=example-runtime:latest\n', 'made-up-gone', 'host=default context=none', 'desktop-linux'],
+    ] as const) {
+      const w = install(dotenv);
+      // The client's contexts are default and desktop-linux; Docker Desktop opened since the service started, so its is current.
+      writeFileSync(join(w.app, 'bin', 'docker'), `#!/usr/bin/env bash
+echo "docker $* on \${DOCKER_HOST:-\${DOCKER_CONTEXT:-desktop-linux}}" >> ${JSON.stringify(join(w.app, 'calls.log'))}
+if [ "$1 $2" = 'context inspect' ]; then
+  name="\${5:-\${DOCKER_CONTEXT:-desktop-linux}}"
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+      // The service's start wrote down the context it pinned, beside its database (the default one here).
+      mkdirSync(join(w.app, 'data'));
+      const recordFile = join(w.app, 'data', 'hatchabot.sqlite.docker-context');
+      writeFileSync(recordFile, `${record}\n`);
+      const said = join(w.app, 'docker.env');
+      writeFileSync(join(w.app, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash
+echo "host=\${DOCKER_HOST:-default} context=\${DOCKER_CONTEXT:-none}" > ${JSON.stringify(said)}
+`, { mode: 0o755 });
+      try {
+        // This shell's own context is not the service's either (HB-1354).
+        const r = await runWith({ DOCKER_CONTEXT: 'made-up-shell-context' }, base, w.app, 'upgrade-image', '--version', '2026.9.8');
+        expect(r.code, r.err).toBe(0);
+        expect(readFileSync(said, 'utf8').trim(), dotenv).toBe(want);
+        expect(w.calls().filter((c) => c.startsWith('docker tag ')), dotenv).toEqual([`docker tag example-runtime:2026.9.8 example-runtime:latest on ${to}`]);
+        const warned = `⚠ The docker context "made-up-gone" Hatchabot's service runs its agents on (${recordFile}) is not in the docker client now (context "made-up-gone": context not found: fixture): this goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept, for when it is back. If it is gone for good, set DOCKER_CONTEXT=<the context to use> in .env, then restart Hatchabot.`;
+        expect(r.out.split('\n').filter((l) => l === warned), dotenv).toHaveLength(record === 'made-up-gone' ? 1 : 0);
+      } finally { w.done(); }
+    }
+  }, 180_000);
+
   it('a build this shell\'s HATCHABOT_IMAGE_REPO sends outside the fleet\'s repository says so, before and after, and how to tag it in (HB-1386)', async () => {
     handler = (req) => (req.url?.startsWith('/v1/runtime/build/check?') ? { json: answered(req.url) } : undefined);
     const w = install('HATCHABOT_IMAGE=example-runtime:latest\n');

@@ -153,6 +153,10 @@ const RECORDED = `
 119 f3804e8ae643
 120 1b44407eabdc
 121 b282a83cd46b
+122 6c0882b4bde7
+123 45602fd20a79
+124 3e2c59a14068
+125 5920862b544c
 `;
 
 type Db = Database.Database;
@@ -176,7 +180,7 @@ const rowsOf = (db: Db, table: string, cols = '*'): unknown[] => db.prepare(`SEL
  *     backup restored from before then (HB-1085).
  *   - practice_usage: what each skill Practice spent, per model (HB-0933).
  */
-const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'agent_holds', 'ai_profile_tombstones', 'connection_cleanups', 'connection_removed', 'practice_usage'];
+const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'agent_holds', 'ai_profile_tombstones', 'connection_cleanups', 'connection_removed', 'console_image_digests', 'practice_usage', 'public_cleanup'];
 /**
  * The steps since v2.190.0 (its schema was step 112): a column or an index
  * each, added to a table v2.190.0 had. Where a database is held to the v2.190.0 schema,
@@ -184,6 +188,8 @@ const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'agent_holds', 'ai_profile_to
  *   - 113: agent_shares.parameters, a share's setup fields (HB-0960).
  *   - 114: an index on rate_hits.at, for its prune by time (HB-0836).
  *   - 119: managed_crons.after_copy, a task recorded after a restored copy (HB-1317).
+ *   - 122: agents.member_persona, the original description used to check shared replies (HB-1696).
+ *   - 123: data_sources.setup_binding, whether a repository came from a setup answer (HB-1696).
  * A step on a table made since v2.190.0 is not one of them: that table is
  * not in its schema, and is held to a new database's below, steps and all.
  *   - 117: adopt_carried_tasks.fingerprint, what a carried task held (HB-1200).
@@ -259,7 +265,8 @@ describe('a database from before the schema had a number', () => {
       // Every step is recorded, by the release that numbered it.
       const records = recordsOf(db);
       expect(records.map((r) => r.step)).toEqual(SCHEMA_STEPS.map((s) => s.n));
-      expect(records.every((r) => r.additive === 1 && r.release === APP_VERSION)).toBe(true);
+      expect(records.map(r => r.additive)).toEqual(SCHEMA_STEPS.map(step => Number(step.additive)));
+      expect(records.every(r => r.release === APP_VERSION)).toBe(true);
 
       // The next start finds the number and runs nothing.
       expect(applySchemaSteps(db)).toBe(0);
@@ -473,18 +480,12 @@ describe('a database a newer release has changed', () => {
     db.close();
   });
 
-  it('the check alone: this release\'s database against the list of a release two steps older', () => {
+  it('the check alone: this release\'s database against the last release without inbox claims', () => {
     const db = new Database(':memory:');
     new Store(db);
-    const older = SCHEMA_STEPS.slice(0, N - 2);
-    const said: string[] = [];
-    const standing = checkSchemaVersion(db, older, { release: '2.190.0', warn: (m) => said.push(m) });
-    expect(standing).toEqual({ kind: 'newer', db: N, code: N - 2, refused: false, writtenBy: APP_VERSION, notAdditive: [], unrecorded: [] });
-    expect(said).toEqual([
-      `This database was written by a newer Hatchabot (v${APP_VERSION}, schema ${N}) than this one (v2.190.0, schema ${N - 2}). `
-      + `Schema steps ${N - 1} and ${N} only add to it, so this release runs; what they added goes unused until the newer release is back. `
-      + `Install v${APP_VERSION} or newer (hatchabot upgrade v${APP_VERSION}) to use it.`,
-    ]);
+    const older = SCHEMA_STEPS.slice(0, 123);
+    expect(() => checkSchemaVersion(db, older)).toThrow(SchemaTooNewError);
+    expect(schemaStanding(db, older)).toMatchObject({ db: N, code: 123, refused: true, notAdditive: expect.arrayContaining([124]) });
     // And the older release's steps do not run against it.
     expect(applySchemaSteps(db, older, '2.190.0')).toBe(0);
     expect(version(db)).toBe(N);

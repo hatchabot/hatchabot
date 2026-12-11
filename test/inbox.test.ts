@@ -18,7 +18,8 @@ describe('email delivery requires a verified identity (HB-0665)', () => {
     expect(s.listAccounts()).toEqual([]);
     for (const id of ['waiting', 'misbound', 'accepted']) s.insertShare({ id, fromOwner: 'user-sender', toEmail: 'recipient@example.com',
       toOwner: id === 'waiting' ? undefined : 'acct-example', agentName: 'Example', blob: Buffer.from('example'), createdAt: 'now' });
-    s.setShareStatus('accepted', 'accepted', 'acct-example');
+    // Historical data from before password usernames were excluded from email delivery.
+    s.rawDb().prepare("UPDATE agent_shares SET status = 'accepted' WHERE id = 'accepted'").run();
     expect(s.claimSharesForEmail('acct-example', 'recipient@example.com')).toBe(0);
     expect(s.listInbox('acct-example', 'recipient@example.com')).toEqual([]);
     expect(s.getShareFor('misbound', 'acct-example', 'recipient@example.com')).toBeUndefined();

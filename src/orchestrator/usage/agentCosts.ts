@@ -1,3 +1,4 @@
+import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import { HOUR_FIELDS } from './usage.js';
@@ -19,6 +20,31 @@ import { practiceMixes, type PracticeMix } from './practiceUsage.js';
  * per-model hour buckets say what each model did and when): no container is
  * asked anything and no agent is woken.
  */
+
+/** Local and unpriced models visible in this account's price list. */
+export function modelsWithoutPricesFor(store: Store, viewerId: string): { local: string[]; unpriced: string[] } {
+  const sources = store.listAIProfiles(viewerId);
+  const byId = new Map(sources.map((p) => [p.id, p]));
+  const local = new Set<string>(), unpriced = new Set<string>();
+  const note = (model: string | undefined, vendor: string | undefined) => {
+    if (!model) return;
+    if (vendor === 'local') local.add(model);
+    else if (!modelOption(model)) unpriced.add(model);
+  };
+  for (const p of sources) for (const m of [p.model, ...(p.models ?? [])]) note(m, p.vendor);
+  for (const a of store.listVisibleAgents(viewerId)) {
+    if (a.ownerId !== viewerId) {
+      if (a.appliedProfileId && a.appliedModel) {
+        const applied = sourceRecord(store, a.appliedProfileId);
+        if (applied) note(a.appliedModel, applied.vendor);
+      }
+      continue;
+    }
+    const p = byId.get(a.aiProfileId) ?? store.getAIProfile(a.aiProfileId);
+    note(a.model ?? p?.model, p?.vendor);
+  }
+  return { local: [...local].sort(), unpriced: [...unpriced].sort() };
+}
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -200,7 +226,7 @@ export class TtlCache<T> {
 }
 
 /** HATCHABOT_COST_BADGES=off hides the badges, View by → Cost and the tooltip's cost line. */
-export const costBadgesOn = (): boolean => !/^(off|0|false|no)$/i.test(String(process.env.HATCHABOT_COST_BADGES ?? '').trim());
+export const costBadgesOn = (): boolean => envSettings.costBadges.read();
 
 // ---- what a window cost, and on what (Usage's "At API prices", 2026-10-05) ----
 

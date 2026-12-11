@@ -588,7 +588,7 @@ async function migrateAgentInner(
     exportedBefore: agent.exportedAt ?? null,
     moveId: randomUUID(),
   };
-  const op = beginOperation(store, 'migrate', agentId, { ...p }, { requestedBy: opts.requestedBy });
+  const op = beginOperation(deps.operations, 'migrate', agentId, { ...p }, { requestedBy: opts.requestedBy });
   opts.onOperation?.(op.id);
   try {
     return await migrateSteps(deps, op, agent, peer, p, channel.accountId, profile?.vendor, imageChoice, opts.aiProfileId);
@@ -813,7 +813,7 @@ async function migrateSteps(
  */
 export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 12): Promise<void> {
   const { store } = deps;
-  const op = handleFor(store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as MigrateParams;
   const agent = row.agentId ? store.getAgent(row.agentId) : undefined;
@@ -859,7 +859,7 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
 /** The owner's choice on a held move to another Hatchabot. */
 export async function recoverMigrate(deps: MigrateDeps, opId: string, action: string): Promise<void> {
   const { store } = deps;
-  const op = handleFor(store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as MigrateParams;
   const agentId = row.agentId!;

@@ -74,7 +74,14 @@ export function unseal(secret: Buffer, sealed: string): Buffer | undefined {
  * `store` for what the routes read (an account, a passkey by its credential);
  * `factors` and `security`, the accounts service's parts, for every change.
  */
-export interface SecondFactorDeps { store: Store; secret: Buffer; api: PublicAccessApi; factors: SecondFactors; security: Pick<Security, 'record'> }
+export interface SecondFactorDeps {
+  store: Store;
+  secret: Buffer;
+  api: PublicAccessApi;
+  factors: SecondFactors;
+  security: Pick<Security, 'record'>;
+  closePublicConsoles(ownerId: string): void;
+}
 
 export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFactorDeps): void {
   const { store, secret, api, factors, security } = deps;
@@ -384,7 +391,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     app.log.warn({ ownerId, kind: row.kind }, 'second_factor.removed');
     recordChange(req, 'second_factor.removed', ownerId, row.kind);
     // What was proved with the old set of factors is void: consoles opened at the public address close.
-    app.consoleSockets?.closeFor(ownerId, { publicOnly: true });
+    deps.closePublicConsoles(ownerId);
     void api.evaluate().catch(() => {});
     return { ok: true };
   });
@@ -418,7 +425,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     try { security.record('second_factor.reset', target, { by: ownerId, removed }); } catch { /* best effort */ }
     app.log.warn({ by: ownerId, target, removed }, 'second_factor.reset');
     // A reset is for a lost phone or a suspicion: either way, that person's open public consoles end now.
-    app.consoleSockets?.closeFor(target, { publicOnly: true });
+    deps.closePublicConsoles(target);
     await api.evaluate().catch(() => {});
     return { ok: true, removed, publicAccess: api.status().serving ? 'serving' : api.config().on ? 'paused' : 'off' };
   });

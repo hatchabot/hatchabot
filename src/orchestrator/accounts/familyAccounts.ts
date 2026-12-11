@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { activeValues } from '../../config/envFile.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
+import { IdentityOwnedDataError } from '../../store/machineOwner.js';
+import type { AccountStore } from '../../store/accountStore.js';
 import type { Store } from '../../store/store.js';
 import { underWay } from '../../util/queues.js';
 
@@ -50,7 +52,8 @@ export interface FamilyAccounts {
 }
 
 export interface FamilyAccountsDeps {
-  store: Pick<Store, 'listLocalAccounts' | 'localAccountNeverUsed' | 'countLocalAccounts' | 'transact' | 'deleteLocalAccount' | 'insertLocalAccount' | 'recordAccount' | 'setLocalAccountRecovery' | 'adoptLocalOwnerData'>;
+  store: Pick<AccountStore, 'assertAccountsModeSupported' | 'listLocalAccounts' | 'countLocalAccounts' | 'deleteLocalAccount' | 'insertLocalAccount' | 'recordAccount' | 'setLocalAccountRecovery'>;
+  support: Pick<Store, 'localAccountNeverUsed' | 'transact' | 'adoptLocalOwnerData'>;
   /** HATCHABOT_AUTH as the server was started with (undefined: password). */
   authMode: () => 'password' | 'accounts' | 'identity' | undefined;
   /** The .env the service reads (read at each switch). */
@@ -70,16 +73,17 @@ export interface FamilyAccountsDeps {
 }
 
 export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
-  const { store, hashPassword, newRecoveryCode, normalizeRecoveryCode, trace } = deps;
+  const { store, support, hashPassword, newRecoveryCode, normalizeRecoveryCode, trace } = deps;
   const refused = (status: 400 | 409, error: string): FamilySwitch => ({ ok: false, why: 'refused', status, error });
   const halfMadeFamilyAccount = (): string | undefined => {
     const rows = store.listLocalAccounts();
     const a = rows.length === 1 ? rows[0]! : undefined;
     // What the switch below writes in its transaction, and no use since: not `hatchabot accounts create`, which has no password yet.
-    return a && a.hostOwner && !a.disabled && a.pwHash !== '' && a.recoveryHash && !a.claimCode && store.localAccountNeverUsed(a.id) ? a.id : undefined;
+    return a && a.hostOwner && !a.disabled && a.pwHash !== '' && a.recoveryHash && !a.claimCode && support.localAccountNeverUsed(a.id) ? a.id : undefined;
   };
   /** The switch under way, one at a time (an `underWay` with one key). */
   const familySwitchRunning = underWay();
+  let stopped = false;
   let restartTimer: NodeJS.Timeout | undefined;
 
   const switchOn = async (caller: { ownsMachine(): boolean }, credentials: () => FamilyCredentials): Promise<FamilySwitch> => {
@@ -93,6 +97,8 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
     if (!switching) return refused(409, FAMILY_SWITCH_WAITING);
     try {
       if (store.countLocalAccounts() > 0) {
+        // Before suggesting the operator finish the switch by hand.
+        store.assertAccountsModeSupported();
         let envSays: string | undefined;
         try { envSays = activeValues(readFileSync(envPath, 'utf8')).get('HATCHABOT_AUTH'); } catch { /* unreadable: nothing here says the switch finished */ }
         if (envSays === 'accounts') return refused(409, FAMILY_SWITCH_WAITING);
@@ -112,7 +118,8 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
       // (HB-0063). Checked again in one transaction: another request may have
       // made one while this one hashed.
       const id = `acct-${randomUUID()}`;
-      const made = store.transact((): boolean => {
+      const made = support.transact((): boolean => {
+        store.assertAccountsModeSupported();
         const halfMade = halfMadeFamilyAccount();
         if (store.countLocalAccounts() > 0 && !halfMade) return false;
         if (halfMade) {
@@ -140,17 +147,20 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
       // Adopted last: in password mode the install's data must stay where the
       // shared password sees it until the switch is certain. A crash before
       // this, the first sign-in adopts it (index.ts).
-      const adopted = store.adoptLocalOwnerData(id);
+      const adopted = support.adoptLocalOwnerData(id);
       trace()('auth.family_accounts_on', { adopted });
 
       // Only a supervised process may exit to restart: under `npm run dev`
       // nothing would bring it back, so say so instead.
       const supervised = deps.supervised();
-      if (supervised && deps.restartOn()) restartTimer = setTimeout(() => deps.exit(), 1200).unref();
+      if (!stopped && supervised && deps.restartOn()) restartTimer = setTimeout(() => deps.exit(), 1200).unref();
       // ownerId: whose the code is, the new account's (HB-0500).
       return { ok: true, answer: { ok: true, username, adopted, restarting: supervised, recoveryCode, ownerId: id } };
+    } catch (err) {
+      if (err instanceof IdentityOwnedDataError) return refused(409, IdentityOwnedDataError.reason + ' You can keep using the shared password.');
+      throw err;
     } finally { switching(); }
   };
 
-  return { switchOn, stop: () => { if (restartTimer) clearTimeout(restartTimer); } };
+  return { switchOn, stop: () => { stopped = true; if (restartTimer) clearTimeout(restartTimer); } };
 }

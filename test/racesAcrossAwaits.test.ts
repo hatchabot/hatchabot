@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { SourceGoneError, Store } from '../src/store/store.js';
+import { SourceGoneError } from '../src/store/store.js';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { gzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
@@ -10,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { importTemplate } from '../src/orchestrator/transfer/template.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
 import { agentMemoryLimits } from '../src/domain/swap.js';
@@ -18,6 +16,7 @@ import { GOOGLE_CLIENT_REF, materializeConnections } from '../src/orchestrator/g
 import { beginOperation, filesReplacingCount, noteFilesReplacing } from '../src/orchestrator/coordination/operations.js';
 import { midMonthClock } from './helpers/clock.js';
 import { turnWatch } from './helpers/lockTurns.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * A check made before an await reserves nothing: each of these held one
@@ -44,13 +43,6 @@ vi.mock('../src/orchestrator/apps/appPending.js', async (importOriginal) => {
   };
 });
 
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('no secret'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 /** A promise held open until `release`, and one that says when it was reached. */
 function gate() {
   let release!: () => void; let signal!: () => void;
@@ -65,22 +57,20 @@ afterEach(async () => {
 });
 
 async function world(extra: Record<string, unknown> = {}) {
-  const store = new Store(new Database(':memory:'));
-  const secrets = (extra.secrets as MemSecrets | undefined) ?? new MemSecrets();
-  const provider = new MockProvider();
+  const { store, provider, providers, secrets, f, register } = testWorld({ secrets: extra.secrets as MemSecrets | undefined });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Cloud', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-5', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'garden-notes', workspace: { files: {}, configPatch: { agentId: 'garden-notes', authMode: 'api-key' } as never }, env: {} });
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
   store.setAgentApplied('a1', 'p1', 'claude-sonnet-5');
-  const providers = new Map<string, MockProvider>([['mock', provider], ...((extra.providers as Array<[string, MockProvider]> | undefined) ?? [])]);
-  const f = Fastify();
-  const routes = await registerRoutes(f, {
-    store, secrets, providers,
-    channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] }, release: async () => {} },
+  for (const [kind, provider] of (extra.providers as Array<[string, MockProvider]> | undefined) ?? []) {
+    providers.set(kind, provider);
+  }
+  const routes = await register({
+    channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0, list: () => [] }, release: async () => {} } as never,
     ...Object.fromEntries(Object.entries(extra).filter(([k]) => k !== 'secrets' && k !== 'providers')),
-  } as never);
+  });
   opened.push(async () => { await f.close(); });
   const inject = (method: string, url: string, payload?: unknown) => f.inject({ method: method as never, url, headers: H, ...(payload === undefined ? {} : { payload: payload as never }) });
   return { store, secrets, provider, f, inject, routes };
@@ -1207,7 +1197,7 @@ describe('a manual snapshot during a setup-values change (HB-0566)', () => {
   it('a rebuild counts neither while it is queued nor as its row starts: under its own take (HB-1491)', async () => {
     const w = await world();
     const before = filesReplacingCount('a1');
-    const op = beginOperation(w.store, 'rebuild', 'a1', {}, { queued: true });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', 'a1', {}, { queued: true });
     expect(filesReplacingCount('a1')).toBe(before);
     op.start();
     // Was before + 1: a take another holder then refused had counted all the same (test/filesReplacingCount.test.ts).
@@ -1217,7 +1207,7 @@ describe('a manual snapshot during a setup-values change (HB-0566)', () => {
 
   it('a change that replaces the files, started again after a restart, counts again', async () => {
     const w = await world();
-    const op = beginOperation(w.store, 'restore-snapshot', 'a1', { snapshotId: 'made-up-snapshot' });
+    const op = beginOperation(quietOperations(w.store), 'restore-snapshot', 'a1', { snapshotId: 'made-up-snapshot' });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' }); // cut off by a restart
     const before = filesReplacingCount('a1');
     await w.routes.resumeOperations();
@@ -2044,7 +2034,7 @@ describe('a new Google client secret for a busy agent (HB-0463)', () => {
       { agentId: 'a3', connectionId: 'conn-next-door', state: 'STOPPED', runtimeRef: 'mock:bike-repairs', migratedTo: 'another Hatchabot' },
     ]);
     expect(w.store.connectionsOwedClientSecret('google', 'made-up-client', { ownerId: OWNER }).map((o) => o.agentId)).toEqual(['a1']);
-    const asked = vi.spyOn(w.store, 'connectionsOwedClientSecret');
+    const asked = vi.spyOn(w.store.connections, 'connectionsOwedClientSecret');
     const page = await w.inject('GET', '/v1/connections');
     expect(page.statusCode).toBe(200);
     expect(asked).toHaveBeenCalledTimes(1);
@@ -2057,7 +2047,7 @@ describe('a new Google client secret for a busy agent (HB-0463)', () => {
     markBusy('a1');
     await w.inject('PUT', '/v1/google-oauth/client', { clientId: 'made-up-client', clientSecret: 'made-up-new-secret' });
     clearBusy('a1');
-    const asked = vi.spyOn(w.store, 'connectionsOwedClientSecret');
+    const asked = vi.spyOn(w.store.connections, 'connectionsOwedClientSecret');
     expect(await w.routes.clientSecretSweep()).toEqual({ pushing: 1, waiting: 0 });
     expect(asked).toHaveBeenCalledTimes(1);
   });

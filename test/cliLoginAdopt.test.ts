@@ -913,6 +913,10 @@ describe('delete --no-recycle keeps the bot out of the Bot pool (HB-1419)', () =
     const moved = run({ botUsername: 'made_up_porch_bot', botPooled: false, state: 'STOPPED', migratedTo: 'garden-shed' });
     expect(moved.stdout).toContain('note: bot @made_up_porch_bot is left to "Porch Helper" on garden-shed, where it was moved: it is not parked for another agent here.');
     expect(moved.stdout).not.toContain('Bot pool');
+    // Held while Hatchabot's Docker had none of this machine's agents (HB-1733 review 2): the server parks no bot of its.
+    const held = run({ botUsername: 'made_up_pool_bot', botPooled: true, state: 'STOPPED', dockerHold: { context: 'desktop-linux' } });
+    expect(held.stdout).toContain('note: bot @made_up_pool_bot is not parked for another agent: "Porch Helper"\'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).');
+    expect(held.stdout).not.toContain('Bot pool');
     const none = run({ webOnly: true });
     expect(none.stdout).not.toContain('note:');
     expect(none.requests.some((x) => x.path.endsWith('/bot-token'))).toBe(false);

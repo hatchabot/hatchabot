@@ -1,20 +1,16 @@
+import { runReader, usageReaderFixture } from './helpers/usageReader.js';
 /**
  * Brave search usage (HB-0532): the reader counts each agent's web searches
  * from its transcripts, the store keeps them per hour, Hatchabot counts its
  * own, and the report says what is left, per day, per agent and the cost.
  */
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { makeOpsWeb } from '../src/ops/opsWeb.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 import { createSearchWatch, type WebSearchState } from '../src/orchestrator/settings/webSearch.js';
 import {
   DEFAULT_SEARCH_PRICE, FAILED_SEARCHES, monthBefore, OPS_AGENT_SEARCHES, OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchPeriod, searchTroubleOf, searchUsageReport,
@@ -25,16 +21,6 @@ import { urlHost } from './helpers/urlHost.js';
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
-function runReader(build: (root: string) => void): any {
-  const base = mkdtempSync(join(tmpdir(), 'hb-search-'));
-  const root = join(base, 'agents');
-  mkdirSync(root, { recursive: true });
-  build(root);
-  const script = USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
-  const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-  expect(r.status, r.stderr).toBe(0);
-  return JSON.parse(r.stdout);
-}
 /** A web_search tool result as OpenClaw 2026.9.8 records it: the payload in `details`, pretty JSON in the text. */
 const searchResult = (payload: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
   role: 'toolResult', toolCallId: 'c1', toolName: 'web_search', isError: false,
@@ -46,7 +32,7 @@ describe('the usage reader counts web searches', () => {
     const now = Date.now();
     const t = now - 3 * HOUR;
     const hourOf = (x: number) => new Date(x).toISOString().slice(0, 13);
-    const out = runReader((root) => {
+    const { out, code, stderr } = runReader((root) => {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
       db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
@@ -72,6 +58,7 @@ describe('the usage reader counts web searches', () => {
         line('f1', { role: 'toolResult', toolCallId: 'c3', toolName: 'web_search', isError: false, content: [{ type: 'text', text: JSON.stringify({ query: 'q', provider: 'brave', count: 3 }, null, 2) }] }),
       ].join('\n'));
     });
+    expect(code, stderr).toBe(0);
     expect(out.searches.v).toBe(1);
     expect(out.searches.hours[hourOf(t)]).toEqual({ brave: 3, cached: 1, duckduckgo: 1, failed: 2 });
     expect(out.searches.hours[hourOf(t + HOUR)]).toEqual({ brave: 1 });
@@ -82,15 +69,12 @@ describe('the usage reader counts web searches', () => {
 describe('a first reading covers the whole month (HB-0580)', () => {
   it('late on the 31st, the searches of the 1st are read', () => {
     const now = Date.parse('2026-10-31T12:00:00Z');
-    const base = mkdtempSync(join(tmpdir(), 'hb-search-'));
-    const root = join(base, 'agents');
+    const { root, read } = usageReaderFixture();
     mkdirSync(join(root, 'kitchen', 'sessions'), { recursive: true });
     const line = (id: string, at: string) => JSON.stringify({ type: 'message', id, timestamp: at, message: searchResult({ query: 'q', provider: 'brave', count: 5 }) });
     writeFileSync(join(root, 'kitchen', 'sessions', 's1.jsonl'), [line('e1', '2026-10-01T08:00:00Z'), line('e2', '2026-09-28T08:00:00Z')].join('\n'));
-    const script = `Date.now = () => ${now};\n` + USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
-    const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-    expect(r.status, r.stderr).toBe(0);
-    const out = JSON.parse(r.stdout);
+    const { out, code, stderr } = read({ before: `Date.now = () => ${now};` });
+    expect(code, stderr).toBe(0);
     expect(out.searches.hours).toEqual({ '2026-10-01T08': { brave: 1 } });
     // The window starts before the month does: the sampler stores from the next whole hour.
     expect(out.searches.since).toBeLessThanOrEqual(Date.parse('2026-10-01T00:00:00Z') - 3_600_000);
@@ -389,13 +373,11 @@ describe('Hatchabot counts its own searches', () => {
 
 describe('the routes', () => {
   async function app() {
-    const store = new Store(new Database(':memory:'));
+    const { store, secrets, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-    const map = new Map<string, string>([['media/brave-api-key', 'made-up']]);
-    const secrets = { async put(r: string, v: string) { map.set(r, v); }, async get(r: string) { const v = map.get(r); if (v === undefined) throw new Error('none'); return v; }, async delete(r: string) { map.delete(r); } };
+    await secrets.put('media/brave-api-key', 'made-up');
     const fetchImpl = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, searchFetch: fetchImpl } as never);
+    await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, searchFetch: fetchImpl });
     return { f, store };
   }
   const as = (who: string) => ({ 'x-hatchabot-owner': who });

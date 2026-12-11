@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import { connect } from 'node:net';
 import Database from 'better-sqlite3';
-import { registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { principalOf } from '../src/api/principal.js';
 import { routedPath } from '../src/api/routedPath.js';
 import { Store } from '../src/store/store.js';
@@ -20,7 +20,7 @@ const SECRET = Buffer.alloc(32, 7);
 async function app(mode: 'password' | 'accounts') {
   const f = Fastify();
   const store = new Store(new Database(':memory:'));
-  await registerAuth(f, mode === 'password'
+  await registerInstallSignIn(f, mode === 'password'
     ? { password: 'the-real-one', secret: SECRET, mode: 'password' }
     : { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
   // Stand-ins for the real routes: what each would serve, and to whom.

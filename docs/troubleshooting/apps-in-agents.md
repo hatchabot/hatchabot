@@ -228,7 +228,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before v2.170.0 the install that had waited for the new agent stayed recorded after a direct install replaced it, and Stop app did not remove it, so the start installed it again.
 - **Fix:** upgrade, then press Stop app again: a direct install now retires the waiting install, and Stop app removes one still recorded.
 - **Fixed in:** `v2.170.0`
-- **Code:** `src/api/data/appRoutes.ts` — `/v1/agents/:id/app`; `src/orchestrator/apps/agentApps.ts` — `runPendingApp`; `src/orchestrator/apps/appPending.ts` — `dropAppPending`
+- **Code:** `src/api/data/appRoutes.ts` — `/v1/agents/:id/app`; `src/orchestrator/apps/agentApps.ts` — `installNow`, `runPendingApp`; `src/orchestrator/apps/appPending.ts` — `dropAppPending`
 
 ### A new agent's app never goes in: its page keeps saying "Installing its app from … once it is running…"
 - **Check:** the agent is running, its App row still says it is waiting, and its Setup log has no `app.installed` or `app.install_failed`; either setup finished while the app's repo was being read, or a second request to install was made while the first was still running.
@@ -236,6 +236,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. On an older version, restart Hatchabot, or make the request again from the agent's page once the first has finished.
 - **Fixed in:** `v2.170.0`
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `runPendingApp`, `runPendingOnce`; `src/api/data/appRoutes.ts` — `/v1/agents/:id/app/pending`; `src/orchestrator/apps/appPending.ts` — `dropAppPending`, `onePendingChange`
+
+### Try again on a waiting app install says "Give a repo: a folder on this machine (~/myapp) or a git address."
+- **Symptom:** the agent's page says "Its app could not be installed" and offers Try again; pressing it answers "Give a repo: a folder on this machine (~/myapp) or a git address." and nothing is tried.
+- **Check:** since the page was read, the app went in, Stop app was pressed, or another request replaced the one that failed; reloading the agent's page shows no install waiting.
+- **Cause:** Try again with nothing waiting any more was taken for an install with no repo given.
+- **Fix:** reload the agent's page. Nothing is waiting, so there is nothing to try again; if the app is not in, install it from its repo. From this release Try again says "Nothing is waiting to install in it any more: it went in, or was stopped or replaced." and the page reloads the App.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/app/pending'`; `src/orchestrator/apps/agentApps.ts` — `retryPending`
+
+### An app install answers a database error, or "Internal Server Error", in place of its own result
+- **Symptom:** installing an App from the agent's page fails with a database error (such as `SQLITE_FULL` or `SQLITE_BUSY`) or a bare "Internal Server Error"; the page does not show the failed tests or the account clash, or the App turns out to be installed after all.
+- **Check:** the service log at that time shows the database error (a full disk, or another process writing the database), and the agent's Setup log shows `app.installed` or `app.test_failed` for that install.
+- **Cause:** after an install, Hatchabot looks for an install request saved while it ran; when that read of the database failed, its error replaced the install's own answer.
+- **Fix:** free disk space (`docs/troubleshooting/docker-disk-and-memory.md`), then reload the agent's page to see where the App is. From this release the install's own answer stands and the failed look is logged as `app.pending_run_failed`; a request saved meanwhile goes in at the next start. The same holds when the install went in over a request that was waiting and forgetting that request fails (logged as `app.pending_drop_failed`): a request whose drop failed may go in again at the next start; Stop app removes it.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/apps/agentApps.ts` — `installNow`; `src/api/data/appRoutes.ts` — `appFail`
 
 ### A waiting app install fails after Unarchive: a password or key it was given is missing
 - **Check:** the agent was archived while a second install from a repo was being prepared for it (Install when ready), the second request said "It was deleted or archived meanwhile, so nothing was saved", and the install that was already waiting fails on a secret field once the agent is back.

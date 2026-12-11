@@ -5,14 +5,14 @@ import { isControlUiDocument, rebaseControlUi, TALK_PROXY_SCRIPT, TALK_PROXY_SCR
 import { KATEX_SCRIPT_PATH, withControlUiMath } from '../src/api/console/controlUiMath.js';
 
 describe('rebaseControlUi', () => {
-  const P = '/v1/agents/abc/ui';
+  const P = '/v1/agents/abc/console-ui';
   it('fills an empty base path and prefixes root-absolute links', () => {
     const out = rebaseControlUi('<html data-openclaw-control-ui-base-path="" lang="en"><a href="/x">' +
       '<script src="/assets/a.js"></script><link href="/favicon.svg?v=1">', P);
-    expect(out).toContain('data-openclaw-control-ui-base-path="/v1/agents/abc/ui"');
-    expect(out).toContain('href="/v1/agents/abc/ui/x"');
-    expect(out).toContain('src="/v1/agents/abc/ui/assets/a.js"');
-    expect(out).toContain('href="/v1/agents/abc/ui/favicon.svg?v=1"');
+    expect(out).toContain('data-openclaw-control-ui-base-path="/v1/agents/abc/console-ui"');
+    expect(out).toContain('href="/v1/agents/abc/console-ui/x"');
+    expect(out).toContain('src="/v1/agents/abc/console-ui/assets/a.js"');
+    expect(out).toContain('href="/v1/agents/abc/console-ui/favicon.svg?v=1"');
   });
   it('leaves a base path the gateway set, relative links and other origins alone', () => {
     const src = '<html data-openclaw-control-ui-base-path="/own"><script src="./assets/a.js"></script>' +
@@ -24,7 +24,7 @@ describe('rebaseControlUi', () => {
     expect(rebaseControlUi(src, P)).toBe(src);
   });
   it('tolerates a trailing slash on the prefix', () => {
-    expect(rebaseControlUi('<a href="/x">', `${P}/`)).toBe('<a href="/v1/agents/abc/ui/x">');
+    expect(rebaseControlUi('<a href="/x">', `${P}/`)).toBe('<a href="/v1/agents/abc/console-ui/x">');
   });
   it('preserves CSP-hashed inline scripts containing HTML and asset attribute literals', () => {
     const script = `const fragment = '<a href="/chat"><img src="/avatar.svg"></a>';`;
@@ -61,7 +61,7 @@ describe('isControlUiDocument', () => {
 
 describe('owner Talk offer proxy', () => {
   const origin = 'https://box.example.test';
-  const prefix = '/v1/agents/agent-one/ui';
+  const prefix = '/v1/agents/agent-one/console-ui';
   const target = '/plugins/openai/realtime/calls';
   type TalkState = { realtimeTalkSession?: object | null; realtimeTalkActive?: boolean; toggleRealtimeTalk?: () => unknown };
   function browser(source = origin + prefix + TALK_PROXY_SCRIPT_PATH, states: TalkState[] = []) {

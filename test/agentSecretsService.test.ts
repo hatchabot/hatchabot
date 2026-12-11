@@ -7,7 +7,7 @@ import { Store } from '../src/store/store.js';
 import { createAgentSecrets, type AgentSecrets } from '../src/orchestrator/agentSecrets/agentSecrets.js';
 import { MACHINE_OWNER_ONLY, TOKEN_CHECK_THROTTLED } from '../src/api/routeContext.js';
 import type { Agent } from '../src/domain/types.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The agent secrets service (HB-0808 step 15, part C), driven as
@@ -18,18 +18,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  */
 const OWNER = 'user-owner';
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  onPut?: () => void;
-  async put(ref: string, v: string) { this.map.set(ref, v); this.onPut?.(); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 /** A token of the shape Telegram's are, never a real one. */
 const fakeToken = (n: number) => [String(4000 + n), 'Z'.repeat(20) + String.fromCharCode(97 + n).repeat(15)].join(':');
@@ -118,7 +106,7 @@ describe('an agent\'s environment values', () => {
   it('takes its secret back when the agent is deleted while it is written', async () => {
     const w = world();
     const a = w.agent('a');
-    w.secrets.onPut = () => w.store.setAgentState('a', 'DELETING');
+    w.secrets.after = ({ op }) => { if (op === 'put') w.store.setAgentState('a', 'DELETING'); };
     expect(await w.s.env.add(a, 'WEATHER_KEY', fakeValue(1))).toEqual({ ok: false, status: 409, error: 'It was deleted.' });
     expect(w.secrets.map.size).toBe(0);
     expect(w.store.listAgentEnv('a')).toEqual([]);
@@ -129,7 +117,7 @@ describe('an agent\'s environment values', () => {
     const a = w.agent('a');
     // The second addition of the same name lands while the first waits on the store.
     let second: Promise<unknown> | undefined;
-    w.secrets.onPut = () => { w.secrets.onPut = undefined; second = w.s.env.add(a, 'WEATHER_KEY', fakeValue(2)); };
+    w.secrets.after = ({ op }) => { if (op !== 'put') return; w.secrets.after = undefined; second = w.s.env.add(a, 'WEATHER_KEY', fakeValue(2)); };
     const first = w.s.env.add(a, 'WEATHER_KEY', fakeValue(1));
     const answers = [await first, await second];
     expect(answers.filter((r) => (r as { ok: boolean }).ok)).toHaveLength(1);
@@ -208,6 +196,11 @@ describe('the bot token a parked setup waits for', () => {
     w.store.insertChannel({ id: 'c1', agentId: 'b', kind: 'telegram', accountId: 'taken_bot', secretRef: 'tg/b', deepLink: 'https://t.me/taken_bot', createdAt: 'now' });
     w.telegram('taken_bot');
     expect(await w.s.botToken.answer(a, { token: fakeToken(2) }, callerOf(w))).toEqual({ ok: false, status: 400, error: 'That bot is already connected to "Agent b". Each agent needs its own bot — create another with @BotFather.' });
+    // Another account's agent: named to the machine owner, who is shown every name, and to nobody else (HB-1744 review).
+    w.store.rawDb().prepare(`UPDATE agents SET owner_id = 'user-other' WHERE id = 'b'`).run();
+    expect(await w.s.botToken.answer(a, { token: fakeToken(2) }, callerOf(w))).toEqual({ ok: false, status: 400, error: 'That bot is already connected to "Agent b". Each agent needs its own bot — create another with @BotFather.' });
+    w.caller.owns = false;
+    expect(await w.s.botToken.answer(a, { token: fakeToken(2) }, callerOf(w))).toEqual({ ok: false, status: 400, error: 'That bot is already connected to another agent on this machine. Each agent needs its own bot — create another with @BotFather.' });
     expect(w.store.getAgent('a')!.pendingAction?.received).toBeUndefined();
     expect(w.asked).toEqual([]);
   });

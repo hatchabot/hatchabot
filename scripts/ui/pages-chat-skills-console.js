@@ -122,7 +122,7 @@
       try {
         consoleAgentId = 'a1'; consoleDlg.showModal();
         // Its chat on the screen (HB-1147: only the chat counts as read). The runner's /v1 frame is an opaque error page.
-        $('consoleFrame').setAttribute('src', '/v1/agents/a1/ui/chat?session=agent%3Ahomework-helper%3Amain'); $('consoleCover').hidden = true;
+        $('consoleFrame').setAttribute('src', '/v1/agents/a1/console-ui/chat?session=agent%3Ahomework-helper%3Amain'); $('consoleCover').hidden = true;
         await until(() => { try { void $('consoleFrame').contentWindow.location.href; return false; } catch { return true; } }, 120000);
         Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
         const n = seen();
@@ -202,7 +202,7 @@
         if (consoleDlg.open) closeConsole(); consoleTabs = []; localStorage.removeItem('hb-console-tabs');
         const n = seen();
         await openGateway('a1', slug, 'voice-settings');
-        ok('on its voice settings: ' + $('consoleFrame').getAttribute('src'), /\/ui\/settings\/talk/.test($('consoleFrame').getAttribute('src')));
+        ok('on its voice settings: ' + $('consoleFrame').getAttribute('src'), /\/console-ui\/settings\/talk/.test($('consoleFrame').getAttribute('src')));
         eq('not marked read while it opens', seen() - n, 0);
         await until(() => $('consoleCover').hidden && committed(), 120000);
         consoleSeenTick();
@@ -217,7 +217,7 @@
         // A tab on its chat, sent to the voice settings: not marked for that.
         const m = seen();
         await openGateway('a1', slug, 'voice-settings');
-        ok('switched to its settings', /\/ui\/settings\/talk/.test($('consoleFrame').getAttribute('src')));
+        ok('switched to its settings', /\/console-ui\/settings\/talk/.test($('consoleFrame').getAttribute('src')));
         await until(committed, 120000);
         consoleSeenTick();
         eq('switched to its settings: not marked read', seen() - m, 0);
@@ -230,7 +230,7 @@
     consoleMovedOffItsChatIsNotRead: async () => {
       // HB-1147, where the frame is now: given its chat's address, a console this page may read that has moved off it
       // (here a srcdoc page, at about:srcdoc) marks nothing read; the same console back on the check's own /v1 frame,
-      // which this page may not read, goes by the address it was given. A page this one may read at a /ui/chat path
+      // which this page may not read, goes by the address it was given. A page this one may read at a /console-ui/chat path
       // cannot be served here (the check runs from file://), so that case is not run.
       const seen = () => calls('POST', /\/v1\/agents\/a1\/seen$/).length;
       const committed = () => { try { void $('consoleFrame').contentWindow.location.href; return false; } catch { return true; } };
@@ -242,7 +242,7 @@
         if (consoleDlg.open) closeConsole(); consoleTabs = []; localStorage.removeItem('hb-console-tabs');
         await openGateway('a1', slug);
         await until(() => $('consoleCover').hidden && committed(), 120000);
-        ok('given its chat', /\/ui\/chat/.test($('consoleFrame').getAttribute('src')));
+        ok('given its chat', /\/console-ui\/chat/.test($('consoleFrame').getAttribute('src')));
         $('consoleFrame').srcdoc = '<main><h1>Settings</h1><p>Made-up page the console moved to.</p></main>';
         await until(() => { try { return $('consoleFrame').contentWindow.location.href === 'about:srcdoc'; } catch { return false; } }, 20000);
         const n = seen();
@@ -1011,7 +1011,7 @@
         byText('#v2Pane button', 'Chat').click();
         await until(() => document.getElementById('consoleDlg').open);
         const src = document.getElementById('consoleFrame').getAttribute('src');
-        eq('their own conversation, no token', src, '/v1/agents/w1/ui/chat?session=agent%3Abook-club%3Aguest%3A0123456789abcdef');
+        eq('their own conversation, no token', src, '/v1/agents/w1/console-ui/chat?session=agent%3Abook-club%3Aguest%3A0123456789abcdef');
         eq('titled with the agent', document.getElementById('consoleTitle').textContent, 'Book Club');
         ok('no settings gear for a guest', document.getElementById('consoleGearBtn').style.display === 'none');
         ok('no approve button', document.getElementById('consoleApproveBtn').hidden);
@@ -1939,14 +1939,14 @@
         openV2Agent(a.id, 'advanced');
         await until(() => $('v2Voice')?.dataset.status === 'configured');
         $('v2VoiceConfigure').click();
-        const settings = stem + '/ui/settings/talk#token=' + encodeURIComponent(token);
+        const settings = stem + '/console-ui/settings/talk#token=' + encodeURIComponent(token);
         await until(() => $('consoleFrame').getAttribute('src') === settings);
         const frame = $('consoleFrame'), gateways = calls('GET', /\/v1\/agents\/a1\/gateway$/).length;
         ok('Configure opens settings in the existing console', consoleDlg.open && !v2AgentDlg.open);
         openV2Agent(a.id, 'advanced');
         await until(() => $('v2Voice')?.dataset.status === 'configured');
         $('v2VoiceTry').click();
-        const chat = stem + '/ui/chat?session=' + encodeURIComponent('agent:' + a.slug + ':main') + '#token=' + encodeURIComponent(token);
+        const chat = stem + '/console-ui/chat?session=' + encodeURIComponent('agent:' + a.slug + ':main') + '#token=' + encodeURIComponent(token);
         await until(() => frame.getAttribute('src') === chat);
         ok('Try reuses the same frame', $('consoleFrame') === frame);
         eq('and keeps its token without fetching another', calls('GET', /\/v1\/agents\/a1\/gateway$/).length, gateways);
@@ -1961,13 +1961,13 @@
         closeConsole();
         window.__override[stem + '/console/access'] = { role: 'owner', console: 'identity' };
         await openGateway(a.id, 'different-agent', 'chat');
-        const identityChat = stem + '/ui/chat?session=' + encodeURIComponent('agent:' + a.slug + ':main');
+        const identityChat = stem + '/console-ui/chat?session=' + encodeURIComponent('agent:' + a.slug + ':main');
         eq('a new identity chat uses this agent and needs no token', $('consoleFrame').getAttribute('src'), identityChat);
         await openGateway(a.id, a.slug, 'voice-settings');
-        eq('cached identity settings keep tokenless authentication', $('consoleFrame').getAttribute('src'), stem + '/ui/settings/talk');
+        eq('cached identity settings keep tokenless authentication', $('consoleFrame').getAttribute('src'), stem + '/console-ui/settings/talk');
         closeConsole();
         await openGateway(a.id, a.slug, 'voice-settings');
-        eq('new identity settings route too', $('consoleFrame').getAttribute('src'), stem + '/ui/settings/talk');
+        eq('new identity settings route too', $('consoleFrame').getAttribute('src'), stem + '/console-ui/settings/talk');
         eq('opening either console view never requests the microphone', microphones, 0);
       } finally {
         v2Close(); if (consoleDlg.open) closeConsole(); consoleTabs = [];
@@ -2780,7 +2780,7 @@
         await openGateway('a1', a.slug);
         await until(() => document.getElementById('consoleDlg').open);
         const src = document.getElementById('consoleFrame').getAttribute('src');
-        ok('no token in the address: ' + src, !src.includes('#token') && src.startsWith('/v1/agents/a1/ui/chat?session='));
+        ok('no token in the address: ' + src, !src.includes('#token') && src.startsWith('/v1/agents/a1/console-ui/chat?session='));
         eq('the token was not fetched', calls('GET', /\/v1\/agents\/a1\/gateway$/).length, gateways);
         ok('the settings gear is back for the owner', document.getElementById('consoleGearBtn').style.display !== 'none');
         closeConsole();
@@ -3191,7 +3191,7 @@
         ok('it says it is waking it', document.getElementById('consoleCover').textContent.includes('Waking it up'));
         await until(() => calls('POST', /\/v1\/agents\/a1\/wake$/).length === 1);
         ok('not the settings sheet', !v2AgentDlg.open);
-        await until(() => (document.getElementById('consoleFrame').getAttribute('src') || '').startsWith('/v1/agents/a1/ui/chat'), 12000);
+        await until(() => (document.getElementById('consoleFrame').getAttribute('src') || '').startsWith('/v1/agents/a1/console-ui/chat'), 12000);
       } finally {
         if (document.getElementById('consoleDlg').open) closeConsole();
         try { v2Close(); } catch {}

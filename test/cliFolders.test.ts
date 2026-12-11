@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { box } from './helpers/routesBox.js';
 import { describe, expect, it } from 'vitest';
 import { runFolders, fmtHealth, fmtUsage, fmtFleetUsage, type FoldersIo } from '../src/cli.js';
 
@@ -40,10 +44,47 @@ describe('runFolders', () => {
   it('lists all data sources, tagging legacy ones', async () => {
     const { io, logs, flags } = harness(AGENT);
     await runFolders(io, ['Kitchen'], flags());
-    const out = logs.join('\n');
-    expect(out).toMatch(/ro folder\s+notes/);
-    expect(out).toMatch(/rw git\s+defs/);
-    expect(out).toMatch(/docs.*\(legacy\)/);
+    expect(logs).toEqual([
+      '"Kitchen" data sources:',
+      '  ro folder   notes            /home/me/notes',
+      '  rw git      defs             git@github.com:o/defs.git',
+      '  ro folder   docs             /home/me/docs   (legacy)',
+    ]);
+  });
+
+  it('lists a member’s mounts when their locations are private', async () => {
+    const { io, logs, flags } = harness({ name: AGENT.name, role: 'user', dataSources: [
+      { kind: 'git', access: 'rw', mountName: 'defs' },
+      { kind: 'folder', access: 'ro', mountName: 'notes', legacy: true },
+    ] });
+    await runFolders(io, [AGENT.name], flags());
+    expect(logs).toEqual(['"Kitchen" data sources:', '  rw git      defs', '  ro folder   notes   (legacy)']);
+  });
+
+  it('lists a host-path folder by its basename in both shared replies and the CLI', async () => {
+    const b = await box();
+    b.agent('garden', { state: 'STOPPED' });
+    b.store.insertMembership({ id: 'seat', agentId: 'garden', userId: 'reader', role: 'user', status: 'active' });
+    const dir = mkdtempSync(join(tmpdir(), 'private-project-'));
+    const path = join(dir, 'notes');
+    try {
+      mkdirSync(path);
+      const added = await b.f.inject({ method: 'POST', url: '/v1/agents/garden/data-sources', headers: { 'x-hatchabot-owner': 'o' },
+        payload: { kind: 'folder', access: 'ro', atHostPath: true, path } });
+      expect(added.statusCode, added.body).toBe(200);
+      const [source] = added.json().dataSources;
+      expect(source).toMatchObject({ hostPath: path, mountAtHostPath: true, mountName: expect.stringContaining('private-project') });
+      for (const url of ['/v1/agents', '/v1/agents/garden']) {
+        const res = await b.f.inject({ url, headers: { 'x-hatchabot-owner': 'reader' } });
+        expect(res.statusCode).toBe(200);
+        const agent = url === '/v1/agents' ? res.json()[0] : res.json();
+        expect(agent.dataSources).toEqual([{ id: source.id, kind: 'folder', access: 'ro', mountName: 'notes', legacy: false }]);
+        expect(res.body).not.toContain('private-project');
+        const { io, logs, flags } = harness(agent);
+        await runFolders(io, ['garden'], flags());
+        expect(logs).toEqual(['"garden" data sources:', '  ro folder   notes']);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); await b.f.close(); }
   });
 
   it('reports an empty fleet cleanly', async () => {

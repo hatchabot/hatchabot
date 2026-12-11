@@ -11,7 +11,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the note comes from your Hatchabot agent's own Telegram bot (or its Discord bot), not from the agent that ran the task: with no bot there, or one you have never messaged (it does not know where you are), there is nowhere to send it. Runs are looked at every 5 minutes while the agent is running, so a run made just before it went to sleep is told when it next runs, saying how long ago. A skipped run is not told. At most 10 notes an hour reach you; the tenth says it is the last for the hour. The run is read from OpenClaw's task store, which needs OpenClaw 2026.9 or later in the agent.
 - **Fix:** give the Hatchabot agent a Telegram bot (its Telegram tab, **Connect**) and send it a message, then tick the box on each task to be told about, or tick it in the form when adding one. The note holds the task's name, the agent's and a link that opens the agent's console; the result stays in Hatchabot.
 - **Fixed in:** `v2.177.0` (new: before it, only an agent's own bot brought a task's result to a phone)
-- **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/orchestrator/ops/ownerNotes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/store.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
+- **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/orchestrator/ops/ownerNotes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/cronMarkStore.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
 
 ### A scheduled task runs "ok" every day but its result reaches nobody
 - **Check:** the agent runs OpenClaw 2026.9; the task's delivery names no chat or recipient ("Refusing implicit isolated cron delivery" in the gateway log).
@@ -95,7 +95,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** with no one to post to, the daily repair made such a task quiet; once quiet it no longer looked like one to repair, so linking your chat later did not bring it back.
 - **Fix:** upgrade: a task made quiet this way is remembered and pointed at your chat on the next pass after you are linked (after a start, or daily). A task made quiet before the upgrade is not known to have been: ask the agent to post its results to you.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/schedules/crons.ts` — `retargetImplicitCrons`; `src/store/store.ts` — `quietedCrons`
+- **Code:** `src/orchestrator/schedules/crons.ts` — `retargetImplicitCrons`; `src/store/cronMarkStore.ts` — `quietedCrons`
 
 ### A web-chat-only agent says it needs Telegram for a scheduled task, or the task fails with "no configured channels detected"
 - **Check:** the agent is in no chat app (no Telegram, Discord or Slack) and runs OpenClaw 2026.9; you asked it in its web chat for something on a schedule ("a market summary every morning"). In the agent's console, `openclaw cron list --json` shows the task it made with `sessionTarget` `isolated` and a `delivery` that names no `channel` or `to`; its runs (`openclaw cron runs --id <id>`) end with "Channel is required (no configured channels detected)". The agent may also say it "isn't the Gateway's default agent", after OpenClaw refused `sessionTarget "main"` for it.
@@ -116,7 +116,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Hatchabot has no prices for those models, and the budget's daily figures counted a model with no price as $0, so the limit, the step alarm and the machine's total never saw that spend.
 - **Fix:** upgrade: the row says "no price known", and a limit or step on such an agent says it cannot be enforced. There is no dollar figure to enforce, so watch the spend at your provider, and set a limit there. Spend on Anthropic models still counts as before. A model with no known price is left out of the machine's total, which says how many agents that leaves out.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/usage/budgets.ts` — `dailyCosts`, `priceGapNote`, `monthUnpriced`; `src/store/store.ts` — `unpricedBetween`; `web/app/spend.js` — `bgCost`
+- **Code:** `src/orchestrator/usage/budgets.ts` — `dailyCosts`, `priceGapNote`, `monthUnpriced`; `src/store/usageStore.ts` — `unpricedBetween`; `web/app/spend.js` — `bgCost`
 
 ### No budget, spending or loop message ever arrives, on Discord, Slack or with no chat app
 - **Check:** your Hatchabot agent is on Discord or Slack, or in no chat app, and you have no Telegram id linked. You set "Tell me every $X" or a budget; the spend passed it (its tile's tooltip or the Budgets page shows it), and no message came. The Recommended spike item said "not sent".
@@ -144,14 +144,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a client secret reaches an agent only when an account is imported into it, and saving a new one imported nothing; the check mark looked only at the token.
 - **Fix:** upgrade: saving a new secret now sends it to running agents at once, and marks the others "still has the old client secret" until their next start or rebuild. Keep the old secret at Google until no agent is marked. An agent left broken before the upgrade mends at its next start or rebuild.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/google/clientSecretDelivery.ts` — `pushClientSecret`; `src/orchestrator/google/googleConnections.ts` — `materializeConnection`, `syncConnections`; `src/store/store.ts` — `markClientSecretChanged`
+- **Code:** `src/orchestrator/google/clientSecretDelivery.ts` — `pushClientSecret`; `src/orchestrator/google/googleConnections.ts` — `materializeConnection`, `syncConnections`; `src/store/connectionStore.ts` — `markClientSecretChanged`
 
 ### An agent stays marked "still has the old client secret" after you saved a new Google client secret
 - **Check:** ⚙ Settings → Connections still marks a running agent after the save, and that agent was busy (a rebuild, a backup, a move) when you saved, or its import of the account failed then.
 - **Cause:** the save sent the secret only to the agents running and free at that moment, once. Nothing asked the others again until their next start or rebuild, and saving the same secret again sent nothing.
 - **Fix:** upgrade. Every 10 minutes, running agents still owed it are asked again, one account at a time (a restart loses nothing: who is owed is on record). One whose import keeps failing is asked less often, from 10 minutes doubling up to once a day; its Setup log says why. An account it never held before goes into its AGENTS.md too, as after an attach. Saving the client again, changed or not, asks every one at once. A stopped one gets it at its next start. An account made with another client is not marked: only connecting it again mends it. A connection detached or deleted while it was being imported is taken off the agent again. An agent owed several accounts gets them in one go (one exec with a minute for each account, ten at most; each account with its own result, back-off and error, from what gog printed on stderr or else on stdout; an import whose output ends without a newline still counts as done), and its AGENTS.md is written once. A failed account is asked again at the first pass 10 minutes after the one that tried it.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/orchestrator/google/clientSecretDelivery.ts` — `pushClientSecret`, `deliverClientSecret`, `deliverSecretTo`, `clientSecretSweep`; `src/api/data/googleRoutes.ts` — `'/v1/connections'`; `src/orchestrator/google/connectionVault.ts` — `secretPending`; `src/store/store.ts` — `connectionsOwedClientSecret`, `connectionOwedClientSecret`; `src/orchestrator/google/googleConnections.ts` — `materializeConnections`
+- **Code:** `src/orchestrator/google/clientSecretDelivery.ts` — `pushClientSecret`, `deliverClientSecret`, `deliverSecretTo`, `clientSecretSweep`; `src/api/data/googleRoutes.ts` — `'/v1/connections'`; `src/orchestrator/google/connectionVault.ts` — `secretPending`; `src/store/connectionStore.ts` — `connectionsOwedClientSecret`, `connectionOwedClientSecret`; `src/orchestrator/google/googleConnections.ts` — `materializeConnections`
 
 ### A task's schedule reads "every 0m", or a slightly wrong number of minutes
 - **Check:** the task runs on an interval that is not whole minutes (`openclaw cron list --json` in the agent: `schedule.everyMs` such as 15000 or 90000).
@@ -246,9 +246,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A scheduled task never posts, though you have since linked your chat (it was made before)
 - **Check:** the task shows as quiet (no delivery) in the agent's Tasks. It was created (from a template, the Tasks page or the manager) before you had messaged the agent's bot, and no `cron.retargeted` event mentions it.
 - **Cause:** a task meant to announce, made while there was no one to post to, was made quiet but not remembered as waiting. So the repair pass that points such tasks at you once you are linked never picked it up. The v2.160.0 fix covered only tasks that a repair pass had quieted itself.
-- **Fix:** upgrade. Tasks made after the upgrade are remembered and point at you once you have messaged the bot. For a task that is already quiet, edit it in Tasks and turn announcing on.
+- **Fix:** upgrade. Tasks made after the upgrade are remembered and point at you once you have messaged the bot. For a task that is already quiet, ask the agent to announce it to you, or delete it and add it again in Tasks.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/schedules/crons.ts` — `addCron`; `src/store/store.ts` — `addQuietedCron`
+- **Code:** `src/orchestrator/schedules/crons.ts` — `addCron`; `src/store/cronMarkStore.ts` — `addQuietedCron`
 
 ### Adopting an agent from OpenClaw 2026.9 brought none of its scheduled tasks
 - **Check:** the adopt message says nothing about tasks (or "0 carried") although the OpenClaw agent had some, and the source install is OpenClaw 2026.9 or later.
@@ -357,6 +357,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** edit the task's delivery to the chat; upgrading prevents it.
 - **Fixed in:** `v2.191.0` (HB-1086).
 - **Code:** `src/orchestrator/schedules/crons.ts` — `retargetImplicitCrons`; `src/orchestrator/schedules/sweeps.ts`
+
+### A template's task, the manager's weekly review or a task Tasks said failed to add never posts, though you have since messaged the bot
+- **Symptom:** the task runs, but its results reach no one, and messaging the agent's bot does not bring them; it was added (by a template at setup, as the manager's weekly model review, or in Tasks, which said it failed) before you had messaged the bot.
+- **Check:** the task is quiet (no delivery) in Tasks; the agent's log has `schedule.apply_failed` with "exec failed" or a timeout, `schedule.model_review_failed`, or a Tasks add that failed with a timeout, and later `schedule.already_present` or the model review found again; no `cron.retargeted` event mentions the task.
+- **Cause:** the add timed out but landed, made quiet because there was no one to post to yet. Found again later (the template's retry found it already there, the model review found it present), it was not remembered as waiting for you, and the repair pass leaves a quiet task alone unless it is.
+- **Fix:** upgrade: an add sent quiet that timed out is looked for (a template's task at its next try, the weekly review and a Tasks add at once), and if it is there, remembered and pointed at you on the next pass once you have messaged the bot. A look that fails, or a task from before the upgrade, stays quiet: ask the agent to announce it to you, or delete it and add it again in Tasks.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/schedules/crons.ts` — `addCron`, `markFoundQuiet`, `markCutOffQuietAdd`, `sameSchedule`; `src/orchestrator/schedules/templateTasks.ts` — `applyPendingSchedules`; `src/orchestrator/usage/modelReview.ts` — `syncModelReviewCron`; `src/orchestrator/schedules/tasks.ts` — `createScheduledTasks`
 
 ### After adopting, a scheduled task is missing, or appears twice
 - **Symptom:** after adopting an OpenClaw agent, a task is missing from Tasks and the timeline says a task was already brought over, so it was not added again; or after adopting again (or a retry) the same task is there twice, both disabled.

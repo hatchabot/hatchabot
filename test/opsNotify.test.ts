@@ -97,14 +97,10 @@ describe('management agent notes', () => {
 
 describe('confirming an agent-filed change', () => {
   it('posts the outcome into the management agent\'s own conversation', async () => {
-    const [{ default: Database }, { default: Fastify }, { Store }, { MockProvider }, { registerRoutes }] = await Promise.all([
-      import('better-sqlite3'), import('fastify'), import('../src/store/store.js'),
-      import('../src/providers/mockProvider.js'), import('../src/api/routes.js'),
-    ]);
+    const { testWorld } = await import('./helpers/testWorld.js');
     const OWNER = 'owner-a';
     const H = { 'x-hatchabot-owner': OWNER };
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/x', createdAt: 'now' } as never);
     const { runtimeRef } = await provider.provision({ agentId: 'ops1', slug: 'hatchabot', workspace: { files: {}, configPatch: { agentId: 'hatchabot', authMode: 'api-key' } }, env: {} } as never);
@@ -112,10 +108,8 @@ describe('confirming an agent-filed change', () => {
     store.insertAgent({ id: 'ops1', ownerId: OWNER, name: 'Hatchabot', slug: 'hatchabot', state: 'RUNNING', runtimeRef,
       aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     store.setAgentOps('ops1', true);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 } } as never,
+    await register({
+      channel: { pool: { availableCount: () => 0 } } as never,
     });
     // A card the agent filed, waiting for Confirm.
     const now = Date.now();

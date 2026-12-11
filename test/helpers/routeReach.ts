@@ -1,4 +1,8 @@
 import { transformSync } from 'esbuild';
+import {
+  isCallExpression, isElementAccessExpression, isNoSubstitutionTemplateLiteral, isPropertyAccessExpression, isStringLiteral, type Node,
+} from 'typescript/unstable/ast';
+import { API } from 'typescript/unstable/sync';
 
 /**
  * How a file of src/api/ reaches past the services to the raw store and deps
@@ -23,7 +27,7 @@ const PUNCT = ['...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '?
 const REGEX_AFTER = new Set(['(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '<', '>', '~', '^', '=>', '==', '===', '!=', '!==', '&&', '||', '??', '+=', '-=', '<=', '>=']);
 const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'instanceof', 'yield', 'await']);
 
-function tokensOf(code: string): Tok[] {
+export function tokensOf(code: string): Tok[] {
   const out: Tok[] = [];
   const braces: Array<'block' | 'template'> = [];
   let i = 0;
@@ -283,68 +287,122 @@ export function countRawContext(text: string): number {
   return n;
 }
 
+const featureStores = new Set(['usage', 'connections', 'accounts', 'budgets', 'members', 'aiSources', 'inbox', 'modelLedger', 'memoryProposals', 'agentCalls', 'appPending', 'problemReports', 'cronMarks']);
+
 /**
- * The names that hold a store beside `store` itself: typed Store, given one
- * (`const s = store`, `s = deps.store`, `const s = ok ? store : other`), or
- * taking it from a pattern at any depth (`const { store: s } = deps`, a
- * parameter's `{ deps: { store: s } }`).
+ * Recognize Store and its feature stores as write receivers, including local
+ * names bound by a type annotation, assignment or destructuring pattern.
  */
-function storeHolders(text: string, toks: Tok[]): Set<string> {
-  // A name typed Store (esbuild drops the type): `db: Store`, `let kept: Store | undefined`.
-  const names = new Set([...text.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?:(?:Readonly|Pick|Omit|Partial|Required)<\s*)?Store\b(?![\w$])/g)].map((m) => m[1]!));
-  const decls = declarations(toks);
-  const targets = [...decls.map((d) => d.target), ...parameterTargets(toks)];
-  /** `store`, `x.store`, `x?.y.store`, or a name that holds one. */
+function storeReceivers(text: string, toks: Tok[]): (i: number) => boolean {
+  const names = new Set([...text.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?:(?:Readonly|Pick|Omit|Partial|Required)<\s*)?(?:Store|BudgetStorage|MemberData|LedgerStorage|ProposalsStore|PeersStore|ConsultsStore|AgentAppsStore|PendingDropStore|OldPendingStore|ReportsServiceStore|SweepsStore|TasksStore|TriggersStore|TemplateTasksStore|CronTargetStore|ModelReviewStore|AiSourceStore|InboxStore|ModelLedgerStore|MemoryProposalStore|AgentCallStore|AppPendingStore|ProblemReportStore|CronMarkStore|MemberStore|BudgetStore|UsageStore|ConnectionStore|AccountStore)\b(?![\w$])/g)].map((m) => m[1]!));
+  const storeAt = (i: number) => toks[i]?.k === 'name'
+    && (toks[i]!.v === 'store' || (names.has(toks[i]!.v) && !isMember(toks, i)));
+  const receiverAt = (i: number) => storeAt(i)
+    || (featureStores.has(toks[i]?.v ?? '') && isMember(toks, i) && storeAt(i - 2));
+  /** A dotted path or single name that ends at one of those receivers. */
   const isStore = ([a, b]: [number, number]): boolean => {
-    if (toks[b - 1]?.k !== 'name') return false;
-    if (b - a === 1) return toks[a]!.v === 'store' || names.has(toks[a]!.v);
-    if (toks[b - 1]!.v !== 'store') return false;
+    if (a >= b || !receiverAt(b - 1)) return false;
     for (let i = a; i < b - 1; i++) if ((i - a) % 2 === 0 ? toks[i]!.k !== 'name' : !['.', '?.'].includes(toks[i]!.v)) return false;
     return true;
   };
-  /** In a pattern, the names its `store:` entries bind, at any depth. */
-  const fromPatterns = (at: number): number[] => {
-    if (toks[at]?.v !== '{' && toks[at]?.v !== '[') return [];
-    return entries(toks, at, closing(toks, at)).flatMap(([a, b]) => {
-      if (toks[a]!.v === '...') return [];
-      const { key, valueAt } = keyOf(toks, a);
-      if (valueAt === a || valueAt >= b) return [];
-      if (key !== '' && key !== 'store') return fromPatterns(valueAt);
-      return toks[valueAt]!.k === 'name' ? [valueAt] : [];
-    });
-  };
-  for (const at of targets) for (const n of fromPatterns(at)) names.add(toks[n]!.v);
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const { target, init: [a, b] } of decls) {
-      const t = toks[target]!;
-      if (t.k === 'name' && !names.has(t.v) && t.v !== 'store' && valuesOf(toks, a, b).some(isStore)) { names.add(t.v); changed = true; }
+  /** A store at any depth of a pattern, or a feature store taken from it. */
+  const takePattern = (patternTokens: Tok[], at: number, fromStore: boolean): void => {
+    if (patternTokens[at]?.v !== '{' && patternTokens[at]?.v !== '[') return;
+    for (const [a] of entries(patternTokens, at, closing(patternTokens, at))) {
+      if (patternTokens[a]!.v === '...') continue;
+      const { key, valueAt } = keyOf(patternTokens, a);
+      const takesStore = key === 'store' || key === '' || (fromStore && featureStores.has(key));
+      if (takesStore && patternTokens[valueAt]?.k === 'name') names.add(patternTokens[valueAt]!.v);
+      else if (valueAt > a) takePattern(patternTokens, valueAt, takesStore);
     }
+  };
+  // esbuild erases parameter types. Read Store annotations on object bindings from the source tokens.
+  const source = tokensOf(text);
+  for (let at = 1; at < source.length; at++) {
+    if (source[at]!.v !== '{' || !['(', ','].includes(source[at - 1]!.v)) continue;
+    const end = closing(source, at);
+    if (source[end + 1]?.v !== ':') continue;
+    let type = end + 2;
+    if (source[type + 1]?.v === '<' && ['Readonly', 'Pick', 'Omit', 'Partial', 'Required'].includes(source[type]!.v)) type += 2;
+    if (['Store', 'BudgetStorage', 'MemberData', 'LedgerStorage', 'ProposalsStore', 'PeersStore', 'ConsultsStore', 'AgentAppsStore', 'PendingDropStore', 'OldPendingStore', 'ReportsServiceStore', 'SweepsStore', 'TasksStore', 'TriggersStore', 'TemplateTasksStore', 'CronTargetStore', 'ModelReviewStore'].includes(source[type]?.v ?? '')) takePattern(source, at, true);
   }
-  return names;
+  const decls = declarations(toks);
+  for (const at of parameterTargets(toks)) takePattern(toks, at, false);
+  let previousSize: number;
+  do {
+    previousSize = names.size;
+    for (const { target, init: [a, b] } of decls) {
+      const holdsStore = valuesOf(toks, a, b).some(isStore);
+      if (toks[target]!.k === 'name') {
+        if (holdsStore) names.add(toks[target]!.v);
+      } else takePattern(toks, target, holdsStore);
+    }
+  } while (names.size !== previousSize);
+  return receiverAt;
 }
 
 /**
  * In a file's code (its comments aside): calls of those methods on a store
  * (`store.x(`, `ctx.store.x(`, `store?.x(`, and on a name that holds one,
- * storeHolders), and each reach past the Store's methods, through which
+ * including its feature stores), and each reach past the Store's methods, through which
  * anything may change: its database (`rawDb(`) or a member by name
  * (`store['db']`, `store?.[k]`). A word in a string is not code.
  */
 export function countStoreWrites(text: string, writes: string[]): number {
   const toks = tokensOf(transformSync(text, { loader: 'ts', legalComments: 'none', minifyWhitespace: true }).code);
-  const holders = storeHolders(text, toks);
+  const receiverAt = storeReceivers(text, toks);
   const write = new Set(writes);
   let n = 0;
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
     if (t.k !== 'name') continue;
     if (t.v === 'rawDb' && toks[i + 1]?.v === '(') { n++; continue; }
-    if (t.v !== 'store' && !(holders.has(t.v) && !isMember(toks, i))) continue;
+    if (!receiverAt(i)) continue;
     const next = toks[i + 1]?.v;
     if (next === '[' || (next === '?.' && toks[i + 2]?.v === '[')) { n++; continue; }
     if ((next === '.' || next === '?.') && write.has(toks[i + 2]?.v ?? '')
       && (toks[i + 3]?.v === '(' || (toks[i + 3]?.v === '?.' && toks[i + 4]?.v === '('))) n++;
   }
   return n;
+}
+
+/** Count resolved store methods even through imported aliases and indexed-access
+ * types. The token pass still counts dynamic access and untyped receivers. */
+export function projectStoreWrites(files: string[], writes: string[]): Array<[string, number]> {
+  const api = new API();
+  const writeNames = new Set(writes);
+  try {
+    const config = 'tsconfig.json';
+    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    if (!project) throw new Error('TypeScript could not open ' + config);
+    return files.map(file => {
+      const source = project.program.getSourceFile(file);
+      if (!source) throw new Error('TypeScript could not open ' + file);
+      const calls: Array<{ name: Node; start: number; end: number }> = [];
+      function visit(node: Node): void {
+        if (isCallExpression(node)) {
+          const access = node.expression;
+          if (isPropertyAccessExpression(access) || isElementAccessExpression(access)) {
+            const name = isPropertyAccessExpression(access) ? access.name
+              // A key in quotes or in backticks with nothing in them: shares['reopenShare'], shares[`reopenShare`].
+              : isStringLiteral(access.argumentExpression) || isNoSubstitutionTemplateLiteral(access.argumentExpression) ? access.argumentExpression : undefined;
+            if (name && writeNames.has(name.text)) {
+              calls.push({ name, start: access.expression.end, end: access.end });
+            }
+          }
+        }
+        node.forEachChild(visit);
+      }
+      visit(source);
+      const symbols = project.checker.getSymbolAtLocation(calls.map(call => call.name));
+      const resolved = calls.filter((_, i) => symbols[i]?.declarations.some(d => d.path.includes('/src/store/')));
+      // Mask each counted member access, including its brackets, leaving the
+      // receiver and arguments for the token pass to check for nested writes.
+      let remaining = source.text;
+      for (const { start, end } of resolved.sort((a, b) => b.end - a.end)) {
+        remaining = remaining.slice(0, start) + '.__countedWrite' + remaining.slice(end);
+      }
+      return [file, resolved.length + countStoreWrites(remaining, writes)];
+    });
+  } finally { api.close(); }
 }

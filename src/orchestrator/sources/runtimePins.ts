@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 /**
  * Stale runtime pins. Before setup tokens, a subscription agent ran its turns
  * through the Claude Code CLI (`agentRuntime: claude-cli` on its models), and
@@ -147,6 +148,7 @@ export interface BootPinSweep {
 }
 
 export interface BootPinSweepDeps {
+  shutdown?: AppShutdown;
   store: Pick<Store, 'localHostId' | 'listAllActiveAgents'>;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -160,19 +162,19 @@ export interface BootPinSweepDeps {
 
 export function createBootPinSweep(deps: BootPinSweepDeps): BootPinSweep {
   const { store, providerFor, trace, warn } = deps;
-  const timer = deps.delayMs !== undefined ? setTimeout(() => {
-    void (async () => {
-      const local = store.localHostId();
-      const queue = store.listAllActiveAgents().filter((a) => a.state === 'RUNNING' && !!a.runtimeRef && a.hostId === local);
-      const worker = async () => {
-        for (let a = queue.shift(); a; a = queue.shift()) {
-          const cleared = await clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef!, a.slug, (e, d) => trace(a.id)(e, d));
-          if (cleared.length) warn({ agent: a.slug, sessions: cleared }, 'stale runtime pins cleared');
-        }
-      };
-      await Promise.all([worker(), worker(), worker()]);
-    })().catch((err) => warn({ err: String(err) }, 'runtime.pin_sweep_failed')); // HB-0374
-  }, deps.delayMs) : undefined;
+  const sweep = async () => {
+    const local = store.localHostId();
+    const queue = store.listAllActiveAgents().filter((a) => a.state === 'RUNNING' && !!a.runtimeRef && a.hostId === local);
+    const worker = async () => {
+      for (let a = queue.shift(); a; a = queue.shift()) {
+        const cleared = await clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef!, a.slug, (e, d) => trace(a.id)(e, d));
+        if (cleared.length) warn({ agent: a.slug, sessions: cleared }, 'stale runtime pins cleared');
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  };
+  const timer = deps.delayMs !== undefined ? setTimeout(servicePass(deps.shutdown, () =>
+    sweep().catch((err) => warn({ err: String(err) }, 'runtime.pin_sweep_failed'))), deps.delayMs) : undefined;
   timer?.unref();
   return { stop: () => { if (timer) clearTimeout(timer); } };
 }

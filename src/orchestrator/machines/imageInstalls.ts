@@ -1,8 +1,9 @@
+import { trackedWork } from '../../util/appShutdown.js';
 import type { Host } from '../../domain/types.js';
 import { parseByteSize, type RuntimeProvider } from '../../providers/provider.js';
 import { publishedRuntimeImage } from '../../providers/releaseManifest.js';
 import type { Store } from '../../store/store.js';
-import { beginOperation, currentBootId } from '../coordination/operations.js';
+import { beginOperation, currentBootId, type OperationRecorder } from '../coordination/operations.js';
 import { installRuntimeImage } from './runnerSetup.js';
 import { someNames, strandedFollowers } from './runtimeImages.js';
 
@@ -45,10 +46,14 @@ export interface ImageInstalls {
 /** What the copies need from the process they run in. Functions only, so a test hands them fakes. */
 export interface ImageInstallsDeps {
   store: Store;
+  /** Who records an image copy's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+  /** The fleet's default runtime image, as the service started with it (HATCHABOT_IMAGE): the image a copy installs. */
+  defaultBase: string;
 }
 
 /** The words for an install that went ahead on a published image not built as this machine's is (HB-1189). */
@@ -86,7 +91,7 @@ export function createImageInstalls(deps: ImageInstallsDeps): ImageInstalls {
   const start: ImageInstalls['start'] = (host, dockerHost, requestedBy) => {
     let copy = imageCopies.get(host.id);
     if (!copy || copy.job.done) {
-      const image = process.env.HATCHABOT_IMAGE ?? 'hatchabot-runtime:latest';
+      const image = deps.defaultBase;
       const local = store.localHostId();
       const job: ImageCopy = { startedAt: new Date().toISOString(), bytes: 0, done: false };
       // Its stop (Remove anyway): the install's docker killed, wherever it is (HB-1254).
@@ -96,7 +101,7 @@ export function createImageInstalls(deps: ImageInstallsDeps): ImageInstalls {
       // The copy is this runner's from here, before anything is awaited: two
       // requests at once (a double click, two tabs) both found none and started
       // two multi-GB copies (audit, 2026-10-22).
-      const finished = (async () => {
+      const finished = trackedWork(async () => {
         // Unread is not "no extra packages" (as for a recipe): a runner on
         // another CPU then pulls nothing, rather than get the stock image.
         let extrasUnread: string | undefined;
@@ -109,7 +114,7 @@ export function createImageInstalls(deps: ImageInstallsDeps): ImageInstalls {
         trace()('host.image_copy_started', { host: host.id, image });
         // On disk (operations.ts): a restart in the middle leaves "interrupted —
         // Install again", and the Activity list shows it (GET /v1/events).
-        const op = beginOperation(store, 'install-image', null, { image, host: host.name }, { hostId: host.id, requestedBy });
+        const op = beginOperation(deps.operations, 'install-image', null, { image, host: host.name }, { hostId: host.id, requestedBy });
         const version = local ? (await providerFor(local).currentImageInfo().catch(() => undefined))?.openclawVersion ?? row?.openclawVersion : undefined;
         // The image becomes that runner's default: Promote's check, made for
         // the runner's own followers. A copy of an older OpenClaw went in over
@@ -147,7 +152,7 @@ export function createImageInstalls(deps: ImageInstallsDeps): ImageInstalls {
         if (r.ok) op.done(r.pulled ? `${host.name} pulled the published image ${r.pulled}${extraPackages.length ? `, with this machine's extra packages (${extraPackages.join(', ')}) built onto it` : ''}.${differs ? ` ${differs}` : ''}` : `The runtime image was copied to ${host.name} (${(job.bytes / 1e9).toFixed(1)} GB).`);
         else op.fail(job.error ?? 'Image install failed.', INSTALL_AGAIN);
         return job;
-      })().catch((e: unknown) => {
+      }).catch((e: unknown) => {
         // Never left "under way" for good: the next request starts again.
         Object.assign(job, { done: true, ok: false, error: `Image install failed: ${e instanceof Error ? e.message : String(e)}`, finishedAt: new Date().toISOString() });
         return job;

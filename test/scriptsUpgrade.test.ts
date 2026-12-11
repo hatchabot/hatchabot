@@ -1421,6 +1421,80 @@ describe('the runtime image step uses the daemon .env names (HB-0431)', () => {
   });
 });
 
+describe('the runtime image step goes to the Docker the service runs its agents on: the context its start wrote down (HB-1728, HB-1732)', () => {
+  /**
+   * A release that moves OpenClaw, on a machine with Docker Engine (`default`)
+   * and Docker Desktop (`desktop-linux`, the docker CLI's current context: the
+   * file `current`); any other context is one the client does not have. The
+   * docker shim and the fetch write down the daemon each went to.
+   */
+  function contextWorld() {
+    const w = world();
+    const current = join(w.root, 'current'), log = join(w.root, 'docker.log');
+    writeFileSync(current, 'desktop-linux\n');
+    mkdirSync(join(w.src, 'docker'));
+    writeFileSync(join(w.src, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.9\n');
+    const to = `if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT; else read -r to < ${JSON.stringify(current)}; fi`;
+    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\n${to}\necho "fetch $to" >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    w.git(w.src, 'add', '-A'); w.git(w.src, 'commit', '-q', '-m', 'v3'); w.git(w.src, 'tag', 'v1.2.0');
+    w.git(w.src, 'push', '-q', w.origin, 'main', '--tags');
+    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
+${to}
+if [ "$1 $2" = 'context inspect' ]; then
+  name="\${5:-$to}"
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+echo "$1 $to" >> ${JSON.stringify(log)}
+case "$1" in image) echo 2026.1.1 ;; esac
+`, { mode: 0o755 });
+    writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
+    writeFileSync(join(w.install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
+    mkdirSync(join(w.install, 'data'));
+    return { ...w, log: () => readFileSync(log, 'utf8').trim().split('\n') };
+  }
+  const up = (w: World) => run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '1' }, ['v1.2.0']);
+
+  it('after Docker Desktop became the current context, the image is looked for and fetched on Docker Engine, where the service stays', () => {
+    const w = contextWorld();
+    writeFileSync(join(w.install, 'data', 'hatchabot.sqlite.docker-context'), 'default\n');
+    const r = up(w);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.log()).toEqual(['image default', 'fetch default']);
+    expect(r.stderr).not.toContain('⚠');
+  });
+
+  it('the database .env names, and its record; DOCKER_CONTEXT in .env wins over it, as for the service', () => {
+    const w = contextWorld();
+    const db = join(w.root, 'elsewhere', 'service.sqlite');
+    mkdirSync(dirname(db));
+    writeFileSync(`${db}.docker-context`, 'default\n');
+    // Another install's record in the default place is not this one's.
+    writeFileSync(join(w.install, 'data', 'hatchabot.sqlite.docker-context'), 'desktop-linux\n');
+    writeFileSync(join(w.install, '.env'), `HATCHABOT_SECRET_KEY=made-up\nHATCHABOT_DB=${db}\n`);
+    expect(up(w).status).toBe(0);
+    expect(w.log()).toEqual(['image default', 'fetch default']);
+    const moved = contextWorld();
+    writeFileSync(join(moved.install, 'data', 'hatchabot.sqlite.docker-context'), 'default\n');
+    writeFileSync(join(moved.install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\nDOCKER_CONTEXT=desktop-linux\n');
+    expect(up(moved).status).toBe(0);
+    expect(moved.log()).toEqual(['image desktop-linux', 'fetch desktop-linux']);
+  });
+
+  it('a record naming a context the client no longer has is said, and the check goes on with the current one; with none, the current one as before', () => {
+    const w = contextWorld();
+    const record = join(w.install, 'data', 'hatchabot.sqlite.docker-context');
+    writeFileSync(record, 'made-up-removed\n');
+    const r = up(w);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain(`⚠ The docker context "made-up-removed" Hatchabot's service runs its agents on (${record}) is not in the docker client now (context "made-up-removed": context not found: fixture): this run goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept, for when it is back.`);
+    expect(w.log()).toEqual(['image desktop-linux', 'fetch desktop-linux']);
+    const none = contextWorld();
+    expect(up(none).status).toBe(0);
+    expect(none.log()).toEqual(['image desktop-linux', 'fetch desktop-linux']);
+  });
+});
+
 describe('the runtime image step uses the image and mirror .env names (HB-0984)', () => {
   // A release that moves OpenClaw to 2026.9.9. docker writes down which image
   // it was asked about, and answers with that image's OpenClaw (VERSIONS:

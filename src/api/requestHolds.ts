@@ -1,4 +1,4 @@
-import type { FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Capacity } from '../orchestrator/lifecycle/capacity.js';
 import { ownerIdOf } from './principal.js';
 
@@ -63,4 +63,8 @@ export function createRequestHolds(deps: RequestHoldsDeps): RequestHolds {
       capacity.release(reqId);
     },
   };
+}
+
+export function registerRequestHolds(app: FastifyInstance, requestHolds: Pick<RequestHolds, 'release'>): void {
+  app.addHook('onSend', async (req, _reply, payload) => { requestHolds.release(req.id); return payload; });
 }

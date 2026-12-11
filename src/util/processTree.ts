@@ -1,5 +1,7 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { remainingCleanupMs } from './appShutdown.js';
 
 /**
  * Every process below `root` now, by the process table (`ps`): its children,
@@ -9,9 +11,10 @@ import { existsSync } from 'node:fs';
  */
 export function descendants(root: number): number[] {
   const ps = ['/bin/ps', '/usr/bin/ps'].find((p) => existsSync(p));
-  if (!ps) return [];
+  const timeout = Math.min(5000, remainingCleanupMs());
+  if (!ps || timeout <= 0) return [];
   let table: string;
-  try { table = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return []; }
+  try { table = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { env: serviceEnvironment(), encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return []; }
   const children = new Map<number, number[]>();
   for (const line of table.split('\n')) {
     const [pid, ppid] = line.trim().split(/\s+/).map(Number);

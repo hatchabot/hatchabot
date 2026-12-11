@@ -4,11 +4,25 @@
  * that accepts parameters checks them with: PATCH parameters, import, and
  * the manager's authoring tool (mgmt/broker.ts).
  */
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { reservedEnvProblem } from './envPolicy.js';
 
 /** Placeholder syntax: {{ key }} — keys are snake_case, author-friendly. */
 export const PARAM_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+/** Fingerprints taken from training text before any answers are substituted. */
+export function templateFileHashes(files: { soul?: string; agents?: string }): { soul?: string; agents?: string } {
+  const hashes: { soul?: string; agents?: string } = {};
+  for (const key of ['soul', 'agents'] as const) {
+    if (typeof files[key] === 'string') hashes[key] = createHash('sha256').update(files[key]).digest('hex');
+  }
+  return hashes;
+}
+
+export function maskSetupDescription(template: string): string {
+  return template.replace(/\{\{\s*[a-z][a-z0-9_]{0,31}\s*\}\}/g, '…');
+}
 
 export const TemplateParamSchema = z
   .object({

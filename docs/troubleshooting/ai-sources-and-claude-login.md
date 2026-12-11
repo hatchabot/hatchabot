@@ -6,6 +6,102 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## AI sources and Claude login
 
+### An unused encrypted key remains after adding or deleting an AI source
+
+- **Check:** on a read-only connection to the installation database, this query counts stored AI source keys that no source references. It reads no credential values.
+
+  ```sql
+  SELECT count(*) FROM secrets
+  WHERE ref GLOB 'ai-profile/*'
+    AND NOT EXISTS (SELECT 1 FROM ai_profiles WHERE secret_ref = secrets.ref);
+  ```
+
+- **Cause:** Add stored the key before inserting the source. Delete could finish removing the source even when deleting its key failed. The startup sweep overlooked both cases.
+- **Fix:** upgrade and restart Hatchabot. The count should drop to zero. The sweep keeps every key still referenced by a source. If the startup log reports `AI source key sweep failed`, check the accompanying SQLite error, correct the storage problem and restart to retry. New local credentials commit with the profile, so a concurrent sweep cannot remove a key during Add.
+- **Fixed in:** — (unreleased, HB-1711).
+- **Code:** `src/store/aiSourceStore.ts` — `sweepOrphanKeys`. `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
+
+### Applying a default model changes an agent on another source or loses a menu edit
+
+- **Check:** reopen the source's model list and the affected agent's AI settings. Look for an agent that switched sources, or a model added to or removed from the menu, while Apply was running.
+- **Cause:** Apply decided which pins and menu to write before locking the database. Another connection could commit a change between that decision and the writes.
+- **Fix:** restore the affected pin or menu entry. After upgrading, Apply reads current membership, pins and the menu under the writer lock. An agent that moved keeps its pin. If its runtime changed during the check, Apply holds its model. Check the replacement runtime before applying again. For a menu edited before Save, reopen the dialog to pick up the latest list.
+- **Fixed in:** — (unreleased, HB-1711).
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`.
+
+### A bulk switch overwrites a newer source choice or the agent cannot use the new source
+
+- **Check:** compare the source owner with the agent owner in AI settings and check whether the source is shared. Check whether the agent moved to another source or machine during the switch. For a stopped agent, check whether Start reused its container after an interrupted switch.
+- **Cause:** the target could become private while the bulk switch was checking an agent's runtime. The assignment could also use an earlier model or runtime check, overwrite a newer choice, or commit just before a stopped agent's rebuild marker.
+- **Fix:** select a source owned by the agent's account or shared with it, then rebuild. After upgrading, a switch skips agents whose owner, source or checked runtime changed. A stopped agent switched with Rebuild selected takes the new source at its next Start, including after a restart.
+- **Fixed in:** — (unreleased, HB-1711).
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`.
+
+### A newly created management agent points to a missing or unusable source
+
+- **Check:** compare the management agent's selected source with the current list in AI settings. Check whether someone deleted or unshared that source during creation, or restored an older shared Claude source that uses another account’s machine login.
+- **Cause:** deleting an unused source and creating the agent could both succeed between the final source lookup and the agent insert. An older shared flag could also make a foreign machine login appear available.
+- **Fix:** select your own machine login or an available cloud source with its own credential, then retry setup. After upgrading, creation reports a conflict if deletion finishes first. When creation finishes first, Delete reports that the source is in use.
+- **Fixed in:** — (unreleased, HB-1711).
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `createHatchabotAgent`. `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
+
+### A source disappears just after an installation handover
+
+- **Check:** confirm that the previous owner requested deletion before the handover finished and the source is missing from the new owner's list.
+- **Cause:** Delete used the previous ownership check when it removed the row and credential.
+- **Fix:** add the missing source and credential again. After upgrading, a pending deletion checks the owner under the writer lock and leaves a transferred source intact.
+- **Fixed in:** — (unreleased, HB-1711).
+- **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
+
+### Deleting an AI source while an agent switches can leave the agent without its source
+- **Check:** refresh AI sources and the agent's AI tab. Check both the selected source and the source its runtime still uses pending a rebuild.
+- **Cause:** a second database connection could assign the source after Delete counted its agents and before it removed the source and key.
+- **Fix:** if the source was already deleted, select a working source and rebuild the agent. After upgrading, Delete rechecks usage under the SQLite writer lock. If the source is now in use, move its agents and finish their rebuilds before retrying.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`. `src/orchestrator/sources/aiSources.ts` — `usesSource`.
+
+### Saving a source fails but changes its sharing or default model, or an overlapping apply skips an agent
+- **Check:** reopen the source after a failed save. Check sharing, the default, the menu and the affected agents' pins. The server log may say `model.changed` even though the model stayed the same. A save that overlaps an Activity write may report `SQLITE_BUSY_SNAPSHOT`.
+- **Cause:** after a ledger error rolled back the edit, PATCH could continue and commit the sharing flag by itself. It also read followers before taking the writer lock and dispatched model notifications before commit. An early default write or a model generation advanced during a failed apply could leave the menu or pins inconsistent.
+- **Fix:** turn sharing back off if the source should be private, restore the intended model settings and reapply them to the affected agents. After upgrading, PATCH locks before reading followers and a ledger failure rolls back the edit. The log entry, context-cap sync, runtime menu update and model generations follow commit.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`. `src/store/store.ts` — `setAgentModel`, `modelGeneration`.
+
+### A model pin was saved even though the edit reported an error
+- **Check:** reopen the agent's model picker before retrying. If the new pin is present, the database committed the edit. Check the server log for an error from work that followed the commit.
+- **Cause:** one callback could throw after commit, making the request fail and skipping the callback that advances the pin's generation.
+- **Fix:** after upgrading, the edit returns its committed result and the remaining callbacks run. The server logs the failed callback as `[store] post-commit effect failed` with its error.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/store/commitEffects.ts` — `CommitEffects`. `src/store/store.ts` — `setAgentModel`, `modelGeneration`.
+
+### Joining a class reports that the agent changed while a budget switched it to a cheaper model
+- **Check:** look for an edit of the agent's old class followed by a budget switch while the join was waiting. The join returns 409 although the owner made no change to the agent.
+- **Cause:** the class edit cached the new model with its previous generation. The join then mistook the budget's switch for an owner edit.
+- **Fix:** retry the join. After upgrading, the class records the generation when its edit commits, so the waiting join can recheck and proceed.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `asItsClassWroteIt`.
+
+### Turning off the old source clears a newer household or management selection
+- **Check:** reopen AI sources after two editors change the same selection. The newly selected source has lost its flag after the other editor turned off the old one.
+- **Cause:** deselection cleared the current pick using a stale copy of the old profile.
+- **Fix:** select the intended source again. After upgrading, turning a flag off checks which profile still holds it and, for the management assistant, who owns it.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/store/aiSourceStore.ts` — `setAIProfileDefault`, `setAIProfileMgmtLlm`.
+
+### Moving a source up one place sends it past several neighbours
+- **Check:** compare the list before and after a single arrow click. On affected installations several sources have the same stored sort order.
+- **Cause:** separating two equal sort keys could move a source past every other profile sharing the key.
+- **Fix:** upgrade and use the arrows to restore the intended order. A move now puts tied keys in display order before swapping the two visible neighbours.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/store/aiSourceStore.ts` — `moveAIProfile`.
+
+### Choosing a model while the agent is stopped drops an apostrophe from its ID
+- **Check:** select a model whose ID contains an apostrophe while the agent is stopped. After starting the agent, compare its primary model in OpenClaw with the ID on its AI source.
+- **Cause:** the command that staged the selection on the stopped volume stripped apostrophes from the model reference.
+- **Fix:** select the model again while the agent is running, or upgrade to the fixed version and select it again while stopped.
+- **Fixed in:** — (unreleased, HB-1667)
+- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelNow`
+
 ### An agent answers "Your model provider needs a new login" or "Not logged in · Please run /login", while the same source works for other agents
 - **Check:** the agent's Setup log has `runtime.pins_cleared` after the fix, or, inside the container, `openclaw gateway call sessions.list` shows its sessions pinned to the `claude-cli` runtime.
 - **Cause:** OpenClaw pins a runtime per conversation. Agents that once ran through the Claude Code CLI kept that pin after switching to a setup token, and the CLI has no login in the container.
@@ -88,7 +184,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** an agent's last successful call was kept per agent, not per source, so its success on the old source counted as one on the new source and hid the new source's refusals.
 - **Fix:** upgrade. Since v2.160.0 a success counts only for the source it was on; the status corrects itself at the next usage reading.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/store/store.ts` — `lastOkOn`
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/store/usageStore.ts` — `lastOkOn`
 
 ### Changing an agent's AI source (or its image, or its peers) rebuilt a different agent
 - **Check:** you pressed Use this (or saved an image pin or a peers list) for one agent, closed its sheet and opened another agent's before "Saved. Rebuild now?" appeared; the first agent shows the new setting but was not rebuilt, and the agent whose sheet was open restarted (its timeline has a rebuild you did not ask for there).
@@ -116,7 +212,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the source's status compared every refusal it had with successes only from agents still on it, so moving the agent away took its later success with it.
 - **Fix:** upgrade; a source keeps the successes made on it, whichever source the agent is on now. Otherwise the warning ends by itself when the limit's window passes (5 hours for a Claude plan, 15 minutes for an API key).
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/store/store.ts` — `lastOkOn`
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/store/usageStore.ts` — `lastOkOn`
 
 ### `hatchabot switch-source --agents "$LIST"` switched every agent when the list was empty
 - **Check:** the command said "switched N agent(s)" for all of yours, and the `--agents` value it was given was empty or only commas and spaces (a script's selection that matched nothing).

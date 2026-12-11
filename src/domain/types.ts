@@ -142,6 +142,8 @@ export interface Agent {
   runtimeRef?: string;
   /** Persona seed used at provision time. */
   persona: string;
+  /** Original description verified against the current layer. Null withholds it; absent on an ordinary agent. */
+  memberPersona?: string | null;
   /** One-to-many agents share MEMORY.md across members (§12.5). */
   sharedMemory: boolean;
   /** Anyone who finds the bot may knock and wait for approval. Off by
@@ -233,6 +235,8 @@ export interface Agent {
    *  SOUL/AGENTS text + persona, kept so values can be changed LATER without
    *  a re-import. Absent on agents that aren't configured template copies. */
   paramFiles?: { soul?: string; agents?: string; persona?: string };
+  /** Absent before setup. Afterwards only matching originals can travel between accounts. */
+  templateFileHashes?: { soul?: string; agents?: string };
   /** Telegram group-chat access; absent = OpenClaw's default (members-only). */
   groupAccess?: GroupAccess;
   /** Telegram rich-message formatting. Absent = Hatchabot's managed default
@@ -316,6 +320,8 @@ export interface DataSource {
    *  `/data/<mountName>`. Set when adopting an OpenClaw agent, so its existing
    *  references to absolute paths (in prompts, memory, and crons) still resolve. */
   mountAtHostPath?: boolean;
+  /** A git repository supplied by a setup answer. Older rows have no origin recorded. */
+  setupBinding?: boolean;
   repoUrl?: string;
   secretRef?: string;
   pubKey?: string;

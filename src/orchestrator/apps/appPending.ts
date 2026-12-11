@@ -1,5 +1,5 @@
 import type { SecretStore } from '../../secrets/secretStore.js';
-import type { Store } from '../../store/store.js';
+import type { AppPendingStore } from '../../store/appPendingStore.js';
 import { keyedLock } from '../../util/queues.js';
 import { AppError, fieldsToAsk, type AppManifest } from './apps.js';
 
@@ -96,6 +96,19 @@ export async function resolvePendingValues(
 }
 
 /**
+ * What forgetting a waiting install reads and writes of the store: the
+ * waiting row (AppPendingStore, on the Store's connection), and nothing else.
+ */
+export type PendingDropStore = { appPending: Pick<AppPendingStore, 'getAppPending' | 'deleteAppPending'> };
+
+/**
+ * What moving old rows' secrets reads and writes of the store: every waiting
+ * row as stored, its values rewritten while it is still that row, and whether
+ * it is there at all; nothing else.
+ */
+export type OldPendingStore = { appPending: Pick<AppPendingStore, 'listAppPendingRows' | 'replaceAppPendingValues' | 'getAppPending'> };
+
+/**
  * Changes to one agent's waiting install, one at a time: saving a new request
  * (its secrets, then its row) and forgetting one (its secrets, then its row).
  * The secret refs are per agent and key, so a run that finished and forgot its
@@ -113,7 +126,7 @@ export function onePendingChange<T>(agentId: string, fn: () => Promise<T>): Prom
  * and sweepOrphanAgentSecrets removes it at the next start (review,
  * 2026-10-22). The row cannot wait for it: kept, the install would run again.
  *
- * `gen`: only that request (store.getAppPending's `gen`). An install that
+ * `gen`: only that request (getAppPending's `gen`). An install that
  * finished forgot the request saved while it ran, and that App never went in
  * (HB-0256). False when there was nothing of it to forget.
  *
@@ -123,13 +136,15 @@ export function onePendingChange<T>(agentId: string, fn: () => Promise<T>): Prom
  * look before it, by as little as a microtask, and save onto the archived
  * agent (HB-0627).
  */
-export async function dropAppPending(store: Store, secrets: SecretStore, agentId: string, gen?: string | null, inTurn?: () => void): Promise<boolean> {
+export async function dropAppPending(store: PendingDropStore, secrets: SecretStore, agentId: string, gen?: string | null, inTurn?: () => void): Promise<boolean> {
+  const waiting = store.appPending;
   return onePendingChange(agentId, async () => {
     const dropped = await (async () => {
-      const p = store.getAppPending(agentId);
+      const p = waiting.getAppPending(agentId);
       if (!p || (gen !== undefined && p.gen !== gen)) return false;
       for (const ref of pendingSecretRefs(agentId, p.values)) await secrets.delete(ref).catch(() => {});
-      return store.deleteAppPending(agentId, p.gen);
+      // Only the request read: one saved while its secrets went stays.
+      return waiting.deleteAppPending(agentId, p.gen);
     })();
     inTurn?.();
     return dropped;
@@ -148,10 +163,11 @@ export async function dropAppPending(store: Store, secrets: SecretStore, agentId
  * and key, so a row rewritten alongside would share them).
  */
 export async function stashOldPendingSecrets(
-  store: Store, secrets: SecretStore, manifestFor: (source: string, ref: string) => Promise<AppManifest | undefined>,
+  store: OldPendingStore, secrets: SecretStore, manifestFor: (source: string, ref: string) => Promise<AppManifest | undefined>,
 ): Promise<{ moved: string[]; unknown: string[] }> {
+  const waiting = store.appPending;
   const moved: string[] = [], unknown: string[] = [];
-  for (const row of store.listAppPendingRows()) {
+  for (const row of waiting.listAppPendingRows()) {
     let values: Record<string, unknown>;
     try { values = JSON.parse(row.vals) as Record<string, unknown>; } catch { unknown.push(row.agentId); continue; }
     // Values still in the row itself (a marker is already a reference).
@@ -162,9 +178,10 @@ export async function stashOldPendingSecrets(
     if (!m) { unknown.push(row.agentId); continue; }
     const { values: kept } = await stashPendingSecrets(secrets, row.agentId, m, plain);
     if (!pendingSecretRefs(row.agentId, kept).length) continue; // none of them secret
-    if (store.replaceAppPendingValues(row.agentId, row.vals, { ...values, ...kept })) { moved.push(row.agentId); continue; }
+    // Only over the row read: a newer request saved meanwhile keeps its values.
+    if (waiting.replaceAppPendingValues(row.agentId, row.vals, { ...values, ...kept })) { moved.push(row.agentId); continue; }
     // The row went while its secrets were being stored: they would be left behind.
-    if (!store.getAppPending(row.agentId)) for (const ref of pendingSecretRefs(row.agentId, kept)) await secrets.delete(ref).catch(() => {});
+    if (!waiting.getAppPending(row.agentId)) for (const ref of pendingSecretRefs(row.agentId, kept)) await secrets.delete(ref).catch(() => {});
   }
   return { moved, unknown };
 }

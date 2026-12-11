@@ -91,13 +91,15 @@ afterEach(async () => {
 // A made-up gateway secret, assembled at runtime.
 const FAKE_TOKEN = ['fake', 'gw', randomBytes(4).toString('hex')].join('-');
 
+const clientRequest = { agentId: 'kitchen', sessionKey: 'web:00000000000000aa', message: '[Sam via the web app]\nhi', rights: 'member' as const, scopes: [...WEB_CHAT_SCOPES.member], timeoutMs: 10_000 };
+
 /** Runs TURN_SCRIPT the way the container would, pointed at the fake gateway. */
 async function runClient(port: number, req: Record<string, unknown>, cfg: unknown = { gateway: { auth: { mode: 'token', token: FAKE_TOKEN } } }) {
   const dir = mkdtempSync(join(tmpdir(), 'hb-webturn-'));
   dirs.push(dir);
   const cfgPath = join(dir, 'openclaw.json');
   if (cfg !== undefined) writeFileSync(cfgPath, typeof cfg === 'string' ? cfg : JSON.stringify(cfg));
-  const body = { agentId: 'kitchen', sessionKey: 'web:00000000000000aa', message: '[Sam via the web app]\nhi', rights: 'member', scopes: [...WEB_CHAT_SCOPES.member], timeoutMs: 10_000, ...req };
+  const body = { ...clientRequest, ...req };
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     execFile(process.execPath, ['-e', TURN_SCRIPT], {
       env: { PATH: process.env.PATH, HOME: dir, CFG_PATH: cfgPath, GW_PORT: String(port), REQ: Buffer.from(JSON.stringify(body)).toString('base64') },
@@ -158,9 +160,24 @@ describe('the web chat client (inside the container)', () => {
     expect(silent.frames.map((f) => f.method)).toEqual(['connect']);
   });
 
+  const memberAskingForAdmin = { ...clientRequest, scopes: ['operator.admin', 'operator.write'] };
+
+  it('the mock and client refuse the same member request carrying operator.admin', async () => {
+    const req = memberAskingForAdmin;
+    const provider = new MockProvider();
+    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: req.agentId, env: {}, workspace: { files: {}, configPatch: { agentId: req.agentId, authMode: 'api-key' } } });
+    await provider.start(runtimeRef);
+    const script = turnScript(req).replace(/REQ='[^']*'/, `REQ='${Buffer.from(JSON.stringify(req)).toString('base64')}'`);
+    const refused = await provider.execShell(runtimeRef, script);
+    expect(refused).toMatchObject({ code: 2, stderr: expect.stringContaining('operator.admin') });
+    expect(provider.webChatTurns).toHaveLength(0);
+    // This refusal precedes all I/O. Port zero supplies no gateway.
+    expect(await runClient(0, req)).toMatchObject({ code: refused.code, stdout: refused.stdout });
+  });
+
   it('a member request carrying operator.admin is refused before it connects', async () => {
     const g = await gateway();
-    const out = await runClient(g.port, { scopes: ['operator.admin', 'operator.write'] });
+    const out = await runClient(g.port, memberAskingForAdmin);
     expect(out.code).toBe(2);
     expect(g.frames).toHaveLength(0);
   });

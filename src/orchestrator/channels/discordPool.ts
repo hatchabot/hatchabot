@@ -10,6 +10,7 @@
  * Parked under the agent's owner unless donated to the house (owner_id null),
  * like the Telegram pool (Chris, 2026-09-25).
  */
+import { mayNameWearer, type WearerViewer } from '../../domain/botWearer.js';
 import type { Channel, DiscordBotRow } from '../../domain/types.js';
 export type { DiscordBotRow } from '../../domain/types.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -68,19 +69,56 @@ export async function parkDiscordBot(
   return parked;
 }
 
-/** What the app may see of a parked bot: never the token. */
-export function publicDiscordBot(b: DiscordBotRow, viewerId: string) {
+/** Who is shown a parked bot: the naming rule's viewer (`wearerViewer`), their account, and whether the app renames its bots. */
+export interface PoolViewer extends WearerViewer {
+  /** The viewer's account. */
+  me: string;
+  /** Whether the viewer owns that agent (not a member: `Store.accessRole` is 'owner'); only its owner and the machine owner are told a house bot's server names. */
+  owns(agentId: string): boolean;
+  /** The app renames a bot taken from the pool for the agent that wears it (its connector's `rename`: Discord's, not Slack's). */
+  renamesBots: boolean;
+}
+
+/**
+ * What the app may see of a parked bot: never the token. A house bot is
+ * listed to every account, so what it says of the agents that wore it is
+ * held to the one naming rule (mayNameWearer, src/domain/botWearer.ts;
+ * HB-1749). Its last wearer is known, as far as the row goes, only as the
+ * agent it is kept for (`archivedFor`); otherwise that wearer is the machine
+ * owner's alone to be told of.
+ * - `archivedFor`: its id to whom may see that agent (its owner, its
+ *   members, the machine owner); `true` to anyone else, kept and no more (the
+ *   page and the CLI ask only whether it is set).
+ * - `botName`: a lease renamed it for its agent (renameChannelBot) and a
+ *   park keeps that name, so an app that renames its bots has a house bot's
+ *   name told only to whom its last wearer may be named; anyone else is shown
+ *   none (the page shows the bot's id), as the row keeps no name from before
+ *   a lease. A Slack app is not renamed: its name is its own.
+ * - `servers`: the servers (Slack: channels) the bot is in, put there by the
+ *   agents that wore it (Add to a server, an invite) and kept by a park and a
+ *   re-check: their names only to that agent's owner and the machine owner
+ *   (a member is shown none of a live agent's, HB-1696), Slack's as Discord's; anyone else is
+ *   given their ids alone (`{ id }`), which the page and the CLI show in
+ *   their place (HB-1747 review 1).
+ * A bot a person parked is only their own agents' to take, and only they and
+ * the machine owner are shown it: whole.
+ */
+export function publicDiscordBot(b: DiscordBotRow, viewer: PoolViewer) {
+  const own = b.ownerId !== null;
+  const wearerNamed = mayNameWearer(b.archivedFor, viewer);
+  const named = own || !viewer.renamesBots || wearerNamed;
+  const placesNamed = own || viewer.ownsMachine || (!!b.archivedFor && viewer.owns(b.archivedFor));
   return {
     applicationId: b.applicationId,
-    botName: b.botName,
-    servers: b.servers,
+    ...(named ? { botName: b.botName } : {}),
+    servers: placesNamed ? b.servers : b.servers.map(({ id }) => ({ id })),
     warnings: b.warnings,
     addToServerUrl: b.addToServerUrl,
     checkedAt: b.checkedAt,
     addedAt: b.addedAt,
     shared: b.ownerId === null,
-    mine: b.ownerId === viewerId,
-    archivedFor: b.archivedFor,
+    mine: b.ownerId === viewer.me,
+    archivedFor: b.archivedFor && !wearerNamed ? true as const : b.archivedFor,
     kind: b.kind ?? 'discord',
   };
 }

@@ -17,9 +17,10 @@ import {
   type RestoreResult,
 } from './backupFiles.js';
 import { whileBusy } from '../coordination/busy.js';
-import { beginOperation, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import type { OpsDoor } from '../../ops/opsServer.js';
 
 /**
  * Backup sets (HB-0808): the nightly
@@ -60,6 +61,10 @@ export type BackupList =
 /** What the backup sets need from the process they run in. Functions only, so a test hands them fakes. */
 export interface BackupSetsDeps {
   store: Store;
+  /** Who records a backup run's and a restore's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
+  /** The management agents' door: a restored management agent's second provision opens it (src/ops/opsServer.ts). */
+  opsDoor: OpsDoor;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -131,7 +136,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     });
     const local = store.localHostId();
     if (!already && local) {
-      op = beginOperation(store, 'backup-run', null, {}, { hostId: local, requestedBy });
+      op = beginOperation(deps.operations, 'backup-run', null, {}, { hostId: local, requestedBy });
       if (run.status === 'error') op.fail(run.summary || 'The backup could not start.');
     }
     return run;
@@ -141,10 +146,11 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     (onOperation?: (id: string) => void) => whileBusy(agent.id, 'restore-backup', () =>
       restoreAgentFromBackup({
         ...snapshotDeps(agent),
+        operations: deps.operations,
         // The same second provision Import and Move use: this installation's
         // bot, members and model over the restored openclaw.json.
         reapply: () => reapplyCurrentSettings(
-          { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id), embedder: deps.embedder() },
+          { store, operations: deps.operations, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(), opsDoor: deps.opsDoor },
           agent.id,
         ),
         // Started again after it: what a Start runs once up — detached Google

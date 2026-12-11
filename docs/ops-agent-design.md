@@ -128,7 +128,7 @@ could not be opened at all (`EADDRNOTAVAIL 172.18.0.1:8091`, confirmed on a
 MacBook, 2026-09-19).
 
 So the door is reached through a container instead — one **doorman** per
-management agent (`src/ops/doorman.ts`):
+management agent (`src/providers/doorman.ts`):
 
 ```
   agent ──► doorman:8091 ──► Hatchabot's door on this machine   (tools + AI)
@@ -146,7 +146,9 @@ management agent (`src/ops/doorman.ts`):
 - It reaches Hatchabot at Docker's host alias (`host.docker.internal`), which
   every platform maps to this machine. The door binds whatever that alias
   points at — the bridge gateway on Linux, loopback on Docker Desktop — trying
-  them in that order, so one code path covers both.
+  them in that order, so one code path covers both. A gateway Docker has not
+  answered for is not "loopback": the door stays closed until Docker answers,
+  and the start keeps opening it till then (HB-1718).
 - **The doorman announces itself.** Its first bytes on every connection to
   the door are `HBDM <key>` — a key minted per build, kept in the doorman's
   environment and in Hatchabot's store, never on the manager's volume. Where

@@ -4,6 +4,9 @@ import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { claudePlanAllowed } from '../../config/claudePlan.js';
 import type { IconCompleter } from '../../orchestrator/homeScreen/agentIcons.js';
+import type { MgmtChatRequest, MgmtChatResponse } from './mgmtCompletion.js';
+
+export type { MgmtChatRequest, MgmtChatResponse } from './mgmtCompletion.js';
 
 /**
  * The management chat's LLM rides one of the owner's AI sources, proxied
@@ -46,18 +49,6 @@ export function mgmtBackendOf(p: AIProfile): { kind: 'api' | 'cli'; credential: 
     kind: 'cli',
     credential: p.secretRef ? 'setup-token · claude-cli' : 'machine-login · claude-cli',
   };
-}
-
-export interface MgmtChatRequest {
-  system: string;
-  tools: unknown[];
-  messages: unknown[];
-  maxTokens: number;
-}
-
-export interface MgmtChatResponse {
-  stopReason: string;
-  content: unknown[];
 }
 
 /**

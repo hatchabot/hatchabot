@@ -68,7 +68,7 @@ describe('smaller fixes', () => {
   it('before the second factor is given, the second-factor screen learns which kinds to offer and nothing about the factors themselves', async () => {
     h = ctx.h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const id = h.store.listSecondFactors(o.id, { kind: 'totp' })[0]!.id;
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar });
@@ -95,7 +95,7 @@ describe('smaller fixes', () => {
     h = ctx.h = await publicApp();
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const hdrFor = async (username: string, password: string) => ({ cookie: await privCookie(h!, username, password), origin: PUBLIC_URL, host: `${PUBLIC_HOST}:8443` });
     const register = async (hdr: Record<string, string>, password: string, key: SoftAuthenticator) => {
       const opt = await h!.app.inject({ method: 'POST', url: '/v1/second-factor/passkey/options', headers: hdr, payload: { current: password } });

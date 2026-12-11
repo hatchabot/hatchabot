@@ -1,10 +1,8 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider, importsTook } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
 import { OAuthStateJar, gogAccounts, googleAuthUrl, materializeConnection, parseOAuthClient, syncConnections, GOOGLE_CLIENT_REF } from '../src/orchestrator/google/googleConnections.js';
 import { stripManagedSections } from '../src/orchestrator/transfer/template.js';
@@ -21,13 +19,6 @@ const nonceOf = (res: { cookies: Array<{ name: string; value: string }> }) => re
  * round-trip and materializes attached accounts into agent containers via
  * `gog auth import`. Google itself is mocked at the fetch seam.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
@@ -49,24 +40,20 @@ const googleMock = (opts: { email?: string; refresh?: string; scope?: string } =
 };
 
 async function world(oauthFetch?: typeof fetch) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  const secrets = new MemSecrets();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Mailer', slug: 'mailer', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
-  const { runtimeRef } = await provider.provision({
+  const { runtimeRef } = await provisionRunning(provider, {
     agentId: 'a1', slug: 'mailer',
     workspace: { files: {}, configPatch: { agentId: 'mailer', authMode: 'api-key' } }, env: {},
   } as any);
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.setAgentState('a1', 'RUNNING');
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets, providers: new Map([['mock', provider]]),
+  await register({
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     oauthFetch,
-  } as any);
+  });
   return { store, f, provider, secrets };
 }
 

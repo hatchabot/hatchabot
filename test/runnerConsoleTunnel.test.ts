@@ -2,15 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { LocalDockerProvider, sshTarget, sshTunnelArgs } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import { parseSshEndpoint } from '../src/orchestrator/machines/runnerSetup.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { Store } from '../src/store/store.js';
 import { until } from './helpers/until.js';
+import { testWorld } from './helpers/testWorld.js';
 
 describe("a runner agent's console, through the runner's SSH (2026-09-23)", () => {
   it('no ssh on the service PATH: the console is unavailable, and the service lives (review R21)', async () => {
@@ -21,7 +18,7 @@ describe("a runner agent's console, through the runner's SSH (2026-09-23)", () =
     const prevPath = process.env.PATH;
     process.env.PATH = empty;
     try {
-      const provider = new LocalDockerProvider({ host: 'ssh://runner.invalid', reachProbe: async () => true });
+      const provider = new LocalDockerProvider({ volumeEvent: () => {}, host: 'ssh://runner.invalid', reachProbe: async () => true });
       await expect(provider.gatewayEndpoint(18789)).resolves.toBeUndefined();
       // Nothing stale kept from the failed attempt: asked again, it tries again and says the same.
       await expect(provider.gatewayEndpoint(18789)).resolves.toBeUndefined();
@@ -32,11 +29,11 @@ describe("a runner agent's console, through the runner's SSH (2026-09-23)", () =
   });
 
   it('this machine: the published port itself', async () => {
-    expect(await new LocalDockerProvider().gatewayEndpoint(19111)).toEqual({ host: '127.0.0.1', port: 19111 });
+    expect(await new LocalDockerProvider({ volumeEvent: () => {} }).gatewayEndpoint(19111)).toEqual({ host: '127.0.0.1', port: 19111 });
   });
 
   it('a tcp:// runner has no tunnel to offer, so no endpoint', async () => {
-    expect(await new LocalDockerProvider({ host: 'tcp://10.0.0.5:2376' }).gatewayEndpoint(19111)).toBeUndefined();
+    expect(await new LocalDockerProvider({ volumeEvent: () => {}, host: 'tcp://10.0.0.5:2376' }).gatewayEndpoint(19111)).toBeUndefined();
   });
 
   it('reads the ssh destination the docker connection already uses', () => {
@@ -70,7 +67,7 @@ describe("a runner agent's console, through the runner's SSH (2026-09-23)", () =
     const prevPath = process.env.PATH;
     process.env.PATH = `${bin}:/usr/bin:/bin`;
     try {
-      const provider = new LocalDockerProvider({ host: 'ssh://runner@fixture_host', reachProbe: async () => true });
+      const provider = new LocalDockerProvider({ volumeEvent: () => {}, host: 'ssh://runner@fixture_host', reachProbe: async () => true });
       await expect(provider.gatewayEndpoint(18789)).resolves.toBeUndefined();
       expect(readFileSync(join(bin, 'log'), 'utf8')).toMatch(/-L 127\.0\.0\.1:\d+:127\.0\.0\.1:18789 runner@fixture_host$/m);
     } finally {
@@ -115,7 +112,7 @@ describe('a runner console tunnel ends with its agent and with its runner (HB-10
     const ended = (pid: number) => until(`the ssh tunnel ${pid} to end`, () => !alive(pid));
     const KITCHEN = 'docker://hatchabot-kitchen-a1b2c3d4', GARDEN = 'docker://hatchabot-garden-e5f6a7b8';
     try {
-      const provider = new LocalDockerProvider({ host: 'ssh://runner@fixture-host', docker: join(bin, 'docker'), reachProbe: async () => true });
+      const provider = new LocalDockerProvider({ volumeEvent: () => {}, host: 'ssh://runner@fixture-host', docker: join(bin, 'docker'), reachProbe: async () => true });
       const kitchen = await provider.gatewayEndpoint(18789, KITCHEN);
       const garden = await provider.gatewayEndpoint(18790, GARDEN);
       expect(kitchen?.host).toBe('127.0.0.1');
@@ -179,7 +176,7 @@ describe('a tunnel still opening when its agent or runner goes (HB-1030 review)'
       process.env.PATH = `${bin}:/usr/bin:/bin`;
       let reach!: () => void;
       const held = new Promise<void>((r) => { reach = r; });
-      const provider = new LocalDockerProvider({ host: 'ssh://runner@fixture-host', docker: join(bin, 'docker'), reachProbe: async () => { await held; return true; } });
+      const provider = new LocalDockerProvider({ volumeEvent: () => {}, host: 'ssh://runner@fixture-host', docker: join(bin, 'docker'), reachProbe: async () => { await held; return true; } });
       const opening = provider.gatewayEndpoint(18789, KITCHEN);
       // A console for the other agent, opening too: only its own agent's going stops it.
       const other = provider.gatewayEndpoint(18790, GARDEN);
@@ -212,16 +209,13 @@ describe('a tunnel still opening when its agent or runner goes (HB-1030 review)'
 
 describe('removing a runner lets go of its provider (HB-1030)', () => {
   it("the runner's provider is disposed (its console tunnels end) as the host row goes", async () => {
-    const store = new Store(new Database(':memory:'));
-    store.insertHost({ id: 'h1', ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    const { store, f, register } = testWorld({ localOwner: 'user-owner' });
     store.insertHost({ id: 'h2', ownerId: 'user-owner', kind: 'cloud', provider: 'remote-docker', name: 'Runner', settings: { dockerHost: 'ssh://runner@fixture-host' }, createdAt: 'now' });
     // The runner's provider as the routes' cache holds it (resolveProvider's key): a mock, so nothing is reached.
     let disposed = 0;
     const runner = Object.assign(new MockProvider(), { dispose: () => { disposed++; } });
     const remoteProviders = new Map<string, RuntimeProvider>([['h2:ssh://runner@fixture-host', runner]]);
-    const secrets = { get: async () => { throw new Error('none'); }, put: async () => {}, delete: async () => {} };
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), remoteProviders, channel: { pool: { availableCount: () => 0 }, release: async () => {} } } as never);
+    await register({ remoteProviders: () => remoteProviders });
     try {
       const r = await f.inject({ method: 'DELETE', url: '/v1/hosts/h2', headers: { 'x-hatchabot-owner': 'user-owner' } });
       expect(r.statusCode, r.body).toBe(200);

@@ -42,7 +42,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the service uses an AGENTCLAW_ setting when its HATCHABOT_ one is not set. The way the upgrade and setup read .env took only the new names.
 - **Fix:** rename each AGENTCLAW_ line that has no HATCHABOT_ line of its own to the HATCHABOT_ name, then ./scripts/restart.sh. After upgrading, the upgrade reads the old names of the image and mirror settings as the service does, and setup reads them for the image, the mirror, the TLS certificate and the bind address. So do the restart's and the deploy's health checks and the installer's first-run link (AGENTCLAW_TLS_CERT, AGENTCLAW_BIND), which before read only the new names and asked plain http on this machine.
 - **Fixed in:** `v2.193.0` (HB-1379, HB-1529).
-- **Code:** `scripts/upgrade-helpers.sh` — `env_named`, `service_port`; `scripts/setup-host.sh` — `env_named`; `scripts/upgrade.sh` — `HATCHABOT_IMAGE_REGISTRY`; `scripts/restart.sh` — `LISTENER`; `scripts/deploy-release.sh` — `serving_wait`; `scripts/first-run-link.sh` — `env_named`; `src/envCompat.ts` — `applyLegacyEnv`
+- **Code:** `scripts/upgrade-helpers.sh` — `env_named`, `service_port`; `scripts/setup-host.sh` — `env_named`; `scripts/upgrade.sh` — `HATCHABOT_IMAGE_REGISTRY`; `scripts/restart.sh` — `LISTENER`; `scripts/deploy-release.sh` — `serving_wait`; `scripts/first-run-link.sh` — `env_named`; `src/config/legacyEnv.ts` — `applyLegacyEnv`
 
 ### hatchabot doctor says .env has no HATCHABOT_SECRET_KEY though it has one, because the file was saved with Windows line endings
 - **Symptom:** hatchabot doctor fails with ".env has no HATCHABOT_SECRET_KEY", or reports default settings, though .env has those lines. On a Mac, the service may not start, or listens somewhere other than you set. The file was edited on Windows, or copied with a tool that wrote Windows line endings.
@@ -130,7 +130,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the service read PORT as a number with 8080 only when the line was missing: an empty PORT or 0 asked the system for any free port, and a value with a note in it was no number, which the server refused. doctor takes 8080 for all three (and this release's scripts do too), so it asked another port than the one in use. Agents were also given 0, or the value with its note, as the port in the address they reach Hatchabot at, and `hatchabot accounts create` (with no public address set) gave a claim link of `http://localhost:/?claim=…`, or one with the note in it.
 - **Fix:** before upgrading, write the port alone (`PORT=9137`), with any note on a line of its own above it, or remove the line for 8080, then `./scripts/restart.sh`. After upgrading, the service listens on 8080 for a PORT that is empty, 0 or no number, as doctor and the scripts ask, and agents are given 8080 too (rebuild an agent to give it the new address), as is the claim link.
 - **Fixed in:** `v2.193.0` (HB-1529).
-- **Code:** `src/index.ts` — `PORT`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
+- **Code:** `src/config/envCatalog.ts` — `appPort`; `src/index.ts` — `PORT`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
 
 ### The follow-latest or channel timer set a good release aside after a cut-off deploy's repair kept failing
 - **Symptom:** the follow-latest timer's log says `Deploying vX.Y.Z did not complete 8 times in a row. It will not be retried; the next tag will be.` (the channel timer: `Upgrading to vX.Y.Z did not complete 8 times in a row.`), and each of those tries stopped at the repair of a deploy or upgrade cut off before, never at the release itself; once the repair went through, the release stayed aside.
@@ -147,3 +147,54 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** if no other install uses that database, delete it, with the files beside it named for it (`<name>-wal`, `<name>-shm`, `<name>-journal`, `<name>.lock`). Its agents' volumes were removed by the purge.
 - **Fixed in:** `v2.193.0` (said; the database the link led to is kept)
 - **Code:** `scripts/uninstall.sh` — `rm_db`, `DB_KEPT`
+
+### An operation or usage pass is cut off during a service restart
+
+- **Symptom:** Activity shows an interrupted runner image copy after a normal restart, the last usage sample is missing, a merged proposal appears pending again, or setup finishes but the owner's first chat message goes unclaimed.
+- **Check:** compare the service stop time with the operation in Activity or the sample in the service log. For a proposal, look for its lesson in the master's playbook and in the pending list. On a release with the fix, a drain that used all ten seconds logs `shutdown deadline reached` under the service name `drain`.
+- **Cause:** earlier releases closed SQLite as soon as they received the stop signal. An image copy or usage pass could still be writing its result. Shutdown could also reopen a merge during its playbook write or interrupt setup before it saved the first-contact watch.
+- **Fix:** on an older release, let the operation finish before restarting. With the fix, the service stops admitting requests and gives tracked work up to ten seconds to settle. Admitted ordinary HTTP requests can finish on the main, proxy and public listeners during that time. If the client disconnects while its handler is running, the response hooks can still finish their writes during the drain. During the drain, a large write stays in the WAL until the checkpoint helper runs. At the deadline the service closes the remaining sockets and skips or ends the optional WAL checkpoint. SQLite reads committed changes from the WAL on the next start. After a deadline, check the operation in Activity when the service starts again.
+- **Fixed in:** — pending release (HB-1695).
+- **Code:** `src/util/appShutdown.ts` — `AppShutdown`, `trackedWork`; `src/api/appShutdown.ts` — `installAppShutdown`; `test/appShutdown.test.ts`
+
+### The service exits 143 on stop or upgrade
+
+- **Symptom:** a stop or upgrade ends the service with status 143. Its log ends without evidence of an orderly shutdown. If a rollback note was waiting, its timestamp can stay at the time the note was written.
+- **Check:** on Linux, check the stop time and status in `journalctl --user -u hatchabot`, then look for `node_modules/.bin/tsx` in the start command shown by `systemctl --user cat hatchabot`. On macOS, check the job's last exit status with `launchctl list com.hatchabot.control-plane` and look for the same command in `~/Library/LaunchAgents/com.hatchabot.control-plane.plist`. When a rollback note was due for a new timestamp, an orderly stop logs `holds.rollback_note_restamped`.
+- **Cause:** the tsx command runs the service as a child. If its event loop stays busy through two 30 ms waits, tsx can kill the child before its shutdown handler finishes and exit 143.
+- **Fix:** upgrade to a release with the corrected launcher. An ordinary upgrade restarts the saved definition. On Linux, read the existing unit’s PATH with `systemctl --user show hatchabot --property=Environment`. Set the shell variable `unit_path` to that complete PATH value, including its Node and Docker directories. From the install folder run `PATH="$unit_path" ./scripts/install-service.sh`. This keeps the Node version that loads the installed SQLite binary. On macOS, rerun `./scripts/setup-host.sh` from the install folder. Check that the rewritten command runs `node --import` with the install’s own `node_modules/tsx/dist/loader.mjs` and starts `src/index.ts`.
+- **Fixed in:** — pending release (HB-1710).
+- **Code:** `deploy/hatchabot.service`, `scripts/launchd-plist.sh`, `src/store/rollbackMark.ts` — `restampRollbackMark`, `test/startService.test.ts`
+
+### Hatchabot keeps running after stopping npm, or never starts in dev mode
+
+- **Symptom:** after sending SIGTERM to the `npm start` PID, Hatchabot still serves requests and holds the database lock. On Node 22.0.0, `npm run dev` can wait for file changes without starting Hatchabot.
+- **Check:** run `npm pkg get scripts.start scripts.dev` in the install folder. A start command beginning with `node` can leave a shell between npm and Node. In the affected dev command, `--watch` comes immediately before `--import`.
+- **Cause:** npm forwards TERM to its script shell. When that shell has a separate Node child, the child can miss TERM. The Node 22.0.0 watcher also drops the argument following `--watch`, which removes the preload flag in the affected command.
+- **Fix:** if a service is still running, identify the Hatchabot Node child for that install and send it SIGTERM before restarting. Upgrade to the corrected scripts. Both use `exec node`, and dev places `--watch` after the preload path.
+- **Fixed in:** — pending release (HB-1710).
+- **Code:** `package.json`, `test/startService.test.ts`
+
+### An embedded start rejects the providers option
+
+- **Check:** Look for `The providers option was retired. Pass createProviders to start().` and check the options object the embedding code passes to startup.
+- **Cause:** The old option supplied a prebuilt provider map. Docker providers now need the install's warning callback when they are constructed. Ignoring the old option could run boot cleanup against the default Docker daemon.
+- **Fix:** Replace the providers option with a createProviders function that returns the intended map. For a mock, return the map containing that mock. For a Docker provider, pass the function's first argument as volumeEvent when constructing the provider. Startup refuses the retired option before acquiring the install, opening SQLite or contacting Docker.
+- **Fixed in:** — (unreleased, HB-1654)
+- **Code:** `src/index.ts` — `StartDeps`, `start`; `test/start.test.ts`
+
+### A new-agent budget with a limit action disappears after restarting on macOS
+
+- **Check:** Look at the saved new-agent budget. An older writer could leave a line such as `HATCHABOT_NEW_AGENT_BUDGET=12 pause`. The service log may say `pause: command not found`.
+- **Cause:** The launchd launcher sources the settings file with Bash. An unquoted space ends the assignment.
+- **Fix:** Quote the value, for example `HATCHABOT_NEW_AGENT_BUDGET='12 pause'`, or save the budget again with the fixed release. Both launchd and systemd can load the saved value.
+- **Fixed in:** — (unreleased, HB-1650).
+- **Code:** `src/orchestrator/settings/defaults.ts` — `createDefaults`, `scripts/service-env.sh` — `env_named`.
+
+### Saving a machine setting changes a line inside a multiline value
+
+- **Check:** In the settings file, check whether an apparent assignment lies between the opening and closing quotes of a different value, or follows a continued line.
+- **Cause:** The settings writer used to match individual lines inside a multiline assignment. CRLF endings could hide the opening quote. Trimming a single-line value could also make its final escaped space look like a continuation.
+- **Fix:** Restore the original multiline value from a known-good copy if needed. The fixed writer leaves a multiline file intact and accepts a single-line value ending in an escaped space. To use the settings control, first put the value named in its error on one line if the setting supports that representation.
+- **Fixed in:** — (unreleased, HB-1650).
+- **Code:** `src/config/envFile.ts` — `multilineSetting`, `src/ops/tailnet.ts` — `writeEnvVar`, `unsetEnvVar`.

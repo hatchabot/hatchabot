@@ -1,3 +1,5 @@
+import { setLiveSetting } from '../../config/liveSettings.js';
+import { type AppShutdown } from '../../util/appShutdown.js';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { Agent } from '../../domain/types.js';
@@ -27,8 +29,11 @@ import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 export interface MemorySearch {
   /** This machine's service. */
   local: EmbedderService;
+  sharedSearchOn(): boolean;
   /** The service of a machine: this one's (no id, or this machine's), or a runner's own, made on first use. */
   serviceFor(hostId: string | undefined): EmbedderService;
+  /** A removal must use the runner's cached service even if its host row changed. */
+  forRemoval(hostId: string): EmbedderService;
   /** A runner's service, if one was made. */
   madeFor(hostId: string): EmbedderService | undefined;
   /** A removed runner's service is forgotten. */
@@ -58,6 +63,7 @@ export type EmbedAnswer<T> = { ok: true; body: T } | { ok: false; status: number
 
 /** What the service needs from the process it runs in. Functions only, so a test hands them fakes. */
 export interface MemorySearchDeps {
+  shutdown?: AppShutdown;
   store: Store;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
@@ -210,10 +216,11 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
   };
   // An archived or deleted agent's key leaves its door's file at once (HB-0027).
   // A service that is off has no door running: its next start writes the file.
-  store.onEmbedKeyRetired = (hostId) => {
+  const onEmbedKeyRetired = (hostId: string | null) => {
     try { const svc = embedderFor(hostId ?? store.localHostId()); if (svc.enabled) svc.syncKeys(); }
     catch (err) { trace()('embed.keys_sync_failed', { host: hostId, error: String(err).slice(0, 200) }); }
   };
+  store.embedKeyListeners.add(onEmbedKeyRetired);
   /**
    * The fleet's engine choice: what new agents get, and moving the rest.
    * A move marks the agents; `now` rebuilds the idle running ones through the
@@ -235,7 +242,9 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
 
   return {
     local: embedder,
+    sharedSearchOn: () => !!(embedder.enabled || embedder.external),
     serviceFor: embedderFor,
+    forRemoval: (hostId) => runnerEmbedders.get(hostId) ?? embedderFor(hostId),
     madeFor: (hostId) => runnerEmbedders.get(hostId),
     forget: (hostId) => { runnerEmbedders.delete(hostId); },
     forProvision: embedderForProvision,
@@ -251,7 +260,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
         'Written by Hatchabot: which memory search engine new agents get (Settings → Hosts).')
         .catch((err: unknown) => ({ ok: false, error: String(err) }));
       if (!wrote.ok) return { ok: false, status: 409, error: wrote.error ?? 'Could not write .env' };
-      process.env.HATCHABOT_EMBED_DEFAULT = mode;
+      setLiveSetting('HATCHABOT_EMBED_DEFAULT', mode);
       trace()('embed.default_set', { mode });
       return { ok: true, body: embedFleetView() };
     },
@@ -315,6 +324,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
       // Then the health loop over every enabled service (scheduleEmbedderBoot).
       stopTimers?.();
       stopTimers = scheduleEmbedderBoot({
+        shutdown: deps.shutdown,
         embedder, localHostId: () => store.localHostId(),
         imageInfo: (host) => providerFor(host).currentImageInfo(),
         log: (e, d) => trace()(e, d),
@@ -325,6 +335,13 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
       });
     },
 
-    stop() { stopTimers?.(); stopTimers = undefined; },
+    stop() {
+      stopTimers?.();
+      stopTimers = undefined;
+      const unsubscribe = () => { store.embedKeyListeners.delete(onEmbedKeyRetired); };
+      // An admitted archive may still retire its key while its container stops.
+      if (deps.shutdown?.stopping) deps.shutdown.onDispose('embed key retirement', unsubscribe);
+      else unsubscribe();
+    },
   };
 }

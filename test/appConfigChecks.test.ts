@@ -3,12 +3,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import type { ExecResult } from '../src/providers/provider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { AppError, appChat, hostGit, installRelease, mergeConfig, parseManifest, resolveRelease, type AgentFacts } from '../src/orchestrator/apps/apps.js';
 
 /**
@@ -93,16 +90,13 @@ class FakeAgent extends MockProvider {
 }
 
 async function world() {
-  const db = new Database(':memory:');
-  const store = new Store(db);
   const provider = new FakeAgent();
+  const { db, store, f, register } = testWorld({ provider, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
   const agent = (id: string, name: string, state = 'RUNNING') => store.insertAgent({ id, ownerId: OWNER, name, slug: id, state, runtimeRef: `mock://${id}`, aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
   agent('a1', 'Demo');
-  const f = Fastify();
-  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} };
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, appGit: isolatedGit } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, appGit: isolatedGit });
   const install = (id: string, source: string, values: Record<string, unknown>) => f.inject({ method: 'POST', url: `/v1/agents/${id}/app`, headers: as, payload: { source, values } });
   return { db, store, provider, f, agent, install };
 }

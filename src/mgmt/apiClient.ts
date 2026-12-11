@@ -1,4 +1,6 @@
-import type { ApiClient, AgentSummary, Member, PairingRequest, PendingJoin, EventRow, HealthResult, UsageResult, ProfileSummary, HostSummary, ImageSummary } from './broker.js';
+import type { ApiClient, AgentSummary, Member, PairingRequest, PendingJoin, EventRow, HealthResult, UsageResult, ProfileSummary, HostSummary, ImageSummary, BaseImages } from './broker.js';
+
+export type { BaseImages };
 
 /** How a request reaches /v1: over the network (fetch, the mgmt bot) or
  *  in-process (app.inject, the web chat pane). Resolves the parsed body or
@@ -260,22 +262,4 @@ export class HttpApiClient implements ApiClient {
   }): Promise<void> {
     await this.#req('POST', '/v1/mgmt/heartbeat', hb);
   }
-}
-
-/** GET /v1/runtime/images, the parts the management tools read. */
-export interface BaseImages {
-  default: string;
-  defaultInfo: { openclawVersion?: string; resolvesTo?: string[] } | null;
-  building?: { base: { version?: string } | null };
-  tags: Array<{
-    tag: string;
-    exists: boolean;
-    isDefault: boolean;
-    isLatest: boolean;
-    openclawVersion?: string;
-    relation: string;
-    derived: unknown | null;
-    pinned: Array<{ id: string; name: string; state?: string }>;
-    blockers?: Array<{ kind: string; name: string; label: string; fix: string }>;
-  }>;
 }

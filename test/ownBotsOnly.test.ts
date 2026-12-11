@@ -1,13 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { makeWorld, as } from './support/world.js';
 
 /**
@@ -15,13 +12,6 @@ import { makeWorld, as } from './support/world.js';
  * one of their agents on a shared house bot. The pool then offers only the
  * bots they parked themselves, and the ready count says so.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`missing ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 /** A pool whose Telegram calls never leave the process (the rename is best-effort anyway). */
 function pool() {
@@ -88,8 +78,7 @@ describe('own bots only, when a bot is added or changed on an existing agent (HB
    */
   async function routes(opts: { onBot?: boolean } = {}) {
     const db = new Database(':memory:');
-    const store = new Store(db);
-    const secrets = new MemSecrets();
+    const { store, secrets, f, register } = testWorld({ db });
     const fetchImpl = (async () => new Response('{"ok":true,"result":{}}', { status: 200 })) as unknown as typeof fetch;
     const p = new TelegramPoolProvisioner(db, secrets, { fetchImpl, renameBackoffMs: [] });
     const channel = new CompositeTelegramProvisioner(p, new TelegramManualProvisioner(secrets));
@@ -109,8 +98,7 @@ describe('own bots only, when a bot is added or changed on an existing agent (HB
     await p.addToPool('minebot', 'tok-mine', 'alice');
     await p.addToPool('housebot', 'tok-house', null);
     db.prepare('UPDATE telegram_pool SET rename_after = ? WHERE username = ?').run('2099-01-01T00:00:00.000Z', 'minebot');
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: secrets as never, providers: new Map([['mock', new MockProvider()]]), channel } as never);
+    await register({ channel });
     const inject = (method: string, url: string, payload?: unknown) =>
       f.inject({ method: method as never, url, headers: { 'x-hatchabot-owner': 'alice' }, payload: payload as never });
     return { store, f, inject };

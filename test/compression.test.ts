@@ -1,20 +1,17 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify, { type FastifyInstance } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cpSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
+import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { Script } from 'node:vm';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { installImageFixture } from './helpers/controlUiImage.js';
+import { testWorld } from './helpers/testWorld.js';
 import { etagMatches, versionMarkup } from '../src/api/machine/pageRoutes.js';
 import { metaVersion, versionMarker } from '../src/doctor.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * The page was 778 KB per load and the /v1/agents poll 91 KB every 8 s, sent
@@ -22,13 +19,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * compressed, what must never be (the console proxy and the file streams),
  * and the page's ETag: a current copy costs a 304, a deploy never matches.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const webIndexPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'web', 'index.html');
 const OWNER = 'user-owner';
@@ -44,9 +34,8 @@ afterEach(() => {
 });
 
 async function world(opts: { appVersion?: string; agents?: number; gatewayPort?: number; web?: string } = {}) {
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const provider = new MockProvider();
+  const { db, store, provider, f, register } = testWorld();
+  const image = opts.gatewayPort ? await installImageFixture(provider, { 'index.html': BIG_HTML, 'assets/app.js': BIG_JS, 'assets/app.js.br': brotliCompressSync(BIG_JS), 'assets/app.js.gz': gzipSync(BIG_JS) }) : undefined;
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
@@ -56,14 +45,13 @@ async function world(opts: { appVersion?: string; agents?: number; gatewayPort?:
     store.insertAgent({ id: `x${i}`, ownerId: OWNER, name: `Helper number ${i}`, slug: `helper-${i}`, state: 'STOPPED', aiProfileId: 'p1', hostId: 'h1', persona: 'A patient helper who keeps the household calendar and shopping list in order.', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   }
   if (opts.gatewayPort) db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(opts.gatewayPort, 'gw-token', 'a1');
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
+  await register({
+    consoleImageCacheRoot: image?.cache,
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     webIndexPath: opts.web ? join(opts.web, 'index.html') : webIndexPath, webJoinPath: join(opts.web ?? dirname(webIndexPath), 'join.html'), appVersion: opts.appVersion,
   });
   toClose.push(f);
-  return { f, provider, store };
+  return { f, provider, store, image };
 }
 
 const BIG_HTML = `<!doctype html><html><head><title>console</title></head><body>${'<p>OpenClaw console body text that repeats.</p>'.repeat(200)}</body></html>`;
@@ -71,11 +59,12 @@ const BIG_JS = `const x = ${JSON.stringify('asset '.repeat(1000))};`;
 
 async function fakeGateway(): Promise<number> {
   const server = createServer((req, res) => {
+    if (req.url === '/control-ui-config.json') { res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"terminalEnabled":false}'); return; }
     if (/\.js$/.test(req.url ?? '')) { res.setHeader('Content-Type', 'text/javascript'); res.end(BIG_JS); return; }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(BIG_HTML);
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r, reject) => server.once('error', reject).listen(0, '127.0.0.1', r));
   toClose.push(server);
   return (server.address() as any).port;
 }
@@ -302,23 +291,40 @@ describe('JSON', () => {
   });
 });
 
-describe('never compressed', () => {
-  it('the console proxy: its page is rewritten and its assets pass through as the gateway sent them', async () => {
-    const { f } = await world({ gatewayPort: await fakeGateway() });
-    const doc = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/chat', headers: { ...as, 'accept-encoding': 'gzip, br' } });
+describe('responses that keep their own transport encoding', () => {
+  it('the console image document and assets are served without double compression', async () => {
+    const { f, image } = await world({ gatewayPort: await fakeGateway() });
+    const doc = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/chat', headers: { ...as, 'accept-encoding': 'gzip, br' } });
     expect(doc.statusCode).toBe(200);
     expect(doc.headers['content-encoding']).toBeUndefined();
+    expect(doc.headers['cache-control']).toBe('no-store');
     expect(doc.body).toContain('OpenClaw console body text');
-    const js = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/assets/app.js', headers: { ...as, 'accept-encoding': 'gzip, br' } });
-    expect(js.statusCode).toBe(200);
-    expect(js.headers['content-encoding']).toBeUndefined();
-    expect(js.body).toBe(BIG_JS);
+    const url = '/v1/agents/a1/console-ui/assets/__hatchabot_image__/' + image!.imageId.slice(7) + '/assets/app.js';
+    const get = (encoding: string, extra = {}) => f.inject({ url, headers: { ...as, 'accept-encoding': encoding, ...extra } });
+    const br = await get('gzip, br');
+    expect(br.headers['content-encoding']).toBe('br');
+    expect(br.headers.vary).toContain('Accept-Encoding');
+    expect(br.headers['cache-control']).toBe('private, no-cache');
+    expect(br.rawPayload).toEqual(brotliCompressSync(BIG_JS));
+    expect(br.headers['content-type']).toMatch(/javascript/);
+    const tag = String(br.headers.etag);
+    expect(tag).toMatch(/^"/);
+    const same = await get('br', { 'if-none-match': tag });
+    expect(same.statusCode).toBe(304);
+    expect(same.body).toBe('');
+    const gzip = await get('gzip, br;q=0', { 'if-none-match': tag });
+    expect(gzip.statusCode).toBe(200);
+    expect(gzip.headers['content-encoding']).toBe('gzip');
+    expect(gzip.rawPayload).toEqual(gzipSync(BIG_JS));
+    expect((await get('identity')).body).toBe(BIG_JS);
+    expect((await get('*;q=0')).statusCode).toBe(406);
+    expect((await get('br', { 'if-none-match': tag, 'x-hatchabot-owner': 'other' })).statusCode).toBe(404);
   });
 
   it('file downloads and archives stream as they are, with their length', async () => {
     const { f, provider } = await world();
     const text = 'a line of a text file the agent wrote\n'.repeat(200);
-    provider.execResponses.set('sh-volume', { code: 0, stdout: `regular file\t${text.length}\n`, stderr: '' });
+    provider.shellAnswers.set('statHomeEntry', { code: 0, stdout: `regular file\t${text.length}\n`, stderr: '' });
     provider.streamBytes = Buffer.from(text);
     for (const url of ['/v1/agents/a1/fs/file?path=out/notes.txt', '/v1/agents/a1/fs/file?path=out/notes.txt&inline=1']) {
       const r = await f.inject({ method: 'GET', url, headers: { ...as, 'accept-encoding': 'gzip, br' } });
@@ -327,7 +333,7 @@ describe('never compressed', () => {
       expect(r.headers['content-length'], url).toBe(String(text.length));
       expect(r.body, url).toBe(text);
     }
-    provider.execResponses.set('sh-volume', { code: 0, stdout: '12345\n', stderr: '' });
+    provider.shellAnswers.set('measureHomeDirectory', { code: 0, stdout: '12345\n', stderr: '' });
     const arc = await f.inject({ method: 'GET', url: '/v1/agents/a1/fs/archive?path=out', headers: { ...as, 'accept-encoding': 'gzip, br' } });
     expect(arc.statusCode).toBe(200);
     expect(arc.headers['content-encoding']).toBeUndefined();
@@ -337,49 +343,61 @@ describe('never compressed', () => {
 
 describe('the console proxy and what the gateway itself compresses (HB-0043)', () => {
   /** A gateway that gzips whatever it can (as a proxy in front of OpenClaw might), and answers JSON on a document path. */
-  async function gzippingGateway(): Promise<{ port: number; asked: () => Record<string, unknown> }> {
+  async function gzippingGateway(settingsEncoding = 'gzip'): Promise<{ port: number; asked: () => Record<string, unknown> }> {
     let last: Record<string, unknown> = {};
     const server = createServer((req, res) => {
       last = req.headers;
-      if (req.url === '/chat/missing') { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"error":"no such page","href":"/assets/x"}'); return; }
-      if (req.url === '/chat/plain') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('base path "" and src="/assets/x.js"'); return; }
+      if (req.url === '/control-ui-config.json') {
+        const body = Buffer.from('{"terminalEnabled":true,"embedSandbox":"trusted"}');
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': settingsEncoding })
+          .end(settingsEncoding === 'br' ? brotliCompressSync(body) : gzipSync(body));
+        return;
+      }
+      if (req.url === '/api/fixture/missing') { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"error":"no such page","href":"/assets/x"}'); return; }
+      if (req.url === '/api/fixture/plain') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('base path "" and src="/assets/x.js"'); return; }
       const [type, body] = /\.js$/.test(req.url ?? '') ? ['text/javascript', BIG_JS] : ['text/html; charset=utf-8', BIG_HTML];
       res.writeHead(200, { 'Content-Type': type, 'Content-Encoding': 'gzip' });
       res.end(gzipSync(body));
     });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    await new Promise<void>((r, reject) => server.once('error', reject).listen(0, '127.0.0.1', r));
     toClose.push(server);
     return { port: (server.address() as any).port, asked: () => last };
   }
 
-  it('a gzipped asset passes through byte for byte, labelled gzip, never compressed twice', async () => {
+  it('passes compressed relayed media through without double compression', async () => {
     const gw = await gzippingGateway();
     const { f } = await world({ gatewayPort: gw.port });
-    const js = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/assets/app.js', headers: { ...as, 'accept-encoding': 'gzip, br' } });
-    expect(js.statusCode).toBe(200);
-    expect(js.headers['content-encoding']).toBe('gzip');
+    const media = await f.inject({ url: '/v1/agents/a1/console-ui/__openclaw__/assistant-media/fixture', headers: { ...as, 'accept-encoding': 'gzip, br' } });
+    expect(media.statusCode).toBe(200);
+    expect(media.headers['content-encoding']).toBe('gzip');
+    expect(media.headers['content-security-policy']).toBe('sandbox');
     expect(gw.asked()['accept-encoding']).toBe('gzip, br');
-    expect(gunzipSync(js.rawPayload).toString('utf8')).toBe(BIG_JS);
+    expect(gunzipSync(media.rawPayload).toString('utf8')).toBe(BIG_HTML);
   });
 
-  it('a document the gateway compressed although it was asked not to is passed on as it came, not rewritten into garbage', async () => {
-    const gw = await gzippingGateway();
+  it.each(['gzip', 'br'])('serves the image document and filtered settings when the gateway uses %s for every answer', async encoding => {
+    const gw = await gzippingGateway(encoding);
     const { f } = await world({ gatewayPort: gw.port });
-    const doc = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/chat', headers: { ...as, 'accept-encoding': 'gzip, br' } });
-    expect(gw.asked()['accept-encoding']).toBeUndefined();
+    const doc = await f.inject({ url: '/v1/agents/a1/console-ui/chat', headers: { ...as, 'accept-encoding': 'gzip, br' } });
+    expect(gw.asked()['accept-encoding']).toContain(encoding);
     expect(doc.statusCode).toBe(200);
-    expect(doc.headers['content-encoding']).toBe('gzip');
-    expect(gunzipSync(doc.rawPayload).toString('utf8')).toBe(BIG_HTML);
+    expect(doc.headers['content-encoding']).toBeUndefined();
+    expect(doc.body).toContain('data-openclaw-terminal-enabled="true"');
+    expect(doc.headers['content-security-policy']).toContain("'wasm-unsafe-eval'");
+    const config = await f.inject({ url: '/v1/agents/a1/console-ui/control-ui-config.json', headers: as });
+    expect(config.statusCode).toBe(200);
+    expect(config.headers['content-encoding']).toBeUndefined();
+    expect(config.json()).toEqual({ terminalEnabled: true, embedSandbox: 'scripts' });
   });
 
-  it('an answer on a document path that is not HTML (an error in JSON, plain text) passes untouched, with its status', async () => {
+  it('relayed JSON errors and plain text retain their body and status', async () => {
     const gw = await gzippingGateway();
     const { f } = await world({ gatewayPort: gw.port });
-    const missing = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/chat/missing', headers: as });
+    const missing = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/api/fixture/missing', headers: as });
     expect(missing.statusCode).toBe(404);
     expect(missing.headers['content-type']).toMatch(/^application\/json/);
     expect(missing.body).toBe('{"error":"no such page","href":"/assets/x"}');
-    const plain = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/chat/plain', headers: as });
+    const plain = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/api/fixture/plain', headers: as });
     expect(plain.statusCode).toBe(200);
     expect(plain.body).toBe('base path "" and src="/assets/x.js"');
   });

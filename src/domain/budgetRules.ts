@@ -10,6 +10,9 @@
 export const MIN_BUDGET = 1;
 export const MAX_BUDGET = 100_000;
 
+/** A budget owns refusal settlement for requests with this prefix, including after restart. */
+export const CHEAPER_ASK = 'budget-cheaper:';
+
 export type AtLimit = 'warn' | 'pause' | 'cheaper';
 
 /** HATCHABOT_NEW_AGENT_ALERT_EVERY: "25" (dollars); off/empty = none. */

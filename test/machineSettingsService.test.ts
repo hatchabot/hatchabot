@@ -1,18 +1,26 @@
+import { execFileSync } from 'node:child_process';
+import { readSetting, clearLiveSettings } from '../src/config/liveSettings.js';
+import { envMap } from '../src/doctor.js';
+import { filesMb } from '../src/domain/filesLimit.js';
+import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
+import { defaultMemoryCap } from '../src/domain/memoryCap.js';
+import { defaultSwapAllowance } from '../src/domain/swap.js';
+import { newAgentBudget, newAgentStep } from '../src/orchestrator/usage/budgets.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../src/domain/types.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { ProviderError } from '../src/providers/provider.js';
-import { SecretNotFoundError, type SecretStore } from '../src/secrets/secretStore.js';
 import { Store } from '../src/store/store.js';
 import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../src/orchestrator/settings/fleetKeys.js';
 import { OWN_BRAVE, SEARCH_CHECKS } from '../src/orchestrator/settings/searchUsage.js';
 import { AGENT_SEARCH_TEST_ARGV } from '../src/orchestrator/settings/webSearch.js';
 import { createMachineSettings, type MachineSettings, type MachineSettingsDeps } from '../src/orchestrator/settings/machineSettings.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The machine settings service (HB-0808 step 15 part A), driven as the
@@ -24,24 +32,14 @@ import { createMachineSettings, type MachineSettings, type MachineSettingsDeps }
 const OWNER = 'user-owner';
 const madeUpKey = (what: string) => ['made', 'up', what, 'value'].join('-');
 
-/** Secrets in memory that say "not found" as the real store does. */
-class Secrets implements SecretStore {
-  map = new Map<string, string>();
-  reads: string[] = [];
-  failDelete = false;
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    this.reads.push(ref);
-    const v = this.map.get(ref);
-    if (v === undefined) throw new SecretNotFoundError(ref);
-    return v;
-  }
-  async delete(ref: string) { if (this.failDelete) throw new Error('refused'); this.map.delete(ref); }
-}
-
 interface World {
   store: Store;
-  secrets: Secrets;
+  /** Secrets in memory that say "not found" as the real store does. */
+  secrets: MemSecrets;
+  /** Each ref the secret store was asked for. */
+  secretReads: string[];
+  /** The secret store refuses a deletion while set. */
+  failSecretDelete: boolean;
   provider: MockProvider;
   svc: MachineSettings;
   warned: Array<{ detail: Record<string, unknown>; msg: string }>;
@@ -61,10 +59,15 @@ function world(over: Partial<MachineSettingsDeps> = {}): World {
   const store = new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
-  const secrets = new Secrets();
+  const secrets = new MemSecrets({
+    before: ({ op, ref }) => {
+      if (op === 'get') w.secretReads.push(ref);
+      if (op === 'delete' && w.failSecretDelete) throw new Error('refused');
+    },
+  });
   const provider = new MockProvider();
   const w = {
-    store, secrets, provider, warned: [], traced: [], notes: [], docsSynced: [], filesCaps: [], limitsTurns: [], restarts: 0,
+    store, secrets, secretReads: [], failSecretDelete: false, provider, warned: [], traced: [], notes: [], docsSynced: [], filesCaps: [], limitsTurns: [], restarts: 0,
     brave: { status: 200, remaining: 900, limit: 1000 }, braveAsked: 0,
   } as unknown as World;
   const searchFetch = (async (url: string) => {
@@ -96,6 +99,7 @@ function world(over: Partial<MachineSettingsDeps> = {}): World {
   });
   w.agent = async (id, o = {}) => {
     const { runtimeRef } = await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: {} }, env: {} } as never);
+    if ((o.state ?? 'RUNNING') === 'RUNNING') await provider.start(runtimeRef);
     store.insertAgent({
       id, ownerId: OWNER, name: `Agent ${id}`, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
       runtimeRef, persona: '', sharedMemory: false, webOnly: true, createdAt: 'now', updatedAt: 'now', ...o,
@@ -120,9 +124,9 @@ describe('the fleet keys', () => {
     expect(set).toBe(true);
     expect(JSON.stringify(set)).not.toContain(gemini);
     // Anyone else is refused before the key is read, and nothing is logged.
-    w.secrets.reads.length = 0;
+    w.secretReads.length = 0;
     expect(await w.svc.keys.reveal('media', member)).toEqual({ ok: false, why: 'machine-owner' });
-    expect(w.secrets.reads).toEqual([]);
+    expect(w.secretReads).toEqual([]);
     expect(w.warned).toEqual([]);
     // The owner sees it, and the reveal is logged with who asked, never the key.
     expect(await w.svc.keys.reveal('media', owner)).toEqual({ ok: true, key: gemini });
@@ -141,7 +145,7 @@ describe('the fleet keys', () => {
     expect(await w.svc.keys.isSet('media')).toBe(false);
     expect(await w.svc.keys.reveal('search', owner)).toEqual({ ok: true, key: brave });
     expect(w.warned.at(-1)?.msg).toBe('search.key_revealed');
-    w.secrets.failDelete = true;
+    w.failSecretDelete = true;
     await expect(w.svc.keys.remove('search')).resolves.toEqual({ ok: false, error: 'refused' });
     expect(w.warned.at(-1)).toEqual({ detail: { which: 'search', error: 'refused' }, msg: 'search.key_not_removed' });
     expect(await w.svc.keys.isSet('search')).toBe(true);
@@ -213,6 +217,14 @@ describe('web search', () => {
 });
 
 describe('an agent\'s search test', () => {
+  it('starts only the agent whose requested state is running', async () => {
+    const w = world();
+    const running = await w.agent('running');
+    const stopped = await w.agent('stopped', { state: 'STOPPED' });
+    expect(await w.provider.status(running.runtimeRef!)).toMatchObject({ phase: 'running' });
+    expect(await w.provider.status(stopped.runtimeRef!)).toEqual({ phase: 'stopped' });
+  });
+
   it('runs a real search in the agent and counts it under the provider that answered', async () => {
     const w = world({ recheckOn: () => false });
     const a = await w.agent('a1');
@@ -348,6 +360,56 @@ describe('the defaults for this machine', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it.each(['Darwin', 'Linux'])('reloads a nonempty budget through the %s service reader', async (platform) => {
+    expect(await world().svc.defaults.set('newBudget', '12 pause')).toMatchObject({ ok: true });
+    expect(readSetting('HATCHABOT_NEW_AGENT_BUDGET')).toBe('12 pause');
+    expect(readFileSync(process.env.HATCHABOT_ENV_FILE!, 'utf8')).toContain("HATCHABOT_NEW_AGENT_BUDGET='12 pause'");
+    symlinkSync(process.execPath, join(dir, 'node'));
+    writeFileSync(join(dir, 'uname'), '#!/bin/sh\necho ' + platform + '\n', { mode: 0o700 });
+    const value = execFileSync('/bin/bash', ['-c',
+      '. "$1"; env_named HATCHABOT_NEW_AGENT_BUDGET; printf %s "$ENV_HATCHABOT_NEW_AGENT_BUDGET"',
+      'reader', join(process.cwd(), 'scripts/service-env.sh')], {
+      cwd: dir, env: { HOME: dir, PATH: dir + ':/usr/bin:/bin' }, encoding: 'utf8',
+    });
+    expect(value, platform).toBe('12 pause');
+  });
+
+  it('reads the saved machine defaults through the features that use them', async () => {
+    const { defaults } = world().svc;
+    const settings = [
+      ['filesTelegram', 'HATCHABOT_FILES_MB_TELEGRAM', '1', '15', () => filesMb('telegram'), 15],
+      ['filesDiscord', 'HATCHABOT_FILES_MB_DISCORD', '2', '18', () => filesMb('discord'), 18],
+      ['filesSlack', 'HATCHABOT_FILES_MB_SLACK', '3', '21', () => filesMb('slack'), 21],
+      ['sleepAfter', 'HATCHABOT_HIBERNATE_AFTER', '1h', '45m', hibernateAfterMs, 45 * 60_000],
+      ['agentMemory', 'HATCHABOT_AGENT_MEMORY', '2g', '5g', defaultMemoryCap, '5g'],
+      ['agentSwap', 'HATCHABOT_AGENT_SWAP', '2g', '1g', defaultSwapAllowance, '1g'],
+      ['newBudget', 'HATCHABOT_NEW_AGENT_BUDGET', '50 pause', '12 pause', newAgentBudget, { usd: 12, atLimit: 'pause' }],
+      ['newAlertEvery', 'HATCHABOT_NEW_AGENT_ALERT_EVERY', '25', '7', newAgentStep, 7],
+    ] as const;
+    try {
+      for (const [, name, inherited] of settings) vi.stubEnv(name, inherited);
+      for (const [key, , , value, read, expected] of settings) {
+        expect(read(), key).not.toEqual(expected);
+        expect(await defaults.set(key, value)).toMatchObject({ ok: true });
+        expect(read(), key).toEqual(expected);
+      }
+      expect(defaultMemoryCap({ HATCHABOT_AGENT_MEMORY: '6g' })).toBe('6g');
+      const reload = () => {
+        clearLiveSettings();
+        const saved = envMap(process.env.HATCHABOT_ENV_FILE!);
+        for (const [, name] of settings) vi.stubEnv(name, saved[name]);
+      };
+      reload();
+      for (const [key, , , , read, expected] of settings) expect(read(), key).toEqual(expected);
+      expect(await defaults.set('newBudget', 'off')).toMatchObject({ ok: true });
+      expect(readSetting('HATCHABOT_NEW_AGENT_BUDGET')).toBe('');
+      expect(newAgentBudget()).toBeUndefined();
+      reload();
+      expect(readSetting('HATCHABOT_NEW_AGENT_BUDGET')).toBe('');
+      expect(newAgentBudget()).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('refuses a setting it does not know, and a value it does not take, before writing anything', async () => {
     const w = world();
     expect(await w.svc.defaults.set('nope', '1')).toEqual({ ok: false, why: 'invalid', error: 'Unknown setting.' });
@@ -365,7 +427,7 @@ describe('the defaults for this machine', () => {
     const out = await w.svc.defaults.set('agentMemory', '2g');
     expect(out).toMatchObject({ ok: true, answer: { applied: 2, default: { key: 'agentMemory', value: '2g', set: true } } });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE!, 'utf8')).toContain('HATCHABOT_AGENT_MEMORY=2g');
-    expect(process.env.HATCHABOT_AGENT_MEMORY).toBe('2g');
+    expect(defaultMemoryCap()).toBe('2g');
     expect(w.limitsTurns.sort()).toEqual(['a1', 'a2', 'a3']);
     // The one with its own cap is left; only the running one's AGENTS.md is told.
     expect(w.provider.memoryUpdates.map((u) => u.runtimeRef).sort()).toEqual([plain.runtimeRef, w.store.getAgent('a3')!.runtimeRef].sort());

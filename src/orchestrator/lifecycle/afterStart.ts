@@ -1,4 +1,3 @@
-import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -8,7 +7,7 @@ import { verifyAgentAccess } from '../google/accessOverview.js';
 import type { ConnectionsAndAccess } from '../google/connectionsAndAccess.js';
 import { syncConnections } from '../google/googleConnections.js';
 import { clearStaleRuntimePinsWhenUp } from '../sources/runtimePins.js';
-import { operationsOverFor } from '../coordination/operations.js';
+import { operationsOverFor, STARTS_IT_AT_ITS_END } from '../coordination/operations.js';
 import { retryPendingSchedulesWhenUp, waitsForItsOwner } from '../schedules/templateTasks.js';
 import { runOwedRebuildHook } from '../provisioning/readiness.js';
 import { scrubRemovedDataSources } from '../apps/gitDataSources.js';
@@ -38,7 +37,7 @@ export interface AfterStart {
    */
   owedAfterStart(a: Agent): boolean;
   /** What follows a start the boot owes an agent, once its own operations are over (resumeOperations). Never rejects. */
-  afterItsOperation(was: Agent): Promise<void>;
+  resumeOwedStart(was: Agent): Promise<void>;
   /** The same, for an agent something other than Start brought up (a restore), by id. */
   startHooksFor(agentId: string): void;
 }
@@ -46,7 +45,6 @@ export interface AfterStart {
 export interface AfterStartDeps {
   store: Store;
   secrets: SecretStore;
-  channel: CompositeTelegramProvisioner;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** Its browser joins its new network (the browser panel service's `browsersNow`). */
@@ -91,7 +89,7 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     // Moved while stopped: the tools its rebuild hook puts back outside its
     // home are not in this new container yet (audit #087).
     if (a.rebuildHookDue) {
-      jobs.push(runOwedRebuildHook({ store, secrets, provider: providerFor(a.hostId), channel: deps.channel }, a.id, ref, trace(a.id)).catch(() => {}));
+      jobs.push(runOwedRebuildHook({ store, provider: providerFor(a.hostId) }, a.id, ref, trace(a.id)).catch(() => {}));
     }
     // A removed repo source whose deploy key could not be scrubbed yet: again now.
     if (store.dataSourceRemovals(a.id).length) {
@@ -111,15 +109,27 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     // Not a task parked as a clash with another of its name, or one the agent
     // refused: each waits for its owner, and is not owed at every boot (HB-0833 review, HB-1409).
     || store.getPendingSchedules(a.id).some((s) => !waitsForItsOwner(s.why));
-  const afterItsOperation = async (was: Agent): Promise<void> => {
-    if (!(await operationsOverFor(store, was.id, deps.stopped))) return;
+  const stillOwed = (was: Agent): Agent | undefined => {
     const now = store.getAgent(was.id);
     if (!now || now.state !== 'RUNNING' || now.runtimeRef !== was.runtimeRef || now.migratedTo || isInFlight(now.id) || !owedAfterStart(now)) return;
-    await clearPinsWhenUp(now);
+    return now;
+  };
+  const afterItsOperation = async (was: Agent): Promise<void> => {
+    if (!(await operationsOverFor(store, was.id, deps.stopped))) return;
+    const now = stillOwed(was);
+    if (now) await clearPinsWhenUp(now);
+  };
+  const resumeOwedStart = async (was: Agent): Promise<void> => {
+    const now = stillOwed(was);
+    if (!now) return;
+    const active = store.activeOperationFor(now.id);
+    if (!active) await clearPinsWhenUp(now);
+    // A rebuild runs its own hooks. A restore needs a fresh check after its hold ends.
+    else if (!STARTS_IT_AT_ITS_END.has(active.kind)) void afterItsOperation(now).catch(() => undefined);
   };
   const startHooksFor = (agentId: string): void => {
     const a = store.getAgent(agentId);
     if (a) clearPinsWhenUp(a);
   };
-  return { clearPinsWhenUp, owedAfterStart, afterItsOperation, startHooksFor };
+  return { clearPinsWhenUp, owedAfterStart, resumeOwedStart, startHooksFor };
 }

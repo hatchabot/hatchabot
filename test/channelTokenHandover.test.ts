@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { installErrorHandler } from '../src/api/errorHandler.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
@@ -13,6 +13,7 @@ import { beginOperation, newBootForTests } from '../src/orchestrator/coordinatio
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { HANDOVER_SAYS } from '../src/cli.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Fifth review of fix/r3-cli: the channel-token route answered 202 while the
@@ -31,14 +32,13 @@ const TOKEN = '123456:made-up-token-for-the-test';
 afterEach(() => { vi.restoreAllMocks(); });
 
 function memorySecrets() {
-  const m = new Map<string, string>([['ai/p1', 'made-up-ai-value']]);
-  return {
-    map: m,
-    put: async (ref: string, v: string) => { m.set(ref, v); },
-    get: async (ref: string) => { const v = m.get(ref); if (v === undefined) throw new Error(`no secret ${ref}`); return v; },
-    delete: async (ref: string) => { m.delete(ref); },
-  };
+  const secrets = new MemSecrets();
+  secrets.map.set('ai/p1', 'made-up-ai-value');
+  return secrets;
 }
+
+// Hand the routes the fetch that these tests replace with their Bot API replies.
+const telegramFetch: typeof fetch = (url, init) => globalThis.fetch(url, init);
 
 function parkedStore(id = 'park') {
   const store = new Store(new Database(':memory:'));
@@ -68,17 +68,16 @@ async function box() {
   // Setup's bot step takes as long as the test likes.
   let finish!: (outcome: 'refuse') => void;
   const slow = new Promise<'refuse'>((r) => { finish = r; });
-  const f = Fastify();
+  const { f, register, providers } = testWorld({ store, secrets: memorySecrets() });
   installErrorHandler(f);
-  const providers = new Map([['mock', new MockProvider()]]);
-  await registerRoutes(f, {
-    store, secrets: memorySecrets(), providers,
+  await register({
+    oauthFetch: telegramFetch,
     channel: {
       kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 },
       submitToken: async () => ({ username: 'made_up_bot' }), discardPending: () => {}, release: async () => {},
       provision: async () => { await slow; throw new ChannelSetupRequired('paste another', 'made-up-resume'); },
-    },
-  } as never);
+    } as never,
+  });
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { username: 'made_up_bot' } })));
   return { store, f, providers, finish };
 }
@@ -109,22 +108,21 @@ describe('a bot token taken: setup owns the step', () => {
   it('a token pasted while an earlier setup still runs is taken by the setup after it', async () => {
     const store = parkedStore('nudged');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     let open!: () => void;
     const gate = new Promise<void>((r) => { open = r; });
     let calls = 0;
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    const providers = new Map([['mock', new MockProvider()]]);
-    await registerRoutes(f, {
-      store, secrets, providers,
+    await register({
+      oauthFetch: telegramFetch,
       channel: channelOver(manual, async (req) => {
         calls++;
         // The first setup looked before the paste, and found no token.
         if (calls === 1) { await gate; throw new ChannelSetupRequired('paste it', 'made-up-resume'); }
         return manual.provision(req as never);
-      }),
-    } as never);
+      }) as never,
+    });
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { username: 'made_up_bot' } })));
     // A nudge starts a setup; it is still running when the token comes.
     expect((await f.inject({ method: 'POST', url: '/v1/agents/nudged/provision', headers: H })).statusCode).toBe(202);
@@ -140,21 +138,20 @@ describe('a bot token taken: setup owns the step', () => {
   it('a restart between the paste and setup: setup runs after it with the token, never "Setup was interrupted"', async () => {
     const store = parkedStore('restarted');
     const secrets = memorySecrets();
-    const providers = new Map([['mock', new MockProvider()]]);
+    const { f: before, providers, register } = testWorld({ store, secrets });
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { username: 'made_up_bot' } })));
     // The first process: the token is pasted, and the process ends before setup takes it.
-    const before = Fastify();
     installErrorHandler(before);
-    await registerRoutes(before, { store, secrets, providers, channel: channelOver(new TelegramManualProvisioner(secrets as never), () => new Promise(() => {})) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(new TelegramManualProvisioner(secrets), () => new Promise(() => {})) as never });
     expect((await before.inject({ method: 'POST', url: '/v1/agents/restarted/channel-token', headers: H, payload: { token: TOKEN } })).statusCode).toBe(202);
     await vi.waitFor(() => expect(isBusy('restarted')).toBe(true));
     // The restart: a new process, with nothing in memory.
     newBootForTests();
     clearBusy('restarted');
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     const after = Fastify();
     installErrorHandler(after);
-    const handle = await registerRoutes(after, { store, secrets, providers, channel: channelOver(manual, (req) => manual.provision(req as never)) } as never);
+    const handle = await register({ oauthFetch: telegramFetch, channel: channelOver(manual, (req) => manual.provision(req as never)) as never }, after);
     await reconcileAgents(store, providers, () => {});
     expect(store.getAgent('restarted')!.state).toBe('PROVISIONING');
     await handle.resumeOperations();
@@ -182,23 +179,22 @@ const OTHER = '654321:made-up-other-token-for-the-test';
 async function gatedBox(id: string, opts: { hold?: boolean } = {}) {
   const store = parkedStore(id);
   const secrets = memorySecrets();
-  const manual = new TelegramManualProvisioner(secrets as never);
+  const manual = new TelegramManualProvisioner(secrets);
   if (opts.hold) await manual.submitToken(id, TOKEN, 'made_up_bot'); // a token held from before
   let open!: () => void;
   const gate = new Promise<void>((r) => { open = r; });
   let calls = 0;
-  const f = Fastify();
+  const { f, register } = testWorld({ store, secrets });
   installErrorHandler(f);
-  const providers = new Map([['mock', new MockProvider()]]);
-  await registerRoutes(f, {
-    store, secrets, providers,
+  await register({
+    oauthFetch: telegramFetch,
     channel: channelOver(manual, async (req) => {
       calls++;
       // The first setup looked before the answer, and found no token.
       if (calls === 1) { await gate; throw new ChannelSetupRequired('paste it', 'made-up-resume'); }
       return manual.provision(req as never);
-    }),
-  } as never);
+    }) as never,
+  });
   fakeGetMe();
   return { store, secrets, manual, f, open, calls: () => calls };
 }
@@ -207,10 +203,10 @@ describe('the held-token flow (ninth review)', () => {
   it('the same token posted again is answered 202 again, held or taken; another token gets 409', async () => {
     const store = parkedStore('again');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, () => new Promise(() => {})) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, () => new Promise(() => {})) as never });
     fakeGetMe();
     const post = (token: string) => f.inject({ method: 'POST', url: '/v1/agents/again/channel-token', headers: H, payload: { token } });
     expect((await post(TOKEN)).statusCode).toBe(202);
@@ -231,10 +227,10 @@ describe('the held-token flow (ninth review)', () => {
   it('two posts at once: one token is held, and only its caller hears it attached', async () => {
     const store = parkedStore('twice');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, () => new Promise(() => {})) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, () => new Promise(() => {})) as never });
     fakeGetMe();
     const [a, b] = await Promise.all([TOKEN, OTHER].map((token) => f.inject({ method: 'POST', url: '/v1/agents/twice/channel-token', headers: H, payload: { token } })));
     expect([a!.statusCode, b!.statusCode].sort()).toEqual([202, 409]);
@@ -262,11 +258,11 @@ describe('the held-token flow (ninth review)', () => {
   it('a delete while setup for a held token is queued removes the agent, starts no new setup, and drops the token', async () => {
     const store = parkedStore('gone');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     let calls = 0;
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, (req) => { calls++; return manual.provision(req as never); }) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, (req) => { calls++; return manual.provision(req as never); }) as never });
     fakeGetMe();
     // The queued setup looks again on a timer (two seconds): a faked clock is moved past it, so the look has
     // been made when the test checks, however slow the machine (HB-1631).
@@ -291,10 +287,10 @@ describe('the held-token flow (ninth review)', () => {
   it('an agent busy with another change: setup waits for it, then takes the token, rather than failing', async () => {
     const store = parkedStore('held');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, (req) => manual.provision(req as never)) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, (req) => manual.provision(req as never)) as never });
     fakeGetMe();
     // Setup looks again every two seconds on a timer: a faked clock, moved by the test, so neither a slow
     // machine nor a fast one decides what has happened by each check (HB-1631).
@@ -349,10 +345,10 @@ describe('the held-token flow (tenth review)', () => {
   it('a step asked again after its token was lost shows in Alerts again, though it was cleared before', async () => {
     const store = parkedStore('cleared');
     const secrets = memorySecrets();
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, (req) => manual.provision(req as never)) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, (req) => manual.provision(req as never)) as never });
     fakeGetMe();
     // What the app's Alerts read: a step shown, and not cleared.
     const needsYou = async () => {
@@ -379,15 +375,15 @@ describe('the held-token flow (eleventh review)', () => {
     const store = parkedStore('unheld');
     const secrets = memorySecrets();
     // The disk refuses the held copy.
-    const put = secrets.put;
+    const put = secrets.put.bind(secrets);
     secrets.put = async (ref: string, v: string) => {
       if (ref === TelegramManualProvisioner.pendingRef('unheld')) throw new Error('made-up disk full');
       return put(ref, v);
     };
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, () => new Promise(() => {})) } as never);
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, () => new Promise(() => {})) as never });
     fakeGetMe();
     store.setAgentAttentionAck('unheld', 'pending'); // the owner's Clear
     const r = await f.inject({ method: 'POST', url: '/v1/agents/unheld/channel-token', headers: H, payload: { token: TOKEN } });
@@ -406,15 +402,15 @@ describe('the held-token flow (eleventh review)', () => {
     for (const [id, webOnly] of [['r-kept', false], ['r-lost', false], ['r-web', true]] as const) {
       store.insertAgent({ id, ownerId: OWNER, name: 'Lunch Picker', slug: id, state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly, createdAt: 'now', updatedAt: 'now' } as never);
       store.setAgentPendingAction(id, { type: 'bot_token', instructions: 'paste it', received: true });
-      ops[id] = beginOperation(store, 'provision', id, {}).id;
+      ops[id] = beginOperation(quietOperations(store), 'provision', id, {}).id;
     }
     // Held on disk before the restart for one; the other's paste was cut off before it was kept.
-    await new TelegramManualProvisioner(secrets as never).submitToken('r-kept', TOKEN, 'made_up_bot');
+    await new TelegramManualProvisioner(secrets).submitToken('r-kept', TOKEN, 'made_up_bot');
     newBootForTests();
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     manual.loadHeld(['r-kept', 'r-lost', 'r-web']); // as registerRoutes does at boot
     const provider = new MockProvider();
-    await resumeOperations({ store, secrets, channel: channelOver(manual, () => new Promise(() => {})), providerForHost: () => provider } as never);
+    await resumeOperations({ store, operations: quietOperations(store), secrets, channel: channelOver(manual, () => new Promise(() => {})), providerForHost: () => provider } as never);
     const outcome = (id: string) => store.getOperation(ops[id]!)!.outcome ?? '';
     expect(outcome('r-kept')).toMatch(/token was kept, and setup starts again with it/);
     expect(outcome('r-lost')).toMatch(/asks for the token again/);
@@ -433,13 +429,13 @@ describe('the held-token flow (twelfth review)', () => {
     store.insertAgent({ id: 'att', ownerId: OWNER, name: 'Recipe Box', slug: 'recipe-box', state: 'RUNNING', runtimeRef: 'mock://att', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     const secrets = memorySecrets();
     const puts: string[] = [];
-    const put = secrets.put;
+    const put = secrets.put.bind(secrets);
     secrets.put = async (ref: string, v: string) => { puts.push(ref); return put(ref, v); };
-    const manual = new TelegramManualProvisioner(secrets as never);
-    const f = Fastify();
+    const manual = new TelegramManualProvisioner(secrets);
+    const { f, register } = testWorld({ store, secrets });
     installErrorHandler(f);
     const channel = { ...channelOver(manual, provision ?? (() => new Promise(() => {}))), pool: { owns, availableCount: () => 0 } };
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel } as never);
+    await register({ oauthFetch: telegramFetch, channel: channel as never });
     fakeGetMe();
     return { store, f, puts, secrets, manual };
   }
@@ -485,10 +481,10 @@ describe('the held-token flow (twelfth review)', () => {
 
   it('a pool spare\'s token pasted for a waiting agent is a token problem: 400, so adopt asks for another', async () => {
     const store = parkedStore('spare');
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets: memorySecrets() });
     installErrorHandler(f);
-    const manual = new TelegramManualProvisioner(memorySecrets() as never);
-    await registerRoutes(f, { store, secrets: memorySecrets(), providers: new Map([['mock', new MockProvider()]]), channel: { ...channelOver(manual, () => new Promise(() => {})), pool: { owns: (u: string) => u === 'made_up_bot', availableCount: () => 1 } } } as never);
+    const manual = new TelegramManualProvisioner(memorySecrets());
+    await register({ oauthFetch: telegramFetch, channel: { ...channelOver(manual, () => new Promise(() => {})), pool: { owns: (u: string) => u === 'made_up_bot', availableCount: () => 1 } } as never });
     fakeGetMe();
     const r = await f.inject({ method: 'POST', url: '/v1/agents/spare/channel-token', headers: H, payload: { token: TOKEN } });
     expect(r.statusCode).toBe(400);
@@ -499,10 +495,10 @@ describe('the held-token flow (twelfth review)', () => {
   it('a token posted for an agent being deleted is told so, not "came in already"', async () => {
     const store = parkedStore('leaving');
     store.setAgentState('leaving', 'DELETING');
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets: memorySecrets() });
     installErrorHandler(f);
-    const manual = new TelegramManualProvisioner(memorySecrets() as never);
-    await registerRoutes(f, { store, secrets: memorySecrets(), providers: new Map([['mock', new MockProvider()]]), channel: channelOver(manual, () => new Promise(() => {})) } as never);
+    const manual = new TelegramManualProvisioner(memorySecrets());
+    await register({ oauthFetch: telegramFetch, channel: channelOver(manual, () => new Promise(() => {})) as never });
     fakeGetMe();
     const r = await f.inject({ method: 'POST', url: '/v1/agents/leaving/channel-token', headers: H, payload: { token: TOKEN } });
     expect(r.statusCode).toBe(409);
@@ -518,16 +514,16 @@ describe('one Telegram check per pasted token', () => {
     store.insertAgent({ id: 'park', ownerId: OWNER, name: 'Lunch Picker', slug: 'lunch-picker', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: false, createdAt: 'now', updatedAt: 'now' } as never);
     store.setAgentPendingAction('park', { type: 'bot_token', instructions: 'paste it' } as never);
     const manual = new TelegramManualProvisioner({ put: async () => {}, get: async () => 'x', delete: async () => {} } as never);
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     installErrorHandler(f);
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
+    await register({
+      oauthFetch: telegramFetch,
       channel: {
         kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 }, discardPending: () => {}, release: async () => {},
         submitToken: (id: string, token: string, checked?: string) => manual.submitToken(id, token, checked),
         provision: () => new Promise(() => {}),
-      },
-    } as never);
+      } as never,
+    });
     const getMe = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { username: 'made_up_bot' } })));
     const r = await f.inject({ method: 'POST', url: '/v1/agents/park/channel-token', headers: H, payload: { token: TOKEN } });
     expect(r.statusCode).toBe(202);
@@ -542,12 +538,12 @@ describe('fifteenth review', () => {
     const ids = ['b1', 'b2', 'b3', 'b4', 'b5'];
     for (const id of ids) await secrets.put(TelegramManualProvisioner.pendingRef(id), JSON.stringify({ username: `made_up_${id}_bot`, token: TOKEN }));
     let inFlight = 0, most = 0;
-    const get = secrets.get;
+    const get = secrets.get.bind(secrets);
     secrets.get = async (ref: string) => {
       most = Math.max(most, ++inFlight);
       try { await new Promise((r) => setTimeout(r, 5)); return await get(ref); } finally { inFlight--; }
     };
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     manual.loadHeld(ids);
     for (const id of ids) expect(await manual.waitingFor(id)).toBe(true);
     expect(most).toBe(ids.length);
@@ -559,9 +555,9 @@ describe('fifteenth review', () => {
     await secrets.put(TelegramManualProvisioner.pendingRef('d1'), JSON.stringify({ username: 'made_up_bot', token: TOKEN }));
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
-    const get = secrets.get;
+    const get = secrets.get.bind(secrets);
     secrets.get = async (ref: string) => { const v = await get(ref); await gate; return v; };
-    const manual = new TelegramManualProvisioner(secrets as never);
+    const manual = new TelegramManualProvisioner(secrets);
     manual.loadHeld(['d1']);
     await new Promise((r) => setTimeout(r, 5)); // the read has the old value
     await manual.discardPending('d1');
@@ -571,9 +567,9 @@ describe('fifteenth review', () => {
   });
 
   it('/v1/config says the server marks a hand-over\'s step answered (handover: 2), as the CLI asks', async () => {
-    const f = Fastify();
+    const { f, register } = testWorld({ store: parkedStore(), secrets: memorySecrets() });
     installErrorHandler(f);
-    await registerRoutes(f, { store: parkedStore(), secrets: memorySecrets(), providers: new Map([['mock', new MockProvider()]]), channel: channelOver(new TelegramManualProvisioner(memorySecrets() as never), () => new Promise(() => {})) } as never);
+    await register({ channel: channelOver(new TelegramManualProvisioner(memorySecrets()), () => new Promise(() => {})) as never });
     const r = await f.inject({ method: 'GET', url: '/v1/config', headers: H });
     expect(r.json().handover).toBe(HANDOVER_SAYS);
   });

@@ -15,7 +15,7 @@ import {
   appJobs, appPaths, appTaskNames, clearStaging, currentSha, MANIFEST_FILE, pointBack, releaseManifest, releaseManifestState, removeTasks, settledAppJobs, sq, stagingDir, syncTasks, taskTransitionPending,
   type AppManifest, type InstallDeps,
 } from './apps.js';
-import { handleFor, stepReached, type OpHandle, type Recovery } from '../coordination/operations.js';
+import { handleFor, stepReached, type OperationRecorder, type OpHandle, type Recovery } from '../coordination/operations.js';
 
 /** What an app operation records (never the config values: some are secrets). */
 export interface AppOpParams {
@@ -36,6 +36,8 @@ export interface AppOpParams {
 
 export interface AppOpDeps {
   store: Store;
+  /** Who records the operation being settled (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   install: InstallDeps;
 }
 
@@ -192,7 +194,7 @@ async function tasksBackAgain(deps: AppOpDeps, op: OpHandle, p: AppOpParams): Pr
  * decide.
  */
 export async function resumeAppOperation(deps: AppOpDeps, opId: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as AppOpParams;
   const d = deps.install;
@@ -249,7 +251,7 @@ export async function resumeAppOperation(deps: AppOpDeps, opId: string): Promise
 
 /** The owner's choice on a held app operation. */
 export async function recoverAppOperation(deps: AppOpDeps, opId: string, action: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as AppOpParams;
   try {

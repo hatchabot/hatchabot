@@ -729,7 +729,7 @@ describe('LocalDockerProvider.ensureBaseImage pulls the release\'s image by dige
 
   it('by digest, label agreeing: tagged under the name asked for', async () => {
     const w = world('2026.9.6');
-    const p = new LocalDockerProvider({ docker: w.docker, image: 'test-image:latest', publishedImage: pinned });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: w.docker, image: 'test-image:latest', publishedImage: pinned });
     expect(await p.ensureBaseImage('hatchabot-runtime:2026.9.6')).toBe(true);
     expect(read(w.log)).toContain(`pull --quiet registry.example.org/runtime@${INDEX}`);
     expect(read(w.log)).toContain(`tag registry.example.org/runtime@${INDEX} hatchabot-runtime:2026.9.6`);
@@ -737,11 +737,11 @@ describe('LocalDockerProvider.ensureBaseImage pulls the release\'s image by dige
 
   it('a fleet whose repository names a registry with a port: its version tags are pulled too, and only those (HB-1357 review)', async () => {
     const w = world('2026.9.6');
-    const p = new LocalDockerProvider({ docker: w.docker, image: 'registry.example:5000/hatchabot-runtime:latest', publishedImage: pinned });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: w.docker, image: 'registry.example:5000/hatchabot-runtime:latest', publishedImage: pinned });
     expect(await p.ensureBaseImage('registry.example:5000/hatchabot-runtime:2026.9.6')).toBe(true);
     expect(read(w.log)).toContain(`tag registry.example.org/runtime@${INDEX} registry.example:5000/hatchabot-runtime:2026.9.6`);
     const other = world('2026.9.6');
-    const q = new LocalDockerProvider({ docker: other.docker, image: 'registry.example:5000/hatchabot-runtime:latest', publishedImage: pinned });
+    const q = new LocalDockerProvider({ volumeEvent: () => {}, docker: other.docker, image: 'registry.example:5000/hatchabot-runtime:latest', publishedImage: pinned });
     expect(await q.ensureBaseImage('registry.example:5000/hatchabot-runtime:latest')).toBe(false);
     expect(await q.ensureBaseImage('registry.example:5000/hatchabot-runtime:derived-media')).toBe(false);
     expect(read(other.log)).not.toMatch(/^pull /m);
@@ -749,21 +749,21 @@ describe('LocalDockerProvider.ensureBaseImage pulls the release\'s image by dige
 
   it('by digest, label disagreeing: refused, nothing tagged', async () => {
     const w = world('1999.1.1');
-    const p = new LocalDockerProvider({ docker: w.docker, image: 'test-image:latest', publishedImage: pinned });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: w.docker, image: 'test-image:latest', publishedImage: pinned });
     expect(await p.ensureBaseImage('hatchabot-runtime:2026.9.6')).toBe(false);
     expect(read(w.log)).not.toMatch(/^tag /m);
   });
 
   it('no image the release vouches for: nothing is pulled', async () => {
     const w = world('2026.9.6');
-    const p = new LocalDockerProvider({ docker: w.docker, image: 'test-image:latest', publishedImage: async () => ({ problem: 'Release v2.0.1 publishes the runtime image for OpenClaw 2026.9.8 only, not 2026.9.6.' }) });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: w.docker, image: 'test-image:latest', publishedImage: async () => ({ problem: 'Release v2.0.1 publishes the runtime image for OpenClaw 2026.9.8 only, not 2026.9.6.' }) });
     expect(await p.ensureBaseImage('hatchabot-runtime:2026.9.6')).toBe(false);
     expect(read(w.log)).not.toMatch(/^pull /m);
   });
 
   it('legacy (a release made before manifests): by tag, as before', async () => {
     const w = world('');
-    const p = new LocalDockerProvider({ docker: w.docker, image: 'test-image:latest', publishedImage: async (v) => ({ ref: `registry.example.org/runtime:${v}`, openclawVersion: v, pinned: false }) });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: w.docker, image: 'test-image:latest', publishedImage: async (v) => ({ ref: `registry.example.org/runtime:${v}`, openclawVersion: v, pinned: false }) });
     expect(await p.ensureBaseImage('hatchabot-runtime:2026.9.6')).toBe(true);
     expect(read(w.log)).toContain('tag registry.example.org/runtime:2026.9.6 hatchabot-runtime:2026.9.6');
   });

@@ -1,5 +1,6 @@
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
+import type { CronMarkStore } from '../../store/cronMarkStore.js';
 
 /**
  * An agent's scheduled tasks ("crons") live in its own OpenClaw gateway store on
@@ -275,6 +276,9 @@ export type CronTarget = ChatTarget | ConversationTarget;
 /** The conversation the owner's console shows (web/index.html opens it with ?session=). */
 export const consoleSessionKey = (slug: string): string => `agent:${slug}:main`;
 
+/** What cronTargetFor reads of the store: the agent's chat apps, and the owner's ids on them. */
+export type CronTargetStore = Pick<Store, 'memberIdentities' | 'getChannelForAgent' | 'knownChannelUserId' | 'listChannelsForAgent'>;
+
 /**
  * The owner's own chat with the agent, on the first app where both exist:
  * the agent's bot and the owner's id there. Scheduled results went to
@@ -288,7 +292,7 @@ export const consoleSessionKey = (slug: string): string => `agent:${slug}:main`;
  * whose owner's id there is not known yet: nowhere safe to post, so its tasks
  * stay quiet (their runs are read in the app).
  */
-export function cronTargetFor(store: Store, agent: { id: string; ownerId: string; slug: string }): CronTarget | undefined {
+export function cronTargetFor(store: CronTargetStore, agent: { id: string; ownerId: string; slug: string }): CronTarget | undefined {
   const ids = store.memberIdentities(agent.id, agent.ownerId);
   if (store.getChannelForAgent(agent.id, 'telegram')) {
     const tg = ids.telegram ?? store.knownChannelUserId(agent.ownerId);
@@ -558,9 +562,9 @@ export interface CronStoreRead { jobs: Cron[]; stamp: Map<string, number> }
  * the owner of (taskNotes.ts). Undefined when the store could not be read
  * (an older OpenClaw keeps a file; a failed read; a bad slug).
  */
-export async function readCronStore(provider: RuntimeProvider, runtimeRef: string, slug: string): Promise<CronStoreRead | undefined> {
+export async function readCronStore(provider: RuntimeProvider, runtimeRef: string, slug: string, opts?: { timeoutMs?: number }): Promise<CronStoreRead | undefined> {
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug)) return undefined;
-  const res = await provider.execShell(runtimeRef, cronStoreReadShell(slug)).catch(() => undefined);
+  const res = await provider.execShell(runtimeRef, cronStoreReadShell(slug), opts).catch(() => undefined);
   if (!res || res.code !== 0 || !res.stdout.trim()) return undefined;
   let rows: unknown;
   try { rows = JSON.parse(res.stdout).jobs; } catch { return undefined; }
@@ -602,7 +606,7 @@ export async function addCron(
   runtimeRef: string,
   slug: string,
   opts: AddCronOptions,
-): Promise<{ ok: true; id?: string; quieted?: true } | { ok: false; error: string; cutOff?: true }> {
+): Promise<{ ok: true; id?: string; quieted?: true } | { ok: false; error: string; cutOff?: true; quieted?: true }> {
   const argv = ['cron', 'add', '--json', '--agent', slug, '--name', opts.name, '--message', opts.message];
   if (opts.cron) argv.push('--cron', opts.cron);
   else if (opts.everyMs) argv.push('--every', msToEvery(opts.everyMs));
@@ -615,18 +619,54 @@ export async function addCron(
   const to = opts.announce !== false ? await usableTarget(provider, runtimeRef, opts.deliverTo) : undefined;
   if (isConversation(to)) await ensureConversation(provider, runtimeRef, slug, to.session);
   argv.push(...deliveryArgs(to));
-  const res = await provider.exec(runtimeRef, argv);
-  if (res.code !== 0) {
-    // `cutOff`: not run, or no answer (a timeout, a machine that did not
-    // answer): the agent did not refuse it, and may have it (HB-1409 review).
-    return { ok: false, error: (res.stderr || res.stdout || 'cron add failed').slice(0, 300), ...(res.unreachable || res.timedOut || res.signalled ? { cutOff: true as const } : {}) };
-  }
   // Meant to announce but no one to post to yet (the owner's id not known):
   // made quiet, and `quieted` tells the caller to remember it, so the repair
   // pass points it at the owner once there is one. Unremembered, it no longer
   // looked implicit and stayed quiet for good (review of 2026-10-22, A17).
   const quieted = opts.announce !== false && !to ? { quieted: true as const } : {};
+  const res = await provider.exec(runtimeRef, argv);
+  if (res.code !== 0) {
+    // `cutOff`: not run, or no answer (a timeout, a machine that did not
+    // answer): the agent did not refuse it, and may have it (HB-1409 review);
+    // with `quieted`, sent quiet, so one found later quiet is this add's (HB-1660).
+    return { ok: false, error: (res.stderr || res.stdout || 'cron add failed').slice(0, 300), ...(res.unreachable || res.timedOut || res.signalled ? { cutOff: true as const, ...quieted } : {}) };
+  }
   return { ok: true, id: addedCronId(res.stdout), ...quieted };
+}
+
+/**
+ * Found again after an add sent quiet for want of a recipient (`addCron`'s
+ * `quieted`) whose answer was cut off: one quiet is marked, as the add would
+ * have marked it, so the repair pass points it at the owner once there is
+ * one (retargetImplicitCrons; HB-1660). Only for such an add: a quiet task
+ * found otherwise may be quiet on purpose. One announcing needs none.
+ */
+export function markFoundQuiet(store: { cronMarks: Pick<CronMarkStore, 'addQuietedCron'> }, agentId: string, found: readonly Cron[]): void {
+  const at = new Date().toISOString();
+  for (const c of found) if (c.announce === false) store.cronMarks.addQuietedCron(agentId, c.id, at);
+}
+
+/** How long the look after a cut-off add may take: one read of the task store (~65 ms), not a second CLI start under the exec's own limit. */
+export const CUT_OFF_LOOK_MS = 10_000;
+
+/**
+ * An add sent quiet whose answer was cut off may have landed: looked for at
+ * once in the task store, under CUT_OFF_LOOK_MS, and marked if it is there
+ * (markFoundQuiet). A look that fails leaves it unmarked (HB-1660).
+ */
+export async function markCutOffQuietAdd(
+  store: { cronMarks: Pick<CronMarkStore, 'addQuietedCron'> }, provider: RuntimeProvider, runtimeRef: string, slug: string, agentId: string,
+  sch: { name: string; message: string; cron?: string; everyMs?: number; tz?: string },
+): Promise<void> {
+  const read = await readCronStore(provider, runtimeRef, slug, { timeoutMs: CUT_OFF_LOOK_MS });
+  markFoundQuiet(store, agentId, (read?.jobs ?? []).filter((c) => !c.system && c.name === sch.name && sameSchedule(c, sch)));
+}
+
+/** Whether a listed task is a declaration as addCron makes it (intervals to the second, as msToEvery sends them). */
+export function sameSchedule(c: Cron, sch: { message: string; cron?: string; everyMs?: number; tz?: string }): boolean {
+  if ((c.message ?? '').trim() !== sch.message.trim()) return false;
+  if (sch.cron) return c.scheduleExpr === sch.cron && (!sch.tz || c.scheduleTz === sch.tz);
+  return !!sch.everyMs && !!c.everyMs && Math.round(c.everyMs / 1000) === Math.max(1, Math.round(sch.everyMs / 1000));
 }
 
 /** The id `cron add --json` answers with (the task itself, or `{ job }`); undefined when it gives none. */

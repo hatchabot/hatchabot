@@ -6,6 +6,8 @@ import { agentArchiveName, recoverBackupRestore, restoreAgentFromBackup, resumeB
 import { reapplyCurrentSettings } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 let directory: string;
 const worlds: World[] = [];
@@ -29,7 +31,7 @@ async function fixture(before: string[] | undefined) {
   writeFileSync(join(directory, date, agentArchiveName(ref)), 'backup-memory');
   w.store.setAgentCuratedSkills(id, ['gog']);
   w.store.setAgentCuratedSkillsApplied(id, before);
-  return { w, id, ref, date, deps: { store: w.store, provider: w.provider } };
+  return { w, id, ref, date, deps: { store: w.store, operations: quietOperations(w.store), provider: w.provider } };
 }
 
 describe('skill apply metadata follows whole-volume backup restoration', () => {
@@ -50,7 +52,7 @@ describe('skill apply metadata follows whole-volume backup restoration', () => {
     w.store.setAgentCuratedSkills(id, []);
     await restoreAgentFromBackup({ ...deps, reapply: async () => {
       expect(w.store.getAgent(id)?.appliedCuratedSkills).toBeUndefined();
-      await reapplyCurrentSettings({ ...deps, secrets: w.secrets, channel: w.channel }, id);
+      await reapplyCurrentSettings({ opsDoor: NO_OPS_DOOR, ...deps, secrets: w.secrets, channel: w.channel }, id);
     } }, id, date);
     expect(w.store.getAgent(id)).toMatchObject({ curatedSkills: [], appliedCuratedSkills: [] });
   });
@@ -92,7 +94,7 @@ describe('skill apply metadata follows whole-volume backup restoration', () => {
     };
     w.provider.execShellOnVolume = async () => ({ code: 1, stdout: '', stderr: 'isolated access scrub failure' });
     await expect(restoreAgentFromBackup({ ...deps, reapply: async () => {
-      await reapplyCurrentSettings({ ...deps, secrets: w.secrets, channel: w.channel }, id);
+      await reapplyCurrentSettings({ opsDoor: NO_OPS_DOOR, ...deps, secrets: w.secrets, channel: w.channel }, id);
       expect(w.store.getAgent(id)?.appliedCuratedSkills).toEqual(['hatchabot-writing']);
     } }, id, date)).rejects.toThrow(/could not be put back/);
     expect(imports).toBe(2);

@@ -1,3 +1,5 @@
+import { envSettings } from '../../config/envCatalog.js';
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import { rebuildPolicy } from '../../domain/rebuildPolicy.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -33,6 +35,7 @@ export interface Hibernation {
 type Trace = (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
 
 export interface HibernationDeps<Sessions> {
+  shutdown?: AppShutdown;
   store: Store;
   secrets: SecretStore;
   providerFor: (hostId: string) => RuntimeProvider;
@@ -77,7 +80,7 @@ export function createHibernation<Sessions>(deps: HibernationDeps<Sessions>): Hi
       trace(a.id)('rebuild.on_wake', { why });
       void deps.inFlight(a.id)?.then(() => {
         const now = store.getAgent(a.id);
-        const refused = now?.state === 'STOPPED' && now.hibernatedAt ? renderRefusalOf(a.id) : undefined;
+        const refused = now?.state === 'STOPPED' && now.hibernatedAt ? renderRefusalOf(a.id, { lasting: true }) : undefined;
         if (!refused) return;
         store.setHibernated(a.id, null);
         trace(a.id)('hibernate.wake_abandoned', { error: refused, attempts: 1 });
@@ -109,7 +112,7 @@ export function createHibernation<Sessions>(deps: HibernationDeps<Sessions>): Hi
     const woken = await wakeAgent(hibernateDeps, agent, why);
     // A 2026.9 gateway takes 20–60 s to answer on a loaded box: the first console
     // open after a sleep timed out at 45 s (one agent, 2026-09-26).
-    const waitMs = Number(process.env.HATCHABOT_WAKE_TIMEOUT_MS ?? 120_000);
+    const waitMs = envSettings.wakeTimeoutMs.read();
     // This wake is the rebuild it was owed: done when that is, within the same wait.
     const rebuilding = woken.state !== 'RUNNING' ? deps.inFlight(agent.id) : undefined;
     if (rebuilding) {
@@ -132,12 +135,12 @@ export function createHibernation<Sessions>(deps: HibernationDeps<Sessions>): Hi
   // The idle sweep and the Telegram wake poll (hibernate.ts), as the routes started them.
   const timers: NodeJS.Timeout[] = [];
   if (deps.sweepsOn) {
-    timers.push(setInterval(() => { void hibernateSweep(hibernateDeps).catch((err) => deps.warn({ err: String(err) }, 'hibernate sweep failed')); },
-      Number(process.env.HATCHABOT_HIBERNATE_SWEEP_MS) || 5 * 60_000).unref());
-    timers.push(setInterval(() => { void wakeSweep(hibernateDeps).catch((err) => deps.warn({ err: String(err) }, 'wake sweep failed')); },
+    timers.push(setInterval(servicePass(deps.shutdown, () => hibernateSweep(hibernateDeps).catch((err) => deps.warn({ err: String(err) }, 'hibernate sweep failed'))),
+      envSettings.hibernateSweepMs.read()).unref());
+    timers.push(setInterval(servicePass(deps.shutdown, () => wakeSweep(hibernateDeps).catch((err) => deps.warn({ err: String(err) }, 'wake sweep failed'))),
       // Every 20 s: a getUpdates per sleeper is one cheap call, and the reply to
       // the first message after a sleep is the poll plus the gateway's start.
-      Number(process.env.HATCHABOT_WAKE_POLL_MS) || 20_000).unref());
+      envSettings.wakePollMs.read()).unref());
   }
 
   return {

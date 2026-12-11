@@ -1,12 +1,11 @@
-import type { Store } from '../../store/store.js';
 import { createLocalAccounts, type LocalAccounts } from './localAccounts.js';
 import { createSecondFactors, type SecondFactors } from './secondFactors.js';
 import { createSecurity, type Security } from './security.js';
 
 /**
  * The sign-in's changes (HB-1621): the accounts service's parts the sign-in
- * itself asks (src/api/signIn/), built where it is registered (`registerAuth`
- * in src/api/signIn/auth.ts, before the other routes and their context):
+ * itself asks (src/api/signIn/), built in the first phase of route composition
+ * (registerInstallSignIn in src/api/routes.ts):
  *
  *  - `localAccounts` (localAccounts.ts): accounts mode's accounts, their
  *    passwords, claim links and recovery codes;
@@ -24,10 +23,16 @@ export interface SignIn {
   security: Security;
 }
 
-export function createSignIn(deps: { store: Store; warn: (detail: object, msg: string) => void }): SignIn {
+type LocalDeps = Parameters<typeof createLocalAccounts>[0];
+type SignInStorage = LocalDeps['support'] & {
+  accounts: LocalDeps['store'] & Parameters<typeof createSecondFactors>[0]['store'] & Parameters<typeof createSecurity>[0]['store'];
+};
+
+export function createSignIn({ store, warn }: { store?: SignInStorage; warn: LocalDeps['warn'] }): SignIn | undefined {
+  if (!store) return undefined;
   return {
-    localAccounts: createLocalAccounts(deps),
-    secondFactors: createSecondFactors(deps),
-    security: createSecurity(deps),
+    localAccounts: createLocalAccounts({ store: store.accounts, support: store, warn }),
+    secondFactors: createSecondFactors({ store: store.accounts, transact: fn => store.transact(fn) }),
+    security: createSecurity({ store: store.accounts }),
   };
 }

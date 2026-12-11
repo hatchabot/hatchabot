@@ -144,3 +144,66 @@ describe('scripts/with-docker.sh', () => {
     expect(l.calls()).toEqual(['sg docker', 'app ran: serve (in docker group: 1)']);
   });
 });
+
+describe('scripts/with-docker.sh asks the Docker the service runs its agents on (HB-1732 review)', () => {
+  /**
+   * An install folder of its own (the units run the script from it): its
+   * scripts/ with service-env.sh beside with-docker.sh, and the record the
+   * service's start wrote down. Docker Engine (`default`) refuses this user,
+   * who is not yet in the docker group of this session; Docker Desktop
+   * (`desktop-linux`, the current context) is this user's own socket.
+   */
+  function install(record?: string, opts: { noTimeout?: boolean } = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'hb-with-docker-ctx-')); dirs.push(root);
+    const app = join(root, 'app'), bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log');
+    for (const d of [join(app, 'scripts'), join(app, 'data'), bin, home]) mkdirSync(d, { recursive: true });
+    for (const f of ['with-docker.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    if (record) writeFileSync(join(app, 'data', 'hatchabot.sqlite.docker-context'), `${record}\n`);
+    shim(bin, 'docker', `if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; else to=\${DOCKER_CONTEXT:-desktop-linux}; fi
+if [ "$1 $2" = 'context inspect' ]; then case "\${5:-$to}" in default|desktop-linux) echo "\${5:-$to}"; exit 0 ;; esac; echo "context \\"$5\\": context not found: fixture" >&2; exit 1; fi
+echo "docker $1 on $to" >> '${log}'
+[ "$to" = desktop-linux ] && exit 0
+echo "permission denied while trying to connect to the Docker daemon socket at unix:///made-up/docker.sock" >&2; exit 1`);
+    shim(bin, 'id', 'echo made-up-user');
+    shim(bin, 'getent', 'echo docker:x:990:made-up-user');
+    shim(bin, 'sg', `echo "sg $1" >> '${log}'; [ "$2" = -c ] && exec bash -c "$3"`);
+    shim(bin, 'app', `echo "app ran (in docker group: \${HATCHABOT_IN_DOCKER_GROUP:-no}; DOCKER_CONTEXT=\${DOCKER_CONTEXT:-unset})" >> '${log}'`);
+    const system = opts.noTimeout ? systemPathWithout(join(root, 'system'), ['timeout', 'gtimeout']) : '/usr/bin:/bin';
+    const run = (extra: Record<string, string> = {}) => spawnSync('bash', [join(app, 'scripts', 'with-docker.sh'), join(bin, 'app')], {
+      cwd: app, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`, extra),
+    });
+    const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+    return { app, bin, log, run, calls };
+  }
+
+  it('the record\'s ask has the probe\'s own 5 s, not the 10 s the other scripts give it; with neither timeout nor gtimeout the record is not read, and the probe asks what it did before (HB-1732 review 2)', () => {
+    const i = install('default');
+    const real = spawnSync('sh', ['-c', 'command -v timeout'], { encoding: 'utf8' }).stdout.trim();
+    shim(i.bin, 'timeout', `echo "timeout $*" >> '${i.log}'; exec '${real}' "$@"`);
+    expect(i.run().status).toBe(0);
+    expect(i.calls()).toEqual(['timeout -k 2 5 docker context inspect --format {{.Name}} default', 'timeout -k 2 5 env DOCKER_CONTEXT=default docker info', 'docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+    const bare = install('default', { noTimeout: true });
+    const r = bare.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(bare.calls()).toEqual(['docker info on desktop-linux', 'app ran (in docker group: no; DOCKER_CONTEXT=unset)']);
+  });
+
+  it('after Docker Desktop became the current context, the probe asks Docker Engine, the service\'s, and the command gets the docker group it needs there; the command\'s own settings are left as they were', () => {
+    const i = install('default');
+    const r = i.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(i.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+  });
+
+  it('with no record, or DOCKER_HOST or DOCKER_CONTEXT set (the units give .env\'s), the probe asks what it did before', () => {
+    const none = install();
+    expect(none.run().status).toBe(0);
+    expect(none.calls()).toEqual(['docker info on desktop-linux', 'app ran (in docker group: no; DOCKER_CONTEXT=unset)']);
+    const set = install('default');
+    expect(set.run({ DOCKER_CONTEXT: 'desktop-linux' }).status).toBe(0);
+    expect(set.calls()).toEqual(['docker info on desktop-linux', 'app ran (in docker group: no; DOCKER_CONTEXT=desktop-linux)']);
+    const host = install('default');
+    expect(host.run({ DOCKER_HOST: 'unix:///made-up/engine.sock' }).status).toBe(0);
+    expect(host.calls()).toEqual(['docker info on unix:///made-up/engine.sock', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+  });
+});

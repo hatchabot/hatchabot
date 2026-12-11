@@ -1,5 +1,7 @@
+import { beginOperation } from '../coordination/operations.js';
 import { createAdopts, type Adopts, type AdoptsDeps } from './adopts.js';
 import { createCopies, type Copies, type CopiesDeps } from './copies.js';
+import { importTemplate } from './template.js';
 import { createInbox, type Inbox } from './inbox.js';
 import { createMoves, type Moves, type MovesDeps } from './moves.js';
 
@@ -41,10 +43,17 @@ export interface Transfers {
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export type TransfersDeps = MovesDeps & CopiesDeps & AdoptsDeps;
 
-export function createTransfers(deps: TransfersDeps): Transfers {
+export function createTransfers(deps: TransfersDeps, builtAdopts?: Adopts): Transfers {
   const moves = createMoves(deps);
   const copies = createCopies(deps);
-  const inbox = createInbox({ ...deps, copies });
-  const adopts = createAdopts(deps);
+  const inbox = createInbox({
+    store: deps.store.inbox, support: deps.store, copies,
+    beginShareImport: (agent, shareId, claim) => beginOperation(deps.operations, 'import', agent.id,
+      { slug: agent.slug, hostId: agent.hostId, template: true, shareId, claim }, { hostId: agent.hostId, requestedBy: agent.ownerId }),
+    importTemplate: (manifest, opts) => importTemplate(
+      { store: deps.store, provider: deps.providerFor(opts.hostId!), log: deps.trace() }, manifest, opts,
+    ),
+  });
+  const adopts = builtAdopts ?? createAdopts(deps);
   return { moves, copies, inbox, adopts };
 }

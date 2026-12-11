@@ -3,11 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { cpuMs } from './helpers/cpuTime.js';
 import { until } from './helpers/until.js';
 import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, matchKnownProblems, newerRelease, readSource, redactForPublic, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
@@ -20,6 +16,16 @@ import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
  * is too long, and what of the install the agent may read. Made-up data only.
  */
 const ctx = { home: '/home/pat', user: 'pat', host: 'kitchen-box' };
+
+function reportWorld(withGardenSecret = false) {
+  return testWorld({
+    secrets: {
+      put: async () => {},
+      get: async (ref: string) => withGardenSecret && ref === 'ref-garden' ? 'seedling-42' : 'x',
+      delete: async () => {},
+    },
+  });
+}
 
 describe('redactForPublic', () => {
   it('masks what makes a home machine identifiable, and secrets', () => {
@@ -1395,13 +1401,11 @@ describe('check_known_problem (matchKnownProblems)', () => {
 describe('the routes', () => {
   const as = (who: string) => ({ 'x-hatchabot-owner': who });
   async function app() {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, reportDoctor: async () => [{ level: 'ok', text: 'Docker 29 (made up)' }],
-    } as never);
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, reportDoctor: async () => [{ level: 'ok', text: 'Docker 29 (made up)' }],
+    });
     return { f, store };
   }
 
@@ -1421,6 +1425,41 @@ describe('the routes', () => {
     expect((await f.inject({ method: 'POST', url: `/v1/problem-reports/${d.id}/sent`, headers: as('owner-1') })).statusCode).toBe(200);
     expect(((await f.inject({ method: 'GET', url: '/v1/problem-reports', headers: as('owner-1') })).json() as Array<{ sentAt?: string; body?: string }>)[0]).toMatchObject({ sentAt: expect.any(String) });
     expect((await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: as('owner-1'), payload: { title: 'x' } })).statusCode).toBe(400);
+  });
+
+  it('an edit or a sent mark of a draft deleted between its read and its write answers 404, not a 500 (HB-1738)', async () => {
+    const { f, store } = await app();
+    const made = async (title: string) => ((await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: as('owner-1'), payload: { title, whatHappened: 'Nothing since Monday.' } })).json() as { id: string }).id;
+    const edited = await made('Backups stop');
+    const marked = await made('The grocery run was skipped');
+    /** The draft deleted (as Delete in another tab would) just as the next write to a draft runs. */
+    const goneAtWrite = (id: string) => {
+      const db = store.rawDb();
+      const prepare = db.prepare.bind(db);
+      const hook = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+        const statement = prepare(sql);
+        if (sql.includes('UPDATE problem_reports')) {
+          const run = statement.run.bind(statement);
+          vi.spyOn(statement, 'run').mockImplementationOnce((...args) => {
+            hook.mockRestore();
+            prepare('DELETE FROM problem_reports WHERE id = ?').run(id);
+            return run(...args);
+          });
+        }
+        return statement;
+      });
+      return hook;
+    };
+    let hook = goneAtWrite(edited);
+    const e = await f.inject({ method: 'PATCH', url: `/v1/problem-reports/${edited}`, headers: as('owner-1'), payload: { body: 'my own words' } });
+    hook.mockRestore();
+    expect(e.statusCode, e.body).toBe(404);
+    expect(e.json()).toEqual({ error: 'Not found' });
+    hook = goneAtWrite(marked);
+    const s = await f.inject({ method: 'POST', url: `/v1/problem-reports/${marked}/sent`, headers: as('owner-1') });
+    hook.mockRestore();
+    expect(s.statusCode, s.body).toBe(404);
+    expect((await f.inject({ method: 'GET', url: '/v1/problem-reports', headers: as('owner-1') })).json()).toEqual([]);
   });
 
   it('someone who is not the machine owner gets no doctor', async () => {
@@ -1653,16 +1692,14 @@ describe('the installed source: links and bounds', () => {
 
 describe('the report routes mask private names and known credentials, on every way out', () => {
   it('a draft about an agent, and a later edit, carry neither its name nor its key', async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld(true);
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'pantry-box', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     store.insertAgent({ id: 'a2', ownerId: 'owner-1', name: 'Meal Planner', slug: 'meal-planner', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     store.insertAgentEnv({ id: 'e1', agentId: 'a1', name: 'GARDEN_KEY', secretRef: 'ref-garden', createdAt: 'now' });
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async (ref: string) => (ref === 'ref-garden' ? 'seedling-42' : 'x'), delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, reportDoctor: async () => [{ level: 'ok', text: 'Docker 29 (made up)' }],
-    } as never);
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, reportDoctor: async () => [{ level: 'ok', text: 'Docker 29 (made up)' }],
+    });
     const h = { 'x-hatchabot-owner': 'owner-1' };
     const r = await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: h, payload: { title: 'Garden Notes is stuck', whatHappened: 'garden-notes logged seedling-42 and TOKEN=ab1 on pantry-box.', agent: 'a1' } });
     expect(r.statusCode, r.body).toBe(200);
@@ -1678,15 +1715,13 @@ describe('the report routes mask private names and known credentials, on every w
   });
 
   it("a runner's user and host are masked wherever they turn up, as the route builds its context (HB-0405)", async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertHost({ id: 'h2', ownerId: 'owner-1', kind: 'cloud', provider: 'remote-docker', name: 'Studio', settings: { dockerHost: `ssh://someone@${['studio-laptop', 'example', 'org'].join('.')}` }, createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } },
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never,
       reportDoctor: async () => [{ level: 'fail', text: 'studio-laptop did not answer; someone was asked' }],
-    } as never);
+    });
     const r = await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: { 'x-hatchabot-owner': 'owner-1' }, payload: { title: 'Drain fails', whatHappened: 'docker stop on studio-laptop.example.org failed for someone in /srv/family-name/x.' } });
     expect(r.statusCode, r.body).toBe(200);
     const d = r.json() as { body: string; issueUrl: string };
@@ -1697,18 +1732,16 @@ describe('the report routes mask private names and known credentials, on every w
   });
 
   it('account usernames, and members\' names in part and their chat ids, are masked as the route builds its context (HB-0405)', async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'pantry', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     const chatId = `22334${45566}`;
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'user', displayName: 'Alice Example', channelUserId: chatId, status: 'active' } as never);
     store.insertLocalAccount({ id: 'owner-1', username: 'robinexample', displayName: 'Robin Sample', pwHash: 'x', pwSalt: 'x', hostOwner: true, disabled: false, createdAt: 'now' } as never);
     store.insertLocalAccount({ id: 'acct-2', username: 'kimexample', pwHash: 'x', pwSalt: 'x', hostOwner: false, disabled: false, createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, reportDoctor: async () => [],
-    } as never);
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, reportDoctor: async () => [],
+    });
     const made = async (who: string) => (await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: { 'x-hatchabot-owner': who }, payload: { title: 'x', whatHappened: 'Alice saw it. ROBINEXAMPLE and Robin too, and KimExample; id ' + chatId + '.' } })).json() as { body: string };
     expect((await made('owner-1')).body).toContain('{name} saw it. {user} and {name} too, and {user}; id {id}.');
     // A member's report is held to their own account, not the whole list of them.
@@ -1718,14 +1751,12 @@ describe('the report routes mask private names and known credentials, on every w
   });
 
   it('a runner address with a malformed %-escape breaks no report route, and is still masked (HB-0405)', async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertHost({ id: 'h2', ownerId: 'owner-1', kind: 'cloud', provider: 'remote-docker', name: 'Studio', settings: { dockerHost: 'tcp://sam%ZZ@studio-laptop:2376' }, createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, reportDoctor: async () => [],
-    } as never);
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, reportDoctor: async () => [],
+    });
     const h = { 'x-hatchabot-owner': 'owner-1' };
     const made = await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: h, payload: { title: 'Drain fails', whatHappened: 'sam%ZZ on studio-laptop could not stop it.' } });
     expect(made.statusCode, made.body).toBe(200);
@@ -1738,17 +1769,15 @@ describe('the report routes mask private names and known credentials, on every w
   });
 
   it("doctor's lines carry neither the install's own address nor a backup folder outside home (audit, 2026-10-20)", async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'pantry-box', settings: {}, createdAt: 'now' } as never);
     const was = process.env.HATCHABOT_BACKUP_DIR;
     process.env.HATCHABOT_BACKUP_DIR = '/mnt/pantry-nas/hatchabot';
     try {
-      const f = Fastify();
-      await registerRoutes(f, {
-        store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-        channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, publicUrl: 'https://hatchabot.garden-example.net',
+      await register({
+        channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, publicUrl: 'https://hatchabot.garden-example.net',
         reportDoctor: async () => [{ level: 'ok', text: 'Public URL https://hatchabot.garden-example.net' }, { level: 'warn', text: 'No backup set in /mnt/pantry-nas/hatchabot yet' }],
-      } as never);
+      });
       const r = await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: { 'x-hatchabot-owner': 'owner-1' }, payload: { title: 'Backups stopped', whatHappened: 'No backup since Monday.' } });
       expect(r.statusCode, r.body).toBe(200);
       const d = r.json() as { body: string; issueUrl: string };
@@ -1761,17 +1790,15 @@ describe('the report routes mask private names and known credentials, on every w
   });
 
   it('a general report masks the key of every agent whose failure it carries, not only a selected one (#204)', async () => {
-    const store = new Store(new Database(':memory:'));
+    const { store, f, register } = reportWorld(true);
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'pantry-box', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     store.insertAgentEnv({ id: 'e1', agentId: 'a1', name: 'GARDEN_KEY', secretRef: 'ref-garden', createdAt: 'now' });
     // Free text, no credential-shaped field name: only the known value can catch it.
     store.recordEvent('a1', 'runtime.failed', { message: 'login refused for seedling-42 at the gate' });
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async (ref: string) => (ref === 'ref-garden' ? 'seedling-42' : 'x'), delete: async () => {} }, providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, reportDoctor: async () => [],
-    } as never);
+    await register({
+      channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, reportDoctor: async () => [],
+    });
     const r = await f.inject({ method: 'POST', url: '/v1/problem-reports', headers: { 'x-hatchabot-owner': 'owner-1' }, payload: { title: 'Things fail', whatHappened: 'Several agents fail.' } });
     expect(r.statusCode, r.body).toBe(200);
     const d = r.json() as { body: string; issueUrl: string };

@@ -226,9 +226,18 @@ workflow (older than v2.159.0) has no manifest: its image tags are left as
 they are. A failed move can be made by hand: Actions → Promote images → Run
 workflow.
 
-When `land.sh` stops waiting (exit 3) its pull request stays open and
-merges later (`--no-wait` on a repo with no auto-merge exits 3 too, and
-leaves the merge to you, with the command); promote.sh then exits 3 too and says so. Once it has merged,
+`land.sh` requires immediate merges. Merge queues are unsupported. The dev repo has no queue.
+It checks the latest run of each workflow for this PR and head SHA. Once
+all five jobs pass, it checks that the PR still targets `main` and requests
+an immediate rebase merge for that SHA. It reports a landing after verifying
+that the PR's merge commit is on `origin/main`, even at the waiting deadline.
+If approval is pending or the head changes, check the PR before retrying.
+`--no-wait` leaves the PR open (exit 3) with a SHA-matched merge command
+to use once the jobs pass. On a repo with required checks it inspects them
+once. A failed check on the current head closes the PR (exit 1). Cleanup
+deletes the branch only while it points at the checked SHA. If
+GitHub cannot confirm closure, the script reports the PR state (exit 3).
+A promote waiting on that pull request also exits 3. Once it has merged,
 `git pull --rebase` and run the same `promote.sh` again: it finds the
 channel already on `main` and asks for the fast lane. Run again after a
 channel came back on the public repo (a release that carried an older
@@ -430,7 +439,8 @@ among them. Anything else is "could not check".
    scripts/land.sh                        # a pull request; merges when its checks pass
    ```
    `scripts/land.sh` opens the pull request in the dev repo, waits for its
-   checks (test, ui, secrets, upgrade), merges it with a rebase, and brings
+   CI jobs (test, ui, secrets, upgrade) and the separate kit-checks job to
+   succeed on its head commit, merges it with a rebase, and brings
    local `main` to what landed. Before it pushes, it runs the `secrets`
    job's two gitleaks scans when gitleaks is installed (the new commits with
    `origin/main`'s `.gitleaks.toml`, then the tree with the default rules),
@@ -493,13 +503,17 @@ made by `release.sh` passed CI in the dev repo; a tag made by hand, past
 `release.sh`, and pushed to the dev repo is not CI-checked anywhere: the
 publisher publishes it as it publishes any. Tag only with `release.sh`.
 
-Once the public repo's CI `test` job passes on GitHub's runners (HB-1640),
+Once the next published release shows all four public CI test shards green
+within 20 minutes on GitHub's runners (HB-1640),
 the release workflow turns the check on with one flag: **`--wait-ci`** on
 the `release-check.sh "${TAG#v}" --tagged` line of `release.yml`'s **check**
 job. It then asks the public repo's run of `ci.yml` for the publisher's push
-of the tag's commit to `main`, waits for it to appear and to finish (up to
-45 minutes, `HATCHABOT_CI_WAIT_SECS`), and stops the release when it did not
-pass, is not there, or cannot be read (no `gh`, no answer). With the flag,
+of the tag's commit to `main`. By default the run gets up to 180 seconds to
+appear (`HATCHABOT_CI_APPEAR_SECS`) and a pending run gets up to 45 minutes
+to finish (`HATCHABOT_CI_WAIT_SECS`). The appearance clock starts before
+the first lookup. Each request gets only the time left on its deadline.
+A missing run, failure, late result
+or unreadable answer stops the release. With the flag,
 the job also needs `GH_TOKEN: ${{ github.token }}` in that step's `env`
 (its `actions: read` lets it list runs) and a `timeout-minutes` above the
 wait (it is 10), and the test that holds the line as it is today changes with
@@ -861,7 +875,8 @@ Point the service at the production checkout and the data directory:
 # ~/.config/systemd/user/hatchabot.service
 WorkingDirectory=%h/hatchabot-prod
 EnvironmentFile=%h/hatchabot-prod/.env
-ExecStart=%h/hatchabot-prod/node_modules/.bin/tsx src/index.ts
+Type=simple
+ExecStart="%h/hatchabot-prod/scripts/with-docker.sh" node --import ./node_modules/tsx/dist/loader.mjs src/index.ts
 ```
 and in `.env`: `HATCHABOT_DB=/home/<you>/hatchabot-data/hatchabot.sqlite`.
 Backups already default to `~/hatchabot-backups` (`HATCHABOT_BACKUP_DIR`), outside

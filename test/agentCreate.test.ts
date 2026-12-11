@@ -1,27 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error('missing');
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
+import { describe, expect, it } from 'vitest';
+import type { ApiDeps } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
-async function world(channel?: unknown) {
-  const store = new Store(new Database(':memory:'));
+async function world(channel?: unknown, oauthFetch?: typeof fetch) {
+  const { store, f, register } = testWorld();
   store.insertHost({
     id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock',
     name: 'box', settings: {}, createdAt: 'now',
@@ -30,13 +15,7 @@ async function world(channel?: unknown) {
     id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key',
     model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now',
   });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', new MockProvider()]]),
-    channel: (channel ?? { pool: { availableCount: () => 0 } }) as any,
-  });
+  await register({ ...(channel === undefined ? {} : { channel: channel as ApiDeps['channel'] }), oauthFetch });
   return { store, f };
 }
 
@@ -84,7 +63,6 @@ describe('POST /v1/agents name collision', () => {
 });
 
 describe('a refused bot token must not stay pending', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
   it('forgets the token when it already belongs to another agent', async () => {
     // Stands in for the real provisioner: submitToken() stashes the identity
     // for that agent, exactly as TelegramManualProvisioner does.
@@ -98,7 +76,10 @@ describe('a refused bot token must not stay pending', () => {
       discardPending: (agentId: string) => void pending.delete(agentId),
     };
 
-    const { store, f } = await world(channel);
+    const { store, f } = await world(channel, async () => new Response(
+      JSON.stringify({ ok: true, result: { username: 'chessclubbot' } }),
+      { headers: { 'content-type': 'application/json' } },
+    ));
     store.insertAgent({
       id: 'chess', ownerId: OWNER, name: 'Chess Club', slug: 'chess-club',
       state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '',
@@ -116,7 +97,6 @@ describe('a refused bot token must not stay pending', () => {
     });
     // Parked for a token, as provisioning leaves it; Telegram's getMe stubbed.
     store.setAgentPendingAction('tech', { type: 'bot_token', instructions: 'Paste a bot token.' } as never);
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, result: { username: 'chessclubbot' } }), { headers: { 'content-type': 'application/json' } }));
 
     const res = await f.inject({
       method: 'POST', url: '/v1/agents/tech/channel-token', headers: as,

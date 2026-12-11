@@ -47,7 +47,7 @@ export function* controlUiHtmlTags(html: string): Generator<HtmlTag> {
 }
 
 export function* controlUiHtmlAttributes(html: string, tag: HtmlTag): Generator<{
-  name: string; value: string | undefined; start: number; end: number;
+  name: string; value: string | undefined; start: number; end: number; at: number; until: number;
 }> {
   const source = html.slice(tag.attributesStart, tag.end - 1);
   const pattern = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
@@ -55,7 +55,8 @@ export function* controlUiHtmlAttributes(html: string, tag: HtmlTag): Generator<
     const value = match[2] ?? match[3] ?? match[4];
     const quoted = match[2] !== undefined || match[3] !== undefined;
     const end = tag.attributesStart + match.index! + match[0].length - (quoted ? 1 : 0);
-    yield { name: match[1]!.toLowerCase(), value, start: end - (value?.length ?? 0), end };
+    const at = tag.attributesStart + match.index!;
+    yield { at, until: at + match[0].length, name: match[1]!.toLowerCase(), value, start: end - (value?.length ?? 0), end };
   }
 }
 

@@ -601,3 +601,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** delete one of the two in the Tasks page (keep yours); nothing comes back. Since v2.193.0 the build after a restore looks for the review by its id first, then by its name, rewords it in place and keeps the name you gave it (only a task still under the name before v2.120, "Weekly model review", is renamed), and makes one only when neither is there. A task of your own named "Weekly token review" can be taken for Hatchabot's after a restore, and gets its prompt (it keeps its name): when the review's task id was never recorded, or when the review was recorded after the backup was made and its id is not in the backup. Give yours another name. Outside a restore, a review whose task id was never recorded is not looked for, and a new release's wording does not reach it (as before).
 - **Fixed in:** `v2.193.0`
 - **Code:** `src/store/store.ts` — `matchManagedCronsToCopy`, `managedCron`; `src/orchestrator/usage/modelReview.ts` — `syncModelReviewCron`
+
+### Restoring another account's agent starts, then the CLI reports 404 or the page stops showing progress
+- **Check:** the signed-in account owns the machine and another account owns the agent. The restore request returned 202, then reading the operation returned 404. The agent owner can check its progress on the agent's page. If the restore was refused before it started, check whether the agent has a runtime and whether it is running, stopped or failed.
+- **Cause:** the CLI and page tried to follow an operation that only the agent owner can read. A refusal could quote the agent owner's held operation, and a completed restore could name former members.
+- **Fix:** check the existing operation with the agent owner before retrying a restore. After upgrading, a running restore reports its start. If the restore is held, the agent owner must choose a recovery action in Alerts. The CLI exits unsuccessfully for a known hold. If a nightly backup is running, retry once it finishes. If the selected backup lacks the agent, choose a set that includes it. If the archive is unreadable, check that Hatchabot can read the archive or choose another set. This refusal happens before an operation starts. If the agent has no runtime yet, finish provisioning before retrying. For a state refusal, retry once the agent is running, stopped or failed. The agent owner receives progress, recovery choices and details of restored access.
+- **Fixed in:** — (HB-1696, pending release)
+- **Code:** `src/api/data/backupRoutes.ts` — `registerBackupRoutes`; `src/api/agentChecks.ts` — `operationRefuses`; `web/app/backups.js` — `restoreFromBackup`; `src/cli.ts` — `startedOperation`
+
+### A custom restore-drill script sees the previous schedule
+
+- **Check:** Compare the schedule shown in Settings with the value of `HATCHABOT_DRILL_EVERY` the custom script receives after a schedule change.
+- **Cause:** The schedule changed immediately in the running service. The child process inherited the value the service had started with.
+- **Fix:** Update to the fixed release. Each new drill receives the service's current settings, including changes and clears made since startup.
+- **Fixed in:** — (unreleased, HB-1650).
+- **Code:** `src/orchestrator/backups/drills.ts` — `startDrill`, `src/config/liveSettings.ts` — `serviceEnvironment`.

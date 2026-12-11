@@ -60,11 +60,12 @@ export async function world(env: Record<string, string> = {}, opts: { on?: boole
   const h = ctx.h = await publicApp({
     off: true, fullRoutes: true,
     env: { HATCHABOT_TAILSCALE_BIN: shim.bin, HATCHABOT_ENV_FILE: envFile, HATCHABOT_PUBLIC_ACCESS_URL: '', HATCHABOT_PUBLIC_URL: `https://${SHIM_DNS}`, ...env },
+    // Every secret answers as a bot's token, for the reset link's Telegram message.
+    secrets: { put: async () => {}, get: async () => '123:bot-token', delete: async () => {} },
     routeDeps: {
       publicUrl: `https://${SHIM_DNS}`,
-      secrets: { put: async () => {}, get: async () => '123:bot-token', delete: async () => {} },
-      oauthFetch: async (_url: string, init: { body: string }) => {
-        const b = JSON.parse(init.body) as { chat_id: string; text: string }; sent.push({ chat: String(b.chat_id), text: b.text });
+      oauthFetch: async (_url, init) => {
+        const b = JSON.parse(String(init?.body)) as { chat_id: string; text: string }; sent.push({ chat: String(b.chat_id), text: b.text });
         return new Response(JSON.stringify({ ok: true }));
       },
     },

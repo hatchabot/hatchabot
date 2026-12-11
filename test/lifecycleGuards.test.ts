@@ -1,11 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { until } from './helpers/until.js';
 
 /**
@@ -15,23 +12,11 @@ import { until } from './helpers/until.js';
  * looks like an ordinary stopped one.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error('missing');
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   store.insertHost({
     id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock',
     name: 'box', settings: {}, createdAt: 'now',
@@ -53,13 +38,7 @@ async function world() {
   });
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.setAgentState('a1', 'RUNNING');
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-  });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   return { store, provider, f };
 }
 
@@ -302,10 +281,10 @@ describe('audit 2026-09-11 follow-ups', () => {
       override async provision(spec: any) { if (armed) { started++; await gate; } return super.provision(spec); }
     }
     const provider = new GatedProvider();
-    const store = new Store(new Database(':memory:'));
+    const { store, secrets, f, register } = testWorld({ provider });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'p1', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
-    const secrets = new MemSecrets(); await secrets.put('ai/p1', 'k');
+    await secrets.put('ai/p1', 'k');
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5']) {
       const { runtimeRef } = await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } as any }, env: {} });
       await provider.start(runtimeRef);
@@ -314,8 +293,7 @@ describe('audit 2026-09-11 follow-ups', () => {
       await secrets.put(`chan/${id}`, '123:tok');
     }
     armed = true;
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as any });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as never });
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5']) expect((await f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as, payload: {} })).statusCode).toBe(202);
     // Where they stay while the gate is shut: three at the provider, the rebuilds of
     // r4 and r5 still queued on their records. A limit of four never has both
@@ -343,16 +321,15 @@ describe('audit 2026-09-11 follow-ups', () => {
     // Self-contained: a rebuild needs a channel row + the bot/AI secrets, which
     // the shared world() doesn't seed (it only ever asserts the 202).
     process.env.HATCHABOT_READY_POLL_MS = '1'; process.env.HATCHABOT_READY_TIMEOUT_MS = '2000';
-    const store = new Store(new Database(':memory:')); const provider = new MockProvider();
+    const { store, provider, secrets, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     for (const id of ['p1', 'p2']) store.insertAIProfile({ id, ownerId: OWNER, name: id, vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: `ai/${id}`, createdAt: 'now' });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } as any }, env: {} });
     await provider.start(runtimeRef);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
     store.insertChannel({ id: 'c-a1', agentId: 'a1', kind: 'telegram', accountId: 'bot_a1', secretRef: 'chan/a1', deepLink: 'https://t.me/bot_a1', createdAt: 'now' });
-    const secrets = new MemSecrets(); await secrets.put('ai/p1', 'k'); await secrets.put('ai/p2', 'k'); await secrets.put('chan/a1', '123:tok');
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as any });
+    await secrets.put('ai/p1', 'k'); await secrets.put('ai/p2', 'k'); await secrets.put('chan/a1', '123:tok');
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as never });
     provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
     const res = await f.inject({ method: 'POST', url: '/v1/ai-profiles/p2/adopt-agents', headers: as, payload: { apply: ['a1'], rebuild: true, recoverAfter: true } });
     expect(res.json()).toMatchObject({ switched: 1, rebuilding: 1 });

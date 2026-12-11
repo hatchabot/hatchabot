@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 import { routedPath } from './routedPath.js';
 import { redactUrlForLog } from './requestLog.js';
 import { publicUrlWritten } from '../orchestrator/reach/appAddress.js';
@@ -94,7 +95,7 @@ export function foreignRequest(req: RequestLike, env: NodeJS.ProcessEnv = proces
   const mine = [first(req.headers.host), first(req.headers['x-forwarded-host'])].map((h) => normHost(h, o.protocol));
   // …and its public address (docs/public-access.md), when it has one.
   // The address written for links since the start counts too: it is the setting from the next restart on (HB-1314).
-  for (const pub of [env.HATCHABOT_PUBLIC_URL, env.HATCHABOT_PUBLIC_ACCESS_URL, env === process.env ? publicUrlWritten() : undefined]) {
+  for (const pub of [env.HATCHABOT_PUBLIC_URL, readSetting('HATCHABOT_PUBLIC_ACCESS_URL', env), env === process.env ? publicUrlWritten() : undefined]) {
     try { if (pub?.trim()) mine.push(new URL(pub.trim()).host.toLowerCase()); } catch { /* unparsable: not ours */ }
   }
   return mine.includes(theirs) ? undefined : `origin: ${theirs}`;

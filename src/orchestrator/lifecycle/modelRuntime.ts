@@ -1,6 +1,7 @@
+import { CHEAPER_ASK } from '../../domain/budgetRules.js';
 import { randomUUID } from 'node:crypto';
 import type { AIProfile, Agent } from '../../domain/types.js';
-import { batchConfigCommands, hasModelPolicy, needsPortHeal, seedInvocation, switchableModelCommands, type ConfigCommand } from '../../openclaw/configWriter.js';
+import { batchConfigCommands, hasModelPolicy, needsPortHeal, seedInvocation, shellQuote, switchableModelCommands, type ConfigCommand } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { coalescer, keyedLock, semaphore } from '../../util/queues.js';
@@ -44,7 +45,7 @@ export interface ModelRuntimeDeps {
    * since, and no model written for it since in this process (a choice of
    * the same model included: theirs, served with it, is not to be undone).
    * Whoever made it may undo what it stored with it (a budget's switch to a
-   * cheaper model, HB-1404). Never throws. `how`: what the runtime answered
+   * cheaper model, HB-1404). A failed settlement leaves the ask for retry. `how`: what the runtime answered
    * ('refused': held back before it was tried); 'rebuild' is a source switch
    * waiting for its rebuild, which may be one made after the ask (HB-1444).
    */
@@ -138,7 +139,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // A new ask, not one there already: a write under way serves only the ask it began with.
     if (tellable(store.getAgent(agentId))) store.setAgentHold(agentId, 'model-apply', randomUUID());
   };
-  const applyAsked = async (agentId: string, deferBusy = true): Promise<ModelApplied> => {
+  const applyAsked = async (agentId: string, deferBusy = true, onRefused?: (how: OwedRefusal) => void): Promise<ModelApplied> => {
     const asked = store.agentHold(agentId, 'model-apply');
     const generation = store.modelGeneration(agentId);
     let how: ModelApplied | undefined;
@@ -151,7 +152,12 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     } finally {
       const served = how !== undefined && !write.cutOff && (how !== 'none' || !tellable(store.getAgent(agentId)));
       // The database may be closed by now (a shutdown while it worked): the ask is then still there, which is right.
-      if (served && asked !== undefined) { try { store.clearAgentHold(agentId, 'model-apply', asked); } catch { /* still asked */ } }
+      // During replay a definite refusal belongs to serveOwed. Keep the
+      // unique request on disk until its maker has settled it.
+      const refusal = how === 'failed' || how === 'gone' || how === 'rebuild' ? how : undefined;
+      if (served && refusal) onRefused?.(refusal);
+      const callerSettles = deferBusy && refusal && asked?.startsWith(CHEAPER_ASK);
+      if (served && !callerSettles && asked !== undefined) { try { store.clearAgentHold(agentId, 'model-apply', asked); } catch { /* still asked */ } }
       // The public call still answers 'none' promptly. Its waiter lives outside
       // modelApplies, so later choices can take their turn and replace this ask.
       // A caller may cancel it (a budget rolling a refused switch back); the
@@ -264,6 +270,9 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // A model written for it since the list was read (the owner's choice, the
     // same model included) moves this on: a refusal is then no longer the ask's alone to undo.
     const stillTheirs = () => store.modelGeneration(agentId) === generation;
+    const refusedAsk = (how: OwedRefusal) => {
+      if (stillTheirs() && store.agentHold(agentId, 'model-apply') === value) deps.owedRefused?.(agentId, value, how);
+    };
     try {
       // Served or replaced since the waiter read it: let the waiter look again.
       if (store.agentHold(agentId, 'model-apply') !== value) return false;
@@ -288,24 +297,18 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       if (stopped || store.agentHold(agentId, 'model-apply') !== value) return false;
       if (refused) {
         // Still this ask, and nothing written since its look above (the waits for a flight, the machine, the container).
-        const ours = store.agentHold(agentId, 'model-apply') === value && stillTheirs();
+        refusedAsk('refused');
         nothingToTell();
         trace(agentId)('model.after_restart', { model, how: 'refused', why: refused.slice(0, 200) });
-        if (ours) deps.owedRefused?.(agentId, value, 'refused');
         return false;
       }
       // Replay only an ask that still exists, inside the model queue. Calling
       // the public entrypoint would create an ask again after cancellation.
       const how = await modelApplies.run(agentId, () => stopped || store.agentHold(agentId, 'model-apply') !== value
-        ? Promise.resolve('none' as const) : applyAsked(agentId, false));
+        ? Promise.resolve('none' as const) : applyAsked(agentId, false, refusedAsk));
       // Put off: something held the agent. Its caller waits for it to be free, outside the six, and asks again.
       if (how === 'none' && mayWait && store.agentHold(agentId, 'model-apply') === value) return true;
       trace(agentId)('model.after_restart', { model, how });
-      // Refused (its ask went with the answer: one cut off is still asked), and nothing asked since.
-      // 'rebuild' too: a source switch waits for a rebuild, so the model is not on its runtime, as the
-      // pass judges it live (HB-1444). Told so: its maker judges whose switch waits (one made after
-      // the ask is the owner's, and then the model stands).
-      if ((how === 'failed' || how === 'gone' || how === 'rebuild') && store.agentHold(agentId, 'model-apply') === undefined && stillTheirs()) deps.owedRefused?.(agentId, value, how);
       return false;
     } catch (err) {
       // The write was cut off (its machine stopped answering): still asked, for the next start.
@@ -349,7 +352,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       res = list ? await provider.exec(a.runtimeRef, list.argv) : undefined;
       if (!res || res.code === 0) res = await provider.exec(a.runtimeRef, ['models', 'set', ref]);
     } else {
-      res = await provider.execShellOnVolume(a.runtimeRef, `${list ? `${seedInvocation(list)} >/dev/null && ` : ''}openclaw models set '${ref.replace(/'/g, '')}' >/dev/null`, { image: a.image ?? undefined });
+      res = await provider.execShellOnVolume(a.runtimeRef, `${list ? `${seedInvocation(list)} >/dev/null && ` : ''}openclaw models set ${shellQuote(ref)} >/dev/null`, { image: a.image ?? undefined });
     }
     // Not "try again, or Rebuild": a rebuild makes a fresh, empty volume, the
     // agent healthy with no memory that saying so is there to prevent (HB-0373).

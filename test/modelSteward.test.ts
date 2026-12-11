@@ -1,33 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { runReader } from './helpers/usageReader.js';
+import { provisionRunning } from './helpers/provisionRunning.js';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { USAGE_READER_SCRIPT, agentUsage, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
+import { testWorld } from './helpers/testWorld.js';
+import { agentUsage, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { buildScorecard, coverageDays, type StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import { MODEL_CATALOG, modelKey, modelOption, modelOptionsFor, priceMix } from '../src/domain/modelOptions.js';
 import { MODEL_PRICES, CACHE_READ_SHARE } from '../src/orchestrator/usage/pricing.js';
-import { MODEL_REVIEW_NAME, modelReviewSetting, syncModelReviewCron } from '../src/orchestrator/usage/modelReview.js';
+import { MODEL_REVIEW_CRON, MODEL_REVIEW_NAME, modelReviewSetting, syncModelReviewCron } from '../src/orchestrator/usage/modelReview.js';
+import { cronStoreReadShell } from '../src/orchestrator/schedules/crons.js';
+import { agentTimeZone } from '../src/orchestrator/schedules/timezone.js';
 import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
 import { OPS_AGENTS_MD, OPS_MANAGED_HEADINGS, OPS_MODEL_REVIEW_MESSAGE, OPS_SOUL, opsSection } from '../src/ops/opsAgent.js';
 import { replaceSection } from '../src/openclaw/workspace.js';
 import { MANIFEST, toolDef } from '../src/mgmt/tools.js';
 import { opsDoorTools } from '../src/ops/opsTools.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
+// The management agents' door its builds open (ProvisionDeps.opsDoor): opens nowhere, and says where.
+const door = vi.fn(async (_machine?: unknown) => ({ host: '127.0.0.1', port: 12345 }));
 
 const OWNER = 'user-owner';
 const MEMBER = 'user-member';
@@ -37,16 +33,6 @@ const DAY = 86_400_000;
 // The reader: what the transcripts say about turns, tools and errors.
 // ---------------------------------------------------------------------------
 
-function runReader(build: (root: string) => void): any {
-  const base = mkdtempSync(join(tmpdir(), 'hb-steward-'));
-  const root = join(base, 'agents');
-  mkdirSync(root, { recursive: true });
-  build(root);
-  const script = USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
-  const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-  expect(r.status, r.stderr).toBe(0);
-  return JSON.parse(r.stdout);
-}
 
 const usage = (input: number, output = 10, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite });
 const assistant = (model: string, stopReason: string, u = usage(100), tools = 0, errorMessage?: string) => ({
@@ -60,7 +46,7 @@ const toolResult = (isError = false) => ({ role: 'toolResult', toolCallId: 't0',
 describe('the usage reader profiles the last 30 days', () => {
   it('counts turns, tool use, context size and how turns ended, per model', () => {
     const now = Date.now();
-    const out = runReader((root) => {
+    const { out, code, stderr } = runReader((root) => {
       mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
       const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
       db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
@@ -102,6 +88,7 @@ describe('the usage reader profiles the last 30 days', () => {
       st.prepare('INSERT INTO cron_jobs VALUES (?, ?, ?)').run('j3', 1, 'skill-collection-review:kitchen');
       st.close();
     });
+    expect(code, stderr).toBe(0);
     const opus = out.window.models['claude-opus-4-8'];
     const haiku = out.window.models['claude-haiku-4-5'];
     expect(opus).toMatchObject({ calls: 3, turns: 1, toolTurns: 1, toolCalls: 3, toolUseCalls: 2, failedTurns: 0 });
@@ -121,7 +108,7 @@ describe('the usage reader profiles the last 30 days', () => {
   it('agentUsage hands the profile on; the sampler stores it with only the agent\'s own purpose', async () => {
     const store = new Store(new Database(':memory:'));
     const p = new MockProvider();
-    const { runtimeRef } = await p.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
+    const { runtimeRef } = await provisionRunning(p, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -151,8 +138,7 @@ function stats(o: Partial<Omit<WindowModelStats, 'err'>> & { err?: Partial<Windo
 }
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   const now = Date.parse('2026-10-03T12:00:00Z');
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'API key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-sonnet-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-6', 'claude-mythos-5'], secretRef: 'ai/key', createdAt: 'now' });
@@ -180,7 +166,7 @@ async function world() {
   }), at);
   store.setModelProfile('sleepy', P({ 'claude-opus-4-8': stats({ calls: 10, input: 1e5, output: 1e4, turns: 10 }) }), '2026-10-01T00:00:00Z');
   store.setModelProfile('theirs', P({ 'claude-opus-4-8': stats({ calls: 30, input: 3e5, output: 3e4, turns: 30 }) }), at);
-  return { store, provider, now };
+  return { store, provider, now, f, register };
 }
 
 describe('the model scorecard', () => {
@@ -280,9 +266,8 @@ describe('the model scorecard', () => {
   });
 
   it('an asleep agent shows its last reading and is not woken: no container is touched', async () => {
-    const { store, provider, now } = await world();
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    const { store, provider, f, register } = await world();
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const res = await f.inject({ method: 'GET', url: '/v1/model-scorecard', headers: { 'x-hatchabot-owner': OWNER } });
     expect(res.statusCode).toBe(200);
     const sleepy = res.json().rows.find((r: { id: string }) => r.id === 'sleepy');
@@ -345,7 +330,7 @@ describe('model options', () => {
   });
 
   it('lists each source\'s models once, strongest first, with prices and a note; GET /v1/model-options is the caller\'s', async () => {
-    const { store, provider } = await world();
+    const { store, provider, f, register } = await world();
     const o = modelOptionsFor(store.listAIProfiles(OWNER));
     const key = o.sources.find((s) => s.source === 'API key')!;
     expect(key.billing).toBe('api');
@@ -354,8 +339,7 @@ describe('model options', () => {
     expect(key.models.find((m) => m.id === 'claude-opus-4-6')?.legacy).toBe(true);
     expect(o.sources.find((s) => s.source === 'Max plan')!.billing).toBe('plan');
     expect(o.notes.join(' ')).toMatch(/tool use/);
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     // A member sees the shared plan, never the owner's key.
     const res = await f.inject({ method: 'GET', url: '/v1/model-options', headers: { 'x-hatchabot-owner': MEMBER } });
     expect(res.json().sources.map((s: { source: string }) => s.source)).toEqual(['Max plan']);
@@ -424,14 +408,16 @@ describe('the weekly model review task', () => {
   async function opsWorld() {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'ops1', slug: 'hatchabot', workspace: { files: {}, configPatch: { agentId: 'hatchabot', authMode: 'api-key' } }, env: {} } as any);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'ops1', slug: 'hatchabot', workspace: { files: {}, configPatch: { agentId: 'hatchabot', authMode: 'api-key' } }, env: {} } as any);
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAgent({ id: 'ops1', ownerId: OWNER, name: 'Hatchabot', slug: 'hatchabot', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     store.setAgentOps('ops1', true);
     store.setAgentWebOnly('ops1', true);
     // The mock's cron store: what `cron list` answers, and what `cron add` adds.
-    const jobs: Array<{ id: string; name: string; enabled: boolean; payload: object; schedule: object; sessionTarget?: string; sessionKey?: string }> = [];
+    // `cut.off`: an add lands but its answer is cut off (a timeout), as a stalled `docker exec` is.
+    const jobs: Array<{ id: string; name: string; enabled: boolean; payload: object; schedule: object; sessionTarget?: string; sessionKey?: string; delivery?: object }> = [];
+    const cut = { off: false };
     const listed = () => ({ code: 0, stdout: JSON.stringify({ jobs }), stderr: '' });
     const origExec = provider.exec.bind(provider);
     provider.exec = async (ref, argv, opts) => {
@@ -440,22 +426,26 @@ describe('the weekly model review task', () => {
       if (argv[0] === 'cron' && argv[1] === 'add') {
         const id = `job-${jobs.length + 1}`;
         const name = argv[argv.indexOf('--name') + 1]!;
-        jobs.push({ id, name, enabled: true, payload: { kind: 'agentTurn', message: argv[argv.indexOf('--message') + 1] }, schedule: { kind: 'cron', expr: argv[argv.indexOf('--cron') + 1] } });
+        jobs.push({ id, name, enabled: true, payload: { kind: 'agentTurn', message: argv[argv.indexOf('--message') + 1] }, schedule: { kind: 'cron', expr: argv[argv.indexOf('--cron') + 1] }, ...(argv.includes('--no-deliver') ? { delivery: { mode: 'none' } } : {}) });
+        if (cut.off) return { code: 124, stdout: '', stderr: 'docker exec timed out', timedOut: true };
         return { code: 0, stdout: JSON.stringify({ id }), stderr: '' };
       }
       if (argv[0] === 'cron' && argv[1] === 'rm') { const i = jobs.findIndex((j) => j.id === argv[2]); if (i >= 0) jobs.splice(i, 1); return { code: 0, stdout: '', stderr: '' }; }
       return r;
     };
     provider.info = async () => ({ openclawVersion: '2026.9.6' } as any);
-    return { store, provider, runtimeRef, jobs, agent: store.getAgent('ops1')! };
+    return { store, provider, runtimeRef, jobs, cut, agent: store.getAgent('ops1')! };
   }
 
   it('a rebuild of an existing management agent sets it up too (it is never provisioned again, 2026-10-03)', async () => {
     const { store, provider, jobs } = await opsWorld();
+    door.mockClear();
     const secrets = { async get() { return 'not-a-real-key'; }, async put() {}, async delete() {} };
     const events: string[] = [];
-    const after = await rebuildAgent({ store, secrets, provider, channel: { kind: 'telegram', pool: { owns: () => false } }, log: () => (e: string) => events.push(e), sleep: async () => {} } as never, 'ops1');
-    expect(after.state).toBe('RUNNING');
+    const after = await rebuildAgent({ store, secrets, provider, channel: { kind: 'telegram', pool: { owns: () => false } }, log: () => (e: string) => events.push(e), sleep: async () => {}, opsDoor: { open: door } } as never, 'ops1');
+    expect(after.state, after.stateReason).toBe('RUNNING');
+    // Its build opens the door for its machine, which the door reads where to listen from (HB-1716).
+    expect(door).toHaveBeenCalledWith(provider);
     expect(jobs.map((j) => j.name)).toContain(MODEL_REVIEW_NAME);
     expect(store.managedCron('ops1', MODEL_REVIEW_NAME)).toBeTruthy();
   });
@@ -480,6 +470,41 @@ describe('the weekly model review task', () => {
     expect(await syncModelReviewCron({ store, provider }, agent, runtimeRef, 'weekly')).toBe('present');
     expect(jobs).toHaveLength(1);
     expect(store.managedCron('ops1', MODEL_REVIEW_NAME)?.jobId).toBe('job-x');
+    // It announces: nothing to mark.
+    expect(store.quietedCrons('ops1')).toEqual([]);
+  });
+
+  it('one sent quiet, with no one to post to yet, whose add was cut off is looked for at once and marked, for the repair pass to point at the owner (HB-1660)', async () => {
+    const { store, provider, runtimeRef, jobs, cut, agent } = await opsWorld();
+    // In Telegram, and its owner has not written to the bot yet: made quiet.
+    store.insertChannel({ id: 'c1', agentId: 'ops1', kind: 'telegram', accountId: 'opsbot', secretRef: 'channel/ops1/bot-token', deepLink: 'https://t.me/opsbot', createdAt: 'now' });
+    cut.off = true;
+    const landed = { id: 'job-1', name: MODEL_REVIEW_NAME, enabled: true, schedule: { kind: 'cron', expr: MODEL_REVIEW_CRON, tz: agentTimeZone() }, payload: { kind: 'agentTurn', message: OPS_MODEL_REVIEW_MESSAGE }, delivery: { mode: 'none' } };
+    provider.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [landed] }) });
+    expect(await syncModelReviewCron({ store, provider }, agent, runtimeRef, 'weekly')).toBe('failed');
+    expect(jobs).toEqual([expect.objectContaining({ id: 'job-1', name: MODEL_REVIEW_NAME, delivery: { mode: 'none' } })]);
+    expect(store.quietedCrons('ops1')).toEqual(['job-1']);
+  });
+
+  it('one found quiet later is never marked: sent announcing, cut off and made quiet by its owner, or made quiet by hand in a copy restored (HB-1660)', async () => {
+    const { store, provider, runtimeRef, jobs, cut, agent } = await opsWorld();
+    const looked = () => provider.execLog.some((a) => a[0] === 'sh' && a[1] === cronStoreReadShell('hatchabot'));
+    // Its owner can be reached (its console conversation): sent announcing, and cut off. Not looked for.
+    cut.off = true;
+    expect(await syncModelReviewCron({ store, provider }, agent, runtimeRef, 'weekly')).toBe('failed');
+    expect(jobs).toEqual([expect.not.objectContaining({ delivery: expect.anything() })]);
+    expect(looked()).toBe(false);
+    // The owner asks the manager to stop posting it. The next build finds it, with no record of it.
+    jobs[0]!.delivery = { mode: 'none' };
+    cut.off = false;
+    expect(await syncModelReviewCron({ store, provider }, agent, runtimeRef, 'weekly')).toBe('present');
+    expect(store.quietedCrons('ops1')).toEqual([]);
+    // A restore to a copy made before its record, where it is quiet: found again, after the copy.
+    store.matchManagedCronsToCopy('ops1', Date.parse(store.managedCron('ops1', MODEL_REVIEW_NAME)!.at) - 60_000);
+    expect(store.managedCron('ops1', MODEL_REVIEW_NAME)?.afterCopy).toBe(true);
+    expect(await syncModelReviewCron({ store, provider }, agent, runtimeRef, 'weekly')).toBe('present');
+    expect(store.quietedCrons('ops1')).toEqual([]);
+    expect(looked()).toBe(false);
   });
 
   it('off removes the task it made, and leaves alone what it did not make', async () => {

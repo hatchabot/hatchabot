@@ -85,6 +85,27 @@
         ok('a row with nothing to open is not a button', !document.querySelectorAll('#v2ActList .v2actrow')[2].querySelector('button'));
       } finally { delete window.__override['/v1/events']; v2ActOpen.clear(); await v2LoadActivity(true); }
     },
+    backupRestoreOtherAccount: async () => {
+      window.__override['/v1/backups'] = { dir: '/backups', keepDays: 7, run: { status: 'idle' }, backups: [
+        { date: '2026-09-26', hasDb: true, hasKey: true, volumes: [{ name: 'Garden Notes', agentId: 'other-agent' }] }] };
+      window.__answer = {
+        'POST /v1/backups/restore': ['running', 'held'].map(status => ({ status: 202, body: { operation: { id: 'op_other', status } } })),
+        'GET /v1/operations/op_other': [{ status: 404, body: { error: 'Not found' } }],
+      };
+      try {
+        await openAiDlg('backups');
+        window.__promptAnswer = 'Garden Notes';
+        (await until(() => [...document.querySelectorAll('#bkList button')].find(b => b.textContent === 'Restore'))).click();
+        await until(() => document.getElementById('toastBox').textContent.includes('Restore started for “Garden Notes” from 2026-09-26.'));
+        (await until(() => [...document.querySelectorAll('#bkList button')].find(b => b.textContent === 'Restore'))).click();
+        await until(() => /held.*agent.s owner.*Alerts/i.test(document.getElementById('toastBox').textContent));
+        ok('the private operation is not followed', !v2Ops.has('op_other'));
+        await v2OpTick();
+        eq('no owner-only poll', calls('GET', /\/v1\/operations\/op_other$/).length, 0);
+      } finally {
+        aiDlg.close(); window.__promptAnswer = null; window.__answer = {}; delete window.__override['/v1/backups'];
+      }
+    },
     // Recovery readiness (v2.157.0, made-up data): the agent sheet's Recovery row and its guided restore.
     recoveryRow: async () => {
       const ready = { agentId: 'a1', name: 'Homework Helper', hostId: 'h1', status: 'ready', line: 'Recoverable from 2026-10-08 · last drill 2026-10-05 passed',
@@ -93,6 +114,8 @@
         restorable: [{ date: '2026-10-08', sizeBytes: 2048, complete: true, drill: 'passed' }, { date: '2026-10-07', sizeBytes: 1024, complete: false, otherKey: true }] };
       const answer = (over, rest = {}) => ({ agents: [{ ...ready, ...over }], newestSet: '2026-10-08', newestFresh: true, staleDays: 2, canRestore: true, drill: { every: 'off', hours: { from: 5, to: 7 } }, ...rest });
       window.__override['/v1/backups/readiness'] = answer({});
+      // It counts restore POSTs: the restore scenarios before it leave theirs in the log.
+      window.__calls.length = 0;
       try {
         await v2LoadReadiness(true);
         openV2Agent('a1', 'advanced');

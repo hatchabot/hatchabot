@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -14,7 +15,7 @@ const execFileP = promisify(execFile);
 
 /** The id `image` names now (`docker image inspect`), or '' when docker cannot say. */
 export function imageIdNow(docker: string, image: string): Promise<string> {
-  return execFileP(docker, ['image', 'inspect', '--format', '{{.Id}}', image], { timeout: 15_000, killSignal: 'SIGKILL' })
+  return execFileP(docker, ['image', 'inspect', '--format', '{{.Id}}', image], { env: serviceEnvironment(), timeout: 15_000, killSignal: 'SIGKILL' })
     .then((r) => r.stdout.trim(), () => '');
 }
 
@@ -27,10 +28,10 @@ export function imageIdNow(docker: string, image: string): Promise<string> {
  */
 export async function runThrowaway(docker: string, image: string, name: string, runArgs: readonly string[], script: string, timeoutMs: number): Promise<string> {
   try {
-    const { stdout } = await execFileP(docker, ['run', '--rm', '--name', name, ...runArgs, '--entrypoint', 'bash', image, '-c', script], { timeout: timeoutMs, killSignal: 'SIGKILL' });
+    const { stdout } = await execFileP(docker, ['run', '--rm', '--name', name, ...runArgs, '--entrypoint', 'bash', image, '-c', script], { env: serviceEnvironment(), timeout: timeoutMs, killSignal: 'SIGKILL' });
     return stdout;
   } catch (err) {
-    await execFileP(docker, ['rm', '-f', name], { timeout: 15_000, killSignal: 'SIGKILL' }).catch(() => {});
+    await execFileP(docker, ['rm', '-f', name], { env: serviceEnvironment(), timeout: 15_000, killSignal: 'SIGKILL' }).catch(() => {});
     throw err;
   }
 }

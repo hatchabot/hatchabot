@@ -4,7 +4,7 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: act, agentNotices, botOf, editAgentId, editLoaded, loadConnections, loadEditFile, loadPeers, loadSnapshots,
    peerCandidates, peersCurrent, peersLoadedFor, prepareEdit, renderConnections, renderModelPickerForAgent,
-   sourceAsSaved, TEMPLATE_WHY, templateUnfilled, tokenForm */
+   rebuildEmptyHere, sourceAsSaved, TEMPLATE_WHY, templateUnfilled, tokenForm */
 
 // ---- an agent's notices -----------------------------------------------------
 
@@ -86,6 +86,8 @@ function agentNotices(a, opts = {}) {
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
       ${a.rebuildOnStart && a.state === 'STOPPED' ? html`<div class="pair" id="rebuildOnStartNote-${a.id}">🕓 <span class="grow">A change is waiting: it comes up with it the next time it ${a.hibernatedAt ? 'wakes' : 'is started'} (a rebuild, memory kept).</span></div>` : ''}
       ${(a.state === 'FAILED' || a.state === 'STOPPED') && a.stateReason && !opts.skipFailure ? (opts.texts ? html`<div class="reason" ${opts.texts.slot(a.stateReason)}></div>` : html`<div class="reason">${a.stateReason}</div>`) : ''}
+      ${a.dockerHold && !a.dockerHold.emptyHere && v2Mine(a) ? html`<div class="pair" id="dockerHold-${a.id}">🐳 <span class="grow">${a.dockerHold.alone ? "Its volume is not on Hatchabot's Docker, so a Retry here would start it empty. Held until its volume is there. If it is on another Docker that has the other agents' volumes too, set DOCKER_CONTEXT in .env to that context, then restart Hatchabot. If only its volume is there, copy it here with Hatchabot stopped and its container on the other Docker stopped, as Hatchabot's troubleshooting entry for this hold says (docs/troubleshooting/docker-disk-and-memory.md). Otherwise rebuild it here, empty, then restore its newest backup:" : "Held until Hatchabot's Docker has its volume: set DOCKER_CONTEXT in .env to the context that has it, then restart Hatchabot. Only if its data is gone on purpose:"}</span>
+        <button ${onAction('click', 'rebuildEmptyHere', [`${a.id}`, `${a.name ?? ''}`])} title="Set it up again on this Docker with a new, empty volume">Rebuild here, empty…</button></div>` : ''}
       ${botNameNote(a)}
       ${attentionFingerprint(a) && v2Mine(a) ? (attentionCleared(a)
         ? html`<div class="pair sub">🔕 <span class="grow">Cleared from Alerts — it comes back if something new happens.</span><button ${onAction('click', 'clearAttention', [`${a.id}`, false])}>Show again</button></div>`
@@ -155,6 +157,28 @@ async function submitToken(id) {
 async function act(id, action) {
   try { await api(`/v1/agents/${id}/${action}`, { method: 'POST', body: {} }); await refresh(false); }
   catch (e) { toast(e.message); }
+}
+
+/**
+ * "Rebuild here, empty" (HB-1733): an agent held while Hatchabot's Docker has
+ * none of this machine's agents, or by itself while its own volume is not
+ * there (HB-1739), is set up again here with a new, empty volume, on its
+ * owner's yes. Its data, if it is on another Docker, stays there; this agent
+ * does not get it back.
+ */
+async function rebuildEmptyHere(id, name) {
+  // Held by itself, the others' volumes here: the move fits only where those are too; else a copy of its volume (HB-1739 review 1 #3).
+  const where = v2Find(id)?.dockerHold?.alone
+    ? "Its volume is not on Hatchabot's Docker, so its memory is most likely on another Docker, or was removed. If it is on another Docker that has the other agents' volumes too, set DOCKER_CONTEXT in .env to that context and restart Hatchabot instead. If only its volume is there, copy it here instead, with Hatchabot stopped and its container on the other Docker stopped, as Hatchabot's troubleshooting entry for this hold says (docs/troubleshooting/docker-disk-and-memory.md)."
+    : "Hatchabot's Docker has none of this machine's agents, so its memory is most likely on another Docker. If it is on another Docker, set DOCKER_CONTEXT in .env to the context that has it and restart Hatchabot instead.";
+  const then = v2Find(id)?.dockerHold?.alone ? ' Its newest backup can then be restored onto it.' : '';
+  if (!await askConfirm(`Rebuild "${name}" here, empty?\n\n${where}\n\nOnly if its data is gone on purpose: it is set up again here with a new, empty volume, and what it knew is not brought back.${then} If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>), or both answer its bot.`, { yes: 'Rebuild here, empty', danger: true })) return;
+  try {
+    const r = await api(`/v1/agents/${id}/rebuild-empty`, { method: 'POST', body: { confirm: true } });
+    // An archived one is set up when its owner restores it.
+    toast(r?.state === 'ARCHIVED' ? `Restore "${name}" to set it up again here, empty.` : `"${name}" is being set up again here, empty.`);
+    await refresh(false);
+  } catch (e) { toast(e.message); }
 }
 
 const botOf = (a) => (a.deepLink ?? '').replace('https://t.me/', '');

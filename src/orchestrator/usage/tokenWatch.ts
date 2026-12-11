@@ -1,5 +1,6 @@
 import type { Agent } from '../../domain/types.js';
-import type { Store, TokenIncidentRow } from '../../store/store.js';
+import type { Store } from '../../store/store.js';
+import type { TokenIncidentRow, UsageStore } from '../../store/usageStore.js';
 import type { TokenHealthRaw } from './usage.js';
 import { consultPair, incidentConcerns, incidentWords, loopSignals, THRESHOLDS, type LoopSignal } from './tokenHealth.js';
 
@@ -139,7 +140,7 @@ export function incidentMessage(agentName: string | undefined, i: Pick<TokenInci
  * back). Undefined when no loop speaks for it. The spike warning asks this
  * before it sends; budgets and "tell me every $X" do not (the owner set those).
  */
-export function loopCovering(store: Store, agentId: string, now = Date.now()): TokenIncidentRow | undefined {
+export function loopCovering(store: Pick<UsageStore, 'listTokenIncidents'>, agentId: string, now = Date.now()): TokenIncidentRow | undefined {
   const dayAgo = now - 86_400_000;
   return store.listTokenIncidents({ open: true, limit: 2000 })
     .find((i) => incidentConcerns(i, agentId) && (!i.toldAt || Date.parse(i.toldAt) >= dayAgo));

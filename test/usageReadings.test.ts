@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store, tokenRise } from '../src/store/store.js';
@@ -103,7 +104,7 @@ describe('real usage, backfilled (2026-09-28)', () => {
     const { sampleAgentUsage } = await import('../src/orchestrator/usage/sourceUsage.js');
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'k', workspace: { files: {}, configPatch: { agentId: 'k', authMode: 'api-key' } }, env: {} } as never);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'k', workspace: { files: {}, configPatch: { agentId: 'k', authMode: 'api-key' } }, env: {} } as never);
     const now = Date.parse('2026-09-28T12:00:00.000Z');
     // 5,000,000 tokens over the agent's life; 30,000 of them in the last two hours.
     provider.usage.set(runtimeRef, { models: { m: { calls: 3, input: 5_000_000, output: 0, cacheRead: 0, cacheWrite: 0, sessions: 1 } }, sessions: 1, first: 1, last: now - 60_000,
@@ -121,7 +122,7 @@ describe('real usage, backfilled (2026-09-28)', () => {
   it('a reading stores the agent\'s price per token from its own mix of input, output and cache', async () => {
     const store = new Store(new Database(':memory:'));
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a2', slug: 'r', workspace: { files: {}, configPatch: { agentId: 'r', authMode: 'api-key' } }, env: {} } as never);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a2', slug: 'r', workspace: { files: {}, configPatch: { agentId: 'r', authMode: 'api-key' } }, env: {} } as never);
     const { fakeUsage } = await import('./helpers/usageFake.js');
     // 1M cache reads on Opus ($5 in): $0.50, i.e. $0.50 per million.
     provider.usage.set(runtimeRef, fakeUsage([{ model: 'claude-opus-4-8', cacheRead: 1_000_000, at: 1 }]));

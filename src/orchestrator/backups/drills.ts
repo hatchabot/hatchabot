@@ -1,3 +1,4 @@
+import { readSetting, serviceEnvironment } from '../../config/liveSettings.js';
 /**
  * Restore drills (docs/recovery-readiness-design.md): the records
  * scripts/restore-drill.sh writes under <backups>/drills/, the opt-in
@@ -108,8 +109,8 @@ export type DrillEvery = 'off' | 'weekly' | 'daily';
 export const DRILL_EVERY: DrillEvery[] = ['off', 'weekly', 'daily'];
 
 /** HATCHABOT_DRILL_EVERY; anything else is off (automated drills are opt-in). */
-export function drillEvery(env: NodeJS.ProcessEnv = process.env): DrillEvery {
-  const v = (env.HATCHABOT_DRILL_EVERY ?? '').trim().toLowerCase();
+export function drillEvery(env?: NodeJS.ProcessEnv): DrillEvery {
+  const v = (readSetting('HATCHABOT_DRILL_EVERY', env) ?? '').trim().toLowerCase();
   return (DRILL_EVERY as string[]).includes(v) ? (v as DrillEvery) : 'off';
 }
 
@@ -205,7 +206,7 @@ export function startDrill(now: number, trigger: 'app' | 'scheduled', onFinish?:
   try {
     child = spawn('bash', ['-c', 'if command -v nice >/dev/null 2>&1; then exec nice -n 10 bash "$0"; else exec bash "$0"; fi', script], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, HATCHABOT_DRILL_TRIGGER: trigger },
+      env: { ...serviceEnvironment(), HATCHABOT_DRILL_TRIGGER: trigger },
       // Its own process group, so the time limit stops the step it is in too.
       detached: true,
     });
@@ -218,7 +219,7 @@ export function startDrill(now: number, trigger: 'app' | 'scheduled', onFinish?:
   // for ends, and a restore step may take 15 minutes (HB-0368 review). Then,
   // after the trap's time, whatever is left is killed and the run settled.
   const callOff = scriptDeadline(child, killAfterMs, graceMs, {
-    term: () => { lines.push('The drill took longer than 90 minutes and was stopped.'); },
+    term: (reason) => { lines.push(reason === 'shutdown' ? 'The drill was interrupted by a service restart.' : 'The drill took longer than 90 minutes and was stopped.'); },
     stopped: () => {
       if (over) return;
       lines.push('Its clean-up did not finish either, and was stopped: Docker may not be answering. Check it (docker info), then run a drill again.');

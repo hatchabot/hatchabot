@@ -123,7 +123,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the agent was importing the account's old sign-in (a rebuild, a wake or an attach) when it was connected again. The import was recorded as done when it ended, after the new consent, so it counted as current although it carried the old token.
 - **Fix:** upgrade: the import is now dated by when it read the token, so the agent shows as needing a re-attach. Until then, detach the account from the agent and attach it again (or rebuild the agent).
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/google/googleConnections.ts` — `materializeConnection`; `src/store/store.ts` — `markConnectionMaterialized`; `src/api/data/googleRoutes.ts` — `'/v1/connections'`; `src/orchestrator/google/connectionVault.ts` — `stale`
+- **Code:** `src/orchestrator/google/googleConnections.ts` — `materializeConnection`; `src/store/connectionStore.ts` — `markConnectionMaterialized`; `src/api/data/googleRoutes.ts` — `'/v1/connections'`; `src/orchestrator/google/connectionVault.ts` — `stale`
 
 ### An agent's Connections says "None yet" for Google accounts it has
 - **Check:** the agent is running and was signed into the account (it uses it, or Access lists it), and opening its Connections again a little later lists it.
@@ -217,7 +217,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Hatchabot's access stays in a Google Account after its connection was deleted
 - **Symptom:** after deleting a Google connection under Settings → Connections, Hatchabot's app still appears in that Google Account under Security → "Your connections to third-party apps & services".
 - **Check:** the log line `connection.unlinked` shows `revoked: false, keptForOtherAccount: false`. From 2.191.0 on it also shows `tokenLeft: true`, and Hatchabot keeps asking Google; `connection.token_ended` says when it worked, and `connection.revoke_given_up` (with `tries` and `days`) when it stopped. From 2.193.0 on, ⚙ Settings → Connections lists it under "Access still being ended" while Hatchabot asks, and after it stops.
-- **Cause:** Google did not confirm the revoke (no answer, or an error). Before 2.191.0 the token was deleted anyway and the failure forgotten.
+- **Cause:** If startup fails while building snapshots or recovering interrupted image builds, the token and the cleanup request stay queued for the next successful start. Otherwise, Google did not confirm the revoke (no answer, or an error). Before 2.191.0 the token was deleted anyway and the failure forgotten.
 - **Fix:** before upgrading, remove the app's access by hand in the Google Account. After upgrading, Hatchabot retries every ten minutes for at least seven days and a day of tries, then messages you how many times it asked; then remove the access by hand. From 2.193.0 on, ⚙ Settings → Connections also shows it, chat app or not, until you press "Done — I removed it"; before 2.193.0, with no chat app, the log line is the only notice.
 - **Fixed in:** `v2.191.0` (HB-1203, HB-0901); listed on the Connections page from `v2.193.0` (HB-1336).
 - **Code:** `src/orchestrator/google/connectionVault.ts` — `endToken`, `retryCleanups`, `list`, `dismissEnding`; `src/orchestrator/google/googleConnections.ts` — `revokeGoogleToken`
@@ -228,7 +228,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** two removals at the same time each saw the other's connection and kept the grant for it.
 - **Fix:** remove the access by hand in the Google Account.
 - **Fixed in:** `v2.191.0` (HB-0903).
-- **Code:** `src/orchestrator/google/connectionVault.ts` — `remove`, `endToken`; `src/store/store.ts` — `retireConnection`, `connectionClientsOf`
+- **Code:** `src/orchestrator/google/connectionVault.ts` — `remove`, `endToken`; `src/store/connectionStore.ts` — `retireConnection`, `connectionClientsOf`
 
 ### A Google account just connected fails at once with invalid_grant
 - **Symptom:** a Google account shows as connected, but its agents' Gmail or Calendar fail at once with `invalid_grant` ("Token has been expired or revoked").
@@ -268,7 +268,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a revoke still being retried, or one given up, was kept only for the pass, which the page did not read.
 - **Fix:** one still being asked needs nothing: Hatchabot tries again every ten minutes for at least seven days; one whose copy alone is left needs nothing either, as the next pass deletes it. For one given up, remove the access by hand in that Google Account (Security → "Your connections to third-party apps & services"), then press "Done — I removed it". Before upgrading, look for `connection.revoke_given_up` in the log.
 - **Fixed in:** `v2.193.0` (HB-1336).
-- **Code:** `src/orchestrator/google/connectionVault.ts` — `list`, `dismissEnding`, `dropToken`; `src/store/store.ts` — `connectionCleanupsOf`, `giveUpConnectionCleanup`, `dismissGivenUpCleanup`; `src/api/data/googleRoutes.ts` — `'/v1/connections/ending/:id'`; `web/app/connections.js` — `renderConnEnding`, `dismissConnEnding`
+- **Code:** `src/orchestrator/google/connectionVault.ts` — `list`, `dismissEnding`, `dropToken`; `src/store/connectionStore.ts` — `connectionCleanupsOf`, `giveUpConnectionCleanup`, `dismissGivenUpCleanup`; `src/api/data/googleRoutes.ts` — `'/v1/connections/ending/:id'`; `web/app/connections.js` — `renderConnEnding`, `dismissConnEnding`
 
 ### A Google account connected again with another OAuth client keeps its earlier access
 - **Symptom:** after a new OAuth client (of another Google Cloud project) was saved and an account connected again, the account still lists the earlier client's app in its Google Account under Security → "Your connections to third-party apps & services", and agents that had imported its earlier token can still use it.
@@ -276,7 +276,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the revoke of the replaced token was tried once, at the reconnect; a failure was logged and never tried again, as nothing kept the old token or a record of it.
 - **Fix:** before upgrading, remove the earlier client's app by hand in the Google Account (not the one connected now). After upgrading, Hatchabot keeps the old token on record and asks Google again every ten minutes for at least seven days, then messages you which access to remove by hand, and lists it until you press "Done — I removed it".
 - **Fixed in:** `v2.193.0` (HB-1396).
-- **Code:** `src/orchestrator/google/googleClient.ts` — `link`; `src/store/store.ts` — `recordConnectionCleanup`; `src/orchestrator/google/connectionVault.ts` — `retryCleanups`, `endToken`
+- **Code:** `src/orchestrator/google/googleClient.ts` — `link`; `src/store/connectionStore.ts` — `recordConnectionCleanup`; `src/orchestrator/google/connectionVault.ts` — `retryCleanups`, `endToken`
 
 ### After a restore, a Google account deleted since can be used for a moment as the agent starts
 - **Symptom:** after restoring an agent from a backup made before one of its Google accounts was deleted or detached, the agent could use that account for the first seconds after it started again, until it was taken off.

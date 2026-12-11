@@ -144,7 +144,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** every agent's console lives under its own path on one site address, so each one registered OpenClaw's service worker, which caches the console's files (55 MB a build) for offline use and keeps three builds — one copy per agent. A household of agents filled the browser's storage quota for the site, and the draft store (IndexedDB) shares that quota: its write fails after every change, 200 ms later, and the console says so. A private window, or site data blocked for the site, shows the same line for the same reason (no storage at all).
 - **Fix:** upgrade: the proxy answers each console's `sw.js` with a stand-in worker that keeps nothing, deletes the `openclaw-control-*` caches and unregisters itself; a browser cleans up on its next visit to any console. Before the upgrade, or to clear it at once: in Chrome, chrome://settings/content/all → the Hatchabot address → Delete data (or DevTools → Application → Storage → Clear site data); it signs you out and the home screen forgets its console tabs, nothing else. A computer whose disk is nearly full gets a smaller quota from Chrome; make room.
 - **Fixed in:** `v2.166.0`
-- **Code:** `src/api/console/consoleWorkerStub.ts` — `CONSOLE_WORKER_STUB`; `src/api/console/consoleRoutes.ts` — the `'/v1/agents/:id/ui/*'` route answers the worker itself
+- **Code:** `src/api/console/consoleWorkerStub.ts` — `CONSOLE_WORKER_STUB`; `src/api/console/consoleRoutes.ts` — the `'/v1/agents/:id/console-ui/*'` route answers the worker itself
 
 ### The home screen's sort buttons run off the edge of a phone's screen
 - **Check:** on a phone (390 px wide), under the View by pills, the sort buttons (Age, Name, Activity, My order; Cost under View by → Cost) run past the right edge and the last cannot be tapped.
@@ -350,18 +350,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/console/consoleAccess.ts` — `ConsoleAccess`
 
 ### Attaching a file in an agent's console fails at once (415)
-- **Check:** the browser's network tab shows a `POST …/ui/api/chat/media/outgoing` answered `415 Unsupported Media Type` by Hatchabot (not by the agent's gateway).
+- **Check:** the browser's network tab shows a `POST …/console-ui/api/chat/media/outgoing` answered `415 Unsupported Media Type` by Hatchabot (not by the agent's gateway).
 - **Cause:** the body was `multipart/form-data`, which Hatchabot's server refused before the console proxy saw it.
 - **Fix:** upgrade. The proxy takes any body type; every other route keeps its 415.
 - **Fixed in:** `v2.165.0`
-- **Code:** `src/api/routes.ts` — the `'*'` content type parser for the console's `/v1/agents/:id/ui/` routes; `src/api/console/consoleRoutes.ts` — the `/v1/agents/:id/ui/*` route
+- **Code:** `src/api/httpPolicy.ts` — the `'*'` content type parser for the console's `/v1/agents/:id/console-ui/` routes; `src/api/console/consoleRoutes.ts` — the `/v1/agents/:id/console-ui/*` route
 
 ### A web-chat guest could open owner-only parts of an agent's console (session history, downloads, metrics)
 - **Check:** the service log has `console.guest_refused` lines for paths with `\`, `%5c` or a leading `//` after the upgrade; before it, the same requests answered 200. A guest's ordinary chat is unaffected.
 - **Cause:** the console proxy judged a guest's path split on `/`, but the agent's gateway reads it with `new URL()`, which takes `\` (or `%5c`) for `/`, drops tabs and newlines, resolves `..`, and reads a leading `//` as a host name. A path like `/assets/x\..\..\sessions/…/history` passed as a static file and reached an operator-only endpoint with the guest's read + write scopes.
 - **Fix:** upgrade. The proxy refuses any guest path the gateway would read differently from how it was judged, and forwards only the judged path.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/api/console/consoleProxy.ts` — `guestHttpPath`, `guestHttpAllowed`; `src/api/console/consoleRoutes.ts` — the `/v1/agents/:id/ui/*` route
+- **Code:** `src/api/console/consoleProxy.ts` — `guestHttpPath`, `guestHttpAllowed`; `src/api/console/consoleRoutes.ts` — the `/v1/agents/:id/console-ui/*` route
 
 ### An agent's timeline is full of "guest refused" lines with odd method names
 - **Check:** the agent's timeline has many `console.guest_refused` entries from one guest, each naming a different method, and older setup lines are gone.
@@ -492,3 +492,54 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** before upgrading, sending the agent a message puts your last message at the end, and the next opens are quick again. After upgrading, a run is decided at a gap of two minutes, so the read stops an hour past the newest it shows, as for any other chat. Replies in the same words less than two minutes apart are still one run, and are read back to where they began.
 - **Fixed in:** `v2.193.0` (HB-1359).
 - **Code:** `src/orchestrator/conversation/webChat.ts` — `HISTORY_SCRIPT` (`take`, `settle`)
+
+### The console says “Hatchabot cannot show this console”
+
+- **Symptom:** Opening the full console shows this message, including when the agent is running on a runner.
+- **Check:** Reopen the console. If the message persists, have the machine owner check that the exact runtime image is available on the agent's machine and that a runner is online. On the Hatchabot machine, check existing writable shares against the configured database directory, the directory containing the resolved SQLite file, and the console image cache. Include shares above or inside those directories.
+- **Cause:** Hatchabot could not verify the console files for that image, or found a writable agent mount over its data or console folder.
+- **Fix:** Remove any such share and rebuild the agent that mounted it. Restore the exact runtime image on the agent’s machine, or rebuild the agent with a supported image that includes the console and its asset manifest. If the saved copy is damaged, stop Hatchabot and remove that image's directory under `console-images` beside the database. Start Hatchabot and reopen the console to create a fresh copy.
+- **Fixed in:** — (unreleased, HB-0007).
+- **Code:** `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`; `src/orchestrator/console/controlUiCopies.ts` — `ControlUiCopies`.
+
+### After upgrading, the browser shows the previous console or asks you to reopen Hatchabot
+
+- **Check:** Open the console from the Hatchabot home screen. An old bookmark might still show a cached page. Hatchabot may ask you to close all its tabs and app windows.
+- **Cause:** The browser kept an older console page or service worker.
+- **Fix:** Close every tab and installed app window for this Hatchabot address. Open the Hatchabot home address in a fresh tab, launch the console there and update the bookmark. If the home page itself still shows old content, use the browser's developer tools for that site. Under **Application → Service Workers**, unregister entries whose script address is under an agent’s old `/ui/` path. Under **Cache Storage**, delete old `openclaw-control-…` caches. Close all Hatchabot tabs and app windows again before reopening the home address. If you cannot identify the worker, clear site data for that address in browser settings. Clearing site data signs you out and removes local drafts and preferences.
+- **Fixed in:** — (unreleased, HB-0007).
+- **Code:** `web/app/console-workers.js` — `consoleWorkerProblem`; `web/app/console.js` — `openGateway`; `web/app/sheet.js` — `openGuestConsole`.
+
+### A guest's pinned conversations disappear from the sidebar after upgrading
+
+- **Check:** Open the conversation list in the guest chat. Previously pinned conversations still appear there.
+- **Cause:** The browser stores sidebar pins under the console address, which changed in this upgrade.
+- **Fix:** Open each conversation you want to keep in the sidebar and use its pin action again on this browser.
+- **Fixed in:** — (manual recovery for the HB-0007 upgrade). Re-pin once per browser and console.
+- **Code:** `src/api/console/consoleProxy.ts` — `GUEST_VIEW_SCRIPT`.
+
+### Reloading a plugin’s settings opens a plain or unavailable page
+
+- **Check:** Open the plugin’s settings in the owner console and reload. The address ends in the plugin name with an encoded dot.
+- **Cause:** Hatchabot previously read the last part of a dotted plugin name as a file extension.
+- **Fix:** Upgrade Hatchabot and reopen the plugin’s settings.
+- **Fixed in:** — (unreleased, HB-0007).
+- **Code:** `src/api/console/controlUiDocument.ts` — `consoleImageFile`.
+
+### The console says “Hatchabot could not read the console settings”
+
+- **Symptom:** The message appears when opening the full console.
+- **Check:** Reopen the console after a few seconds. Check that the agent and its machine are running if the message persists.
+- **Cause:** Hatchabot could not read valid settings from the agent in time.
+- **Fix:** Wait for the gateway to finish starting, then reopen the console. If it keeps happening, have the owner check the gateway status and logs on the agent’s machine.
+- **Fixed in:** — (unreleased, HB-0007).
+- **Code:** `src/api/console/consoleRelay.ts` — `readConsoleSettings`; `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`.
+
+### A web chat invite was used, but the member still cannot chat
+
+- **Symptom:** the join page reported success, but the person's seat has web chat turned off or is no longer active.
+- **Check:** check the seat in Sharing → Members and confirm that an independent SQLite writer revoked it while the person was redeeming the invite.
+- **Cause:** redemption read the seat before taking SQLite's write lock. Another process could revoke it between that read and the web chat update, leaving the invite spent without granting access.
+- **Fix:** if the person should still have access, give them a fresh web chat invite. The fix puts the seat check, invite claim and seat update in the same write transaction.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/orchestrator/members/invite.ts` — `redeemInvite`

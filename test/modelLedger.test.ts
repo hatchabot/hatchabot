@@ -1,15 +1,14 @@
+import { usageReaderFixture } from './helpers/usageReader.js';
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Store } from '../src/store/store.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { HOUR_FIELDS, USAGE_READER_SCRIPT, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
+import { testWorld } from './helpers/testWorld.js';
+import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import { priceMix } from '../src/domain/modelOptions.js';
 import {
@@ -18,14 +17,6 @@ import {
 } from '../src/orchestrator/usage/modelLedger.js';
 import { Broker, type ApiClient } from '../src/mgmt/broker.js';
 import { PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const MEMBER = 'user-member';
@@ -91,8 +82,7 @@ function baseStore() {
 
 describe('the usage reader keeps each model\'s counts per hour', () => {
   it('buckets calls, tokens, turns, tools and how turns ended; a retried failure is taken back', () => {
-    const base = mkdtempSync(join(tmpdir(), 'hb-ledger-'));
-    const root = join(base, 'agents');
+    const { root, read } = usageReaderFixture();
     mkdirSync(join(root, 'kitchen', 'agent'), { recursive: true });
     const db = new Database(join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite'));
     db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
@@ -116,10 +106,8 @@ describe('the usage reader keeps each model\'s counts per hour', () => {
     put(h2 + 6000, { role: 'user', content: 'x' });
     put(h2 + 7000, { role: 'assistant', model: 'claude-haiku-4-5', stopReason: 'length', usage: u(400), content: [] });
     db.close();
-    const script = USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(root));
-    const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-    expect(r.status, r.stderr).toBe(0);
-    const out = JSON.parse(r.stdout);
+    const { out, code, stderr } = read();
+    expect(code, stderr).toBe(0);
     expect(out.window.hourly).toBe(true);
     const at = (model: string, ms: number) => Object.fromEntries(HOUR_FIELDS.map((f, i) => [f, out.window.models[model].h[hourKey(ms)][i]]));
     expect(at('claude-sonnet-5', h1)).toMatchObject({ calls: 2, input: 300, output: 60, turns: 1, toolTurns: 1, toolCalls: 2, toolFailed: 1, failed: 0 });
@@ -469,16 +457,15 @@ describe('the quality guard\'s switch-back card', () => {
   it('confirming the card switches back, and the ledger says Hatchabot\'s guard did it; no container is read for any of it', async () => {
     const now = Date.now();
     const w = baseStore();
-    const provider = new MockProvider();
-    w.add('a1', 'key', { ref: (await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as any)).runtimeRef });
+    const { provider, f, register } = testWorld({ store: w.store });
+    w.add('a1', 'key', { ref: (await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as any)).runtimeRef });
     w.store.setAgentModel('a1', 'claude-haiku-4-5');
     const t0 = now - 8 * DAY;
     const after: Record<number, Partial<Record<HourField, number>>> = {};
     for (let i = 0; i < 10; i++) after[t0 + HOUR + i * HOUR] = { calls: 1, turns: 1, failed: i < 3 ? 1 : 0 };
     w.store.setModelProfile('a1', profile(now, { 'claude-haiku-4-5': hourly(after) }), iso(now));
     recordChange(w.store, { agentId: 'a1', from: 'claude-opus-4-8', to: 'claude-haiku-4-5', at: iso(t0), by: 'owner', via: 'app', source: 'model' }, t0);
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     // Reading the ledger works the verdict out; it reads no container.
     const execs = provider.execLog.length;
     const ledger = (await f.inject({ method: 'GET', url: '/v1/model-changes', headers: { 'x-hatchabot-owner': OWNER } })).json();
@@ -509,8 +496,8 @@ describe('the quality guard\'s switch-back card', () => {
 
 async function routesWorld() {
   const w = baseStore();
-  const provider = new MockProvider();
-  const ref = async (id: string) => (await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} } as any)).runtimeRef;
+  const { provider, f, register } = testWorld({ store: w.store });
+  const ref = async (id: string) => (await provisionRunning(provider, { agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} } as any)).runtimeRef;
   w.add('a1', 'key', { ref: await ref('a1') });
   w.add('a2', 'key', { ref: await ref('a2') });
   w.add('a3', 'key', { ref: await ref('a3') });
@@ -518,8 +505,7 @@ async function routesWorld() {
   w.store.setAgentModel('a3', 'claude-haiku-4-5');
   const now = Date.now();
   w.store.setModelProfile('a1', profile(now, { 'claude-opus-4-8': hourly({ [now - 2 * DAY]: { calls: 30, input: 1e6, output: 1e5, turns: 12, toolTurns: 4, toolCalls: 6 } }) }), iso(now));
-  const f = Fastify();
-  await registerRoutes(f, { store: w.store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   const call = (method: 'GET' | 'POST' | 'PATCH' | 'PUT', url: string, payload?: object, headers: Record<string, string> = {}) =>
     f.inject({ method, url, headers: { 'x-hatchabot-owner': OWNER, ...headers }, ...(payload ? { payload } : {}) });
   const rows = (agentId: string) => w.store.listModelChanges({ agentId });
@@ -865,12 +851,12 @@ describe('the start-up backfill', () => {
 
   it('runs at start-up, and once hour buckets arrive a backfilled change gets its before from them', async () => {
     const w = seeded();
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    const { f, register } = testWorld({ store: w.store });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     expect(w.store.listModelChanges({ ownerId: OWNER })).toHaveLength(3);
     await f.close();
-    const f2 = Fastify();
-    await registerRoutes(f2, { store: w.store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    const { f: f2, register: registerAgain } = testWorld({ store: w.store });
+    await registerAgain({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     expect(w.store.listModelChanges({ ownerId: OWNER })).toHaveLength(3); // idempotent
     await f2.close();
     const now = T0 + 2 * DAY;

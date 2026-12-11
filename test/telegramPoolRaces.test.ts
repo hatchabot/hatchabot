@@ -1,19 +1,19 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Telegram's spare bots while Telegram is slow to answer: what a bot is
@@ -27,13 +27,6 @@ import { until } from './helpers/until.js';
 const OWNER = 'user-owner';
 const IDLE = TelegramPoolProvisioner.IDLE_NAME;
 afterEach(() => { vi.restoreAllMocks(); });
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`missing ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const gate = () => {
   let open!: () => void;
@@ -102,9 +95,9 @@ function world(poolOpts: { goodbyeWaitMs?: number } = {}) {
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
   /** The real routes over this pool, as the app calls them. */
   const routes = async () => {
-    const f = Fastify();
+    const { f, register } = testWorld({ store, secrets });
     const channel = new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(secrets));
-    await registerRoutes(f, { store, secrets: secrets as never, providers: new Map([['mock', new MockProvider()]]), channel, oauthFetch: fetchImpl } as never);
+    await register({ channel, oauthFetch: fetchImpl });
     const inject = (method: string, url: string, payload?: unknown) =>
       f.inject({ method: method as never, url, headers: { 'x-hatchabot-owner': OWNER }, payload: payload as never });
     return { f, inject, channel };
@@ -420,12 +413,12 @@ describe('a restart while a farewell goes out (HB-1048 review)', () => {
       w.store.setAgentRuntimeRef('a1', runtimeRef);
       const channel = new CompositeTelegramProvisioner(w.pool, new TelegramManualProvisioner(w.secrets));
       const g = w.hold('sendMessage', token);
-      void archiveAgent({ store: w.store, secrets: w.secrets, provider, channel, log: () => {} }, 'a1').catch(() => {});
+      void archiveAgent({ store: w.store, operations: quietOperations(w.store), secrets: w.secrets, provider, channel, log: () => {} }, 'a1').catch(() => {});
       await g.reached;
       // The process ends here, the farewell on its way. The next one finishes what it began.
       clearBusy('a1');
       const next = restarted(w);
-      await resumeOperations({ store: w.store, secrets: w.secrets, channel: next.channel, providerForHost: () => provider, sleep: async () => {} });
+      await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: next.channel, providerForHost: () => provider, sleep: async () => {} });
       expect(w.store.listOperations(['a1'])[0]).toMatchObject({ kind: 'archive', status: 'succeeded' });
       expect(w.store.getAgent('a1')?.state).toBe('ARCHIVED');
       expect(w.store.getChannelForAgent('a1')).toBeUndefined();
@@ -485,8 +478,8 @@ describe('a release run again after a restart (HB-1267)', () => {
     expect(w.store.getChannelForAgent('a1')?.accountId).toBe('mealplannerbot');
     // The next process; the owner presses Delete again.
     const pool = nextPool(w);
-    const f = Fastify();
-    await registerRoutes(f, { store: new Store(w.db), secrets: w.secrets as never, providers: new Map([['mock', new MockProvider()]]), channel: new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(w.secrets)), oauthFetch: w.fetchImpl } as never);
+    const { f, register } = testWorld({ db: w.db, secrets: w.secrets });
+    await register({ channel: new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(w.secrets)), oauthFetch: w.fetchImpl });
     try {
       const again = await f.inject({ method: 'DELETE', url: '/v1/agents/a1', headers: { 'x-hatchabot-owner': OWNER } });
       expect(again.statusCode, again.body).toBe(200);
@@ -551,8 +544,8 @@ describe('a bot a restart left free in the pool while its agent\'s row still nam
     // The next process.
     newBootForTests();
     const pool = new TelegramPoolProvisioner(w.db, w.secrets, { fetchImpl: w.fetchImpl, renameBackoffMs: [], sleep: async () => {} });
-    const f = Fastify();
-    await registerRoutes(f, { store: new Store(w.db), secrets: w.secrets as never, providers: new Map([['mock', new MockProvider()]]), channel: new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(w.secrets)), oauthFetch: w.fetchImpl } as never);
+    const { f, register } = testWorld({ db: w.db, secrets: w.secrets });
+    await register({ channel: new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(w.secrets)), oauthFetch: w.fetchImpl });
     const inject = (method: string, url: string, payload?: unknown) => f.inject({ method: method as never, url, headers: { 'x-hatchabot-owner': OWNER }, payload: payload as never });
     const sentBefore = w.sent.length;
     /** a1's bot as it was: its name, nobody told anything, not leased, its token kept, no idle name queued. */
@@ -670,7 +663,7 @@ describe('a bot found to be another agent\'s after it was leased (HB-1263 review
   it('a create that finds it so fails holding no lease: its Retry is not stuck on the same one', async () => {
     const w = await takenAsLeased();
     const channel = new CompositeTelegramProvisioner(w.pool, new TelegramManualProvisioner(w.secrets));
-    const create = () => runProvisionSteps({ store: w.store, secrets: w.secrets, provider: new MockProvider(), channel, sleep: async () => {}, log: () => {} }, 'a2');
+    const create = () => runProvisionSteps({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: new MockProvider(), channel, sleep: async () => {}, log: () => {} }, 'a2');
     const failed = await create();
     expect(failed.agent.state).toBe('FAILED');
     expect(failed.agent.stateReason ?? '').toMatch(/already belongs to "Soccer Schedule"/);
@@ -682,6 +675,16 @@ describe('a bot found to be another agent\'s after it was leased (HB-1263 review
     expect(retried.setupRequired).toBeDefined();
     expect(retried.agent.state).toBe('PROVISIONING');
     expect(w.pool.list().find((b) => b.username === 'sparebot')?.leasedTo).toBeUndefined();
+  });
+
+  it('a create that finds it another account\'s agent\'s says so without that agent\'s name (HB-1744 review)', async () => {
+    const w = await takenAsLeased();
+    w.store.rawDb().prepare(`UPDATE agents SET owner_id = 'user-other' WHERE id = 'a4'`).run();
+    const channel = new CompositeTelegramProvisioner(w.pool, new TelegramManualProvisioner(w.secrets));
+    const failed = await runProvisionSteps({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: new MockProvider(), channel, sleep: async () => {}, log: () => {} }, 'a2');
+    expect(failed.agent.state).toBe('FAILED');
+    expect(failed.agent.stateReason ?? '').toMatch(/@sparebot already belongs to another agent on this machine\./);
+    expect(failed.agent.stateReason ?? '').not.toMatch(/Soccer Schedule/);
   });
 
   it('a Change bot whose pasted token is another agent\'s bot leaves that agent\'s stored token alone', async () => {

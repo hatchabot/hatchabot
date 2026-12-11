@@ -1,10 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify, { type RouteOptions } from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import type { RouteOptions } from 'fastify';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * A body is read only as far as its route can use it (HB-1688). The parsers for
@@ -13,20 +12,12 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * the routes open before sign-in among them. Now the routes that take a file
  * say so, and every other route reads Fastify's megabyte.
  */
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const AS = { 'x-hatchabot-owner': OWNER };
 const MB = 1024 * 1024;
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { db, store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({
@@ -40,14 +31,11 @@ async function world() {
   } as any);
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.setAgentState('a1', 'RUNNING');
-  const f = Fastify();
   const routes: RouteOptions[] = [];
   f.addHook('onRoute', (r) => { routes.push(r); });
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-  });
-  return { f, routes };
+  await register();
+  onTestFinished(() => f.close());
+  return { db, f, routes };
 }
 
 describe('a body is read only as far as its route can use it (HB-1688)', () => {
@@ -68,7 +56,7 @@ describe('a body is read only as far as its route can use it (HB-1688)', () => {
   }, 60_000);
 
   it('the routes that take a file still read one: an upload, an import, a restore and the console', async () => {
-    const { f } = await world();
+    const { db, f } = await world();
     const big = Buffer.alloc(2 * MB, 0x41);
     const sent = async (method: 'PUT' | 'POST', url: string, type = 'application/octet-stream') => {
       const res = await f.inject({ method, url, headers: { ...AS, 'content-type': type }, payload: big });
@@ -80,17 +68,36 @@ describe('a body is read only as far as its route can use it (HB-1688)', () => {
     expect(await sent('POST', '/v1/agents/import')).toEqual(notAnExport);
     expect(await sent('POST', '/v1/agents/restore')).toEqual(notAnExport);
     expect(await sent('POST', '/v1/agents/import', 'application/vnd.hatchabot.import')).toEqual([400, { error: 'Malformed setup values.' }]);
-    const noGateway = [404, { error: 'No debug gateway for this agent.' }];
-    expect(await sent('POST', '/v1/agents/a1/ui/api/upload', 'multipart/form-data; boundary=x')).toEqual(noGateway);
-    expect(await sent('POST', '/v1/agents/a1/ui/api/upload')).toEqual(noGateway);
+    const bodies: Buffer[] = [];
+    const gateway = createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== '/api/upload') {
+        res.writeHead(404).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        bodies.push(Buffer.concat(chunks));
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ upload: bodies.length }));
+      });
+    });
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    onTestFinished(() => gateway[Symbol.asyncDispose]());
+    const { port } = gateway.address() as AddressInfo;
+    db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(port, 'test-gateway', 'a1');
+    expect(await sent('POST', '/v1/agents/a1/console-ui/api/upload', 'multipart/form-data; boundary=x')).toEqual([200, { upload: 1 }]);
+    expect(await sent('POST', '/v1/agents/a1/console-ui/api/upload')).toEqual([200, { upload: 2 }]);
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) expect(body.equals(big)).toBe(true);
   }, 60_000);
 
   it('only those routes read more than the megabyte: a new one is named here', async () => {
     const { f, routes } = await world();
     const more = routes.filter((r) => r.bodyLimit !== undefined).map((r) => `${[r.method].flat().length > 1 ? 'ALL' : r.method} ${r.url}`);
     expect([...new Set(more)].sort()).toEqual([
-      'ALL /v1/agents/:id/ui',
-      'ALL /v1/agents/:id/ui/*',
+      'ALL /v1/agents/:id/console-ui',
+      'ALL /v1/agents/:id/console-ui/*',
       'POST /v1/agents/import',
       'POST /v1/agents/restore',
       'PUT /v1/agents/:id/fs/file',

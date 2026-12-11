@@ -1,32 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { until } from './helpers/until.js';
 
 // Runtime tab (v1.2.0): fleet image inventory, promote, base build, classes
 // carrying an image, and the 🧪 trial flag.
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world(buildBase?: (o: { version?: string; candidate: boolean; logPath: string; engine?: 'none' }) => Promise<{ ok: boolean; error?: string }>) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld();
   provider.tags = [
     { tag: 'hatchabot-runtime:latest', imageId: 'img-A' },
     { tag: 'hatchabot-runtime:2026.7.1-2', imageId: 'img-A' },
@@ -41,8 +29,7 @@ async function world(buildBase?: (o: { version?: string; candidate: boolean; log
     store.insertAgent({ id, ownerId: OWNER, name, slug: name.toLowerCase(), state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
     store.setAgentRuntimeRef(id, runtimeRef); store.setAgentState(id, 'RUNNING');
   }
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
   return { store, provider, f };
 }
 
@@ -212,7 +199,7 @@ case "$1" in
 esac
 `);
     chmodSync(stub, 0o755);
-    return { provider: new LocalDockerProvider({ docker: stub }), done: () => rmSync(dir, { recursive: true, force: true }) };
+    return { provider: new LocalDockerProvider({ volumeEvent: () => {}, docker: stub }), done: () => rmSync(dir, { recursive: true, force: true }) };
   };
   it('matches long container image ids to the short ones of `docker images`, and leaves out untagged images', async () => {
     const { provider, done } = stubbed(`printf '/hatchabot-one|sha256:aaaaaaaaaaaa0000|exited\\n'`);

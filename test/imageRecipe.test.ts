@@ -307,7 +307,7 @@ if (a[0] !== 'image' || a[1] !== 'inspect' || a[2] !== '--format' || a[3] !== ${
 if (a[4] === 'hatchabot-runtime-check:gone') { process.stderr.write('Error: No such image: hatchabot-runtime-check:gone\\n'); process.exit(1); }
 console.log(a[4] === 'hatchabot-runtime-check:garbled' ? 'node' : JSON.stringify(['sha256:0d0d', 'node', [${JSON.stringify(`sha256:${'a'.repeat(64)}`)}], { 'org.hatchabot.derived': 'media' }]));
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker, image: 'hatchabot-runtime:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'hatchabot-runtime:latest' });
     expect(await p.inspectImage('hatchabot-runtime-check:derived-media')).toEqual({ id: 'sha256:0d0d', user: 'node', layers: [L], labels: { 'org.hatchabot.derived': 'media' } });
     await expect(p.inspectImage('hatchabot-runtime-check:gone')).rejects.toMatchObject({ userMessage: 'Docker could not say what hatchabot-runtime-check:gone is: Error: No such image: hatchabot-runtime-check:gone' });
     await expect(p.inspectImage('hatchabot-runtime-check:garbled')).rejects.toMatchObject({ userMessage: "Docker's answer about hatchabot-runtime-check:garbled could not be read." });
@@ -422,7 +422,7 @@ if (a[0] === 'images') {
   ${o.inspect === 'one gone' ? "fail('Error: No such image: 0e0e0e0e0e0e');" : `console.log(${JSON.stringify(`sha256:0e0e0e0e0e0e0000|2026.9.5|||${o.built ? built('["sha256:short"]', '{"org.hatchabot.build-inputs":"","org.hatchabot.derived":7}', { User: 'node', Env: 'PATH=/bin' }) : ''}`)});`}
 }
 `, { mode: 0o755 });
-    return new LocalDockerProvider({ docker, image: 'hatchabot-runtime:latest' });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'hatchabot-runtime:latest' });
   }
   const derived = { name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:2026.9.6-plus-ffmpeg', dockerfile: 'RUN true', status: 'READY' } as any;
   const byTag = (t: string) => (t === derived.tag ? derived : undefined);

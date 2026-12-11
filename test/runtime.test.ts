@@ -1,18 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { parseDistTags } from '../src/openclaw/npmVersion.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
@@ -27,13 +15,9 @@ describe('parseDistTags', () => {
 });
 
 async function world(tags: { latest?: string; extendedStable?: string }) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider(); // currentImageInfo → openclawVersion 'mock'
+  const { store, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
+  await register({
     openclawDistTags: async () => tags,
   });
   return f;

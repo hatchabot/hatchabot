@@ -1,5 +1,12 @@
 import { defaultLabel, type SnapshotReason } from '../files/snapshots.js';
 
+/** A setup or a rebuild refused before it made the agent's volume (HB-1733, HB-1739): why, by its `why`. */
+function heldLabel(what: 'setup' | 'rebuild', why: unknown): string {
+  if (why === 'volume') return `${what} refused: its volume is not on Hatchabot's Docker, so a ${what} would make an empty one under its name there (its reason says how to go on)`;
+  if (why === 'unanswered') return `${what} refused: Hatchabot's Docker did not answer whether its volume is there, so nothing was made (its reason says how to go on)`;
+  return `${what} refused: Hatchabot's Docker has none of this machine's agents, so a ${what} would make an empty volume under its name there (its reason says how to go on)`;
+}
+
 /**
  * The agent's event trail (store.recordEvent, the `trace` in routes) in plain
  * words: what a step means to the person watching a card say REBUILDING.
@@ -66,6 +73,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'rebuild.on_wake': (d) => `rebuilt on waking, to apply a change that was waiting: ${String(d.why ?? '')}`.trim(),
   'rebuild.auto': (d) => (d.level === 'age' && Array.isArray(d.reasons) && d.reasons[0] ? `rebuilt by the machine on its own: ${String(d.reasons[0])}` : 'rebuilt by the machine on its own'),
   'provision.failed': (d) => `setup failed: ${String(d.reason ?? d.error ?? '')}`.trim(),
+  'provision.held': (d) => heldLabel('setup', d.why),
+  'setup.purge_marked': 'marked at the start as a first setup that failed, its volume purged: its Retry sets it up again',
+  'rebuild.held': (d) => heldLabel('rebuild', d.why),
   'embed.baked_instead': (d) => `built on its own memory engine — ${String(d.why ?? '')}`,
   'embed.forced_shared': 'its image has no memory engine: using the shared service',
   'embed.engineless_refused': 'its image has no memory engine and the shared service is unavailable',
@@ -95,6 +105,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'channel.detached': (d) => `${String(d.kind ?? 'a channel')} removed${Number(d.told) ? ` — ${d.told} told` : ''}`,
   'channel.swapped': (d) => `${String(d.kind ?? 'telegram')} bot changed: ${String(d.from ?? '?')} → ${String(d.to ?? '?')}${Number(d.told) ? ` — ${d.told} told where to find it` : ''}`,
   'channel.park_failed': (d) => `${String(d.kind ?? 'discord')} bot could not be parked; its token was discarded`,
+  'channel.spare_left': (d) => `its ${String(d.kind ?? 'discord')} bot is also parked as someone else's spare: that spare was left in the pool as it was`,
   'channel.recycle_failed': 'the bot could not be parked in the pool; its token was discarded',
   'channel.allowlist_scrubbed': (d) => `${String(d.kind ?? 'channel')}: everyone it had admitted was forgotten${Number(d.removed) ? ` (${d.removed})` : ''}`,
   'channel.allowlist_scrub_failed': (d) => `${String(d.kind ?? 'channel')}: its old approvals could not be cleared — the rebuild writes the list afresh`,
@@ -159,7 +170,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'invite.waiting_unread': 'a join to a sleeping agent could not learn from Telegram everyone who had written to its bot (no answer, or more waiting than one look shows): its window lets in the first message, as before',
   'invite.knock_window_failed': (d) => `an invite's half hour for a knock did not open: the door ${d.result === 'failed' ? 'could not be written' : 'has no such app in its container'}`,
   'agent.exported': 'exported',
-  'bot.not_parked': 'its bot was left to the downloaded copy: not parked in the pool, nor freed for the next agent',
+  'bot.not_parked': (d) => d.why === 'held'
+    ? "its bot was not parked in the pool, nor freed for the next agent: Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on that bot from the other Docker"
+    : 'its bot was left to the downloaded copy: not parked in the pool, nor freed for the next agent',
   'bot.retire_failed': (d) => `its bot ${d.accountId ? `@${String(d.accountId)} ` : ''}could not be taken out of the pool, so it stays held: ${String(d.error ?? '')}`.trim(),
   'import.folders_not_here': (d) => `imported without ${Array.isArray(d.folders) ? d.folders.length : 'its'} folder(s) this machine does not have`,
   'import.repos_refused': (d) => `imported without ${Array.isArray(d.names) ? d.names.length : 'its'} repo(s) whose folder name or address is not allowed`,
@@ -216,10 +229,36 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'app.public_url_written': (d) => `links now use ${String(d.url ?? 'the new address')}`,
   'archive.recycle_failed': 'its bot could not go back to the pool; the token was discarded',
   'auth.family_accounts_on': 'family accounts turned on',
+  // Whether a request from this machine's loopback is someone at the machine waits for Docker to say (HB-1720).
+  'signin.loopback_waiting': (d) => d.holding
+    ? "Hatchabot waits for Docker to answer before it starts: sign-in is off, and until Docker says what it is, an agent on this machine's loopback could pass for the owner"
+    : "Docker has not answered: until it does, nobody on this machine's loopback counts as being on the machine (the first account asks for the setup code)",
+  'signin.loopback_known': (d) => d.remote
+    ? `Docker answered${d.rootless ? ' (rootless)' : d.desktop ? ' (Docker Desktop)' : ''}: its agents reach this machine's loopback, so nobody there counts as being on the machine`
+    : "Docker answered (neither rootless nor Docker Desktop): this machine's loopback counts as being on the machine",
+  'signin.loopback_read_failed': "asking Docker what it is failed: nobody on this machine's loopback counts as being on the machine",
+  // The Docker the start judged is the one every later docker call goes to (HB-1724), and later starts stay on it (HB-1732).
+  'docker.context_pinned': (d) => `every docker call goes to the Docker context "${String(d.context ?? '')}", ${d.recorded ? `the one its last start wrote down${d.unchecked ? ` (the docker client did not say whether it still has it: ${String(d.unchecked)})` : ''}` : `the one current ${d.late ? 'when Docker was next asked what it is' : 'at the start'}`}; its commands and the nightly backup go there too, and later starts stay on it until DOCKER_CONTEXT in .env names another`,
+  'docker.context_unpinned': "the docker client named no current context, so docker calls follow whichever one is current when each is made (opening Docker Desktop on Linux can move them): it is asked again with each read of what Docker is, until Docker has answered",
+  'docker.context_record_withheld': (d) => `the Docker on the context "${String(d.context ?? '')}" this start went to has none of the ${String(d.agents ?? '')} agents of this machine the database names, neither container nor volume, so it is not written down: this run goes there, and the next start looks again. Hatchabot holds the agents until their Docker is the one it runs on: set DOCKER_CONTEXT=<the context that has them> in .env and restart Hatchabot (hatchabot doctor helps find it)`,
+  'docker.context_kept': (d) => `Hatchabot stays on the Docker context "${String(d.context ?? '')}" its last start wrote down, while the docker CLI's current context is "${String(d.current ?? '')}": to move Hatchabot there, set DOCKER_CONTEXT=${String(d.current ?? '')} in .env and restart it (its agents' containers and volumes stay where they were made; hatchabot doctor says whether volumes by their names are on "${String(d.context ?? '')}")`,
+  'docker.context_record_unusable': (d) => `${d.context ? `the record of the Docker context its last start wrote down names "${String(d.context)}", which` : 'the record of the Docker context its last start wrote down'} cannot be used (${String(d.error ?? '')}): this start goes to the docker CLI's current context instead, and writes it down in its place`,
+  // A context gone for now, perhaps back later (a Docker app not started yet): this run only (HB-1732 review).
+  'docker.context_recorded_missing': (d) => `the Docker context "${String(d.context ?? '')}" its last start wrote down is not in the docker client now (${String(d.error ?? '')}): ${d.late ? 'the calls move' : 'this run goes'} to the docker CLI's current context instead, and the record is kept, so this run goes back to "${String(d.context ?? '')}" once the client has it again and a read on the current one does not answer, and a later start goes back to it; if it is gone for good, set DOCKER_CONTEXT=<the context to use> in .env and restart Hatchabot`,
+  'docker.context_unrecorded': (d) => {
+    const what = d.error !== undefined
+      ? `the Docker context could not be written down for Hatchabot's commands and the nightly backup (${String(d.error)})`
+      : 'Hatchabot pinned no Docker context';
+    return d.removeError !== undefined
+      ? `${what}, and the record an earlier start left (${String(d.record ?? '')}) could not be removed (${String(d.removeError)}): its commands and the nightly backup go to ${d.kept ? `the context "${String(d.kept)}" it names` : 'what it names'}, which may not be the service's, until it is removed by hand or DOCKER_CONTEXT is set in .env`
+      : `${what}: its commands and the nightly backup follow the docker CLI's current context, or DOCKER_CONTEXT in .env`;
+  },
   'channel.provisioned': (d) => `${String(d.kind ?? 'its bot')} set up`,
   'claim.approve_failed': (d) => `letting someone in failed: ${String(d.error ?? '')}`.trim(),
   'claim.bound': 'its owner linked from the first message',
   'claim.read_failed': 'waiting for a first message: its pairing requests could not be read; trying again',
+  'runtime.env_left_out': (d) => `built without its variable ${String(d.names ?? '')}: a value with a line break under that name would be a setting of the docker client that builds it, not only the agent's. Put it on one line, or give it another name, under Advanced → Extra credentials`,
+  'agent.import_env_left_out': (d) => `imported without its variable ${String(d.names ?? '')}: a value with a line break under that name would be a setting of the docker client that builds it. Add it again on one line, or under another name, under Advanced → Extra credentials`,
   'volume.writers_unlisted': (d) => `before a write to its files, the copies that might still be writing there could not be listed; written anyway: ${String(d.error ?? '')}`.trim(),
   'claim.window_abandoned': (d) => (d.reason === 'open-to-anyone'
     ? 'the first-contact window ended: the agent was down past the hour a window open to anyone may last. Once it is up, open a new one (That\'s me, or Let them in again under Members)'
@@ -376,6 +415,10 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'move.source_cleanup_failed': 'the old copy could not be removed',
   'move.source_restart_failed': 'did not restart on the old host after the failed move',
   'ops.door_unavailable': 'the manager\'s door was not reachable',
+  'ops.door_waiting': "the manager's door is waiting for Docker to answer",
+  'ops.door_wait_ended': (d) => d.opened
+    ? "the manager's door opened once Docker answered"
+    : "the manager's door stopped waiting for Docker: Hatchabot stopped",
   'ops.mcp_error': 'a manager tool call failed',
   'ops.peer_refused': 'a peer was refused at the door',
   'ops.proxy_busy': 'the door was busy',
@@ -397,6 +440,12 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'rebuild_hook.error': 'its rebuild hook failed',
   'rebuild_hook.failed': 'its rebuild hook failed',
   'rebuild_hook.ran': 'its rebuild hook ran',
+  'reconcile.docker_held': (d) => `held: Hatchabot's Docker${d.context ? ` (the docker context "${String(d.context)}")` : ''} has none of this machine's ${String(d.agents ?? '')} agents, neither container nor volume, so they are likely on another Docker. Retry, Start and Rebuild wait, so that no empty volume is made under its name; set DOCKER_CONTEXT=<the context that has them> in .env, then restart Hatchabot`,
+  'docker.empty_here': "its owner chose \"Rebuild here, empty\": its next setup or rebuild makes a new, empty volume on Hatchabot's Docker, where it had none",
+  'reconcile.volume_held': (d) => `held: its volume is not on Hatchabot's Docker${d.context ? ` (the docker context "${String(d.context)}")` : ''}, while ${String(d.there ?? 'other')} of this machine's agents' volumes are, so a Retry would start it empty. Retry, Start and Rebuild wait until its volume is there; its reason says the move, and "Rebuild here, empty" for one whose data is gone on purpose`,
+  'reconcile.docker_released': (d) => d.why === 'not on this machine'
+    ? "no longer held: it is not one of this machine's agents now (moved to a runner, or deleted)"
+    : 'its volume is on Hatchabot\'s Docker again: no longer held',
   'reconcile.error': 'the state check hit an error',
   'reconcile.host_unreachable': 'its host could not be reached',
   'reconcile.interrupted': 'the state check was interrupted',

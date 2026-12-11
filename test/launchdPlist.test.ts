@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
 
 /**
@@ -14,49 +14,44 @@ import { scriptEnv } from './helpers/scriptEnv.js';
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-const decode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-
-/** Every <string> in the file, decoded — after checking nothing in it is raw markup. */
-function strings(xml: string): string[] {
-  // Outside the declarations, an & always starts an entity; text holds no < or >.
-  const body = xml.slice(xml.indexOf('<plist'));
-  expect(body.match(/&(?!(amp|lt|gt|quot|apos);)/g), body).toBeNull();
-  const out: string[] = [];
-  for (const m of body.matchAll(/<string>([^<]*)<\/string>/g)) out.push(decode(m[1]!));
-  // Every element is a known one: nothing from the path opened a tag.
-  for (const tag of body.matchAll(/<\/?([A-Za-z]+)/g)) expect(['plist', 'dict', 'key', 'string', 'array', 'true', 'integer']).toContain(tag[1]);
-  return out;
-}
-
 describe('launchd jobs for a checkout path with & < > quotes, $ and spaces (#227)', () => {
   it('both jobs are well-formed, name the path exactly, and run in it', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-plist-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home);
-    const repo = join(root, `Audit & Demo <"it's"> $HOME \`x\``, 'hatchabot');
-    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
-    mkdirSync(join(repo, 'scripts'));
+    const repo = join(root, `Audit & Demo #2? <"it's"> $HOME \`x\``, 'hatchabot');
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    const bin = join(root, 'node & co', 'bin');
+    mkdirSync(bin, { recursive: true });
     writeFileSync(join(repo, '.env'), 'GREETING=hello\n');
     // Stand-ins for the jobs: they say where they run and what .env gave them.
-    for (const f of [join(repo, 'node_modules', '.bin', 'tsx'), join(repo, 'scripts', 'backup-volumes.sh')]) {
-      writeFileSync(f, '#!/bin/sh\nprintf "%s|%s" "$PWD" "$GREETING"\n', { mode: 0o755 });
+    for (const f of [join(bin, 'node'), join(repo, 'scripts', 'backup-volumes.sh')]) {
+      const signal = f === join(bin, 'node') ? 'kill -TERM "$$"' : '';
+      writeFileSync(f, '#!/bin/sh\nprintf "%s\\n" "$$" "$PWD" "$GREETING" "$@"\n' + signal, { mode: 0o755 });
     }
-    const env = scriptEnv(home, '/usr/bin:/bin');
-    const jobPath = `/opt/node & co/bin:/usr/bin:/bin`;
+    const env = scriptEnv(home, `${dirname(process.execPath)}:/usr/bin:/bin`);
+    const jobPath = `${bin}:/usr/bin:/bin`;
     for (const [kind, log] of [['service', 'server.log'], ['backup', 'backup.log']] as const) {
       const r = spawnSync('bash', [resolve('scripts/launchd-plist.sh'), kind, repo, jobPath], { encoding: 'utf8', env });
       expect(r.status, r.stderr).toBe(0);
-      const s = strings(r.stdout);
-      expect(s).toContain(`${repo}/data/${log}`);
-      expect(s).toContain(jobPath);
-      const args = s.slice(s.indexOf('/bin/bash'), s.indexOf('/bin/bash') + 5);
-      expect(args[1]).toBe('-c');
-      expect(args[4]).toBe(repo);
-      // What launchd would run: bash -c <command> hatchabot <repo>.
-      const ran = spawnSync('bash', ['-c', args[2]!, args[3]!, args[4]!], { encoding: 'utf8', env, cwd: root });
-      expect(ran.stdout, ran.stderr).toBe(`${repo}|hello`);
-      // install.sh and uninstall.sh read the install dir back out of it.
       const plist = join(root, `${kind}.plist`);
       writeFileSync(plist, r.stdout);
+      const decoded = spawnSync('python3', ['-I', '-c',
+        'import json, pathlib, plistlib, sys; print(json.dumps(plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())))', plist],
+        { env, encoding: 'utf8', timeout: 5000 });
+      expect(decoded.error).toBeUndefined();
+      expect(decoded.status, decoded.stderr).toBe(0);
+      const plistJob = JSON.parse(decoded.stdout);
+      expect(plistJob.StandardOutPath).toBe(`${repo}/data/${log}`);
+      expect(plistJob.StandardErrorPath).toBe(`${repo}/data/${log}`);
+      expect(plistJob.EnvironmentVariables.PATH).toBe(jobPath);
+      const [command, ...args] = plistJob.ProgramArguments as string[];
+      expect(command).toBe('/bin/bash');
+      const ran = spawnSync(command!, args, { encoding: 'utf8', env: { HOME: home, ...plistJob.EnvironmentVariables }, cwd: root });
+      const expectedArgs = kind === 'service' ? ['--import', './node_modules/tsx/dist/loader.mjs', 'src/index.ts'] : [];
+      expect(ran.stdout.trimEnd().split('\n')).toEqual([String(ran.pid), repo, 'hello', ...expectedArgs]);
+      if (kind === 'service') expect(ran.signal).toBe('SIGTERM');
+      else expect(ran.status, ran.stderr).toBe(0);
+      // install.sh and uninstall.sh read the install dir back out of it.
       for (const script of ['install.sh', 'scripts/uninstall.sh']) {
         const src = readFileSync(script, 'utf8');
         const fn = src.slice(src.indexOf('plist_dir() {'), src.indexOf('\n}\n', src.indexOf('plist_dir() {')) + 2);

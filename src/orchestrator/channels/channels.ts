@@ -1,3 +1,4 @@
+import { stopEach } from '../../util/appShutdown.js';
 import { createBotChanges, type BotChanges, type BotChangesDeps } from './botChanges.js';
 import { createChatBots, type ChatBots, type ChatBotsDeps } from './chatBots.js';
 import { createKnocks, type Knocks, type KnocksDeps } from './knocks.js';
@@ -51,14 +52,14 @@ export interface Channels {
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export type ChannelsDeps = ChatBotsDeps & KnocksDeps & BotChangesDeps & SpareBotsDeps & PairingDeps;
 
-export function createChannels(deps: ChannelsDeps): Channels {
-  const bots = createChatBots(deps);
+export function createChannels(deps: ChannelsDeps, connectors?: Pick<ChatBots, 'connectorFor' | 'connectorList'>): Channels {
+  const bots = createChatBots(deps, connectors);
   const knocks = createKnocks(deps);
   const changes = createBotChanges(deps, bots);
   const spares = createSpareBots(deps, bots);
   const pairing = createPairingChanges(deps, knocks);
   return {
     bots, knocks, changes, spares, pairing,
-    stop: () => { bots.stop(); knocks.stop(); },
+    stop: () => { stopEach(() => bots.stop(), () => knocks.stop()); },
   };
 }

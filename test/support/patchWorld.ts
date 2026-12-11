@@ -1,8 +1,9 @@
 /**
  * The harness of the tests that pin PATCH /v1/agents/:id (HB-0825): what it
  * refuses and in which order, and the order of what a change does. The real
- * routes over an in-memory store and a MockProvider, as test/support/world.ts
- * makes them, with three more things a test of this route needs:
+ * routes over an in-memory store and a MockProvider, made by the test world's
+ * builder (test/helpers/testWorld.ts) as test/support/world.ts makes them,
+ * with three more things a test of this route needs:
  *  - a Slack connector of its own, so a rename reaches a bot of each kind;
  *  - a Telegram channel whose pool can rename a pool bot;
  *  - a log (`log`) of every write the route makes, in the order it makes
@@ -19,14 +20,12 @@
  *
  * The data is made up.
  */
-import Fastify from 'fastify';
-import Database from 'better-sqlite3';
 import { vi } from 'vitest';
-import { Store } from '../../src/store/store.js';
+import type { Store } from '../../src/store/store.js';
 import { MockProvider } from '../../src/providers/mockProvider.js';
-import { registerRoutes } from '../../src/api/routes.js';
 import type { ChannelConnector } from '../../src/channels/connector.js';
-import { as, MemSecrets, OWNER, viaGlobalFetch, type World } from './world.js';
+import { as, OWNER, viaGlobalFetch, type World } from './world.js';
+import { testWorld } from '../helpers/testWorld.js';
 import { urlHost } from '../helpers/urlHost.js';
 
 process.env.HATCHABOT_READY_POLL_MS ??= '1';
@@ -115,18 +114,13 @@ const oauthFetchFor = (log: string[]) => (async (u: string | URL | Request) => {
 
 /** The routes of a fresh installation, its local host and source `p1` the owner's, with the log on. */
 export async function patchWorld(): Promise<PatchWorld> {
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const world = testWorld({ localOwner: OWNER });
+  const { db, store, secrets, provider, providers, f } = world;
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, models: [OTHER], secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', 'sk-test');
   const log: string[] = [];
-  const f = Fastify();
   const channel = telegramChannel(log);
-  const providers = new Map<string, MockProvider>([['mock', provider]]);
-  const routes = await registerRoutes(f, { store, secrets, providers, channel, oauthFetch: oauthFetchFor(log), peerFetch: viaGlobalFetch, connectors: { slack: slackConnector(log) } } as never);
+  const routes = await world.register({ channel, oauthFetch: oauthFetchFor(log), peerFetch: viaGlobalFetch, connectors: { slack: slackConnector(log) } });
   f.addHook('onSend', async (_req, _reply, payload) => { log.push('reply'); return payload; });
   const w: PatchWorld = {
     store, secrets, provider, providers, f, owner: OWNER, channel, routes, db, log,
@@ -157,11 +151,11 @@ function watch(w: PatchWorld): void {
   s.recordEvent = (id: string, name: string, ...rest: unknown[]) => { log.push(`event:${name}`); return event(id, name, ...rest); };
   let depth = 0;
   const transact = s.transact.bind(s);
-  s.transact = (fn: () => unknown) => {
+  s.transact = (...args: Parameters<Store['transact']>) => {
     const outer = depth === 0;
     if (outer) log.push('tx{');
     depth++;
-    try { return transact(fn); } finally { depth--; if (outer) log.push('}tx'); }
+    try { return transact(...args); } finally { depth--; if (outer) log.push('}tx'); }
   };
   const get = w.secrets.get.bind(w.secrets);
   w.secrets.get = (ref: string) => { log.push(`secret:${ref}`); return get(ref); };

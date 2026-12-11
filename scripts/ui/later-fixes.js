@@ -1,9 +1,71 @@
   // HB-1283 (and the w15 build batch): a block of its own, so a batch adding scenarios beside it merges cleanly.
   Object.assign(T, {
+    consoleWorkerStopsLaunch: async () => {
+      const a = v2Find('a1'), check = consoleWorkerProblem, checked = [];
+      const access = '/v1/agents/a1/console/access', pending = '/v1/agents/a1/console/pending';
+      try {
+        if (consoleDlg.open) closeConsole();
+        window.__override[access] = { role: 'owner', console: 'identity' };
+        window.__override[pending] = { pending: 0 };
+        await openGateway(a.id, a.slug);
+        ok('the existing tab is on chat', $('consoleFrame').getAttribute('src').includes('/console-ui/chat'));
+        consoleWorkerProblem = async id => { checked.push(id); return 'Close all Hatchabot tabs and reopen Hatchabot.'; };
+        const closed = () => new Promise(resolve => consoleDlg.addEventListener('close', resolve, { once: true }));
+        const cachedClosed = closed();
+        await openGateway(a.id, a.slug, 'voice-settings');
+        ok('a cached tab cannot navigate to settings', !consoleDlg.open && $('consoleFrame').getAttribute('src') === 'about:blank');
+        await cachedClosed;
+        const newClosed = closed();
+        await openGateway(a.id, a.slug);
+        ok('a new owner launch stays closed', !consoleDlg.open);
+        await newClosed;
+        window.__override[access] = { role: 'guest', console: 'identity', session: 'agent:book-club:guest:fixture' };
+        await openWebChat(a.id);
+        ok('a guest launch stays closed', !consoleDlg.open && $('consoleFrame').getAttribute('src') === 'about:blank');
+        eq('each launch checked its agent', checked, [a.id, a.id, a.id]);
+      } finally {
+        consoleWorkerProblem = check;
+        if (consoleDlg.open) closeConsole();
+        delete window.__override[access]; delete window.__override[pending];
+      }
+    },
+    consoleLaunchAfterUpgrade: async () => {
+      const a = v2Find('a1'), session = 'agent:' + a.slug + ':main', guestSession = 'agent:' + a.slug + ':guest:fixture';
+      const old = [session, guestSession].map(key => '/v1/agents/a1/ui/chat?session=' + encodeURIComponent(key));
+      const fixture = document.createElement('iframe');
+      const origin = 'http://127.0.0.1:18765'; // loopback inside the throwaway Chrome container
+      let receive;
+      const result = new Promise(resolve => {
+        receive = event => { if (event.origin === origin && event.source === fixture.contentWindow) resolve(event.data); };
+      });
+      window.addEventListener('message', receive);
+      try {
+        window.__override['/v1/agents/a1/console/access'] = { role: 'owner', console: 'identity' };
+        window.__override['/v1/agents/a1/console/pending'] = { pending: 0 };
+        if (consoleDlg.open) closeConsole();
+        await openGateway(a.id, a.slug, 'chat');
+        const launch = () => $('consoleFrame').getAttribute('src').split('#')[0];
+        const launches = [launch()];
+        closeConsole();
+        await openGuestConsole(a, guestSession, latest('console'));
+        launches.push(launch());
+        fixture.hidden = true;
+        fixture.src = origin + '/check.html#' + encodeURIComponent(JSON.stringify({ old, launches }));
+        document.body.append(fixture);
+        const report = await Promise.race([result, sleep(120000).then(() => ({ error: 'The HTTP cache fixture did not answer.' }))]);
+        ok(report.error || 'both launches navigate past fresh cached plugin pages', report.passed);
+      } finally {
+        window.removeEventListener('message', receive);
+        fixture.remove();
+        if (consoleDlg.open) closeConsole();
+        delete window.__override['/v1/agents/a1/console/access'];
+        delete window.__override['/v1/agents/a1/console/pending'];
+      }
+    },
     consoleReadableOnItsChatIsRead: async () => {
       // HB-1283, the case consoleMovedOffItsChatIsNotRead could not run: a console this page may read, at its chat's
-      // address, marks the chat read. This page runs from file://, where no page at a /ui/chat path is this one's to
-      // read; a srcdoc page is, and it is moved to its chat's address in itself (#/ui/chat), as the console moves about
+      // address, marks the chat read. This page runs from file://, where no page at a /console-ui/chat path is this one's to
+      // read; a srcdoc page is, and it is moved to its chat's address in itself (#/console-ui/chat), as the console moves about
       // in itself: consoleChatShown goes by where a page it may read is now. Off its chat first, where nothing is marked.
       const seen = () => calls('POST', /\/v1\/agents\/a1\/seen$/).length;
       const committed = () => { try { void $('consoleFrame').contentWindow.location.href; return false; } catch { return true; } };
@@ -15,15 +77,15 @@
         if (consoleDlg.open) closeConsole(); consoleTabs = []; localStorage.removeItem('hb-console-tabs');
         await openGateway('a1', slug);
         await until(() => $('consoleCover').hidden && committed(), 120000);
-        ok('given its chat', /\/ui\/chat/.test($('consoleFrame').getAttribute('src')));
+        ok('given its chat', /\/console-ui\/chat/.test($('consoleFrame').getAttribute('src')));
         $('consoleFrame').srcdoc = '<main><h1>Made-up chat</h1><p>A made-up reply about the seed library.</p></main>';
         await until(() => { try { return $('consoleFrame').contentWindow.location.href === 'about:srcdoc'; } catch { return false; } }, 20000);
         a.unread = true;
         const n = seen();
         consoleSeenTick();
         eq('a page this one reads, not at its chat: not marked read', seen() - n, 0);
-        $('consoleFrame').contentWindow.location.hash = '/ui/chat';
-        eq('the page is at its chat now, and this one reads it', $('consoleFrame').contentWindow.location.href, 'about:srcdoc#/ui/chat');
+        $('consoleFrame').contentWindow.location.hash = '/console-ui/chat';
+        eq('the page is at its chat now, and this one reads it', $('consoleFrame').contentWindow.location.href, 'about:srcdoc#/console-ui/chat');
         consoleSeenTick();
         eq('a page this one reads, at its chat: marked read', seen() - n, 1);
         ok('its tile is read too', v2Find('a1').unread === false);

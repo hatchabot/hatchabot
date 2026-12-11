@@ -1,3 +1,4 @@
+import type { AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -10,14 +11,15 @@ import { recoverBackupRestore, resumeBackupRestore } from '../backups/backupFile
 import { AgentBusyError, whileBusy, type Reservation } from '../coordination/busy.js';
 import { recoverMigrate, resumeMigrate, type MigrateDeps } from '../transfer/migrate.js';
 import { recoverMoveHost, resumeMoveHost } from '../transfer/moveHost.js';
-import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, type Operation, type StartAfter } from '../coordination/operations.js';
+import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
 import { finishInterruptedRebuild } from '../provisioning/rebuild.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 import { applyReconcileRule } from './reconcile.js';
 import { recoverSnapshotRestore, resumeSnapshotRestore } from '../files/snapshots.js';
-import { resumeImport, startCutOffDownloads } from '../transfer/transfer.js';
+import { resumeImport, resumeShareImport, startCutOffDownloads } from '../transfer/transfer.js';
 import { recoverAdoptWorkspace, resumeAdoptWorkspace } from '../transfer/adopt.js';
 import { underWay } from '../../util/queues.js';
 
@@ -31,9 +33,13 @@ import { underWay } from '../../util/queues.js';
  */
 export interface ResumeContext {
   store: Store;
+  /** Who records the operations being settled: the one the process begins them with (their rows, and its journal). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   channel: ChannelProvisioner;
   embedder?: ProvisionDeps['embedder'];
+  /** The management agents' door, for a management agent's build settled here: a setup, a rebuild, a restore's reapply (ProvisionDeps.opsDoor). */
+  opsDoor: ProvisionDeps['opsDoor'];
   /** How a resumed move calls the other server (migrate's peerFetch). */
   peerFetch?: MigrateDeps['peerFetch'];
   providerForHost: (hostId: string) => RuntimeProvider | undefined;
@@ -92,10 +98,10 @@ export interface OperationsResume {
   /** The owner's choice on a held operation (recoverOperation). */
   recover(opId: string, action: string): Promise<Operation>;
   /** Ask again, every 10 minutes, the questions a held operation is waiting on (startOperationRetryLoop). */
-  retryLoop(intervalMs?: number): NodeJS.Timeout;
+  retryLoop(intervalMs?: number, shutdown?: AppShutdown): NodeJS.Timeout;
 }
 
-export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels'> {
+export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'operations' | 'opsDoor' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels'> {
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -115,7 +121,7 @@ export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'sec
 export function createOperationsResume(deps: OperationsResumeDeps): OperationsResume {
   const { store, providerFor, trace, kickRebuild } = deps;
   const ctx: ResumeContext = {
-    store, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, peerFetch: deps.peerFetch,
+    store, operations: deps.operations, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, opsDoor: deps.opsDoor, peerFetch: deps.peerFetch,
     providerForHost: (hostId) => { try { return providerFor(hostId); } catch { return undefined; } },
     logFor: (agentId) => trace(agentId ?? undefined),
     // A rebuild queued before the restart takes its place in the queue again.
@@ -144,7 +150,7 @@ export function createOperationsResume(deps: OperationsResumeDeps): OperationsRe
   return {
     start: () => startResumeOperations(ctx),
     recover: (opId, action) => recoverOperation(ctx, opId, action),
-    retryLoop: (intervalMs) => startOperationRetryLoop(ctx, intervalMs),
+    retryLoop: (intervalMs, shutdown) => startOperationRetryLoop(ctx, intervalMs, shutdown),
   };
 }
 
@@ -165,7 +171,8 @@ function depsFor(ctx: ResumeContext, op: Operation): MigrateDeps | undefined {
   const provider = agent ? ctx.providerForHost(agent.hostId) : undefined;
   if (!provider) return undefined;
   return {
-    store: ctx.store, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder,
+    // The process's door: a restore's reapply builds a management agent (a move, an import or an adopt refuses one first).
+    store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, opsDoor: ctx.opsDoor,
     log: ctx.logFor?.(op.agentId), ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
     ...(ctx.peerFetch ? { peerFetch: ctx.peerFetch } : {}),
   };
@@ -236,7 +243,8 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
   switch (op.kind) {
     case 'move-host': {
       const deps = {
-        store: ctx.store, secrets: ctx.secrets, channel: ctx.channel, embedder: ctx.embedder,
+        // A move never takes the management agent (transferRoutes.ts refuses it): no door.
+        store: ctx.store, operations: ctx.operations, opsDoor: NO_OPS_DOOR, secrets: ctx.secrets, channel: ctx.channel, embedder: ctx.embedder,
         providerForHost: ctx.providerForHost, answers: ctx.answers, log, ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
         // The owner's own choice has them on the page: only what a restart settles is told.
         ...(!action && ctx.tellOwner ? { tell: ctx.tellOwner } : {}),
@@ -249,6 +257,7 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
       return action ? recoverMigrate(deps, op.id, action) : resumeMigrate(deps, op.id, askAttempts);
     }
     case 'import': {
+      if (typeof op.params.shareId === 'string') return resumeShareImport(ctx, handleFor(ctx.operations, op.id));
       const deps = depsFor(ctx, op);
       if (!deps) throw new Error('the machine it was being imported onto is not known here any more');
       return resumeImport(deps, op.id);
@@ -256,27 +265,27 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
     case 'restore-backup': {
       const deps = depsFor(ctx, op);
       if (!deps) throw new Error('the machine it is on is not known here any more');
-      const rdeps = { store: ctx.store, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart };
+      const rdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart };
       return action ? recoverBackupRestore(rdeps, op.id, action) : resumeBackupRestore(rdeps, op.id);
     }
     case 'restore-snapshot': {
       const deps = depsFor(ctx, op);
       if (!deps) throw new Error('the machine it is on is not known here any more');
-      const sdeps = { store: ctx.store, provider: deps.provider, log };
+      const sdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
       return action ? recoverSnapshotRestore(sdeps, op.id, action) : resumeSnapshotRestore(sdeps, op.id);
     }
     case 'adopt-workspace': {
       const deps = depsFor(ctx, op);
       if (!deps) throw new Error('the machine it is on is not known here any more');
       // Its starts are a Start's (StartAfter), run by recoverOperation or resumeOne once the busy flag is let go.
-      const adeps = { store: ctx.store, provider: deps.provider, log };
+      const adeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
       return action ? recoverAdoptWorkspace(adeps, op.id, action) : resumeAdoptWorkspace(adeps, op.id);
     }
     case 'archive': {
       const deps = depsFor(ctx, op);
       if (!deps) throw new Error('the machine it is on is not known here any more');
       return resumeArchive({
-        store: ctx.store, secrets: ctx.secrets, provider: deps.provider, channel: ctx.channel as never, log: log ?? (() => {}),
+        store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider: deps.provider, channel: ctx.channel as never, log: log ?? (() => {}),
         parkOtherChannels: ctx.parkOtherChannels,
       }, op.id);
     }
@@ -285,27 +294,27 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
     case 'app-rollback': {
       const install = op.agentId ? ctx.appDeps?.(op.agentId) : undefined;
       if (!install) throw new Error('its agent cannot be reached to compare its app with the record');
-      const adeps = { store: ctx.store, install };
+      const adeps = { store: ctx.store, operations: ctx.operations, install };
       return action ? recoverAppOperation(adeps, op.id, action) : resumeAppOperation(adeps, op.id);
     }
     case 'rebuild':
     case 'provision':
       return resumeBackground(ctx, op, held);
     case 'install-image':
-      handleFor(ctx.store, op.id).fail('The image copy was interrupted by a restart — install it again.', {
+      handleFor(ctx.operations, op.id).fail('The image copy was interrupted by a restart — install it again.', {
         actions: [{ action: 'install-again', label: 'Install again' }], recommended: 'install-again',
       });
       return;
     case 'backup-run':
-      handleFor(ctx.store, op.id).fail("The backup run was interrupted by a restart, so the set it was writing is incomplete — run Back up now again, or wait for tonight's run.");
+      handleFor(ctx.operations, op.id).fail("The backup run was interrupted by a restart, so the set it was writing is incomplete — run Back up now again, or wait for tonight's run.");
       return;
     case 'restore-drill':
       // Nothing live was touched; its throwaway volume goes at the next drill's start.
-      handleFor(ctx.store, op.id).fail('The restore drill was interrupted by a restart, so it proved nothing — run a drill again (Settings → Backups).');
+      handleFor(ctx.operations, op.id).fail('The restore drill was interrupted by a restart, so it proved nothing — run a drill again (Settings → Backups).');
       return;
     default:
       // A kind not instrumented: recorded as interrupted, nothing guessed.
-      handleFor(ctx.store, op.id).fail(`Interrupted by a restart.`);
+      handleFor(ctx.operations, op.id).fail(`Interrupted by a restart.`);
   }
 }
 
@@ -317,7 +326,7 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
  * not answer leaves it interrupted, asked again by the 10-minute pass.
  */
 async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reservation): Promise<void> {
-  const h = handleFor(ctx.store, op.id);
+  const h = handleFor(ctx.operations, op.id);
   const agent = op.agentId ? ctx.store.getAgent(op.agentId) : undefined;
   const what = op.kind === 'rebuild' ? 'rebuild' : 'setup';
   if (!agent || agent.state === 'DELETED' || agent.state === 'ARCHIVED') {
@@ -355,7 +364,7 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   // Each counts as replacing its files under its own take, not before it (HB-1491).
   if (op.kind === 'provision' && !agent.pendingAction && status?.phase === 'running' && status.healthy) {
     const r = await runProvisionSteps({
-      store: ctx.store, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, log: base,
+      store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, opsDoor: ctx.opsDoor, log: base,
       ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
     }, agent.id, { reuse: held });
     if (r.agent.state === 'RUNNING') h.done('Interrupted by a restart after it came up; the rest of its setup ran again, and it is running.');
@@ -368,7 +377,7 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   // health (sources, hook, parked schedules) had not run (HB-0301).
   if (op.kind === 'rebuild' && status?.phase === 'running' && status.healthy) {
     const finishing = finishInterruptedRebuild({
-      store: ctx.store, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, log: base,
+      store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, opsDoor: ctx.opsDoor, log: base,
       ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
     }, agent.id, { reuse: held });
     // The recovery its switch chained after it (HB-0832), while the agent is
@@ -410,6 +419,7 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
   // as it was read is settled; one settled already was put back on hold
   // (audit, 2026-10-20).
   const settle = async (): Promise<ChoiceThen> => {
+    if (op.agentId && ctx.store.agentHold(op.agentId, 'budget-pause') !== undefined) return;
     if (ctx.store.getOperation(op.id)?.status !== op.status) return;
     return runKind(ctx, op, undefined, askAttempts);
   };
@@ -421,7 +431,7 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
   } catch (err) {
     rethrowIfCrash(err);
     if (err instanceof AgentBusyError) return; // someone else is on it; the next pass will see
-    const h = handleFor(ctx.store, op.id);
+    const h = handleFor(ctx.operations, op.id);
     if (['interrupted', 'running', 'held'].includes(h.get().status)) {
       h.hold(
         `Putting it right after a restart failed: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
@@ -457,11 +467,17 @@ export interface ResumingOperations {
   settledFor(agentId: string): Promise<void>;
 }
 
+// A budget stop can defer these past boot. A queue owned by this process
+// already has its worker, including while it waits for a slot.
+function queuedBeforeBoot(ctx: ResumeContext): Operation[] {
+  return ctx.store.operationsWithStatus(['queued']).filter(op => op.bootId !== currentBootId() && op.kind === 'rebuild');
+}
+
 /** resumeOperations, with each agent's own part of it to wait for. */
 export function startResumeOperations(ctx: ResumeContext): ResumingOperations {
-  markInterrupted(ctx.store);
+  markInterrupted(ctx.operations);
   // Rebuilds still waiting their turn when the last process ended: queued again.
-  const queued = ctx.store.operationsWithStatus(['queued']).filter((o) => o.bootId !== currentBootId() && BACKGROUND_KINDS.includes(o.kind));
+  const queued = queuedBeforeBoot(ctx);
   const ops = ctx.store.operationsWithStatus(['interrupted']);
   const byAgent = new Map<string, Array<Promise<void>>>();
   const settling = [...queued, ...ops].map((op) => {
@@ -528,6 +544,7 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
  * "retry the question every 10 minutes"). Start stays refused meanwhile.
  */
 export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
+  for (const op of queuedBeforeBoot(ctx)) await resumeOne(ctx, op);
   // One the boot pass could not take (the agent was busy then) is settled now.
   for (const op of ctx.store.operationsWithStatus(['interrupted'])) await resumeOne(ctx, op);
   for (const op of ctx.store.operationsWithStatus(['held'])) {
@@ -536,13 +553,14 @@ export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
   }
 }
 
-export function startOperationRetryLoop(ctx: ResumeContext, intervalMs = 10 * 60_000): NodeJS.Timeout {
+export function startOperationRetryLoop(ctx: ResumeContext, intervalMs = 10 * 60_000, shutdown?: AppShutdown): NodeJS.Timeout {
   const running = underWay();
   const timer = setInterval(() => {
     const pass = running.tryEnter();
     if (!pass) return;
-    void retryHeldOperations(ctx).catch(() => {}).finally(pass);
+    const work = () => retryHeldOperations(ctx);
+    void (shutdown ? shutdown.run(work) : work()).catch(() => {}).finally(pass);
   }, intervalMs);
   timer.unref();
-  return timer;
+  return shutdown ? shutdown.timer(timer) : timer;
 }

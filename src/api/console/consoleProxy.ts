@@ -116,12 +116,16 @@ export function guestHttpPath(method: string, path: string): string | undefined 
   return guestPathAllowed(m, p) ? p : undefined;
 }
 
+export function isControlUiAsset(path: string): boolean {
+  const segs = path.split('/').filter(Boolean);
+  return STATIC_DIRS.has(segs[0] ?? '') || (segs.length === 1 && STATIC_ROOT_FILES.test(segs[0]!));
+}
+
 function guestPathAllowed(m: string, p: string): boolean {
   const segs = p.split('/').filter(Boolean);
   if (m === 'GET' || m === 'HEAD') {
     if (segs.length === 0) return true; // the app itself
-    if (STATIC_DIRS.has(segs[0]!)) return true;
-    if (segs.length === 1 && STATIC_ROOT_FILES.test(segs[0]!)) return true;
+    if (isControlUiAsset(p)) return true;
     if (/^\/api\/users\/[A-Za-z0-9-]{1,80}\/avatar$/.test(p)) return true;
     if (p === '/__openclaw__/assistant-media' || p.startsWith('/__openclaw__/assistant-media/')) return true;
     if (/^\/__openclaw__\/workspace-icon\/[^/]+$/.test(p)) return true;
@@ -217,18 +221,36 @@ export function guestSessionDefaults(defaults: unknown, scope: GuestScope = {}):
 }
 
 /**
- * The Control UI's boot settings (`control-ui-config.json`), for a guest: no
+ * The Control UI's boot settings keep embedded pages isolated. For a guest, hide the
  * community invite card (it invites whoever runs the gateway to OpenClaw's
- * Discord). `terminalEnabled` is left as it is: the app reloads itself when it
- * differs from the page's own attribute (an endless reload loop, seen
+ * Discord). The document and the bootstrap read the same effective terminal
+ * setting because the app reloads on a disagreement with the page's attribute (an endless reload loop, seen
  * 2026-09-30), and a guest's terminal is hidden anyway — it needs
  * operator.admin and `terminal.open`, which the hello does not advertise.
  */
-export function guestControlUiConfig(body: string): string | undefined {
-  let j: unknown;
-  try { j = JSON.parse(body); } catch { return undefined; }
-  if (!j || typeof j !== 'object' || Array.isArray(j)) return undefined;
-  return JSON.stringify({ ...(j as Record<string, unknown>), communityInvite: false });
+export interface ConsoleBootstrap extends Record<string, unknown> {
+  terminalEnabled: boolean;
+  environment?: { label: string; color: string };
+}
+
+export function consoleBootstrapConfig(body: string, guest: boolean): ConsoleBootstrap | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const { environment, terminalEnabled, ...config } = parsed as Record<string, unknown>;
+    if (Object.hasOwn(config, 'error') || typeof terminalEnabled !== 'boolean') return undefined;
+    if ((config.basePath !== undefined && typeof config.basePath !== 'string') ||
+        (config.embedSandbox !== undefined && typeof config.embedSandbox !== 'string')) return undefined;
+    const env = environment as { label?: unknown; color?: unknown } | null;
+    if (config.embedSandbox === 'trusted') config.embedSandbox = 'scripts';
+    if (guest) config.communityInvite = false;
+    const label = typeof env?.label === 'string' ? env.label.trim() : '';
+    if (label && label.length <= 24 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label) &&
+        typeof env?.color === 'string' && /^(teal|amber|purple|coral|pink|blue|green|red|gray)$/.test(env.color)) {
+      config.environment = { label, color: env.color };
+    }
+    return { ...config, terminalEnabled };
+  } catch { return undefined; }
 }
 
 /** Where a guest's page loads the script below from (under the console prefix; served by Hatchabot, never proxied). */
@@ -251,7 +273,7 @@ export const GUEST_SIDEBAR_ROUTES: readonly string[] = ['route:sessions'];
 export const GUEST_VIEW_SCRIPT = `// Hatchabot: a web-chat guest's view of this console.
 (function () {
   try {
-    var m = /^(.*\\/v1\\/agents\\/[^/]+\\/ui)(?:\\/|$)/.exec(location.pathname);
+    var m = /^(.*\\/v1\\/agents\\/[^/]+\\/console-ui)(?:\\/|$)/.exec(location.pathname);
     if (!m) return;
     var gw = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + m[1];
     var key = 'openclaw.control.settings.v1:' + gw;

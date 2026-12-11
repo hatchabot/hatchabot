@@ -35,7 +35,7 @@ describe('imageRepository', () => {
 require('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');
 if (process.argv[2] === 'images') console.log('hatchabot-runtime:2026.9.8|0a0a0a0a0a0a|2026-11-01 10:00:00 +0000 UTC|2GB');
 `, { mode: 0o755 });
-    const tags = await new LocalDockerProvider({ docker, image: `hatchabot-runtime@${digest}` }).listImageTags();
+    const tags = await new LocalDockerProvider({ volumeEvent: () => {}, docker, image: `hatchabot-runtime@${digest}` }).listImageTags();
     expect(readFileSync(log, 'utf8').split('\n')[0]).toMatch(/ hatchabot-runtime$/);
     expect(tags.map((t) => t.tag)).toEqual(['hatchabot-runtime:2026.9.8']);
   });

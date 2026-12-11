@@ -1,9 +1,27 @@
+import type { AppShutdown } from '../../util/appShutdown.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
 import { isBusy } from '../coordination/busy.js';
+import { copyOf, DOCKER_HOLD, dockerHoldOf, holdOnDocker, isThisMachine, liveForHold, releaseDockerHold, RUNTIME_MISSING_REASON, SETUP_PURGED, type DockerHoldStore } from '../coordination/dockerHold.js';
 import { underWay } from '../../util/queues.js';
+
+/** Why reconcile marks an agent FAILED whose container is gone: the doctor tells it from a first setup that failed (HB-1732 review 2). */
+export { RUNTIME_MISSING_REASON };
+
+/** What reconcile is told by the process it runs in. */
+export interface ReconcileOptions {
+  /** The docker context this machine's Docker is asked on, for the words of a hold (HB-1733): the one the start pinned, or DOCKER_CONTEXT. */
+  dockerContext?: () => string | undefined;
+  /**
+   * A held agent let go whose setup waits to run: parked on its bot with the
+   * answer in, its setup refused by the hold. Its setup is queued
+   * (`provisionWhenFree`), as nothing else runs it until a restart (HB-1739
+   * review 1 #7).
+   */
+  setupWaits?: (agentId: string) => void;
+}
 
 /**
  * Boot-time truth sync: the registry's idea of each agent vs what the runtime
@@ -24,9 +42,12 @@ export function startReconcileLoop(
   store: Store,
   providers: Providers,
   log: (event: string, detail: Record<string, unknown>) => void,
-  intervalMs = Number(process.env.HATCHABOT_RECONCILE_MS ?? 120_000),
+  /** How often: the start reads HATCHABOT_RECONCILE_MS for it (src/api/bootSchedules.ts, `startReconcile`). */
+  intervalMs: number,
   /** A sweep already under way (the boot one, whose wait is time-boxed but not the sweep): counted as in flight until it settles (night review). */
   inFlight?: Promise<unknown>,
+  shutdown?: AppShutdown,
+  opts: ReconcileOptions = {},
 ): NodeJS.Timeout {
   const running = underWay();
   if (inFlight) void inFlight.catch(() => {}).finally(running.enter());
@@ -34,7 +55,8 @@ export function startReconcileLoop(
     const sweep = running.tryEnter();
     if (!sweep) return; // never overlap a slow sweep with the next one
     try {
-      await reconcileAgents(store, providers, log);
+      const work = () => reconcileAgents(store, providers, log, opts);
+      await (shutdown ? shutdown.run(work) : work());
     } catch (err) {
       log('reconcile.loop_error', { error: String(err) });
     } finally {
@@ -43,7 +65,7 @@ export function startReconcileLoop(
   };
   const timer = setInterval(tick, intervalMs);
   timer.unref();
-  return timer;
+  return shutdown ? shutdown.timer(timer) : timer;
 }
 
 /** Findings a sweep repeats every two minutes while they last. */
@@ -86,8 +108,14 @@ export async function reconcileAgents(
   store: Store,
   providers: Providers,
   log: (event: string, detail: Record<string, unknown>) => void,
+  opts: ReconcileOptions = {},
 ): Promise<void> {
-  for (const listed of store.listAllActiveAgents()) {
+  const resolve = (host: Host): RuntimeProvider | undefined => (typeof providers === 'function' ? providers(host) : providers.get(host.provider));
+  // Before any agent is judged by its container: a Docker that has none of
+  // this machine's agents is not where they are (HB-1733).
+  const all = store.listAllActiveAgents();
+  await sweepDockerHolds(store, all, resolve, log, opts.dockerContext, opts.setupWaits);
+  for (const listed of all) {
     // RE-READ, never trust the listing. A sweep is one docker call per agent
     // and takes tens of seconds on a real fleet, so by the time we reach agent
     // #30 the row we listed can be a minute old. An agent that was mid-setup
@@ -110,9 +138,12 @@ export async function reconcileAgents(
     // possibly no container at all if the box was pruned. Every rule below
     // would read that as damage and "mend" it into FAILED or RUNNING.
     if (agent.state === 'ARCHIVED') continue;
+    // Held: judged by the sweep above, by whether its volume is there, not by
+    // its container, which is not on this Docker either (HB-1733).
+    if (dockerHoldOf(store, agent.id)) continue;
     try {
       const host = store.getHost(agent.hostId);
-      const provider = host && (typeof providers === 'function' ? providers(host) : providers.get(host.provider));
+      const provider = host && resolve(host);
       if (!provider) continue;
 
       if (!agent.runtimeRef) {
@@ -137,7 +168,8 @@ export async function reconcileAgents(
         now.hostId !== agent.hostId ||
         now.runtimeRef !== agent.runtimeRef ||
         now.updatedAt !== agent.updatedAt ||
-        !!now.pendingAction !== !!agent.pendingAction
+        !!now.pendingAction !== !!agent.pendingAction ||
+        !!dockerHoldOf(store, agent.id)
       ) {
         continue;
       }
@@ -184,7 +216,7 @@ export function applyReconcileRule(
     // and left its ref on the record, and it is waiting on them, as above (HB-0414).
     (s === 'RUNNING' || s === 'STOPPED' || (s === 'PROVISIONING' && !agent.pendingAction) || s === 'REBUILDING')
   ) {
-    store.setAgentState(agent.id, 'FAILED', 'The agent runtime is missing — tap Retry to rebuild it.');
+    store.setAgentState(agent.id, 'FAILED', RUNTIME_MISSING_REASON);
     log('reconcile.runtime_missing', { agentId: agent.id, was: s });
   } else if (status.phase === 'running' && s === 'STOPPED') {
     store.setAgentState(agent.id, 'RUNNING');
@@ -228,4 +260,94 @@ export function applyReconcileRule(
     log('reconcile.interrupted', { agentId: agent.id, was: s, message: status.message });
   }
   return 'judged';
+}
+
+/**
+ * This machine's agents held while its Docker has none of them, and let go
+ * once it has theirs (HB-1733; coordination/dockerHold.ts). Once a sweep,
+ * one listing of each Docker's volumes: this machine's agents (not deleted or
+ * being deleted, with a runtime, not on a runner), as the nightly backup and
+ * the doctor count them (`localAgentVolumes`). When the Docker answers and
+ * has a volume for none of them, each that is live is held: all but one
+ * whose first setup failed and purged its volume (`liveForHold`; one held
+ * already stays counted). When it has some, each held agent whose own volume
+ * is there is let go, and each live one whose own volume is not is held by
+ * itself (HB-1739: its Retry would make an empty volume under its name, which
+ * the nightly backup then took for its newest copy), with words of its own
+ * volume; one busy or in a long operation is left to that run's own look
+ * (`volumeHoldLeft`) or the next pass, as a hold already kept stays. A first
+ * setup's purge mark whose volume is there (an older release's Retry made it)
+ * goes. A Docker that does not answer decides nothing. A hold on an agent
+ * that is no longer this machine's (moved to a runner, deleted) or has no
+ * runtime is let go first: no later pass would.
+ */
+export async function sweepDockerHolds(
+  store: DockerHoldStore & Pick<Store, 'getHost'>,
+  /** The sweep's listing of the agents (Store.listAllActiveAgents). */
+  listed: readonly Agent[],
+  resolve: (host: Host) => RuntimeProvider | undefined,
+  log: (event: string, detail: Record<string, unknown>) => void,
+  dockerContext?: () => string | undefined,
+  setupWaits?: (agentId: string) => void,
+): Promise<void> {
+  for (const { agentId } of store.agentHolds(DOCKER_HOLD)) {
+    const a = store.getAgent(agentId);
+    const host = a ? store.getHost(a.hostId) : undefined;
+    if (a && a.state !== 'DELETED' && a.runtimeRef && host && isThisMachine(host)) continue;
+    try {
+      if (releaseDockerHold(store, agentId)) log('reconcile.docker_released', { agentId, why: 'not on this machine' });
+    } catch (err) { log('reconcile.error', { agentId, error: String(err) }); }
+  }
+  const byProvider = new Map<RuntimeProvider, Agent[]>();
+  for (const a of listed) {
+    if (a.state === 'DELETING' || !a.runtimeRef) continue;
+    const host = store.getHost(a.hostId);
+    if (!host || !isThisMachine(host)) continue;
+    const provider = resolve(host);
+    if (!provider) continue;
+    byProvider.set(provider, [...(byProvider.get(provider) ?? []), a]);
+  }
+  for (const [provider, agents] of byProvider) {
+    let there: Set<string>;
+    try {
+      there = await provider.volumesThere(agents.map((a) => a.runtimeRef!));
+    } catch {
+      continue; // not answered: nothing is decided, and each agent's own check says so
+    }
+    // Not a busy one's: its own run sets or clears it, and this listing may be from before its purge (review 2).
+    for (const a of agents) {
+      if (there.has(a.runtimeRef!) && !isBusy(a.id) && store.agentHold(a.id, SETUP_PURGED) !== undefined) store.clearAgentHold(a.id, SETUP_PURGED);
+    }
+    if (there.size) {
+      for (const a of agents) {
+        if (!there.has(a.runtimeRef!) || !dockerHoldOf(store, a.id)) continue;
+        try {
+          if (!releaseDockerHold(store, a.id)) continue;
+          log('reconcile.docker_released', { agentId: a.id });
+          // Parked on its bot with the answer in, its setup refused while held: run it now.
+          const now = store.getAgent(a.id);
+          if (now?.state === 'PROVISIONING' && now.pendingAction?.received) setupWaits?.(a.id);
+        } catch (err) { log('reconcile.error', { agentId: a.id, error: String(err) }); }
+      }
+    }
+    // A first setup that failed purged its volume: neither counted nor held (its Retry is a first setup again).
+    const counted = agents.filter((a) => liveForHold(store, a));
+    if (!counted.length) continue;
+    const context = dockerContext?.();
+    if (there.size) {
+      // Some of them there: each whose own volume is not is held by itself (HB-1739).
+      for (const a of counted) {
+        if (there.has(a.runtimeRef!) || isBusy(a.id) || store.activeOperationFor(a.id)) continue;
+        try {
+          if (holdOnDocker(store, a, context, { alone: true, copy: copyOf(provider, a) })) log('reconcile.volume_held', { agentId: a.id, was: a.state, ...(context ? { context } : {}), there: there.size });
+        } catch (err) { log('reconcile.error', { agentId: a.id, error: String(err) }); }
+      }
+      continue;
+    }
+    for (const a of counted) {
+      try {
+        if (holdOnDocker(store, a, context)) log('reconcile.docker_held', { agentId: a.id, was: a.state, ...(context ? { context } : {}), agents: counted.length });
+      } catch (err) { log('reconcile.error', { agentId: a.id, error: String(err) }); }
+    }
+  }
 }

@@ -4,16 +4,15 @@ import Database from 'better-sqlite3';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
 import { principalOf } from '../src/api/principal.js';
 import { foreignRequest } from '../src/api/requestOrigin.js';
 import { readSessionCookie, requestIsHttps } from '../src/api/signIn/sessionCookie.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
 import { Store } from '../src/store/store.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { WS_SAMPLE_KEY } from './support/fixtures.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * A hosted Hatchabot lives at <name>.my.hatchabot.com. Until that suffix is on
@@ -48,7 +47,7 @@ async function accountsApp() {
   };
   const ownerId = await mk('owner', true);
   const memberId = await mk('member', false);
-  await registerAuth(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t) });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t) });
   f.get('/v1/whoami', async (req) => principalOf(req));
   f.post('/v1/change-something', async (req) => ({ by: principalOf(req).ownerId }));
   return { f, store, ownerId, memberId };
@@ -179,7 +178,7 @@ describe('the session cookie is __Host- over HTTPS', () => {
 
   it('password and identity modes name it the same way', async () => {
     const p = Fastify();
-    await registerAuth(p, { password: pw('shared'), secret: SECRET, mode: 'password' });
+    await registerInstallSignIn(p, { password: pw('shared'), secret: SECRET, mode: 'password' });
     p.get('/v1/whoami', async (req) => principalOf(req));
     const pr = await p.inject({ method: 'POST', url: '/v1/login', headers: HTTPS, payload: { password: pw('shared') } });
     expect(pr.cookies.find((c) => c.value)?.name).toBe('__Host-hatchabot_session');
@@ -187,7 +186,7 @@ describe('the session cookie is __Host- over HTTPS', () => {
 
     const i = Fastify();
     const verifier = { verify: async () => ({ sub: 'g1', email: 'g1@example.com', emailVerified: true, expMs: Date.now() + 3600_000 }) };
-    await registerAuth(i, { secret: SECRET, mode: 'identity', store: new Store(new Database(':memory:')), verifier: verifier as never });
+    await registerInstallSignIn(i, { secret: SECRET, mode: 'identity', store: new Store(new Database(':memory:')), verifier: verifier as never });
     i.get('/v1/whoami', async (req) => principalOf(req));
     const ir = await i.inject({ method: 'POST', url: '/v1/session', headers: HTTPS, payload: { idToken: 'made-up' } });
     expect(ir.statusCode).toBe(200);
@@ -211,12 +210,6 @@ describe('the session cookie is __Host- over HTTPS', () => {
 
 // ---- the console proxy ------------------------------------------------------
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const OWNER = 'user-owner';
 let toClose: Array<FastifyInstance | Server> = [];
 afterEach(() => {
@@ -236,16 +229,13 @@ async function consoleWorld() {
   });
   await new Promise<void>((r) => gw.listen(0, '127.0.0.1', r));
   toClose.push(gw);
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { db, store, f: app, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'mock://a1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run((gw.address() as any).port, 'gw-token', 'a1');
-  const app = Fastify();
   const calls: Array<{ cookie: string | undefined; https: boolean }> = [];
-  app.decorate('principalFromCookieHeader', (cookie: string | undefined, https: boolean) => { calls.push({ cookie, https }); return { ownerId: OWNER, via: 'identity' } as any; });
-  await registerRoutes(app, { store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  const principalFromCookieHeader = (cookie: string | undefined, https: boolean) => { calls.push({ cookie, https }); return { ownerId: OWNER, via: 'identity' } as any; };
+  await register({ sessions: { principalFromCookieHeader } });
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push(app);
   return { port: (app.server.address() as any).port as number, calls };
@@ -253,7 +243,7 @@ async function consoleWorld() {
 function upgrade(port: number, extra: string): Promise<string> {
   return new Promise((resolve) => {
     const sock = connect(port, '127.0.0.1', () => {
-      sock.write(`GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: ${HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+      sock.write(`GET /v1/agents/a1/console-ui/ HTTP/1.1\r\nHost: ${HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
         `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_SAMPLE_KEY}\r\n${extra}\r\n`);
     });
     let buf = '';
@@ -279,7 +269,7 @@ describe('the console proxy', () => {
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
     process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
     try {
-      await fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/index.html`, { headers: { 'x-hatchabot-owner': OWNER, cookie: '__Host-hatchabot_session=s1; hatchabot_session=s2; agentclaw_session=s3; openclaw_pref=kept' } });
+      await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/api/users/self/avatar`, { headers: { 'x-hatchabot-owner': OWNER, cookie: '__Host-hatchabot_session=s1; hatchabot_session=s2; agentclaw_session=s3; openclaw_pref=kept' } });
     } finally { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; }
     expect(gatewaySaw.cookie).toBe('openclaw_pref=kept');
     await upgrade(port, `Sec-Fetch-Site: same-origin\r\nCookie: __Host-hatchabot_session=s1; openclaw_pref=kept\r\n`);

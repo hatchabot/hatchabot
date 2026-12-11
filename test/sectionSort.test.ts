@@ -19,8 +19,7 @@ function agent(id: string, name: string, createdAt: string, group: string | null
 const order = (s: Store, g: string | null = null) =>
   s.listAgents(OWNER).filter((a) => (a.group ?? null) === g).map((a) => a.name);
 
-function world() {
-  const store = new Store(new Database(':memory:'));
+function world(store = new Store(new Database(':memory:'))) {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent(agent('a', 'Charlie', '2026-01-01T00:00:00Z'));
@@ -87,16 +86,12 @@ describe('sorting a section', () => {
 
 describe('the sort route', () => {
   async function api() {
-    const Fastify = (await import('fastify')).default;
-    const { registerRoutes } = await import('../src/api/routes.js');
-    const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const s = world();
-    const f = Fastify();
-    await registerRoutes(f, {
-      store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', new MockProvider()]]),
+    const { testWorld } = await import('./helpers/testWorld.js');
+    const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
+    const s = world(store);
+    await register({
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-    } as never);
+    });
     const post = (payload: object) => f.inject({ method: 'POST', url: '/v1/groups/sort', headers: { 'x-hatchabot-owner': OWNER }, payload: payload as never });
     return { s, post };
   }

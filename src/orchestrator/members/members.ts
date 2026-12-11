@@ -2,9 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Agent, ChannelKind } from '../../domain/types.js';
 import { VOLUME_GONE, type RuntimeProvider } from '../../providers/provider.js';
+import type { MemberData } from './memberServiceTypes.js';
 import type { Store } from '../../store/store.js';
 import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
-import { approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, pairingStorePath } from './claim.js';
+import { approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, pairingStorePath } from './pairingRequests.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { keyedLock, type KeyedLock } from '../../util/queues.js';
 import { beginDmPolicyAssertion, dmPolicyAsserted, forgetDmPolicy, rememberDmPolicy } from '../coordination/dmPolicyMemo.js';
@@ -70,7 +71,7 @@ export class ChannelConfigTurnNested extends Error {
  * (ChannelConfigBusyError), and `fn` never runs; with none it waits as long
  * as the turns ahead take (each one's container is bounded by its timeout).
  */
-export function inChannelConfigTurn<T>(store: Store, agentId: string, fn: () => Promise<T>, opts: { waitMs?: number } = {}): Promise<T> {
+export function inChannelConfigTurn<T>(store: ChannelConfigData, agentId: string, fn: () => Promise<T>, opts: { waitMs?: number } = {}): Promise<T> {
   let turns = channelConfigTurns.get(store);
   if (!turns) { turns = keyedLock({ refusal: () => new ChannelConfigBusyError('') }); channelConfigTurns.set(store, turns); }
   const held = turnsHeld.getStore() ?? [];
@@ -109,6 +110,19 @@ const WRITE_JSON_ATOMIC_JS = `
       }
     };`;
 
+interface MemberRuntimeDeps<S> {
+  store: S;
+  provider: RuntimeProvider;
+  log?: (event: string, detail: Record<string, unknown>) => void;
+}
+
+type ChannelConfigData = Pick<Store, 'getAgent'>;
+type DoorData = Pick<Store, 'getAgent' | 'listAllowedChannelUserIds'>;
+type UnboundData = MemberData<'getMemberByIdentity', 'getAgent' | 'getActiveMembershipByChannelUser'>;
+type AdmissionData = MemberData<'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
+  'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
+  | 'getAgent' | 'getMembership' | 'insertMembership' | 'knownChannelUserId' | 'listMemberships'
+  | 'memberIdentities' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>;
 /**
  * Revoke = flip status + drop the member from the bot's allowlist immediately
  * (§12.3 step 5). OpenClaw keeps pairing approvals in
@@ -124,11 +138,8 @@ const WRITE_JSON_ATOMIC_JS = `
  * is needed for the edit to take effect. The surgery runs in a one-shot
  * container against the volume so it works on a stopped agent too.
  */
-export interface RevokeDeps {
-  store: Store;
-  provider: RuntimeProvider;
-  log?: (event: string, detail: Record<string, unknown>) => void;
-}
+export type RevokeDeps = MemberRuntimeDeps<MemberData<'revokeMembership',
+  'getAgent' | 'getChannelForAgent' | 'getMembership' | 'memberIdentities'>>;
 
 export class RevokeError extends Error {
   constructor(readonly userMessage: string) {
@@ -182,7 +193,7 @@ export interface AdmitOptions {
  * had written before the join, HB-1221). Nobody when two such invites are
  * open: the card then asks nothing, and a let-in works as before.
  */
-export function waitingInvitee(store: Store, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
+export function waitingInvitee(store: Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities'>, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
   const found: Array<{ userId: string; displayName: string; seat: string }> = [];
   for (const w of store.pairingWindows(agentId)) {
     const userId = w.openedFor;
@@ -207,16 +218,16 @@ export interface AdmitResult {
   username?: string;
 }
 
-function telegramOwnerRefusal(store: Store, agentId: string, ownerId: string, id: string, asSelf: boolean): string | undefined {
+function telegramOwnerRefusal(store: MemberData<'telegramBoundOutside', 'getMembership'>, agentId: string, ownerId: string, id: string, asSelf: boolean): string | undefined {
   const seat = store.getMembership(agentId, ownerId);
   if (!seat || seat.status !== 'active' || seat.role !== 'owner') return 'Your owner seat is no longer active. Refresh and try again.';
   if (seat.channelUserId && seat.channelUserId !== id) return 'You are already linked to a different Telegram account on this agent.';
-  if (asSelf && store.telegramBoundOutside(id, ownerId)) {
+  if (asSelf && store.members.telegramBoundOutside(id, ownerId)) {
     return 'That Telegram account already belongs to someone on this machine (a member or another account), so it cannot be linked as you.';
   }
 }
 
-function admissionAgentUnchanged(store: Store, before: Agent): boolean {
+function admissionAgentUnchanged(store: ChannelConfigData, before: Agent): boolean {
   const current = store.getAgent(before.id);
   return !!current && current.ownerId === before.ownerId && current.runtimeRef === before.runtimeRef
     && current.hostId === before.hostId && current.state === before.state;
@@ -224,7 +235,7 @@ function admissionAgentUnchanged(store: Store, before: Agent): boolean {
 
 /** Undo only an unbound approval, never an existing member's access. */
 export async function removeUnboundChannelAccess(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<UnboundData>,
   opts: { agentId: string; runtimeRef: string; kind?: ChannelKind; accountId: string },
   id: string,
 ): Promise<boolean> {
@@ -233,7 +244,7 @@ export async function removeUnboundChannelAccess(
   return inChannelConfigTurn(deps.store, opts.agentId, async () => {
     const holder = kind === 'telegram'
       ? deps.store.getActiveMembershipByChannelUser(opts.agentId, id)
-      : deps.store.getMemberByIdentity(opts.agentId, kind, id);
+      : deps.store.members.getMemberByIdentity(opts.agentId, kind, id);
     if (holder) return true;
     let removed = false;
     if (ID_SHAPE[kind].test(id) && ACCOUNT_SHAPE.test(opts.accountId)) {
@@ -249,7 +260,7 @@ export async function removeUnboundChannelAccess(
   });
 }
 
-async function refuseApprovedIdentity(deps: RevokeDeps, opts: AdmitOptions, id: string, message: string): Promise<never> {
+async function refuseApprovedIdentity(deps: MemberRuntimeDeps<UnboundData>, opts: AdmitOptions, id: string, message: string): Promise<never> {
   if (!(await removeUnboundChannelAccess(deps, opts, id))) {
     throw new AdmitError(`${message} The chat approval could not be removed; check the agent's channel access before trying again.`);
   }
@@ -263,7 +274,7 @@ async function refuseApprovedIdentity(deps: RevokeDeps, opts: AdmitOptions, id: 
  * The §12.6 shared-memory disclosure, which the web join page would have
  * shown before joining, is delivered as the bot's first message instead.
  */
-export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise<AdmitResult> {
+export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions): Promise<AdmitResult> {
   const kind = opts.kind ?? 'telegram';
   forgetDmPolicy(opts.agentId); // a member change: the next rest asserts the door afresh
   if (kind !== 'telegram') return admitOtherChannel(deps, { ...opts, kind });
@@ -304,28 +315,36 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
   // member row named from their Telegram profile — the same person listed
   // twice. If this telegram id is the owner's own (known from any of their
   // agents), bind the owner seat instead.
-  const agent = store.getAgent(opts.agentId);
   if (bindingOwner) {
-    if (!agent || agent.ownerId !== owner.ownerId) {
-      return refuseApprovedIdentity(deps, opts, req.id, 'The agent changed while approving. Refresh and try again.');
-    }
-    const refusal = telegramOwnerRefusal(store, opts.agentId, agent.ownerId, req.id, !!opts.asSelf);
-    if (refusal) return refuseApprovedIdentity(deps, opts, req.id, refusal);
+    const ownerId = owner.ownerId;
     let absorbed = 0;
     try {
+      // The agent still theirs, and the id nobody else's, decided under the
+      // writer lock with the link they allow (HB-1708): checked before this
+      // transaction, another account's link of the same id written in between
+      // left two accounts with one Telegram, and both got its recovery links.
       store.transact(() => {
+        if (store.getAgent(opts.agentId)?.ownerId !== ownerId) throw new AdmitError('The agent changed while approving. Refresh and try again.');
+        const refusal = telegramOwnerRefusal(store, opts.agentId, ownerId, req.id, !!opts.asSelf);
+        if (refusal) throw new AdmitError(refusal);
         if (opts.asSelf) {
           // Link and absorb duplicates in the same transaction as the seat:
           // a failed binding must never leave an account-level identity behind.
-          store.setAccountTelegram(agent.ownerId, req.id);
-          absorbed = store.absorbOwnerTelegram(agent.ownerId, req.id);
+          store.setAccountTelegram(ownerId, req.id);
+          absorbed = store.members.absorbOwnerTelegram(ownerId, req.id);
         }
-        if (!store.bindMembershipChannelUser(opts.agentId, agent.ownerId, req.id)) {
+        if (!store.bindMembershipChannelUser(opts.agentId, ownerId, req.id)) {
           throw new AdmitError('Your Telegram identity could not be linked to this agent. Refresh and try again.');
         }
-      });
+      }, 'immediate');
     } catch (error) {
-      if (!(error instanceof AdmitError)) throw error;
+      if (!(error instanceof AdmitError)) {
+        // The link's write failed (a full disk, the writer lock not had in
+        // time): the approval stays in the runtime with no seat to remove it
+        // by, unless taken back here (HB-1708 review).
+        await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
+        throw error;
+      }
       return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
     }
     if (opts.asSelf) {
@@ -334,7 +353,7 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
       log('member.owner_self_claim', { agentId: opts.agentId, channelUserId: req.id });
     }
     return {
-      userId: agent.ownerId,
+      userId: ownerId,
       displayName: 'You', // the owner seat is rendered as "You", never a name
       channelUserId: req.id,
       alreadyMember: true,
@@ -360,30 +379,39 @@ export async function admitMember(deps: RevokeDeps, opts: AdmitOptions): Promise
   const invitee = opts.asMember ? waitingInvitee(store, opts.agentId, 'telegram', req.id) : undefined;
   if (opts.asMember && invitee?.userId !== opts.asMember) return refuseApprovedIdentity(deps, opts, req.id, INVITE_GONE);
   let userId: string, displayName: string;
-  if (invitee) {
-    if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
-      return refuseApprovedIdentity(deps, opts, req.id, "Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
+  try {
+    if (invitee) {
+      if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
+        return refuseApprovedIdentity(deps, opts, req.id, "Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
+      }
+      store.closePairingWindow(opts.agentId, invitee.seat);
+      ({ userId, displayName } = invitee);
+      log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
+    } else {
+      displayName =
+        ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
+          req.meta?.username ||
+          `Member ${req.id}`).slice(0, 64);
+      userId = `member-${randomUUID()}`;
+      store.insertMembership({
+        id: randomUUID(),
+        agentId: opts.agentId,
+        userId,
+        role: 'user',
+        displayName,
+        channelUserId: req.id,
+        status: 'active',
+        joinedAt: new Date().toISOString(),
+      });
+      log('member.admitted', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
     }
-    store.closePairingWindow(opts.agentId, invitee.seat);
-    ({ userId, displayName } = invitee);
-    log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
-  } else {
-    displayName =
-      ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
-        req.meta?.username ||
-        `Member ${req.id}`).slice(0, 64);
-    userId = `member-${randomUUID()}`;
-    store.insertMembership({
-      id: randomUUID(),
-      agentId: opts.agentId,
-      userId,
-      role: 'user',
-      displayName,
-      channelUserId: req.id,
-      status: 'active',
-      joinedAt: new Date().toISOString(),
-    });
-    log('member.admitted', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
+  } catch (error) {
+    // A write that failed (a full disk, the writer lock not had in time):
+    // the approval stays in the runtime with no seat to remove it by,
+    // unless taken back here, as the owner's link does (HB-1708 review 2).
+    // A refusal (AdmitError) has taken it back already.
+    if (!(error instanceof AdmitError)) await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
+    throw error;
   }
 
   // Welcome + disclosure. Best-effort: the membership is already real, and
@@ -430,7 +458,7 @@ async function pendingRequests(provider: RevokeDeps['provider'], runtimeRef: str
 /** What letting in or turning away says when the agent's waiting requests could not be read (HB-1050). */
 export const REQUESTS_UNREAD = "Couldn't read the requests waiting at the agent's door just now — try again in a moment.";
 
-async function admitOtherChannel(deps: RevokeDeps, opts: AdmitOptions & { kind: Exclude<ChannelKind, 'telegram'> }): Promise<AdmitResult> {
+async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions & { kind: Exclude<ChannelKind, 'telegram'> }): Promise<AdmitResult> {
   const { store, provider } = deps;
   const log = deps.log ?? (() => {});
   const { kind } = opts;
@@ -442,7 +470,7 @@ async function admitOtherChannel(deps: RevokeDeps, opts: AdmitOptions & { kind: 
   const req = requests.find((r) => r.code === opts.code);
   if (!req) throw new AdmitError('That request is no longer pending. Ask them to message again.');
   const owner = store.getAgent(opts.agentId);
-  if (owner && opts.asSelf && !store.canBindMemberIdentity(opts.agentId, owner.ownerId, kind, req.id)) {
+  if (owner && opts.asSelf && !store.members.canBindMemberIdentity(opts.agentId, owner.ownerId, kind, req.id)) {
     throw new AdmitError('You are already linked to a different account on this channel.');
   }
   if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code, kind))) {
@@ -474,7 +502,7 @@ async function admitOtherChannel(deps: RevokeDeps, opts: AdmitOptions & { kind: 
     return { userId: agent.ownerId, displayName: 'You', channelUserId: req.id, alreadyMember: true };
   }
 
-  const existing = store.getMemberByIdentity(opts.agentId, kind, req.id);
+  const existing = store.members.getMemberByIdentity(opts.agentId, kind, req.id);
   if (existing) {
     const m = store.listMemberships(opts.agentId).find((x) => x.userId === existing.userId);
     return { userId: existing.userId, displayName: m?.displayName ?? existing.userId, channelUserId: req.id, alreadyMember: true };
@@ -511,7 +539,7 @@ async function admitOtherChannel(deps: RevokeDeps, opts: AdmitOptions & { kind: 
  * the label silently changing under people.
  */
 export async function announceToMembers(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<Pick<Store, 'listMemberships' | 'memberIdentities'>>,
   opts: { agentId: string; runtimeRef: string; accountId: string; text: string; kind?: ChannelKind },
 ): Promise<number> {
   const { store, provider } = deps;
@@ -558,7 +586,7 @@ export interface DenyOptions {
  * "not now", and callers word it that way.
  */
 export async function denyPairing(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<object>,
   opts: DenyOptions,
 ): Promise<{ denied: boolean }> {
   const { provider } = deps;
@@ -613,7 +641,7 @@ export async function denyPairing(
  * takes effect immediately — no rebuild.
  */
 export async function grantChannelAccess(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<ChannelConfigData>,
   opts: {
     agentId: string; runtimeRef: string; kind: ChannelKind; accountId: string; channelUserId: string;
     /**
@@ -719,7 +747,7 @@ const ROOM_USERS_ADD_JS = `
  * `member.grant_skipped`).
  */
 export async function grantRoomAccess(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<ChannelConfigData>,
   opts: {
     agentId: string; runtimeRef: string; kind: ChannelKind; channelUserId: string;
     /**
@@ -772,7 +800,7 @@ export async function grantRoomAccess(
  * config from scratch.
  */
 export async function scrubChannelAllowlist(
-  deps: RevokeDeps,
+  deps: MemberRuntimeDeps<ChannelConfigData>,
   opts: { agentId: string; runtimeRef: string; kind: ChannelKind; accountId: string },
 ): Promise<boolean> {
   const log = deps.log ?? (() => {});
@@ -811,7 +839,7 @@ export async function scrubChannelAllowlist(
  * of the time. The gateway reads the config per message, so this takes effect
  * immediately; the next rebuild reseeds the same value from provision.
  */
-export async function setDmPolicy(deps: RevokeDeps, opts: DmPolicyTarget): Promise<boolean> {
+export async function setDmPolicy(deps: MemberRuntimeDeps<DoorData>, opts: DmPolicyTarget): Promise<boolean> {
   const out = await writeDmPolicy(deps, opts);
   return out === 'set' || out === 'unchanged';
 }
@@ -850,7 +878,7 @@ export interface DmPolicyTarget {
 export type DmPolicyOutcome = 'set' | 'unchanged' | 'no-account' | 'no-config' | 'failed';
 
 /** setDmPolicy, answering what it found (DmPolicyOutcome). */
-export async function writeDmPolicy(deps: RevokeDeps, opts: DmPolicyTarget): Promise<DmPolicyOutcome> {
+export async function writeDmPolicy(deps: MemberRuntimeDeps<DoorData>, opts: DmPolicyTarget): Promise<DmPolicyOutcome> {
   const log = deps.log ?? (() => {});
   if (!/^[A-Za-z0-9_]{1,64}$/.test(opts.accountId)) return 'failed';
   const asked = (opts.allowFrom ?? []).filter((id) => ID_SHAPE[opts.kind].test(id));
@@ -866,7 +894,7 @@ export async function writeDmPolicy(deps: RevokeDeps, opts: DmPolicyTarget): Pro
  * write in a later turn finds them revoked.
  */
 async function writeDmPolicyInTurn(
-  deps: RevokeDeps, opts: DmPolicyTarget, asked: string[], log: (event: string, detail: Record<string, unknown>) => void,
+  deps: MemberRuntimeDeps<DoorData>, opts: DmPolicyTarget, asked: string[], log: (event: string, detail: Record<string, unknown>) => void,
 ): Promise<DmPolicyOutcome> {
   if (opts.onlyIf && !opts.onlyIf()) return 'unchanged';
   const admitted = new Set(asked.length ? deps.store.listAllowedChannelUserIds(opts.agentId, opts.kind) : []);
@@ -930,7 +958,7 @@ export async function revokeMember(
   // Slack and Discord (member_identities). None → flip the row; nothing admits them.
   const ids = store.memberIdentities(agentId, userId);
   if (!Object.keys(ids).length) {
-    store.revokeMembership(agentId, userId);
+    store.members.revokeMembership(agentId, userId);
     log('member.revoked', { agentId, userId });
     return;
   }
@@ -939,7 +967,7 @@ export async function revokeMember(
   if (!agent?.runtimeRef) {
     // No runtime to scrub (mid-provision). Flip the row so the NEXT rebuild's
     // config drops them; there is no live allowlist yet.
-    store.revokeMembership(agentId, userId);
+    store.members.revokeMembership(agentId, userId);
     log('member.revoked', { agentId, userId });
     return;
   }
@@ -1026,7 +1054,7 @@ export async function revokeMember(
       for (const t of targets) { scrubbed.add(`${t.channel}:${t.id}`); if (!channels.includes(t.channel)) channels.push(t.channel); }
     }
 
-    store.revokeMembership(agentId, userId);
+    store.members.revokeMembership(agentId, userId);
   });
   log('member.revoked', { agentId, userId });
   if (channels.length) log('member.allowlist_scrubbed', { agentId, userId, channels });
@@ -1040,7 +1068,7 @@ export async function revokeMember(
  * 2026-09-29). An odd-shaped id is left out rather than failing the restore:
  * it never reaches a script.
  */
-export function revokedScrubTargets(store: Store, agentId: string): {
+export function revokedScrubTargets(store: Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent'>, agentId: string): {
   targets: Array<{ channel: string; acct: string; id: string; cred: string }>;
   people: Array<{ userId: string; name: string; ids: string[] }>;
 } {

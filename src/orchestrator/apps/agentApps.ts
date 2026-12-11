@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import type { AppPendingStore } from '../../store/appPendingStore.js';
 import type { AgentApp, Store } from '../../store/store.js';
 import { appChoices, putTasksBack, TASKS_BACK, type AppOpParams } from './appOperations.js';
 import { dropAppPending, onePendingChange, pendingSecretRefs, resolvePendingValues, stashOldPendingSecrets, stashPendingSecrets } from './appPending.js';
@@ -33,7 +34,7 @@ import {
   type Installed,
 } from './apps.js';
 import { isBusy, whileBusy } from '../coordination/busy.js';
-import { beginOperation, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { slugify } from '../../domain/slug.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 import { cachedReads, keyedLock, rounds } from '../../util/queues.js';
@@ -69,8 +70,21 @@ export interface AgentApps {
   appView(a: Agent): AppView | null;
   /** What a repo's manifest says, and what it will ask for. `name`: a new agent's, so its chat comes filled in for it. */
   inspect(source: string, ref: string, name: string | undefined): Promise<AppInspection>;
-  /** Install from a source into a running agent and record it (the route and a waiting install share it). */
-  installFromSource(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared?: boolean, requestedBy?: string): Promise<Installed>;
+  /**
+   * Install from a source into a running agent now (its page's Install).
+   * Once it is in, the waiting install it supersedes goes: only the request
+   * waiting when it began. One saved while it ran is run after it, whether
+   * it went in or not.
+   */
+  installNow(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string): Promise<Installed>;
+  /** The install waiting for this agent as its page shows it, or null. */
+  pendingView(a: Agent): PendingView | null;
+  /**
+   * Try again (its page's): the waiting install's failure cleared, and its
+   * run asked for when the agent runs. False when none waits. One
+   * statement: a request that went meanwhile is not said to be retried.
+   */
+  retryPending(a: Agent): boolean;
   /**
    * Save an install to run once the agent is ready (a new agent from a
    * repo): checked now, run after setup. `missing`: required settings with
@@ -108,6 +122,9 @@ export interface AppView {
   installedAt: string; testOk: boolean | null; tasks: string[];
 }
 
+/** GET /v1/agents/:id/app's `pending`: where the waiting install is from, since when, and its failure. */
+export interface PendingView { source: string; since: string; error: string | null }
+
 /** POST /v1/apps/inspect's answer. */
 export interface AppInspection {
   sha: string; manifest: AppManifest; ask: ReturnType<typeof fieldsToAsk>; connections: NonNullable<AppManifest['connections']>;
@@ -119,9 +136,28 @@ export type PendingSaved = { missing: string[] } | { saved: false } | { saved: t
 /** `otherApp`: the source holds another app now (its manifest's `app`), at `sha`. */
 export type AppUpdate = { unchanged: true } | { otherApp: string; sha: string } | { done: Installed; refreshed: string[] };
 
+/**
+ * What the apps read and write of the store: the install waiting for an
+ * agent (AppPendingStore, on the Store's connection), and of the shared
+ * Store the agent, its app record, what fills an app's settings in (its
+ * Telegram account, its owner's Telegram and address), the owner's
+ * connections and what each is attached to (one copy of an app per
+ * account), the agent's operation under way, one transaction for an app
+ * record and its operation, and the record of the boot's one-time move of
+ * old rows' secrets. Nothing else of the Store is within its reach.
+ */
+export type AgentAppsStore = {
+  appPending: Pick<AppPendingStore,
+    'getAppPending' | 'setAppPending' | 'listAppPendingRows' | 'replaceAppPendingValues' | 'setAppPendingError' | 'deleteAppPending'>;
+} & Pick<Store,
+  | 'getAgent' | 'getAgentApp' | 'setAgentApp' | 'deleteAgentApp' | 'getChannelForAgent' | 'accountTelegram' | 'emailForOwner'
+  | 'listConnections' | 'listConnectionAttachments' | 'activeOperationFor' | 'transact' | 'storeMigrationDone' | 'recordStoreMigration'>;
+
 /** What the apps need from the process they run in. Functions only, so a test hands them fakes. */
 export interface AgentAppsDeps {
-  store: Store;
+  store: AgentAppsStore;
+  /** Who records an install's, an update's and a roll back's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** A waiting install's secret values (appPending.ts). */
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
@@ -140,6 +176,7 @@ export interface AgentAppsDeps {
 
 export function createAgentApps(deps: AgentAppsDeps): AgentApps {
   const { store, secrets, providerFor, trace, agentGone, appGit, appCacheDir } = deps;
+  const waiting = store.appPending;
 
   const appFacts = (a: Agent): AgentFacts => ({
     slug: a.slug, name: a.name, timezone: agentTimeZone(),
@@ -276,6 +313,11 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       op.done(message);
     });
   };
+  /**
+   * Install from a source into a running agent and record it: installNow's
+   * install and a waiting install's run. Kept inside: on its own it leaves
+   * a waiting request to go in again at the next start (HB-0252).
+   */
   const installFromSource = async (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared = false, requestedBy?: string) => {
     // What it had when asked, before the fetch: taken after it, an older
     // request slow to fetch went in over the App a newer one installed
@@ -305,7 +347,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
           ? (await appJobs(appDeps(a), appTaskNames(replaced.manifest as AppManifest)).catch((e: unknown) => { throw outcome(e, { unchanged: true }); }))
             .filter((j) => j.enabled === false).map((j) => j.name)
           : [];
-        op = beginOperation(store, 'app-install', a.id, {
+        op = beginOperation(deps.operations, 'app-install', a.id, {
           app: rel.manifest.app, toSha: rel.sha, fromSha: had?.app === rel.manifest.app ? had.sha : null,
           fromApp: had?.app ?? null, source: label, ref, ...(fromAppOff.length ? { fromAppOff } : {}),
         }, { requestedBy: requestedBy ?? a.ownerId });
@@ -375,7 +417,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    */
   const pendingRuns = rounds();
   const runPendingOnce = async (agentId: string, retry: boolean) => {
-    const p = store.getAppPending(agentId);
+    const p = waiting.getAppPending(agentId);
     const a = store.getAgent(agentId);
     if (!p || (p.error && !retry) || !a || a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id) || store.activeOperationFor(a.id)) return;
     try {
@@ -385,7 +427,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // App with the other's credentials (HB-0929). Replaced before it was
       // read, it is not installed: the newer one runs next (its save asked).
       const read = await onePendingChange(agentId, async () => {
-        const now = store.getAppPending(agentId);
+        const now = waiting.getAppPending(agentId);
         if (!now || now.gen !== p.gen) return undefined;
         const { __allowShared, ...kept } = now.values as Record<string, unknown> & { __allowShared?: boolean };
         return { values: await resolvePendingValues(secrets, agentId, kept), allowShared: __allowShared === true };
@@ -397,7 +439,8 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       await dropAppPending(store, secrets, agentId, p.gen);
     } catch (e) {
       const msg = (e as Error)?.message ?? String(e);
-      store.setAppPendingError(agentId, msg.slice(0, 2000), p.gen);
+      // Only on this request: a newer one saved while it ran keeps no error of it.
+      waiting.setAppPendingError(agentId, msg.slice(0, 2000), p.gen);
       trace(agentId)('app.install_failed', { error: msg.slice(0, 300) });
     }
   };
@@ -446,7 +489,47 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         ...(name ? { chat: appChat(rel.manifest, slugify(name)) ?? null } : {}) };
     },
 
-    installFromSource,
+    installNow: async (a, source, ref, values, allowShared, requestedBy) => {
+      // An install waiting for this agent (a new agent's, failed or not yet
+      // run) is superseded by this one once it is in: kept, the next start
+      // installed it again, over this one or after Stop app (HB-0252).
+      const was = waiting.getAppPending(a.id);
+      try {
+        const done = await installFromSource(a, source, ref, values, allowShared, requestedBy);
+        // The install is in: its answer stands if forgetting the request it
+        // superseded fails (a full disk, another writer). The request is
+        // logged; it may go in again at the next start, and Stop app removes it.
+        if (was) {
+          try {
+            await dropAppPending(store, secrets, a.id, was.gen);
+          } catch (err) {
+            deps.warn({ agentId: a.id, gen: was.gen, err: String(err) }, 'app.pending_drop_failed');
+          }
+        }
+        return done;
+      } finally {
+        // A request saved while this one ran found the agent busy: it goes in
+        // now. The install's own answer stands whatever this meets: a read
+        // that fails (a full disk, another writer) is logged, never answered.
+        try {
+          const now = waiting.getAppPending(a.id);
+          if (now && !now.error && now.gen !== was?.gen) void runPendingApp(a.id);
+        } catch (err) {
+          deps.warn({ agentId: a.id, err: String(err) }, 'app.pending_run_failed');
+        }
+      }
+    },
+
+    pendingView: (a) => {
+      const p = waiting.getAppPending(a.id);
+      return p ? { source: p.source, since: p.createdAt, error: p.error ?? null } : null;
+    },
+
+    retryPending: (a) => {
+      if (!waiting.setAppPendingError(a.id, null)) return false;
+      if (a.state === 'RUNNING') void runPendingApp(a.id);
+      return true;
+    },
 
     savePending: async (a, { source, ref, values, allowShared }) => {
       // Packed, where an inspection only lists the files (HB-1017): this is where a new agent's
@@ -469,7 +552,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const gone = () => agentGone(a.id) || store.getAgent(a.id)?.state === 'ARCHIVED';
       const saved = await onePendingChange(a.id, async () => {
         if (gone()) return false;
-        const was = store.getAppPending(a.id);
+        const was = waiting.getAppPending(a.id);
         const before = was ? pendingSecretRefs(a.id, was.values) : [];
         const stash = await stashPendingSecrets(secrets, a.id, rel.manifest, values);
         const kept = stash.values;
@@ -477,12 +560,12 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         // secrets share the waiting row's refs, so a ref that row still names
         // (archived, its row stays) holds what it did; one no row names goes.
         if (gone()) {
-          const row = store.getAppPending(a.id);
+          const row = waiting.getAppPending(a.id);
           const named = new Set(row ? pendingSecretRefs(a.id, row.values) : []);
           await stash.undo((r) => named.has(r));
           return false;
         }
-        store.setAppPending(a.id, { source, ref, values: { ...kept, ...(allowShared ? { __allowShared: true } : {}) } });
+        waiting.setAppPending(a.id, { source, ref, values: { ...kept, ...(allowShared ? { __allowShared: true } : {}) } });
         const now = new Set(pendingSecretRefs(a.id, kept));
         for (const r of before) if (!now.has(r)) await secrets.delete(r).catch(() => {});
         return true;
@@ -522,7 +605,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const done = await oneAppAtATime(a.ownerId, had.app, async () => {
         return whileBusy(a.id, 'app-update', () => {
           const now = appStillAsWas(a, had);
-          op = beginOperation(store, 'app-update', a.id, { app: had.app, toSha: rel.sha, fromSha: had.sha, fromApp: had.app, source: had.source, ref }, { requestedBy: o.requestedBy });
+          op = beginOperation(deps.operations, 'app-update', a.id, { app: had.app, toSha: rel.sha, fromSha: had.sha, fromApp: had.app, source: had.source, ref }, { requestedBy: o.requestedBy });
           // An update that points it at another mailbox (new values, or a new
           // default) is judged like an install; it never was.
           const check = sharedConfigCheck(now, rel.manifest, o.allowShared, had.app === rel.manifest.app);
@@ -542,7 +625,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     rollback: async (a, had, requestedBy) => {
       let op: OpHandle | undefined;
       await whileBusy(a.id, 'app-rollback', () => {
-        op = beginOperation(store, 'app-rollback', a.id, { app: had.app, toSha: had.previousSha!, fromSha: had.sha, fromApp: had.app }, { requestedBy });
+        op = beginOperation(deps.operations, 'app-rollback', a.id, { app: had.app, toSha: had.previousSha!, fromSha: had.sha, fromApp: had.app }, { requestedBy });
         return switchTo({
           ...withSteps(appDeps(a), op),
           record: () => recordAppChange(op!, {

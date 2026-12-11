@@ -59,8 +59,15 @@ const ipKeys = () => _loginThrottleKeys().filter((k) => k.startsWith('ip:'));
 describe('X-Forwarded-For is believed only from a peer of another user (HB-1239, the owner\'s call 2026-11-24)', () => {
   /** Misses through the listener, each naming a new address: the buckets they were counted in. */
   const forged = async (port: number, n = 4) => {
+    // A connection of its own for each request (agent: false): fetch's pool could reuse a
+    // socket the listener had just closed, which failed under load with UND_ERR_SOCKET.
+    const { request } = await import('node:http');
     for (let i = 0; i < n; i++) {
-      await fetch(`http://127.0.0.1:${port}/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': `203.0.113.${i + 1}` }, body: JSON.stringify(miss(i)) });
+      await new Promise<void>((resolve, reject) => {
+        const r = request({ host: '127.0.0.1', port, path: '/v1/login', method: 'POST', agent: false,
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': `203.0.113.${i + 1}` } }, (res) => { res.resume(); res.on('end', resolve); });
+        r.on('error', reject); r.end(JSON.stringify(miss(i)));
+      });
     }
     return ipKeys().sort();
   };

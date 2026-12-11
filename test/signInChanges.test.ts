@@ -4,7 +4,8 @@ import Database from 'better-sqlite3';
 import { Jar, PUBLIC_HOST, PUBLIC_URL, publicApp, type PublicApp } from './helpers/publicApp.js';
 import { SoftAuthenticator } from './helpers/softAuthenticator.js';
 import { base32Decode, totp } from '../src/api/signIn/totp.js';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { Store } from '../src/store/store.js';
 
 /**
@@ -43,7 +44,7 @@ describe('second factors: what each change keeps', () => {
     expect((await call('POST', '/v1/second-factor/passkey', key.create({ challenge: opts.challenge, origin: at.origin, rpId: PUBLIC_HOST }), at)).statusCode).toBe(200);
     const before = h.store.listSecondFactors(o.id, { kind: 'passkey' })[0]!;
     expect(before.lastUsedAt).toBeUndefined();
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar });
     const ch = (await h.pub('/v1/second-factor/challenge', { jar, body: {} })).json;
@@ -77,7 +78,7 @@ describe('second factors: what each change keeps', () => {
     const code = totp(secret);
     expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code })).statusCode).toBe(200);
     expect(h.store.listSecondFactors(o.id, { kind: 'totp' })[0]!.lastStep).toBeDefined();
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar });
     expect((await h.pub('/v1/second-factor/verify', { jar, body: { code } })).status).toBe(401);
@@ -89,7 +90,7 @@ describe('local accounts: an account is recorded as it is made', () => {
   async function accountsApp() {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     return { f, store };
   }
 
@@ -115,7 +116,7 @@ describe('"sign out everywhere": the browsers and the command-line tokens', () =
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password, { totpSecret: m.totpSecret });
     expect(h.store.listDevices(m.id)).toHaveLength(1);
     h.store.createCliToken(m.id, 'laptop', 90);

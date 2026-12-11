@@ -1,3 +1,6 @@
+import { envSettings } from '../config/envCatalog.js';
+import { currentShutdown } from '../util/appShutdown.js';
+import { closeHttpListener } from './appShutdown.js';
 import { createServer, type Server } from 'node:http';
 import type { Socket } from 'node:net';
 import type { FastifyInstance } from 'fastify';
@@ -44,7 +47,7 @@ export const proxyListenerState = (): ProxyListenerState | undefined => current;
 
 /** Why the listener may not have this port (the app's own, or the public listener's), or undefined. */
 export function proxyPortClash(port: number, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const mainPort = Number(env.PORT ?? 8080) || 8080;
+  const mainPort = envSettings.appPort.read(env);
   const clash = port === mainPort ? `the app's own port (PORT=${mainPort})`
     : publicConfig(env).port === port ? `the public listener's (HATCHABOT_PUBLIC_PORT=${port})`
     : (Number(env.HATCHABOT_OPS_PORT ?? 8091) || 8091) === port ? `the management door's (HATCHABOT_OPS_PORT=${port})`
@@ -77,6 +80,7 @@ export const ownUserWords = (uid: number | 'unknown'): string =>
   `A connection to the listener for tailscale serve came from Hatchabot's own user (uid ${uid}) with X-Forwarded-For, which is not believed from that user: it is counted as itself. If Tailscale runs as your own user, every device on your tailnet shares one sign-in limit: hatchabot doctor says what to do.`;
 
 export async function openProxyListener(app: FastifyInstance, port: number = proxyPort(), env: NodeJS.ProcessEnv = process.env, opts: ProxyListenerOptions = {}): Promise<ProxyListener> {
+  const shutdown = currentShutdown();
   const clash = proxyPortClash(port, env);
   if (clash) {
     current = { listening: false, port, error: clash };
@@ -162,12 +166,12 @@ export async function openProxyListener(app: FastifyInstance, port: number = pro
   lookup = capLookups(opts.peerUser ?? machineLookup({ port: opened, own, trusted }), opts.lookupsWaitingMax);
   const mine: ProxyListenerState = { listening: true, port: opened };
   current = mine;
-  const close = (): Promise<void> => new Promise((resolve) => {
+  const close = (): Promise<void> => {
     if (current === mine) current = { listening: false, port: opened, error: 'Hatchabot closed it.' };
-    s.close(() => resolve());
-    for (const sock of sockets) sock.destroy();
-    sockets.clear();
-  });
+    return closeHttpListener(s, sockets, shutdown);
+  };
+  if (shutdown?.stopping) { await close(); return { listening: false, port: opened, close }; }
+  shutdown?.onStop('proxy listener', close);
   return { listening: true, port: opened, host: bound.address, close };
 }
 

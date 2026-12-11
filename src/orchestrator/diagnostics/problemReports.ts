@@ -1,3 +1,5 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
+import { waitAtMost } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -6,6 +8,7 @@ import { credentialValuesFromEnv, redactSecrets } from '../../domain/redact.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import type { ProblemReportStore } from '../../store/problemReportStore.js';
 import type { Store } from '../../store/store.js';
 import { backupsDir } from '../backups/backupFiles.js';
 import {
@@ -71,9 +74,23 @@ export interface ProblemReports {
   remove(ownerId: string, id: string): boolean;
 }
 
+/**
+ * What the service takes of the store: a person's drafts (`store.problemReports`)
+ * and, of Store, the reads a report's facts and its masking make: the
+ * agents it may mention and their members, channels, settings and AI source;
+ * the machines; the accounts; and the agents' recent events. Nothing else of
+ * the Store is within its reach (test/problemReportStore.test.ts).
+ */
+export type ReportsServiceStore = {
+  problemReports: Pick<ProblemReportStore,
+    'addProblemReport' | 'listProblemReports' | 'getProblemReport' | 'updateProblemReport' | 'deleteProblemReport'>;
+} & Pick<Store,
+  | 'listAllActiveAgents' | 'listAgents' | 'getAgent' | 'listMemberships' | 'listChannelsForAgent' | 'listAgentEnv' | 'getAIProfile'
+  | 'listHosts' | 'getHost' | 'listLocalAccounts' | 'listEvents'>;
+
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface ProblemReportsDeps {
-  store: Store;
+  store: ReportsServiceStore;
   /** The credentials of the agents a report may mention, to mask them. */
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
@@ -100,6 +117,7 @@ function bothContexts(a: PublicRedactContext, b: PublicRedactContext): PublicRed
 
 export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
   const { store, secrets, providerFor, appDir } = deps;
+  const drafts = store.problemReports;
   const installKind = (): string => {
     try { const b = JSON.parse(readFileSync(join(appDir, 'BUNDLE.json'), 'utf8')) as { platform?: string }; return `bundle ${b.platform ?? ''}`.trim(); } catch { /* not a bundle */ }
     return existsSync(join(appDir, '.git')) ? 'git checkout' : 'files';
@@ -124,7 +142,7 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
     else if (owner) {
       // `hatchabot doctor --json`, as the person would run it here: exit 1 on a ✗ still prints the report.
       const out = await new Promise<string>((done) => {
-        const child = spawn(process.execPath, [join(appDir, 'bin', 'hatchabot.mjs'), 'doctor', '--json'], { cwd: appDir, env: process.env, stdio: ['ignore', 'pipe', 'ignore'] });
+        const child = spawn(process.execPath, [join(appDir, 'bin', 'hatchabot.mjs'), 'doctor', '--json'], { cwd: appDir, env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'ignore'] });
         let buf = '';
         const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
         child.stdout.on('data', (d: Buffer) => { if (buf.length < 200_000) buf += d.toString(); });
@@ -156,7 +174,7 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
         const host = store.getHost(a.hostId);
         let logs: string | undefined;
         if (a.runtimeRef && a.state !== 'ARCHIVED') {
-          try { logs = await Promise.race([providerFor(a.hostId).logs(a.runtimeRef, 60), new Promise<string>((_r, no) => setTimeout(() => no(new Error('slow')), 15_000))]); } catch { /* no logs */ }
+          try { logs = await waitAtMost(() => providerFor(a.hostId).logs(a.runtimeRef!, 60), 15_000); } catch { /* no logs */ }
         }
         facts.agent = { name: a.name, state: a.state, ...(a.stateReason ? { reason: a.stateReason } : {}), ...(a.model ? { model: a.model } : {}),
           ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactSecrets(logs) } : {}) };
@@ -233,9 +251,9 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
     read: (path, from, to) => readSource(appDir, path, from, to),
     // Plain text unless regex=1; bounded in a worker either way (problemReport.ts SEARCH_LIMITS, 2026-10-09).
     search: (query, under, regex, callerId) => searchSource(appDir, query, under, 40, 15, { regex, caller: callerId }),
-    list: (ownerId) => store.listProblemReports(ownerId).map(({ body: _b, ...r }) => r),
+    list: (ownerId) => drafts.listProblemReports(ownerId).map(({ body: _b, ...r }) => r),
     get: async (caller, id) => {
-      const r = store.getProblemReport(caller.ownerId, id);
+      const r = drafts.getProblemReport(caller.ownerId, id);
       return r ? reportView(r, await reportRedaction(caller, r.agentId)) : undefined;
     },
     create: async (caller, input, agentId) => {
@@ -249,19 +267,22 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
       const ctx = bothContexts(before, await reportRedaction(caller, agentId));
       const built = buildReport(input, facts, ctx);
       const row = { id: randomUUID(), ownerId: caller.ownerId, createdAt: new Date().toISOString(), by: input.by, title: built.title, body: built.body, ...(agentId ? { agentId } : {}) };
-      store.addProblemReport(row);
+      drafts.addProblemReport(row);
       return reportView(row, ctx);
     },
     edit: async (caller, id, b) => {
-      const had = store.getProblemReport(caller.ownerId, id);
+      const had = drafts.getProblemReport(caller.ownerId, id);
       if (!had) return undefined;
       // A person's edit is masked like the rest before it is kept (2026-10-09); what comes back is what goes out, for them to read.
       const ctx = await reportRedaction(caller, had.agentId);
       const patch = { ...(typeof b.title === 'string' && b.title.trim() ? { title: redactForPublic(boundInput(b.title, 200), ctx) } : {}), ...(typeof b.body === 'string' ? { body: redactForPublic(boundInput(b.body, 60_000), ctx) } : {}) };
-      if (!store.updateProblemReport(caller.ownerId, id, patch)) return undefined;
-      return reportView(store.getProblemReport(caller.ownerId, id)!, ctx);
+      // A draft deleted meanwhile (Delete in another tab, before the write or
+      // just after it) is not found, as the route's 404 says (HB-1738).
+      if (!drafts.updateProblemReport(caller.ownerId, id, patch)) return undefined;
+      const now = drafts.getProblemReport(caller.ownerId, id);
+      return now ? reportView(now, ctx) : undefined;
     },
-    markSent: (ownerId, id) => store.updateProblemReport(ownerId, id, { sentAt: new Date().toISOString() }),
-    remove: (ownerId, id) => store.deleteProblemReport(ownerId, id),
+    markSent: (ownerId, id) => drafts.updateProblemReport(ownerId, id, { sentAt: new Date().toISOString() }),
+    remove: (ownerId, id) => drafts.deleteProblemReport(ownerId, id),
   };
 }

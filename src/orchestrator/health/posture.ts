@@ -14,6 +14,7 @@
  * Docker-backed input — each agent's storage — is measured by the daily sweep
  * (measureAgentDisks) and read back from the DB here.
  */
+import { envSettings } from '../../config/envCatalog.js';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 
@@ -59,14 +60,9 @@ export interface PostureInput {
   authMode: 'password' | 'accounts' | 'identity';
 }
 
-function envNum(name: string, dflt: number): number {
-  const n = Number(process.env[name]);
-  return Number.isFinite(n) && n > 0 ? n : dflt;
-}
-
 /** HATCHABOT_AGENT_DISK_WARN_GB in bytes (decimal GB, as the page prints it). */
 export function diskWarnBytes(): number {
-  return envNum('HATCHABOT_AGENT_DISK_WARN_GB', 10) * 1e9;
+  return envSettings.agentDiskWarnGB.read() * 1e9;
 }
 
 /** "12.3 GB" — the unit the warning is set in. */
@@ -97,7 +93,7 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
     // unless an allowlist is set — each one a tenant that can run agents on
     // the shared (default) Claude sources (review, 2026-09-29).
     if (authMode === 'identity') {
-      const allowed = (process.env.HATCHABOT_ALLOWED_EMAILS ?? '').split(/[\s,]+/).filter(Boolean);
+      const allowed = envSettings.allowedEmails.read();
       install.push(
         allowed.length
           ? { key: 'allowed-emails', level: 'ok', title: `Google sign-in limited to ${allowed.length} address${allowed.length > 1 ? 'es' : ''}`, detail: 'HATCHABOT_ALLOWED_EMAILS decides who may sign in.' }
@@ -110,7 +106,7 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
       );
     }
     install.push(
-      process.env.HATCHABOT_ALLOW_OWNER_HEADER === '1'
+      envSettings.allowOwnerHeader.read()
         ? {
             key: 'owner-header',
             level: 'critical',
@@ -139,7 +135,7 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
         : { key: 'shared-machine-login', level: 'ok', title: 'No machine-login source is shared', detail: 'Shared Claude access is setup-token/API-key only.' },
     );
 
-    const cap = envNum('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', 0);
+    const cap = envSettings.maxAgentsPerAccount.read();
     install.push(
       cap > 0
         ? { key: 'agent-cap', level: 'ok', title: `Per-account agent cap: ${cap}`, detail: 'Bounds how many live agents one account can run.' }
@@ -270,9 +266,9 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
     install,
     agents,
     limits: {
-      agentCap: envNum('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', 0),
+      agentCap: envSettings.maxAgentsPerAccount.read(),
       liveAgents,
-      diskWarnGB: envNum('HATCHABOT_AGENT_DISK_WARN_GB', 10),
+      diskWarnGB: envSettings.agentDiskWarnGB.read(),
       overDisk: overDisk.sort((x, y) => y.bytes - x.bytes),
     },
   };

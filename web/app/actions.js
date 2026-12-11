@@ -205,7 +205,7 @@ function actionFor(name) {
     openSetupGuide, openSetupLog, openUsage, openV2Agent, openV2Icon, openWebChat, pickEditFile, pickPeer, editPeer, pingHost,
     pricesToggled, promoteImage, pruneBackup, pushDefinition, quickClass, reachSetGuests,
     reachSetInvitedOnly, reachSignOut, reachToggleLog, reachTurnOff, reachTurnOn, rebuild,
-    rebuildAll, rebuildDerivedImage, rebuildDerivedImageAndList, recAct, recheckPoolApp,
+    rebuildAll, rebuildDerivedImage, rebuildEmptyHere, rebuildDerivedImageAndList, recAct, recheckPoolApp,
     recheckPoolBot, recNotNow, recoverContext, recoverOp, refreshApplyCount, refreshMoveCount,
     rehostAgent, rememberPublicUrl, removeAccount, removeConnection, removeDataSource, removeEnvVar,
     removeMediaKey, removeOAuthClient, removePeer, removePoolApp, removePoolBot, removePoolBotAndList,

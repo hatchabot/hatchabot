@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { afterAll, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -103,7 +104,7 @@ describe('self-path rewriting', () => {
 
   it('rewriteWorkspaceFiles runs a container node pass with the pairs, and no-ops on empty', async () => {
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'tech-2', workspace: { files: {}, configPatch: { agentId: 'tech-2', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'tech-2', workspace: { files: {}, configPatch: { agentId: 'tech-2', authMode: 'api-key' } }, env: {} });
     const pairs = selfPathReplacements(entry, 'tech-2');
     const r = await rewriteWorkspaceFiles({ provider }, runtimeRef, 'tech-2', pairs);
     expect(r.rewrote).toBe(true);
@@ -131,11 +132,25 @@ describe('self-path rewriting', () => {
       .toBe(`WS=${to} python3 a.py --dir=${to}/notes`);
   });
 
+  it('records both apostrophe-containing paths with the same rewrite operation', async () => {
+    const provider = new MockProvider();
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
+    for (const workspace of ["/data/owner's workspace", "/data/team's workspace"]) {
+      const pairs = selfPathReplacements({ id: 'agent', workspace }, 'agent-2');
+      expect(await rewriteWorkspaceFiles({ provider }, runtimeRef, 'agent-2', pairs)).toEqual({ rewrote: true });
+    }
+    const script = provider.execLog.at(-1)![1]!;
+    const rest = script.slice(script.indexOf("' WSDIR="));
+    for (const invalid of ['[42]', '[[".*","new folder"]]']) {
+      expect((await provider.execShell(runtimeRef, "PAIRS='" + invalid + rest)).code).toBe(1);
+    }
+  });
+
   it('an apostrophe in the source path is quoted for the shell, not a reason to skip the files', async () => {
     const src = { id: 'agent', workspace: "/data/owner's workspace" };
     const pairs = selfPathReplacements(src, 'agent-2');
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
     expect((await rewriteWorkspaceFiles({ provider }, runtimeRef, 'agent-2', pairs)).rewrote).toBe(true);
     const shell = provider.execLog.map((a) => a.join(' ')).find((s) => s.includes('node -e'))!;
     // The command as the container's shell runs it, with WSDIR pointed at a temp folder.
@@ -158,7 +173,7 @@ describe('self-path rewriting', () => {
 
     // The same rule inside the container: run the command's node script on a real folder.
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
     await rewriteWorkspaceFiles({ provider }, runtimeRef, 'agent-2', pairs);
     const shell = provider.execLog.map((a) => a.join(' ')).find((s) => s.includes('node -e'))!;
     const json = /PAIRS='([^']*)'/.exec(shell)![1]!;
@@ -175,7 +190,7 @@ describe('self-path rewriting', () => {
   const rewritePass = async () => {
     const pairs = selfPathReplacements({ id: 'agent', workspace: '/source/agent' }, 'agent-2');
     const provider = new MockProvider();
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
     await rewriteWorkspaceFiles({ provider }, runtimeRef, 'agent-2', pairs);
     const shell = provider.execLog.map((a) => a.join(' ')).find((s) => s.includes('node -e'))!;
     return { json: /PAIRS='([^']*)'/.exec(shell)![1]!, script: /node -e '([^']*)'/.exec(shell)![1]!, to: WORKSPACE_DIR_TEMPLATE.replace('{slug}', 'agent-2') };

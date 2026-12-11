@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { getOpsHandlers } from '../src/ops/opsServer.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * What the management agent is actually offered, through its own door. The
@@ -13,20 +8,18 @@ import { getOpsHandlers } from '../src/ops/opsServer.js';
  */
 
 async function door() {
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-    providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false } },
-  } as never);
+  const routes = await register({
+    channel: { kind: 'telegram', pool: { owns: () => false } } as never,
+  });
   store.insertAgent({
     id: 'ops1', ownerId: 'o', name: 'Hatchabot', slug: 'hatchabot', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
     runtimeRef: 'docker://ops1', persona: '', sharedMemory: false, webOnly: true, ops: true, createdAt: 'now', updatedAt: 'now',
   } as never);
   store.setOpsToken('ops1', 'o', 'key-abc');
-  return getOpsHandlers()!;
+  return routes.opsDoor.handlers;
 }
 
 describe('the tools the door serves', () => {

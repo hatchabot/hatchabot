@@ -4,6 +4,7 @@ import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { ConnectorError, type ConnectorKind } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
 import { filesMb } from '../../domain/filesLimit.js';
+import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -43,7 +44,8 @@ export interface BotChanges {
   /**
    * A Slack app or Discord bot connected: its fields pasted, or a parked one
    * (`pooled` among them: its id, or 'first'). `refusal`: the body was not of
-   * its shape, refused in its turn with the route's words for it.
+   * its shape, refused in its turn with the route's words for it. A pasted
+   * bot that someone else parked is refused unless the machine owner asks (HB-1747).
    */
   connectApp(agent: Agent, kind: string, ask: { fields: Record<string, string> } | { refusal: string }, caller: ChangeCaller): Promise<ChangeAnswer>;
   /** Where a Slack app or Discord bot answers besides DMs: off, every server/channel it is in, or one by its id. */
@@ -246,7 +248,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       }
       const inUseBy = store.findAgentUsingAccount(username);
       if (inUseBy && inUseBy.id !== agent.id) {
-        return refuse(400, `That bot is already connected to "${inUseBy.name}". Each agent needs its own bot — create another with @BotFather.`);
+        // Named to whom may see that agent: its owner, its members, the machine owner (wearerWords).
+        return refuse(400, `That bot is already connected to ${wearerWords(inUseBy, wearerViewer(store, caller.me, caller.ownsMachine()))}. Each agent needs its own bot — create another with @BotFather.`);
       }
       // A spare bot's token pasted by hand went down the manual path and
       // left the pool row unleased; the next lease of that bot then failed
@@ -289,7 +292,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       // does neither on a live agent's bot.
       const pool = (deps.channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
       if (pool?.returnUnused && pool.owns(result.accountId)) pool.returnUnused(result.accountId, agent.id);
-      return refuse(409, `@${result.accountId} already belongs to "${clash.name}".`);
+      return refuse(409, `@${result.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, caller.me, caller.ownsMachine()))}.`);
     }
     // The bot found, not connected after all, with no farewell: it never
     // served this agent. The agent gone meanwhile (`park`), it goes back the
@@ -522,10 +525,25 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     const clash = store.findAgentUsingAccount(verified.accountId, kind);
     if (clash && clash.id !== agent.id) {
       // The name only when it is the caller's own agent: a token in hand does
-      // not buy another owner's agent names.
+      // not buy another owner's agent names. Telegram's refusals name it to its
+      // members and the machine owner too, who may see it (wearerWords, src/domain/botWearer.ts).
       const where = clash.ownerId === caller.me ? ` to "${clash.name}"` : ' to another agent on this machine';
       return refuse(409, `That ${conn.label} app is already connected${where}. Each agent needs its own app.`);
     }
+    // A pasted bot parked by someone else, the house's or another person's: a
+    // token in hand does not make it the caller's. Connected, its pool row was
+    // deleted below, and it came back from the agent parked as the caller's
+    // own (parkDiscordBot, with no pooledShared): out of everyone else's list,
+    // and the caller's to delete (HB-1747). The machine owner gives and takes
+    // house bots; your own spare pasted is the same as taking it. The park's
+    // words (spareBots.ts park, and Telegram's parkTelegram): a token holder
+    // learns nothing new. Asked again under the lock, just before the row is
+    // written: one parked while the token was stored (HB-1751).
+    const parkedByAnother = (): boolean => {
+      const parked = store.getDiscordBot(verified.accountId);
+      return !!parked && (parked.kind ?? 'discord') === kind && parked.ownerId !== caller.me && !caller.ownsMachine();
+    };
+    if (!pooled && parkedByAnother()) return refuse(409, 'That bot is already parked.');
     const secretRef = `channel/${agent.id}/${kind}`;
     // Written under the agent's busy flag, with "already has one" asked again
     // inside it: two attaches at once (a double-click; the app and the
@@ -533,7 +551,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // winner's token, which lives under the same key (night review).
     // The agent asked again too: deleted while the platform was asked, the
     // tombstone got a channel row and a stored token (HB-0568).
-    let outcome: 'ok' | 'has-one' | 'taken' | 'gone' | 'not-ready' | 'spare-gone';
+    let outcome: 'ok' | 'has-one' | 'taken' | 'gone' | 'not-ready' | 'spare-gone' | 'parked';
     try {
       outcome = await whileBusy(agent.id, 'channel-attach', async () => {
         if (agentGone(agent.id)) return 'gone' as const;
@@ -546,6 +564,15 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         const spare = pooled && store.getDiscordBot(pooled.applicationId);
         if (pooled && (!spare || spare.secretRef !== pooled.secretRef || (spare.kind ?? 'discord') !== kind)) return 'spare-gone' as const;
         await secrets.put(secretRef, secretValue);
+        // Parked by someone else while the token was stored (another holder of
+        // it, HB-1751): refused as above, with nothing awaited between this and
+        // the insert. Connected anyway, the bot was then both theirs in the pool
+        // and this agent's, and this agent's detach parked it over their row as
+        // its owner's. The key is this agent's own, so this deletes nobody's.
+        if (!pooled && parkedByAnother()) {
+          await secrets.delete(secretRef).catch(() => {});
+          return 'parked' as const;
+        }
         try {
           store.insertChannel({
             id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
@@ -586,16 +613,26 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (outcome === 'has-one') return refuse(409, `It already has ${conn.label}. Remove it first to connect a different app.`);
     if (outcome === 'taken') return refuse(409, `That ${conn.label} app was just connected to another agent. Each agent needs its own app.`);
     if (outcome === 'spare-gone') return refuse(409, 'That spare bot left the pool meanwhile — pick another one.');
+    if (outcome === 'parked') return refuse(409, 'That bot is already parked.');
     if (pooled) {
       store.deleteDiscordBot(pooled.applicationId);
       if (pooled.secretRef !== secretRef) await secrets.delete(pooled.secretRef).catch(() => {});
     } else {
       // A pasted bot that was also parked as a spare: its pool row goes, or
       // "take a spare" and Change bot kept picking it and failing (night review).
+      // Only a row the caller may take out: their own, or any to the machine
+      // owner. One parked by anyone else was refused before the token was
+      // stored and again just before the row was written, and a park asks
+      // again before it writes (HB-1747, HB-1751); one found here anyway is
+      // left as it is, theirs, and said on the timeline.
       const parked = store.getDiscordBot(verified.accountId);
       if (parked && (parked.kind ?? 'discord') === kind) {
-        store.deleteDiscordBot(parked.applicationId);
-        if (parked.secretRef !== secretRef) await secrets.delete(parked.secretRef).catch(() => {});
+        if (parked.ownerId === caller.me || caller.ownsMachine()) {
+          store.deleteDiscordBot(parked.applicationId);
+          if (parked.secretRef !== secretRef) await secrets.delete(parked.secretRef).catch(() => {});
+        } else {
+          trace(agent.id)('channel.spare_left', { kind, accountId: parked.applicationId });
+        }
       }
     }
     // The owner's identity on this channel: known from any agent they are on,
@@ -876,7 +913,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
           const pool = (deps.channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
           if (pool?.returnUnused && pool.owns(fresh.accountId)) pool.returnUnused(fresh.accountId, agent.id);
           else await deps.channel.discardPending?.(agent.id);
-          return { code: 409, error: `@${fresh.accountId} already belongs to "${clash.name}".` };
+          // No caller here: the route is the agent's owner's (wearerWords).
+          return { code: 409, error: `@${fresh.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}.` };
         }
 
         // Say goodbye on the bot that still works, and where to find it next.

@@ -26,7 +26,7 @@ it('secret-script transport preserves UTF-8 characters split between stdout and 
     '  if (i < errors.length) process.stderr.write(errors.subarray(i, i + 1));\n' +
     '  if (++i < Math.max(output.length, errors.length)) setTimeout(next, 15);\n' +
     '}; next(); });\n', { mode: 0o755 });
-  const provider = new LocalDockerProvider({ docker, image: 'fixture:latest' });
+  const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture:latest' });
   const result = await provider.execShell('docker://fixture', 'printf fixture', { secret: true, timeoutMs: 5000 });
   expect(result.code).toBe(0);
   expect(result.stdout).toBe(stdout);

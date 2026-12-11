@@ -1,6 +1,6 @@
 /**
  * The stand-in for an agent console's service worker (OpenClaw's sw.js),
- * served by the console proxy at /v1/agents/<id>/ui/sw.js.
+ * served by the console proxy at /v1/agents/<id>/console-ui/sw.js.
  *
  * OpenClaw's own worker caches the console's files (55 MB a build) so the
  * console loads offline. Through Hatchabot every agent's console lives under

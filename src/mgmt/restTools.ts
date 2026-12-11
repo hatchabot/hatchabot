@@ -1,4 +1,4 @@
-import type { ToolDef } from './tools.js';
+import type { ToolDef } from './toolDefinition.js';
 
 /**
  * Management tools that are one /v1 call each (plus, for some, a rebuild).

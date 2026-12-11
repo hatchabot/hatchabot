@@ -75,6 +75,10 @@ function consoleFromHash() {
   let key = '';
   try { key = decodeURIComponent(/(?:^#|&)console=([^&]+)/.exec(location.hash)?.[1] || ''); } catch { key = ''; }
   if (!key) return;
+  // The CLI links to the app by ID so a guest's link takes the same checked
+  // launch as their Chat button, including on a device used before an upgrade.
+  const shared = (agents || []).find(x => x.id === key && !v2Mine(x) && x.webChat && x.state !== 'ARCHIVED');
+  if (shared) { void openWebChat(shared.id); return; }
   const a = (agents || []).find(x => (x.slug === key || x.id === key) && consoleOpenable(x));
   if (!a) { consoleUnmark(); toast(`No agent of yours called "${key}" to open.`); return; }
   if ($('consoleDlg').open && consoleAgentId === a.id) return;
@@ -132,13 +136,11 @@ function renderConsoleChannels(a) {
     html`<button class="cbtn" title="Open this agent in ${V2_CHAN_LABEL[l.kind]}" aria-label="Open this agent in ${V2_CHAN_LABEL[l.kind]}" ${onAction('click', 'openInNewTab', [`${l.url ?? ''}`])}>${raw(chanIcon(l.kind)) /* the page's own pictures (V2_MARK_SVG) */}</button>`)}`;
 }
 /**
- * Switch to an agent already loaded in a tab. False when it has to be opened. `view`: a named
+ * Switch to an agent already loaded in a tab. `view`: a named
  * destination (openGateway's), which navigates even a loaded tab, before what is shown counts as read.
  */
-function consoleSwitchTo(id, view) {
-  const t = consoleTabs.find(x => x.id === id);
-  if (!$('consoleDlg').open || consoleGuest || !t?.frame || !t.url) return false;
-  latest('console'); // an open still waiting on the network is no longer wanted
+function consoleSwitchTo(t, view) {
+  const id = t.id;
   consoleShow(id);
   const a = (agents || []).find(x => x.id === id);
   if (view) { t.url = consoleViewUrl(id, t.slug, view, t.url); t.frame.src = t.url; }
@@ -151,7 +153,6 @@ function consoleSwitchTo(id, view) {
   renderConsoleTabs();
   consoleMark(id);
   markConsoleSeen(id);
-  return true;
 }
 function closeConsoleTab(id) {
   const i = consoleTabs.findIndex(t => t.id === id);
@@ -345,7 +346,7 @@ const consoleSeenAgent = () => (consoleGuest ? consoleGuestAgentId : consoleAgen
 function consoleChatShown() {
   const fr = $('consoleFrame');
   if (!fr || !$('consoleCover').hidden) return false;
-  const chat = (href) => /\/ui\/chat(?:[/?#]|$)/.test(href);
+  const chat = (href) => /\/console-ui\/chat(?:[/?#]|$)/.test(href);
   if (!chat(fr.getAttribute('src') || '')) return false;
   try { const at = fr.contentWindow?.location?.href; return !!at && at !== 'about:blank' && chat(at); }
   catch { return true; } // a page this one may not read: the address it was given
@@ -580,8 +581,8 @@ consoleResizeInit();
 function consoleViewUrl(id, slug, view, existing = '') {
   const fragment = existing.includes('#') ? existing.slice(existing.indexOf('#')) : '';
   const session = encodeURIComponent(`agent:${slug}:main`);
-  return view === 'voice-settings' ? `/v1/agents/${id}/ui/settings/talk${fragment}`
-    : `/v1/agents/${id}/ui/chat?session=${session}${fragment}`;
+  return view === 'voice-settings' ? `/v1/agents/${id}/console-ui/settings/talk${fragment}`
+    : `/v1/agents/${id}/console-ui/chat?session=${session}${fragment}`;
 }
 /** The console's wait for its page to load (openGateway): one at a time. */
 let consoleLoadWait = 0;
@@ -616,9 +617,9 @@ async function openGateway(id, slug, view) {
     return;
   }
   // Plain opens keep the cached place. An explicit destination must navigate even an existing tab.
-  if (consoleSwitchTo(id, view)) return;
+  const cached = $('consoleDlg').open && !consoleGuest && consoleTabs.find(t => t.id === id && t.frame && t.url);
   consoleOpening++;
-  consoleTabFor(id, slug);
+  if (!cached) consoleTabFor(id, slug);
   // A newer pick (another tab, the switcher) or closing this tab supersedes
   // this open while it waits on the network: it then stops, rather than take
   // the panel back when its answer lands.
@@ -637,6 +638,10 @@ async function openGateway(id, slug, view) {
     $('consoleDlg').showModal();
   } else consoleCoverSay('Opening the console…');
   try {
+    const problem = await consoleWorkerProblem(id);
+    if (!current()) return;
+    if (problem) { closeConsole(); toast(problem, 16000); return; }
+    if (cached) { consoleSwitchTo(cached, view); return; }
     // A sleeping agent is woken first, with the cover saying so — the proxy's
     // own wake used to time out before the gateway answered (2026-09-26).
     const sleeper = (agents || []).find(x => x.id === id);

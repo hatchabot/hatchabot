@@ -27,8 +27,8 @@ describe('a second factor is required of every password account at the public ad
     h = ctx.h = await publicApp({ extra: extraRoutes });
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.secondFactorNeed(m.id)).toBe('missing');
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.secondFactorNeed(m.id)).toBe('missing');
     const jar = await h.signIn('member', m.password);
     for (const [method, path] of [['GET', '/v1/agents'], ['POST', '/v1/agents'], ['PATCH', '/v1/agents/a1'], ['POST', '/v1/agents/a1/chat'], ['GET', '/v1/hosts'], ['POST', '/v1/hosts'], ['POST', '/v1/cli-tokens'], ['POST', '/v1/account/telegram']] as const) {
       const r = await h.pub(path, { method, jar, ...(method === 'GET' ? {} : { body: {} }) });
@@ -51,7 +51,7 @@ describe('a second factor is required of every password account at the public ad
     h = ctx.h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const thief = await h.signIn('member', m.password);
     const made = await h.pub('/v1/local-accounts/me/recovery-code', { jar: thief, body: { current: m.password } });
     expect(made.status).toBe(403);
@@ -79,7 +79,7 @@ describe('a second factor is required of every password account at the public ad
     h = ctx.h = await publicApp({ env: { HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR: '1' } });
     const owner = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const thief = await h.signIn('member', m.password);
     const changed = await h.pub('/v1/local-accounts/me/password', { jar: thief, body: { current: m.password, password: 'a-password-the-thief-chose' } });
     expect(changed.status).toBe(403);
@@ -100,7 +100,7 @@ describe('a second factor is required of every password account at the public ad
     const guest = await h.addAccount('guest');
     h.store.insertAgent(agentRow('a1', owner.id));
     giveWebChat(h, 'a1', guest.id);
-    expect(h.app.publicAccess!.secondFactorNeed(guest.id)).toBe('guest');
+    expect(h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('guest');
     const gj = await h.signIn('guest', guest.password);
     const g = await h.pub('/v1/local-accounts/me/password', { jar: gj, body: { current: guest.password, password: 'a-password-the-thief-chose' } });
     expect(g.status).toBe(403);
@@ -122,7 +122,7 @@ describe('a second factor is required of every password account at the public ad
     h = ctx.h = await publicApp({ env: { HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL: '0' } });
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password);
     expect((await h.pub('/v1/agents', { jar })).status).toBe(403);
     for (const v of ['0', 'off', 'false', 'no', 'members-are-fine']) expect(publicConfig({ HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL: v }).forAllIgnored, v).toBe(v);
@@ -149,7 +149,7 @@ describe('a second factor is required of every password account at the public ad
     h = ctx.h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // A reset link from the owner, used at the public address.
     h.store.setLocalAccountClaim(m.id, 'reset-link-from-the-owner', new Date(Date.now() + 600_000).toISOString());
     const linked = new Jar();
@@ -184,10 +184,10 @@ describe('a second factor is required of every password account at the public ad
     h.store.insertSecondFactor({ id: 'f', ownerId: 'user-owner', kind: 'totp', data: 'sealed' });
     h.store.recordAccount('user-friend', 'friend@example.com');
     const local = await h.addAccount('local-member');
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().failing).toEqual([]);
-    expect(h.app.publicAccess!.secondFactorNeed('user-friend')).toBe('no');
-    expect(h.app.publicAccess!.secondFactorNeed(local.id)).toBe('missing');
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().failing).toEqual([]);
+    expect(h.sessions.publicAccess.secondFactorNeed('user-friend')).toBe('no');
+    expect(h.sessions.publicAccess.secondFactorNeed(local.id)).toBe('missing');
     const g = new Jar();
     expect((await h.pub('/v1/session', { body: { idToken: 'friend' }, jar: g })).status).toBe(200);
     expect((await h.pub('/v1/agents', { jar: g })).status).toBe(200);
@@ -257,9 +257,9 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
     const guest = await h.addAccount('guest');
     h.store.insertAgent(agentRow('a1', owner.id));
     giveWebChat(h, 'a1', guest.id);
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect(h.store.isChatOnlyGuest(guest.id)).toBe(true);
-    expect(h.app.publicAccess!.secondFactorNeed(guest.id)).toBe('missing');
+    expect(h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('missing');
     const jar = await h.signIn('guest', guest.password);
     expect((await h.pub('/v1/agents', { jar })).json.secondFactor).toBe('enrol-link');
     expect((await h.pub('/v1/agents/a1/chat', { jar, body: { text: 'hello' } })).status).toBe(403);
@@ -267,11 +267,11 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
 
   it('with the switch on: a guest chats with a password alone, and can do nothing else; nobody else is exempt', async () => {
     const upgrades: string[] = [];
-    h = ctx.h = await publicApp({ env: { HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR: '1' }, extra: (app, store) => {
-      extraRoutes!(app, store);
+    h = ctx.h = await publicApp({ env: { HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR: '1' }, extra: (app, store, sessions) => {
+      extraRoutes!(app, store, sessions);
       app.server.on('upgrade', (req, socket) => {
-        const p = app.principalFromCookieHeader!(req.headers.cookie, true);
-        const why = p ? app.publicAccess!.refuseSession(req, p.ownerId) : 'no session';
+        const p = sessions.principalFromCookieHeader(req.headers.cookie, true);
+        const why = p ? sessions.publicAccess.refuseSession(req, p.ownerId) : 'no session';
         upgrades.push(why ?? 'ok');
         if (why) { socket.destroy(); return; }
         socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
@@ -285,10 +285,10 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
     h.store.insertAgent(agentRow('m1', member.id));
     giveWebChat(h, 'a1', guest.id);
     giveWebChat(h, 'a1', member.id);
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.secondFactorNeed(guest.id)).toBe('guest');
-    expect(h.app.publicAccess!.secondFactorNeed(member.id)).toBe('missing');
-    expect(h.app.publicAccess!.secondFactorNeed(plain.id)).toBe('missing');
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('guest');
+    expect(h.sessions.publicAccess.secondFactorNeed(member.id)).toBe('missing');
+    expect(h.sessions.publicAccess.secondFactorNeed(plain.id)).toBe('missing');
 
     const jar = await h.signIn('guest', guest.password);
     // The chat, reading, and the console socket: let through.
@@ -296,7 +296,7 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
     expect((await h.pub('/v1/agents/a1/chat', { jar, body: { text: 'hello' } })).json).toEqual({ sent: true });
     expect((await h.pub('/v1/security/notices/n1/seen', { jar, body: {} })).status).toBe(200);
     const sock = async (cookie: string): Promise<string> => new Promise((resolve) => {
-      const s = connect(h!.port, '127.0.0.1', () => s.write(`GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${cookie}\r\n\r\n`));
+      const s = connect(h!.port, '127.0.0.1', () => s.write(`GET /v1/agents/a1/console-ui/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: ${cookie}\r\n\r\n`));
       let got = ''; s.on('data', (d) => { got += d.toString(); }); s.on('error', () => resolve(got)); s.on('close', () => resolve(got));
     });
     expect(await sock(jar.header())).toContain('101');
@@ -311,7 +311,7 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
     expect((await h.pub('/v1/second-factor/totp', { jar, body: { current: guest.password } })).json.secondFactor).toBe('enrol-link');
     // The route table's own word on it: reads of the signed-in class, the chat, signing out, dismissing a notice.
     expect(guestMay('POST', '/v1/agents/:id/chat')).toBe(true);
-    expect(guestMay('GET', '/v1/agents/:id/ui/*')).toBe(true);
+    expect(guestMay('GET', '/v1/agents/:id/console-ui/*')).toBe(true);
     expect(guestMay('POST', '/v1/logout/everywhere')).toBe(true);
     for (const [method, pattern] of [['POST', '/v1/agents'], ['PATCH', '/v1/agents/:id'], ['DELETE', '/v1/agents/:id'], ['POST', '/v1/agents/:id/provision'], ['POST', '/v1/account/telegram'],
       ['DELETE', '/v1/cli-tokens/:id'], ['POST', '/v1/cli-tokens'], ['GET', '/v1/security/log'], ['GET', '/v1/agents/:id/bot-token'], ['POST', '/v1/agents/:id/invites'], ['GET', '/v1/unclassified-thing'], ['POST', '/v1/public-access/on']] as const) {
@@ -337,7 +337,7 @@ describe('chat-only guests: exempt only by the owner\'s switch, and then for the
     h.store.insertAgent(agentRow('m2', member.id));
     giveWebChat(h, 'm2', owner.id);
     h.store.deleteSecondFactors(owner.id);
-    expect(h.app.publicAccess!.secondFactorNeed(owner.id)).toBe('missing');
+    expect(h.sessions.publicAccess.secondFactorNeed(owner.id)).toBe('missing');
   }, 30_000);
 });
 
@@ -367,7 +367,7 @@ describe('the guest switch', () => {
     expect(pubOn.status).toBe(403);
     expect(pubOn.json.error).toContain('private address');
     expect(envNow(w.envFile).get('HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR')).toBeUndefined();
-    expect(w.h.app.publicAccess!.secondFactorNeed(guest.id)).toBe('missing');
+    expect(w.h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('missing');
 
     // On, by the owner, at the private address.
     const on = await w.call('POST', '/v1/public-access/guests', { on: true, confirm: true });
@@ -375,8 +375,8 @@ describe('the guest switch', () => {
     expect(on.json().guestsWithoutSecondFactor).toBe(true);
     expect(envNow(w.envFile).get('HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR')).toBe('1');
     expect(w.h.store.listSecurityLog().find((e) => e.kind === 'public.guests_without_second_factor')).toMatchObject({ ownerId: w.owner.id, detail: { on: true } });
-    expect(w.h.app.publicAccess!.secondFactorNeed(guest.id)).toBe('guest');
-    expect(w.h.app.publicAccess!.secondFactorNeed(member.id)).toBe('missing');
+    expect(w.h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('guest');
+    expect(w.h.sessions.publicAccess.secondFactorNeed(member.id)).toBe('missing');
     const gj = await w.h.signIn('guest', guest.password);
     expect((await w.h.pub('/v1/agents', { jar: gj })).status).toBe(200);
     // The safeguard report says so too.
@@ -414,7 +414,7 @@ describe('the guest switch', () => {
     // …someone who owns nothing becomes a guest, and then has the chat and nothing else.
     const ok = await w.h.pub('/v1/join', { jar: nj, body: { code: invite(), name: 'N' } });
     expect(ok.status, JSON.stringify(ok.json)).toBe(201);
-    expect(w.h.app.publicAccess!.secondFactorNeed(newcomer.id)).toBe('guest');
+    expect(w.h.sessions.publicAccess.secondFactorNeed(newcomer.id)).toBe('guest');
     const made = await w.h.pub('/v1/agents', { jar: nj, body: { name: 'Mine' } });
     expect(made.status).toBe(403);
     expect(made.json.secondFactor).toBe('guest');

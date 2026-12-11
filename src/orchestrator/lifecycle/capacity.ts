@@ -1,3 +1,4 @@
+import { envSettings } from '../../config/envCatalog.js';
 import type { Store } from '../../store/store.js';
 import { underWay } from '../../util/queues.js';
 
@@ -36,11 +37,11 @@ export function createCapacity(deps: { store: Store }): Capacity {
   const capHolds = new Map<string, () => void>();
   const capProblemNow = (ownerId: string, machineOwner: () => boolean): string | undefined => {
     const liveCount = store.listAgents(ownerId).filter((a) => a.state !== 'ARCHIVED').length + capHeld.count(ownerId);
-    const maxPerAccount = Number(process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT ?? 0);
+    const maxPerAccount = envSettings.maxAgentsPerAccount.read();
     if (maxPerAccount > 0 && liveCount >= maxPerAccount) return `You've reached the limit of ${maxPerAccount} agents on this server. Delete one first.`;
-    const maxPerMember = Number(process.env.HATCHABOT_MAX_AGENTS_PER_MEMBER ?? 0);
+    const maxPerMember = envSettings.maxAgentsPerMember.read();
     if (maxPerMember > 0 && !machineOwner() && liveCount >= maxPerMember) return `Members may run up to ${maxPerMember} agents on this server. Delete one first, or ask the host owner.`;
-    const maxTotal = Number(process.env.HATCHABOT_MAX_AGENTS_TOTAL ?? 0);
+    const maxTotal = envSettings.maxAgentsTotal.read();
     if (maxTotal > 0 && store.countLiveAgents() + capHeld.total >= maxTotal) return `This server is at its capacity of ${maxTotal} agents. Ask the host owner to free one up.`;
     return undefined;
   };

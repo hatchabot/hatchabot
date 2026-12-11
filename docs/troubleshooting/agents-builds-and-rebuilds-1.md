@@ -67,7 +67,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** one step of the workspace seed failed; the step named is the cause (older releases printed the last output of an earlier, optional step instead, such as "Plugin llama-cpp is not associated with a tracked package install").
 - **Fix:** read the named step's output; Retry/Rebuild after fixing its cause. A first Discord attach on OpenClaw 2026.9 failed this way before v2.72.3: upgrade.
 - **Fixed in:** `v2.72.3`
-- **Code:** `src/providers/localDockerProvider.ts` — `SEED_STEP_MARK`, `seedFailure`
+- **Code:** `src/domain/seedOutput.ts` — `SEED_STEP_MARK`. `src/providers/localDockerProvider.ts` — `seedFailure`
 
 ### An agent stays on "Deleting" and does not go away
 - **Check:** its tile or page says it is being deleted long after Delete was pressed; Hatchabot restarted (or was stopped) while the delete ran. `hatchabot ls` shows it DELETING.
@@ -222,6 +222,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade, change the agent's peers once (that mints a fresh token), then rebuild it.
 - **Fixed in:** `v2.153.0`
 - **Code:** `src/orchestrator/consult/peers.ts` — `ensureAgentCallToken`, `callTokenMints`
+
+### An agent's consults are refused ("Agent call token required.") after Hatchabot stopped while its peers were changing
+- **Check:** Hatchabot stopped or the machine lost power (or its disk filled) just as you changed the agent's peers, and since then every consult it makes is refused with HTTP 401 "Agent call token required.", even after a rebuild.
+- **Cause:** a new call token was saved in two steps: the old one was removed, then the new one written. A stop between the two left the agent with no token at all, while the secret its container is given already held the new one.
+- **Fix:** upgrade, change the agent's peers once (that mints a fresh token), then rebuild it. A new token now replaces the old one in one step, so a failure part-way leaves the old one working.
+- **Fixed in:** — (unreleased, HB-1660)
+- **Code:** `src/store/agentCallStore.ts` — `createAgentCallToken`; `src/orchestrator/consult/peers.ts` — `ensureAgentCallToken`
 
 ### An agent you disconnected from a peer still got a consult answered
 - **Check:** the peer's timeline shows `a2a.consult` from that agent after you removed it from the peer's list; the peer was asleep when the consult came in.

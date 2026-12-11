@@ -1,3 +1,5 @@
+import { recordChanges } from '../src/orchestrator/usage/modelLedger.js';
+import { sourceDatabase } from './helpers/sourceDatabase.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -45,8 +47,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function world(): World {
-  const store = new Store(new Database(':memory:'));
+function world(store = new Store(new Database(':memory:'))): World {
   const provider = new MockProvider();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, models: [OTHER], secretRef: 'ai/p1', createdAt: 'now' });
@@ -64,7 +65,7 @@ function world(): World {
       sourceSwitchRuntime: async () => { await w.runtime.wait; return { dropPin: w.runtime.dropPin, problem: w.runtime.problem }; },
       subscriptionRuntimeProblem: async (a) => { await w.tooOldWait; return w.tooOld.get(a.id); },
       applyModelToRuntime: async (agentId) => { w.asked.push(`apply ${agentId}`); return 'live'; },
-      askToApply: (agentId) => { w.asked.push(`ask ${agentId}`); },
+      askToApply: (agentId) => { store.setAgentHold(agentId, 'model-apply', 'new ask'); w.asked.push(`ask ${agentId}`); },
       pushModelList: async (profileId) => { w.asked.push(`list ${profileId}`); },
     },
     detachClassIfDrifted: () => ({ detached: false }),
@@ -88,6 +89,134 @@ function world(): World {
 const tally = (): SwitchTally => ({ switched: 0, rebuilding: 0, atNextStart: 0, notRecovered: 0, classDetached: 0, skipped: [] });
 
 describe('switchAgentToSource', () => {
+  it('skips a target unshared by a second connection during the runtime check', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    store.setAIProfileShared('p2', true);
+    const agent = w.agent('a1', { owner: NEIGHBOUR, model: OTHER });
+    let resume!: () => void;
+    w.runtime.wait = new Promise(resolve => { resume = resolve; });
+    const result = tally();
+    const switching = w.sources.switchAgentToSource(agent, store.getAIProfile('p2')!, { rebuild: true }, result, []);
+    other.setAIProfileShared('p2', false);
+    resume();
+    await switching;
+    expect(result.switched).toBe(0);
+    expect(result.skipped[0]?.reason).toMatch(/shared/);
+    expect(other.getAgent(agent.id)).toMatchObject({ aiProfileId: 'p1', model: OTHER });
+    expect(w.asked).toEqual([]);
+  });
+
+  it.each(['source', 'owner'])('keeps a newer %s choice committed during the switch', async change => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const agent = w.agent('a1');
+    const target = store.getAIProfile('p2')!;
+    store.setAIProfileShared(target.id, true);
+    const other = open();
+    const result = tally();
+    const switching = w.sources.switchAgentToSource(agent, target, {}, result, []);
+    if (change === 'source') {
+      other.insertAIProfile({ ...target, id: 'p3' });
+      other.setAgentAIProfile(agent.id, 'p3');
+    } else {
+      other.rawDb().prepare('UPDATE agents SET owner_id = ?, name = ? WHERE id = ?')
+        .run(NEIGHBOUR, 'Renamed after handover', agent.id);
+    }
+    await switching;
+    expect(result.switched).toBe(0);
+    expect(result.skipped).toEqual([{ name: agent.name, reason: expect.stringMatching(/changed/) }]);
+    expect(store.getAgent(agent.id)?.aiProfileId).toBe(change === 'source' ? 'p3' : 'p1');
+  });
+
+  it.each(['source', 'owner'])('skips an agent whose %s changed between the batch listing and its step', async change => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const listed = w.agent('a1');
+    const target = store.getAIProfile('p2')!;
+    store.setAIProfileShared(target.id, true);
+    const other = open();
+    if (change === 'source') {
+      other.insertAIProfile({ ...target, id: 'p3' });
+      other.setAgentAIProfile(listed.id, 'p3');
+    } else {
+      other.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(NEIGHBOUR, listed.id);
+    }
+    const result = tally();
+    await w.sources.switchAgentToSource(listed, target, {}, result, []);
+    expect(result.switched).toBe(0);
+    expect(result.skipped).toEqual([{ name: listed.name, reason: expect.stringMatching(change === 'source' ? /source changed/ : /owner changed/) }]);
+    expect(other.getAgent(listed.id)).toMatchObject(change === 'source' ? { aiProfileId: 'p3', ownerId: OWNER } : { aiProfileId: 'p1', ownerId: NEIGHBOUR });
+  });
+
+  it('holds the writer lock from the final sharing check through assignment', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    store.setAIProfileShared('p2', true);
+    const agent = w.agent('a1', { owner: NEIGHBOUR });
+    const target = store.getAIProfile('p2')!;
+    const read = store.getAIProfile.bind(store);
+    const revoke = vi.fn(() => other.setAIProfileShared('p2', false));
+    vi.spyOn(store, 'getAIProfile').mockImplementationOnce(id => {
+      const profile = read(id);
+      expect(() => revoke()).toThrow(/locked/);
+      return profile;
+    });
+    const write = store.setAgentAIProfile.bind(store);
+    const revokeAtWrite = vi.fn(() => other.setAIProfileShared('p2', false));
+    vi.spyOn(store, 'setAgentAIProfile').mockImplementationOnce((...args) => {
+      expect(() => revokeAtWrite()).toThrow(/locked/);
+      return write(...args);
+    });
+    const result = tally();
+    await w.sources.switchAgentToSource(agent, target, {}, result, []);
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(revokeAtWrite).toHaveBeenCalledOnce();
+    expect(result.switched).toBe(1);
+    expect(other.getAgent(agent.id)?.aiProfileId).toBe('p2');
+  });
+
+  it.each(['default model', 'host', 'image', 'runtime'])('skips a source switch after the checked %s changes', async change => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const agent = w.agent('a1');
+    const other = open();
+    other.rawDb().prepare("UPDATE ai_profiles SET kind = 'subscription' WHERE id = 'p2'").run();
+    const target = store.getAIProfile('p2')!;
+    const result = tally();
+    const switching = w.sources.switchAgentToSource(agent, target, {}, result, []);
+    if (change === 'default model') other.setAIProfileModel(target.id, 'claude-opus-5-5');
+    if (change === 'runtime') other.setAgentRuntimeRef(agent.id, 'replacement');
+    if (change === 'image') other.setAgentImage(agent.id, 'fixture:replacement');
+    if (change === 'host') {
+      other.insertHost({ ...other.getHost('h1')!, id: 'h2' });
+      other.rawDb().prepare("UPDATE agents SET host_id = 'h2' WHERE id = ?").run(agent.id);
+    }
+    await switching;
+    expect(result).toMatchObject({ switched: 0, skipped: [{ reason: expect.stringMatching(/changed/) }] });
+    expect(other.getAgent(agent.id)?.aiProfileId).toBe('p1');
+  });
+
+  it('skips a switch whose dropped pin was checked against a default changed on a second connection', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const agent = w.agent('a1', { model: OTHER });
+    const other = open();
+    other.rawDb().prepare("UPDATE ai_profiles SET kind = 'subscription' WHERE id = 'p2'").run();
+    other.setAIProfileModels('p2', [OTHER]);
+    const target = store.getAIProfile('p2')!;
+    // The pin is on the target's menu, but its runtime cannot run it there: the check passed the old default instead.
+    w.runtime.dropPin = true;
+    const result = tally();
+    const switching = w.sources.switchAgentToSource(agent, target, {}, result, []);
+    other.setAIProfileModel(target.id, 'claude-opus-5-5');
+    await switching;
+    expect(result).toMatchObject({ switched: 0, skipped: [{ reason: expect.stringMatching(/changed/) }] });
+    expect(other.getAgent(agent.id)).toMatchObject({ aiProfileId: 'p1', model: OTHER });
+  });
+
   it('moves the agent and holds the source it goes to until it is written', async () => {
     const w = world();
     const a = w.agent('a1');
@@ -189,6 +318,107 @@ describe('switchAgentToSource', () => {
 });
 
 describe('applyDefaultModel', () => {
+  it('uses the menu and membership committed just before apply takes the writer lock', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    const agent = w.agent('a1', { model: OTHER });
+    const source = store.getAIProfile('p1')!;
+    other.setAIProfileModel('p2', 'destination default');
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce((work, mode) => {
+      other.setAIProfileModels(source.id, ['new extra']);
+      other.setAgentAIProfile(agent.id, 'p2');
+      return transact(work, mode);
+    });
+    const result = await w.sources.applyDefaultModel(source, OWNER, { model: 'new default', models: [OTHER], apply: [agent.id] }, (source, before) => {
+      recordChanges(store, before, { by: 'owner', via: 'app', source });
+    });
+    expect(other.listModelChanges({ ownerId: OWNER, agentId: agent.id })).toEqual([]);
+    expect(result).toMatchObject({ applied: 0, held: 0 });
+    expect(other.getAgent(agent.id)).toMatchObject({ aiProfileId: 'p2', model: OTHER });
+    expect(other.getAIProfile(source.id)?.models).toEqual(['new default', 'new extra']);
+    expect(w.asked).toEqual(['list p1']);
+  });
+
+  it('excludes a competing writer from the final membership and menu decision through the writes', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    const agent = w.agent('a1', { model: OTHER });
+    const source = store.getAIProfile('p1')!;
+    const write = store.setAgentModel.bind(store);
+    vi.spyOn(store, 'setAgentModel').mockImplementationOnce((...args) => {
+      expect(() => other.setAgentAIProfile(agent.id, 'p2')).toThrow(/locked/);
+      return write(...args);
+    });
+    const result = await w.sources.applyDefaultModel(source, OWNER, { model: 'new default', apply: [agent.id] }, () => {});
+    expect(result).toMatchObject({ applied: 1 });
+    expect(other.getAgent(agent.id)?.model).toBeUndefined();
+  });
+
+  it('holds a selected agent and a shared follower whose checked runtimes were replaced', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    store.rawDb().exec("UPDATE ai_profiles SET kind = 'subscription', shared = 1 WHERE id = 'p1'");
+    const selected = w.agent('a1');
+    const follower = w.agent('a2', { name: 'Follower', owner: NEIGHBOUR });
+    const source = store.getAIProfile('p1')!;
+    const transact = store.transact.bind(store);
+    vi.spyOn(store, 'transact').mockImplementationOnce((work, mode) => {
+      for (const a of [selected, follower]) other.setAgentRuntimeRef(a.id, 'replacement-' + a.id);
+      return transact(work, mode);
+    });
+    const result = await w.sources.applyDefaultModel(source, OWNER, { model: 'claude-opus-5-5', apply: [selected.id] }, () => {});
+    expect(result).toMatchObject({ applied: 0, held: 1, othersHeld: 1 });
+    for (const a of [selected, follower]) expect(other.getAgent(a.id)?.model).toBe(DEFAULT);
+    expect(store.agentHold(selected.id, 'model-apply')).toBeUndefined();
+  });
+
+  it('keeps a new model pin chosen through a second connection during apply', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    const agent = w.agent('a1');
+    const applying = w.sources.applyDefaultModel(store.getAIProfile('p1')!, OWNER, { model: 'new default', apply: [agent.id] }, () => {});
+    other.setAgentModel(agent.id, OTHER);
+    expect(await applying).toMatchObject({ applied: 0, notSwitched: [{ id: agent.id, why: 'changed' }] });
+    expect(other.getAgent(agent.id)?.model).toBe(OTHER);
+  });
+
+  it('keeps the same pin saved again through a second connection during apply (HB-1713, HB-1709)', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world(store);
+    const other = open();
+    const agent = w.agent('a1', { model: OTHER });
+    const applying = w.sources.applyDefaultModel(store.getAIProfile('p1')!, OWNER, { model: 'new default', apply: [agent.id] }, () => {});
+    // The same model, chosen again: only its revision on disk says it is newer than the apply.
+    other.setAgentModel(agent.id, OTHER);
+    expect(await applying).toMatchObject({ applied: 0, notSwitched: [{ id: agent.id, why: 'changed' }] });
+    expect(other.getAgent(agent.id)?.model).toBe(OTHER);
+  });
+
+  it.each(['menu', 'apply request'])('rolls back the default, menu, pins and apply state after a failed %s', async failure => {
+    const w = world();
+    w.agent('a1', { name: 'Ticked', model: OTHER });
+    w.agent('a2', { name: 'Held' });
+    const profile = w.store.getAIProfile('p1')!;
+    const generation = w.store.modelGeneration('a1');
+    w.store.setAgentHold('a1', 'model-apply', 'previous ask');
+    if (failure === 'apply request') w.store.rawDb().exec(`CREATE TEMP TRIGGER keep_ask BEFORE INSERT ON agent_holds
+      WHEN NEW.kind = 'model-apply' BEGIN SELECT RAISE(ABORT, 'keep ask'); END`);
+    else w.store.rawDb().exec(`CREATE TEMP TRIGGER keep_menu BEFORE UPDATE OF models ON ai_profiles
+      BEGIN SELECT RAISE(ABORT, 'keep menu'); END`);
+    await expect(w.sources.applyDefaultModel(profile, OWNER, { model: 'claude-sonnet-5', apply: ['a1'] }, () => {}))
+      .rejects.toThrow(failure === 'menu' ? 'keep menu' : 'keep ask');
+    expect(w.store.getAIProfile('p1')).toEqual(profile);
+    expect(w.store.getAgent('a1')!.model).toBe(OTHER);
+    expect(w.store.getAgent('a2')!.model).toBeUndefined();
+    expect(w.store.agentHold('a1', 'model-apply')).toBe('previous ask');
+    expect(w.store.modelGeneration('a1')).toBe(generation);
+  });
+
   it('moves the ticked agents to the new default and holds the rest on what they run', async () => {
     const w = world();
     w.agent('a1', { name: 'Ticked', model: OTHER });

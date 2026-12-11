@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * GET /v1/users: the people roster. The subtle part is attribution — OpenClaw
@@ -12,20 +7,11 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * it knows without inventing per-user history it doesn't have.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, provider, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-5', secretRef: 'ai/p1', createdAt: 'now' });
   const mk = async (id: string, name: string) => {
     store.insertAgent({ id, ownerId: OWNER, name, slug: id, state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -47,11 +33,7 @@ async function world() {
   member('a1', 'telegram:222', '222', 'user', 'Family Member');
   member('a1', 'invited-user', null); // invited, never messaged
 
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]),
-    channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-  });
+  await register();
   return { store, provider, f };
 }
 

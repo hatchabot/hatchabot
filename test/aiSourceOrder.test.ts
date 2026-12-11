@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { AIProfile } from '../src/domain/types.js';
 
 /**
@@ -12,13 +9,6 @@ import type { AIProfile } from '../src/domain/types.js';
  * an agent's AI tab, a class. A local model that is seldom the right answer
  * belongs at the bottom; the default belongs at the top.
  */
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
 
@@ -30,12 +20,15 @@ function profile(p: Partial<AIProfile> & { id: string }): AIProfile {
   } as AIProfile;
 }
 
-function world() {
-  const store = new Store(new Database(':memory:'));
+function seedProfiles(store: Store) {
   ['claude', 'qwen', 'spare'].forEach((id, i) =>
     store.insertAIProfile(profile({ id, name: id, vendor: id === 'qwen' ? 'local' : 'anthropic',
       createdAt: `2026-09-0${i + 1}T00:00:00Z` })));
   return store;
+}
+
+function world() {
+  return seedProfiles(new Store(new Database(':memory:')));
 }
 const order = (store: Store) => store.listAIProfiles(OWNER).map((p) => p.id);
 
@@ -50,6 +43,22 @@ describe('ordering AI sources', () => {
     expect(order(store)).toEqual(['claude', 'spare', 'qwen']);
     expect(store.moveAIProfile(OWNER, 'qwen', 'up')).toBe(true);
     expect(order(store)).toEqual(['claude', 'qwen', 'spare']);
+  });
+
+  it('moves the last of three tied sources up by exactly one place', () => {
+    const store = world();
+    store.rawDb().exec('UPDATE ai_profiles SET sort_order = 1');
+    expect(order(store)).toEqual(['claude', 'qwen', 'spare']);
+    expect(store.moveAIProfile(OWNER, 'spare', 'up')).toBe(true);
+    expect(order(store)).toEqual(['claude', 'spare', 'qwen']);
+  });
+
+  it('keeps the remaining tie in place when just one endpoint shares its key', () => {
+    const store = world();
+    store.rawDb().exec("UPDATE ai_profiles SET sort_order = CASE WHEN id = 'spare' THEN 1 ELSE 2 END");
+    expect(order(store)).toEqual(['spare', 'claude', 'qwen']);
+    expect(store.moveAIProfile(OWNER, 'spare', 'down')).toBe(true);
+    expect(order(store)).toEqual(['claude', 'spare', 'qwen']);
   });
 
   it('refuses to move past either end, leaving the order alone', () => {
@@ -75,28 +84,22 @@ describe('ordering AI sources', () => {
   });
 
   it("a shared source belonging to someone else can be moved PAST but not moved", async () => {
-    const store = world();
+    const { store, f, register } = testWorld();
+    seedProfiles(store);
     store.insertAIProfile(profile({ id: 'theirs', ownerId: 'other', shared: true, createdAt: '2026-09-09T00:00:00Z' }));
     expect(order(store)).toEqual(['claude', 'qwen', 'spare', 'theirs']);
     expect(store.moveAIProfile(OWNER, 'spare', 'down')).toBe(true); // past it
     expect(order(store)).toEqual(['claude', 'qwen', 'theirs', 'spare']);
 
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-    });
+    await register();
     const r = await f.inject({ method: 'POST', url: '/v1/ai-profiles/theirs/move', headers: H, payload: { dir: 'up' } });
     expect(r.statusCode).toBe(404); // not yours to reorder
   });
 
   it('the route moves it and reports the resulting order', async () => {
-    const store = world();
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-    });
+    const { store, f, register } = testWorld();
+    seedProfiles(store);
+    await register();
     const r = await f.inject({ method: 'POST', url: '/v1/ai-profiles/qwen/move', headers: H, payload: { dir: 'down' } });
     expect(r.statusCode).toBe(200);
     expect(r.json()).toEqual({ moved: true, profiles: ['claude', 'spare', 'qwen'] });

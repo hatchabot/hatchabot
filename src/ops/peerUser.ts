@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 /**
  * Which user made a connection to this machine's loopback (HB-1239, the
  * owner's call 2026-11-24). On the listener `tailscale serve` is pointed at,
@@ -219,7 +220,7 @@ export type PeerUser = number | undefined;
 export type PeerUserLookup = (peer: Endpoint, listener: Endpoint, inode?: number) => Promise<PeerUser>;
 
 const run = (cmd: string, args: string[], ms: number): Promise<string | undefined> => new Promise((resolve) => {
-  execFile(cmd, args, { timeout: ms, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err && !stdout ? undefined : String(stdout)));
+  execFile(cmd, args, { env: serviceEnvironment(), timeout: ms, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err && !stdout ? undefined : String(stdout)));
 });
 
 const readProcNet = (): Promise<string[]> => Promise.all(['/proc/net/tcp', '/proc/net/tcp6'].map((p) => readFile(p, 'utf8').catch(() => '')));

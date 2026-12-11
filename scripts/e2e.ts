@@ -12,11 +12,13 @@ import '../src/envCompat.js'; // first import: aliases AGENTCLAW_* env on load
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
+import { createOperationRecorder } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { provisionAgent } from '../src/orchestrator/provisioning/setup.js';
 import { buildConfigCommands, describeConfigCommands } from '../src/openclaw/configWriter.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 const db = new Database(':memory:');
 const store = new Store(db);
@@ -33,6 +35,7 @@ const channel = new TelegramPoolProvisioner(db, secrets);
 
 const log = (event: string, detail: Record<string, unknown>) =>
   console.log(`  · ${event}`, JSON.stringify(detail));
+const operations = createOperationRecorder(store, log);
 
 // --- one-time setup (§11.0) -------------------------------------------------
 
@@ -69,7 +72,7 @@ console.log('\n▸ Tap +, name it "Kitchen Helper"');
 const provider = new MockProvider({ healthyAfter: 2 });
 const started = Date.now();
 const result = await provisionAgent(
-  { store, secrets, provider, channel, sleep: async () => {}, log },
+  { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider, channel, sleep: async () => {}, log },
   {
     ownerId: 'test-owner',
     name: 'Kitchen Helper',
@@ -109,7 +112,7 @@ console.log('\n▸ Failure path: runtime provisioning fails after the bot is lea
 const before = channel.availableCount();
 const failing = new MockProvider({ failOn: 'provision' });
 const failed = await provisionAgent(
-  { store, secrets, provider: failing, channel, sleep: async () => {}, log },
+  { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: failing, channel, sleep: async () => {}, log },
   { ownerId: 'test-owner', name: 'Doomed Agent', aiProfileId: profileId, hostId },
 );
 

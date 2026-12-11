@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Store, type TokenIncidentRow } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { HOUR_FIELDS, type HourField, type TokenHealthRaw, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import type { PendingConfirm } from '../src/mgmt/pendingStore.js';
@@ -461,13 +459,13 @@ describe('one cause, one message a day', () => {
     w.store.markTokenIncidentTold(i.id, iso(now - HOUR));
     // The spike check itself: findUsageSpikes is fed through a store stub of its readings.
     const told: string[] = [];
-    const fake = Object.create(w.store) as Store;
+    const fake = Object.create(w.store.usage) as typeof w.store.usage;
     fake.firstTokenSample = () => iso(now - 30 * DAY);
     fake.tokenDeltas = (ids: Set<string>) => [...ids].flatMap((id) => [
       ...Array.from({ length: 7 }, (_, k) => ({ agentId: id, at: iso(now - (k + 1.5) * DAY), delta: 1e6 })),
       { agentId: id, at: iso(now - HOUR), delta: 100e6 },
     ]) as never;
-    await runUsageAlerts({ store: fake, tell: async (_o, a) => { told.push(a.name); return true; } }, now);
+    await runUsageAlerts({ store: fake, listActiveAgents: () => w.store.listAllActiveAgents(), tell: async (_o, a) => { told.push(a.name); return true; } }, now);
     expect(told).toEqual(['Stock Watcher']);
     const rows = w.store.usageAlertsSince(iso(now - DAY), { ownerId: OWNER });
     expect(rows.find((r) => r.agentId === 'recipe')).toMatchObject({ told: false, covered: i.id });
@@ -505,8 +503,7 @@ describe('enforcement is untouched', () => {
 const CRON_JSON = JSON.stringify({ jobs: [{ id: 'job-1', name: 'Prices', enabled: true, agentId: 'recipe', schedule: { kind: 'cron', expr: '0 9 * * *' }, payload: { kind: 'agentTurn', message: 'Check the prices' } }] });
 
 async function app() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   provider.execResponses.set('cron list', { code: 0, stdout: CRON_JSON, stderr: '' });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'Family key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-opus-4-8', 'claude-sonnet-5', 'claude-haiku-4-5'], secretRef: 'ai/key', createdAt: 'now' } as never);
@@ -519,8 +516,7 @@ async function app() {
   await add('stock', 'Stock Watcher');
   await add('recipe', 'Recipe Box');
   await add('theirs', 'Theirs', OTHER);
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never });
   return { f, store, provider };
 }
 const events = (store: Store, id: string) => store.listEvents([id], 50).filter((e) => e.event === 'recommendation.acted');

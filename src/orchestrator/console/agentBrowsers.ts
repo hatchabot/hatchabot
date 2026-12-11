@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { browserSweep } from './browser.js';
@@ -17,6 +18,7 @@ export interface AgentBrowsers {
 
 /** What the browsers need from the process they run in. Functions only, so a test hands them fakes. */
 export interface AgentBrowsersDeps {
+  shutdown?: AppShutdown;
   store: Store;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
@@ -26,20 +28,25 @@ export interface AgentBrowsersDeps {
   browserSweepEveryMs: number;
 }
 
-export function createAgentBrowsers(deps: AgentBrowsersDeps): AgentBrowsers {
+export function createBrowserSweep(deps: Pick<AgentBrowsersDeps, 'store' | 'providerFor' | 'trace' | 'warn'>): Pick<AgentBrowsers, 'browsersNow'> {
   const { store, providerFor, trace } = deps;
-  const browsersNow = (only?: string) => browserSweep({
+  const browsersNow: AgentBrowsers['browsersNow'] = (only) => browserSweep({
     store,
     hostIds: () => [store.localHostId(), ...store.listRunnerHostIds()].filter((h): h is string => !!h),
     providerFor,
     log: (agentId, e, d) => trace(agentId)(e, d),
   }, only).catch((err) => { deps.warn({ err }, 'browser sweep failed'); return undefined; });
+  return { browsersNow };
+}
+
+export function createAgentBrowsers(deps: AgentBrowsersDeps, browsers = createBrowserSweep(deps)): AgentBrowsers {
+  const { browsersNow } = browsers;
   // Any other number is an interval, as the setting always was (Node takes one below 1 as 1).
   const sweepTimer = deps.browserSweepEveryMs !== 0
-    ? setInterval(() => { void browsersNow(); }, deps.browserSweepEveryMs).unref()
+    ? setInterval(servicePass(deps.shutdown, () => browsersNow()), deps.browserSweepEveryMs).unref()
     : undefined;
-  return {
-    browsersNow,
+  // The queue and the console panel call the same browser service. Its timer starts here.
+  return Object.assign(browsers, {
     stop: () => { if (sweepTimer) clearInterval(sweepTimer); },
-  };
+  });
 }

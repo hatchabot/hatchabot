@@ -1,3 +1,9 @@
+import { consoleAssetRepresentation } from './controlUiAsset.js';
+import { etagMatches } from '../machine/pageRoutes.js';
+import { buildConsoleDocument, consoleAssetType, consoleImageFile, consoleImagePolicy, imageAssetFile } from './controlUiDocument.js';
+import { onConsoleUpgrade } from '../appShutdown.js';
+import type { SessionAccess } from '../apiDeps.js';
+import type { AppShutdown } from '../../util/appShutdown.js';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -5,17 +11,19 @@ import type { Agent } from '../../domain/types.js';
 import { consoleIdentity, type ConsoleRole } from '../../openclaw/consoleIdentity.js';
 import { isBusy } from '../../orchestrator/coordination/busy.js';
 import type { GuestAdmission } from '../../orchestrator/console/consoleAccess.js';
+import type { ConsolesDeps } from '../../orchestrator/console/consoles.js';
 import type { ConsoleGate } from '../../orchestrator/console/consoleGate.js';
 import type { ConsoleSocket } from '../../orchestrator/console/consoleSockets.js';
 import { operationRefusal } from '../../orchestrator/coordination/operations.js';
 import { parsePendingPairing, pendingPairingShell } from '../../orchestrator/console/pairing.js';
 import {
-  forwardedClientAddress, GUEST_CONNECT_TIMEOUT_MS, GUEST_IDLE_TO_CLOSE_MS, GuestActivity, GUEST_ROOM_EVERY_MS, GUEST_VIEW_SCRIPT, GUEST_VIEW_SCRIPT_PATH, guestControlUiConfig, guestHttpPath, MAX_GUEST_CONSOLES,
-  spliceGuest, stripClientIdentity, withConsoleIdentity, withGuestView,
+  forwardedClientAddress, GUEST_CONNECT_TIMEOUT_MS, GUEST_IDLE_TO_CLOSE_MS, GuestActivity, GUEST_ROOM_EVERY_MS, GUEST_VIEW_SCRIPT, GUEST_VIEW_SCRIPT_PATH, guestHttpPath, MAX_GUEST_CONSOLES,
+  spliceGuest, stripClientIdentity, withConsoleIdentity,
 } from './consoleProxy.js';
+import { consoleRedirect, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from './consoleRelay.js';
 import { CONSOLE_WORKER_STUB } from './consoleWorkerStub.js';
-import { CONTROL_UI_MATH_PREFIX, readControlUiMathAsset, withControlUiMath } from './controlUiMath.js';
-import { isControlUiDocument, rebaseControlUi, TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH, withTalkProxy } from './controlUiRebase.js';
+import { CONTROL_UI_MATH_PREFIX, readControlUiMathAsset } from './controlUiMath.js';
+import { TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH } from './controlUiRebase.js';
 import { GuestConsoleLog } from './guestConsoleLog.js';
 import { ownerIdOf } from '../principal.js';
 import { deviceLabel } from '../publicAccess.js';
@@ -23,6 +31,16 @@ import { foreignRequest } from '../requestOrigin.js';
 import { escapeHtml, NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
 import { readSessionCookie, requestIsHttps, SESSION_COOKIE_NAME, type RequestLike } from '../signIn/sessionCookie.js';
 import { isPublic, publicClientAddress } from '../trust.js';
+
+// Console checks use the installed sign-in mode for each read, including revalidation.
+export function createConsoleSessionReaders(sessions: SessionAccess): Pick<ConsolesDeps, 'cookieSignIn' | 'signedInAs' | 'publicGate' | 'sessionOf'> {
+  return {
+    cookieSignIn: () => !!sessions.principalFromCookieHeader,
+    signedInAs: (cookie, https) => sessions.principalFromCookieHeader?.(cookie, https),
+    publicGate: () => sessions.publicAccess,
+    sessionOf: (cookie, https) => readSessionCookie(cookie, https)?.value,
+  };
+}
 
 /**
  * A console request or handshake, held to the browser session it came with
@@ -36,7 +54,7 @@ import { isPublic, publicClientAddress } from '../trust.js';
  * console's gate, and on the shared context: the skill-file and voice routes
  * there use `watchConsoleHttp` too.
  */
-export function consoleSessionWatch(app: FastifyInstance, gate: Pick<ConsoleGate, 'pendingSession'>): {
+export function consoleSessionWatch(sessions: SessionAccess, gate: Pick<ConsoleGate, 'pendingSession'>): {
   watchConsoleSession: (req: FastifyRequest | IncomingMessage, me: string) => { valid: () => boolean; done: () => void };
   watchConsoleHttp: (req: FastifyRequest, reply: FastifyReply, me: string) => { valid: () => boolean; done: () => void };
 } {
@@ -44,11 +62,11 @@ export function consoleSessionWatch(app: FastifyInstance, gate: Pick<ConsoleGate
     const https = requestIsHttps(req), cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
     // Bearer/in-process requests retain their existing auth path. Recheck a
     // browser cookie only when it was the authenticated person at entry.
-    const browser = app.principalFromCookieHeader?.(cookie, https)?.ownerId === me;
+    const browser = sessions.principalFromCookieHeader?.(cookie, https)?.ownerId === me;
     const pending = gate.pendingSession(readSessionCookie(cookie, https)?.value);
     return {
-      valid: () => !pending.revoked() && (!browser || app.principalFromCookieHeader?.(cookie, https)?.ownerId === me) &&
-        (!isPublic(req) || (!!app.publicAccess && !app.publicAccess.refuseSession('raw' in req ? req.raw : req, me))),
+      valid: () => !pending.revoked() && (!browser || sessions.principalFromCookieHeader?.(cookie, https)?.ownerId === me) &&
+        (!isPublic(req) || (!!sessions.publicAccess && !sessions.publicAccess.refuseSession('raw' in req ? req.raw : req, me))),
       done: pending.done,
     };
   };
@@ -68,10 +86,10 @@ const lastLine = (text: string | undefined): string | undefined => (text ?? '').
  * An agent's OpenClaw console (Control UI): the routes (HB-0808; the map's
  * "Web chat and the OpenClaw console").
  *
- *  - The proxy: /v1/agents/:id/ui and /ui/* over HTTP, and the WebSocket
- *    upgrade on the raw server, each forwarded to the agent's gateway with
- *    the person's identity (an owner, or a web-chat guest in their own
- *    conversation, whose messages are filtered both ways).
+ *  - The proxy: /v1/agents/:id/console-ui and /console-ui/* over HTTP, and the WebSocket
+ *    upgrade on the raw server. Documents and assets come from the image.
+ *    Live HTTP data and sockets carry the person's identity. Guest socket
+ *    messages are filtered in both directions.
  *  - /v1/agents/:id/console/access (what this caller's console is),
  *    …/console/pending and …/console/approve (a new browser's pairing).
  *  - The hooks that end what a sign-out or a change of rights ends: after
@@ -85,16 +103,19 @@ const lastLine = (text: string | undefined): string | undefined => (text ?? '').
  * the answer. Registered where these routes stood in registerRoutes, so the
  * hooks and the upgrade listener keep their place among the others.
  */
-export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): void {
+export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, shutdown: AppShutdown, stopConsoles: () => void, sessions: SessionAccess): void {
   const { store, trace, providerFor, ownedAgent, watchConsoleHttp, watchConsoleSession, hostKnownAway } = ctx;
   /** The proxied console: sent on as it comes, and its attachments read whole (the Control UI's uploads). */
   const PROXIED = { ...NO_COMPRESS, ...takesAFile(ctx.files.fileMaxBytes) };
   const {
     gatewayAddr, consoleTarget, consoleAccess, consoleCaller, consoleContext, consoleStillCurrent,
-    signedOut, addSocket, revalidateConsoleSockets, closeSocketsFor, socketCount, stop: stopConsoleSweep,
+    signedOut, addSocket, revalidateConsoleSockets,
   } = ctx.consoles.gateway;
+  const unsubscribe = sessions.publicAccess?.subscribeConsoles(ctx.consoles.gateway);
   // What a web-chat guest's console visits leave in the timeline (guestConsoleLog.ts).
   const guestConsoleLog = new GuestConsoleLog();
+  const copies = ctx.consoles.copies;
+  const assetPolicy = consoleImagePolicy();
   /**
    * Reverse-proxy an agent's OpenClaw Control UI through the control plane.
    *
@@ -107,8 +128,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
    * Proxying instead keeps the port closed and reuses the session you already
    * have. The gateway's own bearer token still rides in the URL *fragment*,
    * which browsers never send to a server, so it stays client-side exactly as
-   * before. Relative asset paths resolve under this prefix, so the UI loads
-   * unmodified.
+   * before. Hatchabot prepares the verified image document for this prefix.
    */
   // Where each gateway answers, who may reach it and what ends a console are
   // the console's gate (orchestrator/console/consoleGate.ts); the sessions
@@ -258,10 +278,31 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     return { approved, ...(failed ? { failed } : {}) };
   });
 
-  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui', PROXIED, async (req, reply) => {
+  // The web app checks for broad legacy worker scopes before launching the
+  // sibling console URL. Old bookmarks reaching the server can redirect.
+  app.all<{ Params: { id: string } }>('/v1/agents/:id/ui', async (req, reply) =>
+    reply.header('cache-control', 'no-store').redirect(`/v1/agents/${encodeURIComponent(req.params.id)}/console-ui/`));
+  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui/*', async (req, reply) => {
+    const caller = consoleCaller(ownerIdOf(req), req.params.id);
+    if (!caller) return reply.code(404).send({ error: 'Not found' });
+    const path = '/' + req.params['*'];
+    reply.header('cache-control', 'no-store').header('content-security-policy', 'sandbox').header('x-content-type-options', 'nosniff');
+    if (req.method !== 'GET' && req.method !== 'HEAD') return reply.code(410).type('text/plain').send('Reopen the console from Hatchabot.');
+    if (path === '/sw.js') return reply.header('content-security-policy', assetPolicy).type('text/javascript').send(CONSOLE_WORKER_STUB);
+    if (caller.role === 'guest' && !guestHttpPath(req.method, path) && path !== GUEST_VIEW_SCRIPT_PATH && !path.startsWith(CONTROL_UI_MATH_PREFIX)) {
+      return reply.code(403).send({ error: 'That part of the console is for its owner.' });
+    }
+    const agentPath = `/v1/agents/${encodeURIComponent(caller.agent.id)}`;
+    const oldRoot = agentPath + '/ui/';
+    const old = new URL(req.url, 'http://console.invalid');
+    const suffix = old.pathname.startsWith(oldRoot) ? old.pathname.slice(oldRoot.length) : '';
+    return reply.redirect(agentPath + '/console-ui/' + suffix + old.search);
+  });
+
+  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/console-ui', PROXIED, async (req, reply) => {
     // The UI is a SPA served from a directory; without the trailing slash its
     // relative asset paths would resolve one level too high.
-    return reply.redirect(`/v1/agents/${req.params.id}/ui/`);
+    return reply.redirect(`/v1/agents/${encodeURIComponent(req.params.id)}/console-ui/`);
   });
 
   /**
@@ -294,19 +335,20 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
 
   // A guest's page loads this ahead of the app (consoleProxy.ts GUEST_VIEW_SCRIPT):
   // Hatchabot's own file, never the gateway's. Static, so anyone who may open the console may load it.
-  app.get<{ Params: { id: string } }>(`/v1/agents/:id/ui${GUEST_VIEW_SCRIPT_PATH}`, async (req, reply) => {
+  app.get<{ Params: { id: string } }>(`/v1/agents/:id/console-ui${GUEST_VIEW_SCRIPT_PATH}`, async (req, reply) => {
     if (!consoleCaller(ownerIdOf(req), req.params.id)) return reply.code(404).send({ error: 'Not found' });
-    return reply.header('content-type', 'text/javascript; charset=utf-8').header('cache-control', 'no-cache').send(GUEST_VIEW_SCRIPT);
+    return reply.header('content-security-policy', assetPolicy).header('content-type', 'text/javascript; charset=utf-8').header('cache-control', 'no-cache').send(GUEST_VIEW_SCRIPT);
   });
 
   /** The console of an agent whose machine (a runner) isn't answering: a plain page, not JSON in the frame. */
-  const machineAway = (reply: FastifyReply, agent: Agent) => {
-    const host = store.getHost(agent.hostId)?.name ?? 'its machine';
+  const machineAway = (reply: FastifyReply, agent: Agent, role: ConsoleRole) => {
+    const host = (role === 'owner' && store.getHost(agent.hostId)?.name) || 'its machine';
     const text = `${agent.name} runs on ${host}, which isn't answering — it may be asleep or offline. Its chat opens again once that machine is back.`;
     return reply.code(503).header('cache-control', 'no-store').type('text/html; charset=utf-8')
       .send(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(agent.name)}</title><body style="font:15px system-ui,sans-serif;padding:32px;color:#555;max-width:520px">${escapeHtml(text)}</body>`);
   };
-  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui/*', PROXIED, async (req, reply) => {
+  app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/console-ui/*', PROXIED, async (req, reply) => {
+    reply.header('content-security-policy', assetPolicy).header('x-content-type-options', 'nosniff');
     const me = ownerIdOf(req);
     const caller = consoleCaller(me, req.params.id);
     if (!caller) return reply.code(404).send({ error: 'No debug gateway for this agent.' });
@@ -338,8 +380,9 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
       return reply.header('cache-control', 'no-store').type('text/javascript; charset=utf-8').send(CONSOLE_WORKER_STUB);
     }
     // A machine already known not to answer: say so in words, without waiting on it.
-    if (hostKnownAway(caller.agent.hostId)) return machineAway(reply, caller.agent);
-    const hostContext = JSON.stringify(store.getHost(caller.agent.hostId));
+    if (hostKnownAway(caller.agent.hostId)) return machineAway(reply, caller.agent, caller.role);
+    const host = store.getHost(caller.agent.hostId);
+    const hostContext = JSON.stringify(host);
     const target = await consoleTarget(caller.agent).catch(() => undefined);
     const fresh = consoleCaller(me, caller.agent.id);
     if (!session.valid() || !fresh || fresh.role !== caller.role || fresh.agent.ownerId !== caller.agent.ownerId) return reply.code(404).send({ error: 'Not found' });
@@ -349,7 +392,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
       hostContext === JSON.stringify(store.getHost(caller.agent.hostId)) && consoleStillCurrent(me, targetCaller, context);
     if (target && !current()) return reply.code(404).send({ error: 'Not found' });
     if (!target) {
-      if (store.getHost(caller.agent.hostId)?.kind !== 'local') return machineAway(reply, caller.agent);
+      if (host?.kind !== 'local') return machineAway(reply, caller.agent, caller.role);
       return reply.code(404).send({ error: 'No debug gateway for this agent.' });
     }
     let path = `/${req.params['*'] ?? ''}`;
@@ -367,21 +410,80 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
       // What the gateway gets is exactly what was judged.
       path = judged;
     }
-    const qs = req.raw.url?.includes('?') ? req.raw.url.slice(req.raw.url.indexOf('?')) : '';
-    // The app's document (a route, not a file) is rewritten onto this prefix
-    // below — so it is asked for uncompressed. Assets pass through as they
-    // come, gzip/brotli included.
-    const isDocument = isControlUiDocument(path);
-    // A guest's copy of the UI's boot settings is rewritten too (guestControlUiConfig).
-    const guestConfig = caller.role === 'guest' && req.method === 'GET' && path === '/control-ui-config.json';
-    const forwarded: Record<string, string | string[] | undefined> = {
-      ...consoleHeaders(req.headers, target.agent, caller.role, me, identity, req.socket.remoteAddress),
+    const gatewayHeaders = (raw: FastifyRequest['headers']) => ({
+      ...consoleHeaders(raw, target.agent, caller.role, me, identity, req.socket.remoteAddress),
       host: `127.0.0.1:${target.addr.port}`, connection: 'close',
+    });
+    // Both the document and the browser consume the same authenticated, filtered
+    // settings resource. It never participates in the general redirect relay.
+    const readSettings = () => {
+      const headers = gatewayHeaders({ 'accept-encoding': 'br, gzip', 'sec-fetch-site': 'same-origin',
+        ...(!identity ? { authorization: `Bearer ${target.agent.gatewayToken}` } : {}),
+      });
+      return readConsoleSettings(reply, target.addr, headers, caller.role === 'guest');
     };
-    if (isDocument || guestConfig) delete forwarded['accept-encoding'];
-    // Rewritten pages have Hatchabot's scripts and prefix. A gateway 304
-    // could otherwise keep a cached page from before these changes.
-    if (isDocument || guestConfig) { delete forwarded['if-none-match']; delete forwarded['if-modified-since']; }
+    const settingsUnavailable = () => reply.code(503).header('retry-after', '2').header('cache-control', 'no-store')
+      .header('content-security-policy', 'sandbox').type('text/plain; charset=utf-8')
+      .send('Hatchabot could not read the console settings. Reopen the console in a moment.');
+    if ((req.method === 'GET' || req.method === 'HEAD') && /^(?:\/__openclaw(?:__)?)?\/control-ui-config\.json$/.test(path)) {
+      const config = await readSettings();
+      if (!current()) return reply.code(404).send({ error: 'Not found' });
+      if (!config) return settingsUnavailable();
+      setConsoleRelayHeaders(reply, {});
+      return reply.type('application/json').send(config);
+    }
+    const prefix = `/v1/agents/${encodeURIComponent(target.agent.id)}/console-ui`;
+    const encodedPath = /^\/v1\/agents\/[^/]+\/console-ui(\/[^?]*)/.exec(req.raw.url ?? '')?.[1];
+    const file = consoleImageFile(req.method, path, encodedPath, req.headers);
+    if (file !== undefined) {
+      const provider = providerFor(target.agent.hostId);
+      const read = async () => {
+        const info = target.agent.runtimeRef && await provider.info(target.agent.runtimeRef);
+        if (!info || !info.imageId) throw new Error('Missing console image ID.');
+        const copy = await copies.get(info.imageId, provider.images);
+        if (file !== 'index.html') {
+          const relative = imageAssetFile(file, info.imageId);
+          if (!relative || !copy.digest(relative)) return { status: 404 as const };
+          const asset = consoleAssetRepresentation(copy, relative, req.headers['accept-encoding']);
+          if (!asset) return { status: 406 as const };
+          return {
+            body: await copy.read(asset.path), type: consoleAssetType(relative), policy: assetPolicy,
+            encoding: asset.encoding, etag: relative === file ? undefined : `"console-${asset.digest}"`,
+          };
+        }
+        const bytes = await copy.read('index.html');
+        if (!bytes) throw new Error('Missing console document.');
+        if (!current()) throw new Error('Console access changed.');
+        const state = await readSettings();
+        if (!state) return { status: 503 as const };
+        const page = buildConsoleDocument(bytes.toString('utf8'), prefix, info.imageId, caller.role === 'guest', state);
+        return { ...page, type: 'text/html; charset=utf-8' };
+      };
+      const image = await read().catch(() => undefined);
+      if (!current()) return reply.code(404).send({ error: 'Not found' });
+      reply.header('cache-control', 'no-store');
+      if (!image) return reply.code(503).header('content-security-policy', 'sandbox').type('text/plain; charset=utf-8')
+        .send('Hatchabot cannot show this console. Ask the machine owner to check the agent’s runtime image on the machine where it runs and remove any writable agent share covering Hatchabot’s data or console files. Rebuild with a supported image if the console manifest is missing. Then reopen the console.');
+      if (image.status === 503) return settingsUnavailable();
+      if (image.status === 406) return reply.header('vary', 'Accept-Encoding').code(406).send();
+      if (!image.body) return reply.code(404).send({ error: 'Console file not found.' });
+      if (image.encoding) {
+        reply.header('vary', 'Accept-Encoding');
+        if (image.encoding !== 'identity') reply.header('content-encoding', image.encoding);
+      }
+      if (image.etag) {
+        reply.header('cache-control', 'private, no-cache').header('etag', image.etag);
+        if (etagMatches(req.headers['if-none-match'], image.etag)) return reply.code(304).send();
+      }
+      return reply.header('content-security-policy', image.policy).header('x-frame-options', 'SAMEORIGIN')
+        .header('referrer-policy', 'no-referrer').header('content-length', String(image.body.length))
+        .type(image.type).send(req.method === 'HEAD' ? undefined : image.body);
+    }
+    const qs = req.raw.url?.includes('?') ? req.raw.url.slice(req.raw.url.indexOf('?')) : '';
+    const forwarded: Record<string, string | string[] | undefined> = gatewayHeaders(req.headers);
+    // A 304 must never revive an old, differently trusted gateway response.
+    delete forwarded['if-none-match'];
+    delete forwarded['if-modified-since'];
     // The body as it will be sent, and a content-length that matches it: a
     // parsed JSON body re-serialised can be shorter than the client's declared
     // length, and the gateway then waits for bytes that never come (30th audit).
@@ -389,77 +491,24 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
       : Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
     delete forwarded['content-length'];
     if (outBody) forwarded['content-length'] = String(outBody.length);
-    const upstream = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>(
-      (resolve, reject) => {
-        const r = httpRequest(
-          {
-            host: target.addr.host,
-            port: target.addr.port,
-            path: path + qs,
-            method: req.method,
-            // Drop hop-by-hop and our own host header; keep auth/content ones.
-            // The owner's session cookie is stripped — the gateway must not see it.
-            headers: forwarded,
-            // A gateway that accepts and never answers must not park the request for ever.
-            timeout: Number(process.env.HATCHABOT_CONSOLE_TIMEOUT_MS) || 60_000,
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', (c) => chunks.push(c));
-            res.on('error', reject);
-            res.on('aborted', () => reject(new Error('the gateway closed its response')));
-            res.on('end', () =>
-              resolve({ status: res.statusCode ?? 502, headers: res.headers, body: Buffer.concat(chunks) }),
-            );
-          },
-        );
-        const cancel = () => r.destroy(new Error('the console request was cancelled'));
-        reply.raw.once('close', cancel);
-        r.once('close', () => reply.raw.off('close', cancel));
-        r.on('error', reject);
-        r.on('timeout', () => r.destroy(new Error('the gateway did not answer in time')));
-        if (outBody) r.end(outBody); else r.end();
-      },
-    ).catch(() => undefined as never);
+    const upstream = await readConsoleGateway(reply, target.addr, path + qs, req.method, forwarded, outBody)
+      .catch(() => undefined);
     if (!current()) return reply.code(404).send({ error: 'Not found' });
     if (!upstream) return reply.code(502).send({ error: "The agent's gateway did not answer." });
-    const rewritten = isDocument || guestConfig;
-    for (const [k, v] of Object.entries(upstream.headers)) {
-      // set-cookie: the gateway is the least-trusted component; it must not plant cookies on our origin.
-      // CORS: OpenClaw has handlers that echo any Origin back as allowed; relayed,
-      // that would let a page on another site (a neighbouring tenant's) read the
-      // console's answers with this browser's cookie. Hatchabot allows no other origin.
-      if (v === undefined || /^(transfer-encoding|connection|content-length|set-cookie|access-control-[a-z-]+|timing-allow-origin)$/i.test(k)) continue;
-      if (rewritten && /^(etag|last-modified)$/i.test(k)) continue;
-      // OpenClaw forbids framing outright (X-Frame-Options: DENY and
-      // frame-ancestors 'none'), which forced the console into a separate tab.
-      // Served through us it is same-origin, so permit framing by THIS app and
-      // no one else: clickjacking protection against other sites is unchanged.
-      if (/^x-frame-options$/i.test(k)) { reply.header(k, 'SAMEORIGIN'); continue; }
-      if (/^content-security-policy$/i.test(k)) {
-        const csp = (Array.isArray(v) ? v.join('; ') : v).replace(/frame-ancestors\s+[^;]*/i, "frame-ancestors 'self'");
-        reply.header(k, csp);
-        continue;
-      }
-      reply.header(k, v);
+    if (upstream.status === 304 || [301, 302, 303, 307, 308].includes(upstream.status)) {
+      setConsoleRelayHeaders(reply, {});
+      if (upstream.status === 304) return reply.code(502).send();
+      const location = consoleRedirect(upstream.headers.location, path + qs, target.addr.port, prefix, caller.role === 'guest', req.method, upstream.status);
+      if (!location) return reply.code(502).type('text/plain').send('The gateway redirect is outside the permitted console paths.');
+      return reply.code(upstream.status).header('location', location).send();
     }
-    // OpenClaw 2026.9 writes root-absolute asset links and an empty base
-    // path into its page; served from under our prefix, those point at
-    // Hatchabot's root and the app never starts. Move the page onto the
-    // prefix (see controlUiRebase.ts). Only an uncompressed HTML document.
-    let body = upstream.body;
-    const ctype = String(upstream.headers['content-type'] ?? '');
-    if (isDocument && /text\/html/i.test(ctype) && !upstream.headers['content-encoding']) {
-      const prefix = `/v1/agents/${req.params.id}/ui`;
-      const page = withControlUiMath(rebaseControlUi(body.toString('utf8'), prefix), prefix);
-      // A guest's sidebar starts with only what a guest can open (consoleProxy.ts GUEST_VIEW_SCRIPT).
-      body = Buffer.from(caller.role === 'guest' ? withGuestView(page, prefix) : withTalkProxy(page, prefix), 'utf8');
+    setConsoleRelayHeaders(reply, upstream.headers);
+    if (req.method === 'HEAD') {
+      const length = upstream.headers['content-length'];
+      if (length && /^\d+$/.test(length)) reply.header('content-length', length);
+      return reply.code(upstream.status).send();
     }
-    if (guestConfig && upstream.status === 200 && !upstream.headers['content-encoding']) {
-      const cfg = guestControlUiConfig(body.toString('utf8'));
-      if (cfg !== undefined) body = Buffer.from(cfg, 'utf8');
-    }
-    return reply.code(upstream.status).send(body);
+    return reply.code(upstream.status).send(upstream.body);
   });
 
   // The Control UI opens a WebSocket for live updates; without it the page
@@ -474,17 +523,6 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
   //
   // A guest's socket is not spliced blind: every message is read
   // (consoleProxy.ts spliceGuest) and a removal closes it (consoleAccess).
-  /**
-   * Every console socket that is open, re-judged by the rules that let it in
-   * (the gate's revalidateConsoleSockets): the session, at the public address
-   * the pass, its idle limit and the second factor, and the caller's standing
-   * on that agent. secondFactor.ts and publicAccess.ts reach it here.
-   */
-  app.decorate('consoleSockets', {
-    revalidate: revalidateConsoleSockets,
-    closeFor: (ownerId: string, opts: { publicOnly?: boolean } = {}) => closeSocketsFor(ownerId, opts),
-    size: () => socketCount(),
-  });
   // After any request that changed something (a sign-out, a password, an
   // account, a member's access, a factor): what it ended, it ends for open
   // sockets too. Reads change nothing and are not worth a sweep. At onSend,
@@ -503,14 +541,11 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     } catch (err) { app.log.warn({ err }, 'console.revalidate_failed'); }
     return payload;
   });
-  // …and for what no request announces (the public idle limit, a session that
-  // ran out, a change made by another process): the gate's 30-second sweep,
-  // which ends with the app as before.
-  app.addHook('onClose', async () => { stopConsoleSweep(); });
+  app.addHook('onClose', async () => { unsubscribe?.(); stopConsoles(); });
 
-  app.server.on('upgrade', async (rawReq, socket, head) => {
+  onConsoleUpgrade(app, shutdown, async (rawReq, socket, head) => {
     const url = rawReq.url ?? '';
-    const m = /^\/v1\/agents\/([^/]+)\/ui\/?([^?]*)/.exec(url);
+    const m = /^\/v1\/agents\/([^/]+)\/(?:ui|console-ui)(?:\/([^?]*))?(?:\?|$)/.exec(url);
     // Not a console: nobody else answers upgrades here, and one left alone
     // stayed open until the client gave up (HB-0056). The public listener does the same.
     if (!m) { if (app.server.listenerCount('upgrade') <= 1) socket.destroy(); return; }
@@ -523,14 +558,14 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
       app.log.warn({ path: url.split('?')[0], why: foreign }, 'console.foreign_upgrade_refused');
       return deny();
     }
-    const resolve = app.principalFromCookieHeader;
+    const resolve = sessions.principalFromCookieHeader;
     if (!resolve) return deny();
     const principal = resolve(rawReq.headers.cookie, requestIsHttps(rawReq as RequestLike));
     if (!principal) return deny();
     // On the public listener the gate's rules apply to the socket too: the
     // public pass, its idle limit, the second factor (publicAccess.ts).
     if (isPublic(rawReq)) {
-      const refused = app.publicAccess ? app.publicAccess.refuseSession(rawReq, principal.ownerId) : 'no public gate';
+      const refused = sessions.publicAccess ? sessions.publicAccess.refuseSession(rawReq, principal.ownerId) : 'no public gate';
       if (refused) {
         app.log.warn({ path: url.split('?')[0], why: refused }, 'console.public_upgrade_refused');
         return deny();
@@ -546,7 +581,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     const context = consoleContext(caller.agent);
     const current = () => !socket.destroyed && session.valid() && consoleStillCurrent(principal.ownerId, caller, context) &&
       resolve(rawReq.headers.cookie, requestIsHttps(rawReq as RequestLike))?.ownerId === principal.ownerId &&
-      (!isPublic(rawReq) || (!!app.publicAccess && !app.publicAccess.refuseSession(rawReq, principal.ownerId)));
+      (!isPublic(rawReq) || (!!sessions.publicAccess && !sessions.publicAccess.refuseSession(rawReq, principal.ownerId)));
     socket.on('error', () => {}); // the awaits below must not leave an unhandled error
     const addr = await gatewayAddr(caller.agent).catch(() => undefined);
     if (!addr || !current()) return deny();
@@ -594,19 +629,18 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext): 
     upReq = up;
     up.on('upgrade', (upRes, upSocket, upHead) => {
       if (!current()) { upSocket.destroy(); socket.destroy(); admitted?.closed(); return; }
+      if (upRes.statusCode !== 101 || upRes.headers.upgrade?.toLowerCase() !== 'websocket') {
+        upSocket.destroy(); socket.destroy(); admitted?.closed(); return;
+      }
       session.done(); // from here the established socket's cookie is tracked below
       // The guest left while the gateway was answering: nothing to splice.
       if (guest && socket.destroyed) { upSocket.destroy(); admitted!.closed(); return; }
-      socket.write(
-        [
-          `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage}`,
-          ...Object.entries(upRes.headers).flatMap(([k, v]) =>
-            Array.isArray(v) ? v.map((x) => `${k}: ${x}`) : v !== undefined ? [`${k}: ${v}`] : [],
-          ),
-          '',
-          '',
-        ].join('\r\n'),
-      );
+      const handshake = ['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade'];
+      for (const key of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+        const value = upRes.headers[key];
+        if (typeof value === 'string') handshake.push(`${key}: ${value}`);
+      }
+      socket.write(handshake.join('\r\n') + '\r\n\r\n');
       if (upHead?.length) upSocket.unshift(upHead);
       // Remembered while it is open, so it can be closed when what let it in ends.
       const entry: ConsoleSocket = {

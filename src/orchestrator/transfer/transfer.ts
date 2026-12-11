@@ -17,8 +17,8 @@ import { slugify } from '../../domain/slug.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
 import { markBusy } from '../coordination/busy.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
-import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash } from '../coordination/operations.js';
-import { ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
+import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
 import { buildRecipeOn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
 import { fitWords, isDerived, parseBuildInputs, VERSION_TAG } from '../machines/buildInputs.js';
 import { DERIVED_TAG_PREFIX } from '../machines/derivedImage.js';
@@ -27,7 +27,7 @@ import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import { statSync } from 'node:fs';
 import { MAX_FILE_BYTES } from '../files/snapshots.js';
-import { MAX_TEMPLATE_PARAMS } from './template.js';
+import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
 import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.js';
 import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
 import { validGitMountName, normalizeGitUrl } from '../apps/gitSource.js';
@@ -207,6 +207,7 @@ export interface ExportedDataSource {
   mountName: string;
   hostPath?: string;
   mountAtHostPath?: boolean;
+  setupBinding?: boolean;
   repoUrl?: string;
   pubKey?: string;
   /** The deploy key's private half (git with a key). */
@@ -222,6 +223,7 @@ export interface ExportManifest {
     name: string;
     slug: string;
     persona: string;
+    memberPersona?: string | null;
     curatedSkills?: string[];
     /** Always true, and read by nothing here: written only because Hatchabot
      *  before v2.170.0 refuses a copy without it (HB-0094). */
@@ -247,7 +249,7 @@ export interface ExportManifest {
     /** Its setup fields, the values in force and the raw {{placeholder}} layer
      *  they render into (Agent.parameters/paramValues/paramFiles): without them a
      *  restored copy could not be re-configured or re-shared (audit #005). */
-    setup?: { parameters: TemplateParam[]; values?: Record<string, string>; files?: { soul?: string; agents?: string; persona?: string } };
+    setup?: { parameters: TemplateParam[]; values?: Record<string, string>; files?: { soul?: string; agents?: string; persona?: string; originalHashes?: Agent['templateFileHashes'] } };
     /** The switches provisioning writes into its runtime config. Left behind,
      *  the second provision of an import wrote them off over the restored
      *  config: its browser and trigger scripts stopped (audit #007). */
@@ -308,9 +310,7 @@ export class TransferError extends Error {
 /**
  * A template refused for one of its scheduled tasks (template.ts,
  * scheduleProblem), in a template file's words. A copy made through a
- * template (a clone, a derived child) says it in its own: `copyOf`. Here,
- * beside TransferError, not in template.ts, which this module imports from:
- * a subclass there would be made before TransferError is (HB-1018).
+ * template (a clone, a derived child) says it in its own: `copyOf` (HB-1018).
  */
 export class TemplateTaskRefused extends TransferError {
   constructor(readonly task: string, readonly why: string) {
@@ -370,6 +370,7 @@ const ManifestSchema = z.object({
     name: z.string().min(1).max(64),
     slug: z.string().regex(SLUG_RE),
     persona: z.string().max(8000),
+    memberPersona: z.string().max(8000).nullable().optional(),
     curatedSkills: CuratedSkillSelectionSchema.optional(),
     // `sharedMemory` is accepted and ignored: memory is always shared since
     // v2.107.0, so an old file's `false` means nothing (HB-0094).
@@ -381,6 +382,7 @@ const ManifestSchema = z.object({
       mountName: z.string().min(1).max(MAX_MOUNT_NAME),
       hostPath: z.string().max(512).optional(),
       mountAtHostPath: z.boolean().optional(),
+      setupBinding: z.boolean().optional(),
       repoUrl: z.string().max(512).optional(),
       pubKey: z.string().max(4000).optional(),
       deployKey: z.string().max(16000).optional(),
@@ -400,13 +402,15 @@ const ManifestSchema = z.object({
     // them — the agent itself still comes back, as it always did. Lazy: the
     // template's schema lives in a module that imports this one.
     setup: z.lazy(() => z.object({
-      parameters: z.array(TemplateParamSchema).min(1).max(MAX_TEMPLATE_PARAMS)
+      parameters: z.array(TemplateParamSchema).max(MAX_TEMPLATE_PARAMS)
         .refine((a) => new Set(a.map((p) => p.key)).size === a.length),
       values: z.record(z.string().regex(PARAM_KEY_RE), z.string().max(2000)).refine((r) => Object.keys(r).length <= MAX_TEMPLATE_PARAMS).optional(),
       files: z.object({
         soul: z.string().max(MAX_FILE_BYTES).optional(),
         agents: z.string().max(MAX_FILE_BYTES).optional(),
         persona: z.string().max(8000).optional(),
+        originalHashes: z.object({ soul: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+          agents: z.string().regex(/^[0-9a-f]{64}$/).optional() }).optional().catch(undefined),
       }).optional(),
     })).optional().catch(undefined),
     switches: z.object({
@@ -586,7 +590,8 @@ export function ownersModel(store: ProvisionDeps['store'], agent: Agent): string
 }
 
 export async function exportAgent(
-  deps: ProvisionDeps,
+  // An export records no operation.
+  deps: Omit<ProvisionDeps, 'operations'>,
   agentId: string,
 ): Promise<{ filename: string; data: Buffer; dropped: string[] }> {
   const { store, secrets, provider } = deps;
@@ -655,6 +660,7 @@ export async function exportAgent(
   for (const d of store.listDataSources(agentId)) {
     const row: ExportedDataSource = { kind: d.kind, access: d.access, mountName: d.mountName,
       ...(d.hostPath ? { hostPath: d.hostPath } : {}), ...(d.mountAtHostPath ? { mountAtHostPath: true } : {}),
+      ...(d.kind === 'git' ? { setupBinding: d.setupBinding ?? (agent.memberPersona !== undefined) } : {}),
       ...(d.repoUrl ? { repoUrl: d.repoUrl } : {}), ...(d.pubKey ? { pubKey: d.pubKey } : {}) };
     if (d.kind === 'git' && d.secretRef) {
       const key = await secrets.get(d.secretRef).catch(() => undefined);
@@ -680,6 +686,7 @@ export async function exportAgent(
       name: agent.name,
       slug: agent.slug,
       persona: agent.persona,
+      memberPersona: agent.memberPersona,
       ...(!agent.ops && agent.curatedSkills !== undefined ? { curatedSkills: agent.curatedSkills } : {}),
       sharedMemory: true,
       sharedPaths: agent.sharedPaths,
@@ -693,10 +700,10 @@ export async function exportAgent(
       // destination holds them to its own rules (importedLimits).
       ...(memoryCap ? { memoryCap } : {}),
       ...(swapAllowance ? { swapAllowance } : {}),
-      ...(agent.parameters?.length ? { setup: {
-        parameters: agent.parameters,
+      ...(agent.parameters?.length || agent.paramValues || agent.paramFiles ? { setup: {
+        parameters: agent.parameters ?? [],
         ...(agent.paramValues ? { values: agent.paramValues } : {}),
-        ...(agent.paramFiles ? { files: agent.paramFiles } : {}),
+        ...(agent.paramFiles ? { files: { ...agent.paramFiles, originalHashes: agent.templateFileHashes } } : {}),
       } } : {}),
       switches: {
         ...(agent.browser ? { browser: true } : {}),
@@ -822,7 +829,7 @@ export async function exportAgent(
  */
 export async function startCutOffDownloads(deps: {
   store: ProvisionDeps['store'];
-  startStopped?: (agentId: string, opts: { ownerAsked: boolean }) => Promise<{ ok: boolean; rebuilding?: boolean; error?: string }>;
+  startStopped?: (agentId: string, opts: { ownerAsked: boolean }) => Promise<{ ok: boolean; rebuilding?: boolean; error?: string; leftOwed?: true }>;
   /** A rebuild of it under way or queued (the rebuild queue's isInFlight). */
   isInFlight?: (agentId: string) => boolean;
   logFor?: (agentId: string) => (event: string, detail: Record<string, unknown>) => void;
@@ -840,6 +847,7 @@ export async function startCutOffDownloads(deps: {
         const r = deps.startStopped
           ? await deps.startStopped(a.id, { ownerAsked: false }).catch((err: unknown) => { rethrowIfCrash(err); return { ok: false, rebuilding: false, error: String((err as Error)?.message ?? err) }; })
           : { ok: false, rebuilding: false, error: 'nothing here can start it' };
+        if ('leftOwed' in r && r.leftOwed) return;
         deps.logFor?.(a.id)('export.cut_off', r.ok
           ? { started: true, ...(r.rebuilding ? { rebuilding: true } : {}) }
           : { started: false, error: String(r.error ?? 'no reason given').slice(0, 200) });
@@ -870,6 +878,8 @@ export interface ImportOptions {
   requestedBy?: string;
   /** Told the operation's id once the agent's row exists (the route returns it). */
   onOperation?: (id: string) => void;
+  /** Told, before anything is made, the variables the file carries that are left out (clientEnvProblem): the route names them in its answer. */
+  onEnvLeftOut?: (names: string[]) => void;
   /**
    * Called once it runs with a Telegram bot and nobody in the owner's seat on
    * it: the route watches for the importer's first message (claimFirstContact),
@@ -1110,6 +1120,7 @@ async function importAgentInner(
     );
   }
   const manifest: ExportManifest = parsed.data as ExportManifest;
+  const dropped = (['setup', 'switches', 'app'] as const).filter((k) => (raw as { agent?: Record<string, unknown> }).agent?.[k] !== undefined && manifest.agent[k] === undefined);
   // Belt and suspenders: the slug also has to survive our own slugifier
   // unchanged before it becomes a container name or workspace path.
   if (slugify(manifest.agent.slug) !== manifest.agent.slug) {
@@ -1197,15 +1208,21 @@ async function importAgentInner(
   // The archive is untrusted: the same reserved-name policy the web route
   // enforces applies here — a crafted archive must not smuggle in a
   // proxy/credential/loader variable. Refuse loudly rather than skip: a
-  // quietly dropped var is this bug in a new costume.
+  // quietly dropped var is this bug in a new costume. One exception, left
+  // out and named rather than refused, so a Download stays restorable: a
+  // value with a line break under a name the docker client reads, which
+  // could be set until HB-1727 (clientEnvProblem).
+  const envLeftOut: string[] = [];
   for (const v of manifest.envVars ?? []) {
     const reserved = reservedEnvProblem(v.name);
     if (reserved) {
       throw new TransferError(`This archive sets env var "${v.name}", which is not allowed: ${reserved}`);
     }
+    if (clientEnvProblem(v.name, v.value)) { envLeftOut.push(v.name); continue; }
     const badValue = envValueProblem(v.name, v.value);
     if (badValue) throw new TransferError(`This archive can't be imported: ${badValue}`);
   }
+  if (envLeftOut.length) opts.onEnvLeftOut?.(envLeftOut);
   if (manifest.channel && opts.verifyToken) {
     let username: string;
     try { username = await opts.verifyToken(manifest.channel.botToken); }
@@ -1286,12 +1303,19 @@ async function importAgentInner(
       // installs is this import too.
       store.markUnrecordedCarriedTasks(agent.id);
       const setup = manifest.agent.setup;
+      // Older configured backups have no verified preview, including one whose
+      // malformed setup block the reader dropped. Keep that decision on the new row.
+      if (setup || manifest.agent.memberPersona !== undefined || dropped.includes('setup')) {
+        const original = manifest.agent.memberPersona;
+        store.setAgentParameters(agent.id, setup?.parameters ?? null, {
+          carried: original == null || dropped.includes('setup') ? null : { template: original, layer: setup?.files?.persona ?? manifest.agent.persona },
+        });
+      }
       if (setup) {
-        store.setAgentParameters(agent.id, setup.parameters);
         store.setAgentParamState(agent.id, setup.values ?? null, setup.files ?? null);
       }
       // A restart before RUNNING undoes the whole import (resumeImport).
-      return beginOperation(store, 'import', agent.id, { slug: agent.slug, hostId: host.id, from: manifest.exportedAt }, { hostId: host.id, requestedBy: opts.requestedBy ?? opts.ownerId });
+      return beginOperation(deps.operations, 'import', agent.id, { slug: agent.slug, hostId: host.id, from: manifest.exportedAt }, { hostId: host.id, requestedBy: opts.requestedBy ?? opts.ownerId });
     });
   } catch (err) {
     forgetFilesReplacing(agent.id);
@@ -1306,7 +1330,6 @@ async function importAgentInner(
   let runtimeRef: string | undefined;
   try {
     opts.onOperation?.(op.id);
-    const dropped = (['setup', 'switches', 'app'] as const).filter((k) => (raw as { agent?: Record<string, unknown> }).agent?.[k] !== undefined && manifest.agent[k] === undefined);
     if (dropped.length) log('import.parts_dropped', { agentId: agent.id, parts: dropped });
     // Its data sources come back before the spec is built (the repos are cloned
     // by the seed, the folders mounted). A folder only when the same path is here
@@ -1340,6 +1363,7 @@ async function importAgentInner(
         envSecretRefs.push(dsSecretRef);
       }
       store.insertDataSource({ id, agentId: agent.id, kind: 'git', access: d.access, mountName: d.mountName, repoUrl: d.repoUrl,
+        setupBinding: d.setupBinding ?? (!!manifest.agent.setup || manifest.agent.memberPersona !== undefined || dropped.includes('setup')),
         ...(dsSecretRef ? { secretRef: dsSecretRef } : {}), ...(d.pubKey ? { pubKey: d.pubKey } : {}), createdAt: now });
     }
     if (skippedFolders.length) log('import.folders_not_here', { agentId: agent.id, folders: skippedFolders.slice(0, 8) });
@@ -1408,7 +1432,9 @@ async function importAgentInner(
     // Recreate the env vars BEFORE provisioning renders the runtime spec, so
     // the container boots with them (an agent without its env secrets is
     // silently broken). Their names were checked before the row was made.
+    if (envLeftOut.length) log('agent.import_env_left_out', { agentId: agent.id, names: envLeftOut.join(', ') });
     for (const v of manifest.envVars ?? []) {
+      if (clientEnvProblem(v.name, v.value)) continue;
       const envId = randomUUID();
       const envRef = `agent-env/${envId}`;
       await secrets.put(envRef, v.value);
@@ -1568,6 +1594,59 @@ async function rollbackImport(
   return true;
 }
 
+/** A share's draft owns only its setup answers until the import finishes and provisioning can start. */
+export async function undoShareImport(
+  { store, secrets }: Pick<ProvisionDeps, 'store' | 'secrets'>, op: OpHandle, outcome: string,
+): Promise<void> {
+  const { agentId, params } = op.get();
+  const { credentialRefs, ...claimParams } = params;
+  const shareId = params.shareId;
+  if (typeof shareId !== 'string') throw new Error('Inbox import is missing its share id');
+  if (agentId) {
+    // Older imports recorded only editable bindings. Adopt those refs before
+    // the first deletion attempt, including a key already waiting for removal.
+    const refs = store.transact(() => {
+      const all = new Set<string>(Array.isArray(credentialRefs) ? credentialRefs : []);
+      for (const env of store.listAgentEnv(agentId)) all.add(env.secretRef);
+      for (const row of [...store.listDataSources(agentId), ...store.dataSourceRemovals(agentId)]) {
+        if (row.secretRef) all.add(row.secretRef);
+      }
+      store.updateOperation(op.id, { params: { ...claimParams, credentialRefs: [...all] } });
+      return all;
+    }, 'immediate');
+    for (const ref of refs) await secrets.delete(ref);
+  }
+  store.transact(() => {
+    const draft = agentId && store.getAgent(agentId);
+    if (draft) {
+      store.scrubAgentResidue(draft.id);
+      store.inbox.clearDraftContent(draft.id);
+      if (draft.state !== 'DELETED') {
+        if (draft.state !== 'DELETING') store.setAgentState(draft.id, 'DELETING');
+        store.setAgentState(draft.id, 'DELETED');
+      }
+      store.afterCommit(() => forgetFilesReplacing(draft.id));
+    }
+    store.updateOperation(op.id, { params: claimParams });
+    // An old operation names the delivery but cannot distinguish its own acceptance
+    // from a later one. Undo its draft and leave the delivery as its recipient last set it.
+    if (typeof params.claim !== 'string') {
+      op.rolledBack('The interrupted import was undone. Check your inbox and agents. If the delivery is missing, ask the sender to share it again.');
+      return;
+    }
+    const reopened = store.reopenShare(shareId, params.claim);
+    op.rolledBack(reopened ? outcome : 'The interrupted import was undone. The delivery was already settled.');
+  }, 'immediate');
+}
+
+/** Inbox cleanup needs only the draft, delivery and secret store, even on a removed runner. */
+export async function resumeShareImport(deps: Pick<ProvisionDeps, 'store' | 'secrets'>, op: OpHandle): Promise<void> {
+  const row = op.get();
+  if (row.status === 'succeeded' || row.status === 'rolled_back') return;
+  if (row.agentId && deps.store.getAgent(row.agentId)?.state === 'RUNNING') { op.done('Imported.'); return; }
+  await undoShareImport(deps, op, 'Import interrupted — it is back in your inbox: accept it again.');
+}
+
 /**
  * An import a restart cut off before RUNNING (the design's table, import
  * row): undo it, as a failed import undoes itself — a half-imported volume
@@ -1576,7 +1655,7 @@ async function rollbackImport(
  */
 export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<void> {
   const { store } = deps;
-  const op = handleFor(store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const agent = row.agentId ? store.getAgent(row.agentId) : undefined;
   // A template accepted from the inbox goes back there, as a failed accept does (HB-0927).
@@ -1585,11 +1664,11 @@ export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<v
   const childOf = typeof row.params?.childOf === 'string' ? row.params.childOf : undefined;
   // A clone is made again from its source, as a child is (HB-1164).
   const cloneOf = typeof row.params?.cloneOf === 'string' ? row.params.cloneOf : undefined;
-  const again = shareId ? 'Import interrupted — it is back in your inbox: accept it again.'
-    : childOf !== undefined ? `Making the child of ${childOf} was interrupted — make it again from ${childOf}.`
+  if (shareId) return resumeShareImport(deps, op);
+  const again = childOf !== undefined ? `Making the child of ${childOf} was interrupted — make it again from ${childOf}.`
     : cloneOf !== undefined ? `Cloning ${cloneOf} was interrupted — clone it again.`
     : 'Import interrupted — import the file again.';
-  if (!agent || agent.state === 'DELETED') { if (shareId) store.reopenShare(shareId); op.rolledBack(again); return; }
+  if (!agent || agent.state === 'DELETED') { op.rolledBack(again); return; }
   if (agent.state === 'RUNNING') { op.done('Imported.'); return; }
   // Every secret the import made: env values AND imported deploy keys. The
   // keys' rows are deleted by the rollback, and with them the only record of
@@ -1612,6 +1691,5 @@ export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<v
     return;
   }
   deps.log?.('import.rolled_back', { agentId: agent.id, error: 'interrupted by a restart' });
-  if (shareId) store.reopenShare(shareId);
   op.rolledBack(again);
 }

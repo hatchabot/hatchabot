@@ -1,3 +1,4 @@
+import { maskSetupDescription, templateFileHashes } from '../../domain/templateParams.js';
 import type { Agent } from '../../domain/types.js';
 import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, readSection, removeSectionEverywhere, replaceSection } from '../../openclaw/workspace.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -66,7 +67,8 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
     if (!children.length) return refused(400, 'This agent has no derived children.');
     const assertMasterCurrent = () => {
       const now = owned(master.id);
-      if (!now || now.state !== 'RUNNING' || now.runtimeRef !== master.runtimeRef || now.hostId !== master.hostId || now.slug !== master.slug) {
+      if (!now || now.state !== 'RUNNING' || now.runtimeRef !== master.runtimeRef || now.hostId !== master.hostId || now.slug !== master.slug
+          || (master.templateFileHashes === undefined && now.templateFileHashes !== undefined)) {
         throw new TransferError('The master changed while preparing its definition. Refresh and try again.');
       }
     };
@@ -114,6 +116,7 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
     if (layer.soul === undefined && layer.agents === undefined) {
       return refused(400, 'The master has neither a SOUL.md nor an AGENTS.md to push.');
     }
+    const masterHashes = master.templateFileHashes ?? templateFileHashes(layer);
     // The children together, four at a time: one after another, a request
     // behind several slow ones waited a turn's whole bound for each. A slot
     // first, then the child's turn, so one waiting for a slot holds nothing
@@ -273,18 +276,30 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
           // Recorded before the turn ends, so a snapshot waiting on it takes
           // these files with these values and this layer (HB-0566).
           assertChildCurrent();
-          if (persona !== undefined) store.setAgentPersona(child.id, persona);
-          // The pushed RAW layer becomes the child's new template layer, so its
-          // own Setup-values edits keep working against the CURRENT definition —
-          // and the master's current field declarations come along, so the
-          // child's values panel can ask for any newly-added field. A key at a
-          // time: a file the master has none of stays as the child has it now,
-          // not as read before the writes (a description changed meanwhile went back: HB-0567).
-          store.setAgentParamState(child.id, values);
-          for (const key of ['soul', 'agents', 'persona'] as const) {
-            if (typeof layer[key] === 'string') store.setAgentParamFile(child.id, key, layer[key]);
-          }
-          store.setAgentParameters(child.id, childParams.length ? childParams : null);
+          store.transact(() => {
+            // An absent file keeps its latest child layer, including an edit
+            // made while the runtime writes were pending (HB-0567).
+            const current = store.getAgent(child.id)!;
+            const files = { ...current.paramFiles };
+            const originalHashes = { ...current.templateFileHashes };
+            for (const key of ['soul', 'agents'] as const) {
+              if (typeof layer[key] !== 'string') continue;
+              files[key] = layer[key];
+              originalHashes[key] = masterHashes[key];
+            }
+            if (persona !== undefined) {
+              store.setAgentPersona(child.id, persona);
+              files.persona = layer.persona;
+            }
+            const source = persona === undefined ? current : master;
+            const original = source.memberPersona === undefined ? source.persona : source.memberPersona;
+            const visible = original === null ? null : maskSetupDescription(original);
+            const withheld = visible === null || Object.values(source.paramValues ?? {}).some(v => v && visible.includes(v));
+            store.setAgentParameters(child.id, childParams, {
+              carried: original === null || withheld ? null : { template: original, layer: files.persona ?? current.persona },
+            });
+            store.setAgentParamState(child.id, values, { ...files, originalHashes });
+          });
           return fresh;
         }), Math.max(0, deadline - Date.now())));
         // Its OWN managed sections back (its peers, data sources, operator,

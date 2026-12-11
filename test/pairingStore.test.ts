@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { execFile, execFileSync } from 'node:child_process';
@@ -53,7 +54,7 @@ function volume() {
 async function world() {
   const store = new Store(new Database(':memory:'));
   const provider = new MockProvider();
-  const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
+  const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
   store.insertAgent({ id: 'a1', ownerId: 'u1', name: 'Fam', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   store.setAgentRuntimeRef('a1', runtimeRef);
   store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });

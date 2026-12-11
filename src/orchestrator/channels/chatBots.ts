@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { ChannelConnector, ConnectorKind } from '../../channels/connector.js';
 import { discordConnector } from '../../channels/discord.js';
@@ -77,6 +78,7 @@ export type BotSecret = { secretRef: string; where: string; agentName?: string; 
 
 /** What the chat bots need from the process they run in. Functions only, so a test hands them fakes. */
 export interface ChatBotsDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The stored tokens (only read here). */
   secrets: Pick<SecretStore, 'get'>;
@@ -100,24 +102,31 @@ export interface ChatBotsDeps {
   telegramFetch?: typeof fetch;
 }
 
-export function createChatBots(deps: ChatBotsDeps): ChatBots {
-  const { store, secrets, providerFor, trace } = deps;
-  // ---- the Slack and Discord connectors ----------------------------------
+/** Whom a recycled pool bot just wrote to. Setup and bot handover exclude the same chats. */
+export function priorPoolChatIds(channel: ChatBotsDeps['channel'], username: string): string[] {
+  return (channel.pool as { priorChatIds?: (u: string) => string[] }).priorChatIds?.(username) ?? [];
+}
+
+export function createChatConnectors(overrides?: ChatBotsDeps['connectors']) {
   const connectors: Record<ConnectorKind, ChannelConnector> = {
-    slack: deps.connectors?.slack ?? slackConnector(),
-    discord: deps.connectors?.discord ?? discordConnector(),
+    slack: overrides?.slack ?? slackConnector(),
+    discord: overrides?.discord ?? discordConnector(),
   };
   const connectorFor = (kind: string): ChannelConnector | undefined =>
     kind === 'slack' || kind === 'discord' ? connectors[kind] : undefined;
+  return { connectorFor, connectorList: () => Object.values(connectors) };
+}
+
+export function createChatBots(deps: ChatBotsDeps, connectors = createChatConnectors(deps.connectors)): ChatBots {
+  const { store, secrets, providerFor, trace } = deps;
+  const { connectorFor, connectorList } = connectors;
   /** Messaging plugins in the image this agent (re)builds on. */
   const imageChannelsFor = async (agent: Agent): Promise<string[]> => {
     try { return (await providerFor(agent.hostId).currentImageInfo(agent.image ?? undefined)).channels ?? []; }
     catch { return []; }
   };
 
-  /** Whom a recycled pool bot just wrote to; never the owner's first knock. */
-  const priorChatIdsOf = (username: string): string[] =>
-    (deps.channel.pool as { priorChatIds?: (u: string) => string[] }).priorChatIds?.(username) ?? [];
+  const priorChatIdsOf = (username: string) => priorPoolChatIds(deps.channel, username);
 
   /**
    * Point a Slack/Discord bot's name at the agent's (Telegram has its own
@@ -179,7 +188,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
   };
   // A chat app's new bot name still owed, every 10 minutes.
   const nameRetry = deps.nameRetryMs > 0
-    ? setInterval(() => { void retryPendingChannelNames().catch(() => {}); }, deps.nameRetryMs).unref()
+    ? setInterval(servicePass(deps.shutdown, () => retryPendingChannelNames().catch(() => {})), deps.nameRetryMs).unref()
     : undefined;
 
   /**
@@ -318,7 +327,7 @@ export function createChatBots(deps: ChatBotsDeps): ChatBots {
   };
 
   return {
-    connectorFor, connectorList: () => Object.values(connectors), imageChannelsFor, priorChatIdsOf,
+    connectorFor, connectorList, imageChannelsFor, priorChatIdsOf,
     renameChannelBot, retryPendingChannelNames, dmChannelPeople, parkedBotToTake, stopForBotHandover, owedAfterHandover, noteHandoverStop, handoversCutOff,
     botDisplayNameFor,
     rememberBotName: (agentId, value, secretRef) => { botNameCache.set(agentId, { fetchedAt: Date.now(), value, secretRef }); },

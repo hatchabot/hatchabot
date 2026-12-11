@@ -1,3 +1,4 @@
+import { trackedWork, waitAtMost } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import { guestConsoleSessionKey } from '../../openclaw/consoleIdentity.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -158,7 +159,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     if (hit) {
       if (Date.now() - hit.fetchedAt >= 60_000 && !hit.refreshing) {
         hit.refreshing = true;
-        void readSessions(a).then((value) => fill(a, hit, value)).catch(() => { hit.refreshing = false; });
+        void trackedWork(() => readSessions(a).then((value) => fill(a, hit, value))).catch(() => { hit.refreshing = false; });
       }
       return hit.value;
     }
@@ -171,11 +172,13 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     if (gone(a)) return undefined;
     const placeholder = { fetchedAt: Date.now(), value: undefined, refreshing: true, hostId: a.hostId, runtimeRef: a.runtimeRef };
     sessionsCache.set(a.id, placeholder);
-    const pending = readSessions(a).then((value) => { fill(a, placeholder, value); return value; });
-    // A read that fails is forgotten, so the next poll tries again.
-    pending.catch(() => { if (sessionsCache.get(a.id) === placeholder) sessionsCache.delete(a.id); });
-    const quick = await Promise.race([pending.catch(() => undefined), new Promise<undefined>((r) => setTimeout(() => r(undefined), SESSIONS_FIRST_WAIT_MS).unref?.())]);
-    return quick;
+    return waitAtMost(() => readSessions(a).then((value) => {
+      fill(a, placeholder, value);
+      return value;
+    }).catch(() => {
+      if (sessionsCache.get(a.id) === placeholder) sessionsCache.delete(a.id);
+      return undefined;
+    }), SESSIONS_FIRST_WAIT_MS);
   };
   /** The newest session update in a session list. */
   const newestActivity = (sessions: Record<string, SessionEntry> | undefined): string | undefined => {
@@ -208,7 +211,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   const unreadFor = async (a: Agent, ownerId: string): Promise<boolean> => {
     // As the console would show them (recentViewerOf): the owner every
     // conversation, a web-chat guest only their own, anyone else none.
-    const viewer = recentViewerOf(a, ownerId, store.accessRole(a.id, ownerId) ?? '');
+    const viewer = recentViewerOf(a, ownerId);
     if (viewer.kind === 'none') return false;
     const at = consoleActivity(await sessionsFor(a), { webOnly: !!a.webOnly, ...(viewer.kind === 'guest' ? { keys: viewer.keys } : {}) });
     const seen = store.getAgentSeen(ownerId, a.id);
@@ -227,7 +230,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
    * read what the owner never saw (HB-1337).
    */
   const unreadNow = async (a: Agent, ownerId: string): Promise<boolean | undefined> => {
-    const viewer = recentViewerOf(a, ownerId, store.accessRole(a.id, ownerId) ?? '');
+    const viewer = recentViewerOf(a, ownerId);
     if (viewer.kind === 'none') return false;
     const seen = store.getAgentSeen(ownerId, a.id);
     if (seen === undefined) return false;
@@ -242,8 +245,8 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   // every conversation; a web-chat guest only their own; anyone else none.
 
   /** Who is looking at this agent, as its console would treat them. */
-  const recentViewerOf = (a: Agent, me: string, role: string): RecentViewer => {
-    if (role === 'owner') return { kind: 'owner', userId: me };
+  const recentViewerOf = (a: Agent, me: string): RecentViewer => {
+    if (a.ownerId === me) return { kind: 'owner', userId: me };
     if (!a.ops && a.gatewayToken && store.webChatAllowed(a.id, me)) {
       return { kind: 'guest', userId: me, keys: [guestConsoleSessionKey(a.gatewayToken, a.slug, me), webChatStoreKey(a.slug, me)] };
     }
@@ -295,8 +298,8 @@ export function createConversations(deps: ConversationsDeps): Conversations {
           if (!role) return undefined;
           const live = Date.parse((await lastActiveFor(a).catch(() => undefined)) ?? '') || 0;
           const record = recentTracker.record(a.id);
-          const preview = previewFor(record, recentViewerOf(a, me, role), recentPeopleOf(a));
-          const needsYou = role === 'owner' ? recentNeedsYou(a) : undefined;
+          const preview = previewFor(record, recentViewerOf(a, me), recentPeopleOf(a));
+          const needsYou = a.ownerId === me ? recentNeedsYou(a) : undefined;
           return {
             id: a.id,
             name: a.name,

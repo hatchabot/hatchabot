@@ -1,3 +1,4 @@
+import type { AppShutdown } from '../../util/appShutdown.js';
 import type { CapOutcome } from '../../domain/capOutcome.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -48,6 +49,7 @@ export interface UsageSampler {
 
 /** What the pass needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface UsageSamplerDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The secrets the sampler reads a source's rate limits with. */
   secrets: SecretStore;
@@ -127,17 +129,23 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
     }
   };
   const capRetryAt = new Map<string, number>();
-  const runUsageSample = () => usageSampling.run('', () =>
+  const sample = () =>
     sampleSourceUsage({ store, secrets, providerFor, log: (e, d) => log.info(d, e) })
       .then(async (r) => { usageSampledAt = new Date().toISOString(); if (r.limited) log.info(r, 'usage.sample_rate_limits_seen'); try { snapshotUsageFromSamples(); } catch (err) { log.warn({ err: String(err) }, 'usage.snapshot_failed'); }
         runModelGuard();
         // The loop watcher before the spike check: a loop told in this pass
         // covers the spike it causes (one cause, one message; usageAlerts.ts).
         await runTokenSteward();
-        await runUsageAlerts({ store, tell: tellUsageSpike, log: (e, d) => log.info(d, e) }).catch((err) => log.warn({ err: String(err) }, 'usage.alerts_failed'));
+        await runUsageAlerts({
+          store: store.usage,
+          listActiveAgents: () => store.listAllActiveAgents(),
+          tell: tellUsageSpike,
+          log: (e, d) => log.info(d, e),
+        }).catch((err) => log.warn({ err: String(err) }, 'usage.alerts_failed'));
         await deps.budgetPass();
         return r; })
-      .catch((err) => log.warn({ err: String(err) }, 'usage.sample_failed')));
+      .catch((err) => log.warn({ err: String(err) }, 'usage.sample_failed'));
+  const runUsageSample = () => deps.shutdown?.stopping ? Promise.resolve(undefined) : usageSampling.run('', () => deps.shutdown ? deps.shutdown.run(sample) : sample());
 
   let firstPass: ReturnType<typeof setTimeout> | undefined;
   let passes: ReturnType<typeof setInterval> | undefined;

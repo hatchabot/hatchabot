@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 import type Database from 'better-sqlite3';
 import { machineOwners } from '../store/machineOwner.js';
 
@@ -61,16 +62,16 @@ const num = (v: string | undefined, dflt: number, min: number, max: number): num
 };
 
 export function publicConfig(env: NodeJS.ProcessEnv = process.env): PublicConfig {
-  const raw = (env.HATCHABOT_PUBLIC_ACCESS ?? '').trim().toLowerCase();
+  const raw = (readSetting('HATCHABOT_PUBLIC_ACCESS', env) ?? '').trim().toLowerCase();
   const off = raw === '' || raw === 'off' || raw === '0' || raw === 'no' || raw === 'false';
   return {
     on: !off,
     unknownProvider: !off && raw !== 'funnel' ? raw : undefined,
     port: num(env.HATCHABOT_PUBLIC_PORT, 8092, 1, 65535),
     funnelPort: [443, 8443, 10000].includes(Number(env.HATCHABOT_PUBLIC_FUNNEL_PORT)) ? Number(env.HATCHABOT_PUBLIC_FUNNEL_PORT) : 8443,
-    url: env.HATCHABOT_PUBLIC_ACCESS_URL?.trim().replace(/\/$/, '') || undefined,
-    invitedOnly: env.HATCHABOT_PUBLIC_INVITED_ONLY === '1',
-    guestsWithoutSecondFactor: env.HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR === '1',
+    url: readSetting('HATCHABOT_PUBLIC_ACCESS_URL', env)?.trim().replace(/\/$/, '') || undefined,
+    invitedOnly: readSetting('HATCHABOT_PUBLIC_INVITED_ONLY', env) === '1',
+    guestsWithoutSecondFactor: readSetting('HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR', env) === '1',
     forAllIgnored: ((v) => (v !== undefined && v.trim() !== '' && v.trim() !== '1' ? v.trim() : undefined))(env.HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL),
     idleMs: num(env.HATCHABOT_PUBLIC_IDLE_MINUTES, 720, 5, 60 * 24 * 30) * 60_000,
     stepUpMs: num(env.HATCHABOT_PUBLIC_STEPUP_MINUTES, 10, 1, 120) * 60_000,

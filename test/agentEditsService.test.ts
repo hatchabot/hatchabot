@@ -5,6 +5,7 @@ import { AgentEditBody, createAgentEdits, type AgentEditsDeps, type EditCaller }
 import { patchWorld, runningAgent, type PatchWorld } from './support/patchWorld.js';
 import { rmSync } from 'node:fs';
 import { ok, deferred, dirs, closers, world } from './helpers/agentRoutesWorld.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * The agent edits service on its own (HB-0825): its refusals are values,
@@ -67,7 +68,7 @@ describe('the agent edits service', () => {
 
   it('a refusal is a value with what goes beside its words; nothing it was handed runs', async () => {
     const { w, id, edits, caller } = await service();
-    const op = beginOperation(w.store, 'move-host', id, {});
+    const op = beginOperation(quietOperations(w.store), 'move-host', id, {});
     let went = false;
     const out = await edits.check(w.store.getAgent(id)!, { browser: true }, caller, async () => { went = true; return 'went'; });
     expect(out).toEqual({ ok: false, status: 409, error: 'Move to another machine is under way — wait for it to finish.', extra: { operation: op.id } });

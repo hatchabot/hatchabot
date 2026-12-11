@@ -1,11 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 
 /**
  * "Forgot password?" over Telegram. A reset link goes only to a Telegram id
@@ -14,7 +11,7 @@ import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
  * learn who has an account.
  */
 async function world(opts: { withAuth?: boolean } = {}) {
-  const store = new Store(new Database(':memory:'));
+  const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => '123:bot-token', delete: async () => {} } });
   const sent: Array<{ chat: string; text: string }> = [];
   const { hash, salt } = await hashPassword('the-old-password');
   store.insertLocalAccount({ id: 'acct-robin', username: 'robin', pwHash: hash, pwSalt: salt, hostOwner: true, disabled: false, createdAt: 'now' } as never);
@@ -28,19 +25,17 @@ async function world(opts: { withAuth?: boolean } = {}) {
   store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'managerbot', secretRef: 'chan/a1', deepLink: 'x', createdAt: 'now' } as never);
   store.insertMembership({ id: 'm0', agentId: 'a1', userId: 'acct-robin', role: 'owner', status: 'active' } as never);
   store.bindMembershipChannelUser('a1', 'acct-robin', '424242');
-  const f = Fastify();
   // The real server's order: the sign-in layer (claim, login) then the routes.
-  if (opts.withAuth) await registerAuth(f, { secret: Buffer.alloc(32, 7), mode: 'accounts', store });
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => '123:bot-token', delete: async () => {} } as never,
-    providers: new Map([['mock', new MockProvider()]]),
+  const signIn = opts.withAuth ? await registerInstallSignIn(f, { secret: Buffer.alloc(32, 7), mode: 'accounts', store }) : undefined;
+  await register({
+    ...signIn,
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
     authMode: 'accounts',
     oauthFetch: (async (_url: string, init: { body: string }) => {
       const b = JSON.parse(init.body); sent.push({ chat: String(b.chat_id), text: b.text });
       return new Response(JSON.stringify({ ok: true }));
     }) as never,
-  } as never);
+  });
   const recover = (username: string) => f.inject({ method: 'POST', url: '/v1/local-accounts/recover', payload: { username } });
   return { store, sent, recover, f };
 }

@@ -1,3 +1,5 @@
+import { clearLiveSettings } from '../src/config/liveSettings.js';
+import { envMap } from '../src/doctor.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -72,6 +74,17 @@ function world(): World {
 /** Turns this machine's service on, as Start leaves it (its "enabled" file), with no container. */
 const turnOn = () => { mkdirSync(join(dir, 'embed'), { recursive: true }); writeFileSync(join(dir, 'embed', 'enabled'), ''); };
 
+it('preserves a replacement embed-key retirement handler when the old service stops', () => {
+  const w = world();
+  const replacement = vi.fn();
+  w.store.onEmbedKeyRetired = replacement;
+  w.ms.stop();
+  w.agent('a1');
+  w.store.setEmbedToken('a1', 'fixture-hash', 'h1');
+  w.store.setAgentState('a1', 'ARCHIVED');
+  expect(replacement).toHaveBeenCalledExactlyOnceWith('h1');
+});
+
 describe('the machines', () => {
   it('this machine is the local service; a runner gets its own once, and forget drops it', () => {
     const w = world();
@@ -128,9 +141,14 @@ describe("the fleet's engine", () => {
     writeFileSync(join(dir, '.env'), 'HATCHABOT_PORT=8080\n');
     expect(await w.ms.setDefault('shared')).toEqual({ ok: false, status: 400, error: 'Turn the memory search service on first (Settings → Hosts).' });
     turnOn();
+    process.env.HATCHABOT_EMBED_DEFAULT = 'baked';
     const r = await w.ms.setDefault('shared');
     expect(r.ok && r.body.default).toBe('shared');
+    expect(w.ms.fleetView().default).toBe('shared');
     expect(readFileSync(join(dir, '.env'), 'utf8')).toMatch(/^HATCHABOT_EMBED_DEFAULT=shared$/m);
+    clearLiveSettings();
+    process.env.HATCHABOT_EMBED_DEFAULT = envMap(join(dir, '.env')).HATCHABOT_EMBED_DEFAULT!;
+    expect(world().ms.fleetView().default).toBe('shared');
   });
 
   it('move-all marks every local agent, rebuilds only the idle running ones now, and leaves the rest to the quiet hours', async () => {

@@ -1,9 +1,12 @@
+import { sourceDatabase } from './helpers/sourceDatabase.js';
+import { createSourceChanges } from '../src/orchestrator/sources/sourceChanges.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createHatchabotAgent, OPS_NO_LOCAL, type HatchabotAgent } from '../src/orchestrator/ops/hatchabotAgent.js';
+import { opsDoorCandidates } from '../src/ops/opsServer.js';
 import type { Agent } from '../src/domain/types.js';
 import { IMAGE_TAG_RE } from '../src/api/routeContext.js';
 
@@ -29,16 +32,20 @@ interface World {
   warned: string[];
   tagged: string[];
   doorFails?: Error & { userMessage?: string };
+  /** Where each opening of the door would listen, read from the machine it was handed by the door's own rule. */
+  doorAsked: unknown[];
+  /** What the machine's runtime says of its bridge gateway: an address, none, or a read that fails. */
+  gateway?: string | Error;
   answer: () => ExecResult | Promise<ExecResult>;
   doormen: string[] | undefined;
   agent(id: string, opts?: { state?: Agent['state']; ops?: boolean }): Agent;
 }
 
 /** `base`: the fleet's default; `tags`: this machine's images (the default and a version of the same image, unless given); `tagOk`: the pin rule (IMAGE_TAG_RE's, unless given). */
-function world(opts: { jail?: boolean; driftEveryMs?: number; base?: string; tags?: Array<{ tag: string; imageId: string }>; tagOk?: (tag: string) => boolean } = {}): World {
-  const store = new Store(new Database(':memory:'));
+function world(opts: { store?: Store; jail?: boolean; driftEveryMs?: number; base?: string; tags?: Array<{ tag: string; imageId: string }>; tagOk?: (tag: string) => boolean } = {}): World {
+  const store = opts.store ?? new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-  const w = { store, execs: [], forgot: [], traced: [], synced: [], kicked: [], warned: [], tagged: [], doormen: undefined,
+  const w = { store, execs: [], forgot: [], traced: [], synced: [], kicked: [], warned: [], tagged: [], doormen: undefined, doorAsked: [],
     answer: () => ({ code: 0, stdout: 'ok', stderr: '' }) } as unknown as World;
   const provider = {
     exec: async (_ref: string, argv: string[]) => { w.execs.push(argv); return w.answer(); },
@@ -48,6 +55,7 @@ function world(opts: { jail?: boolean; driftEveryMs?: number; base?: string; tag
       removeOpsJail: async () => {},
       doormanAddresses: async () => { if (!w.doormen) throw new Error('no doormen here'); return w.doormen; },
     } }),
+    hostAddresses: { hostGatewayAddress: async () => { if (w.gateway instanceof Error) throw w.gateway; return w.gateway; } },
     listImageTags: async () => opts.tags ?? [
       { tag: 'hatchabot-runtime:latest', imageId: 'sha256:abc123def4567890' },
       { tag: 'hatchabot-runtime:2026.9.8', imageId: 'sha256:abc123def4567890' },
@@ -59,7 +67,9 @@ function world(opts: { jail?: boolean; driftEveryMs?: number; base?: string; tag
     providerFor: () => provider,
     trace: (agentId) => (event, detail) => { w.traced.push({ event, detail: { ...(agentId ? { agentId } : {}), ...detail } }); },
     forgetSessions: (id) => { w.forgot.push(id); },
-    openDoor: async () => { if (w.doorFails) throw w.doorFails; return { host: '127.0.0.1', port: 1 }; },
+    // The door's own read of the machine it is handed (src/ops/opsServer.ts), as its `open` makes it.
+    openDoor: async (machine) => { w.doorAsked.push(await opsDoorCandidates(machine)); if (w.doorFails) throw w.doorFails; return { host: '127.0.0.1', port: 1 }; },
+    loopbackDoorman: () => false,
     unjailedOk: () => false,
     defaultBase: opts.base ?? 'hatchabot-runtime:latest',
     imageTagOk: opts.tagOk ?? ((tag) => IMAGE_TAG_RE.test(tag)),
@@ -142,6 +152,52 @@ describe('"what agents should I add?"', () => {
 });
 
 describe('making the manager', () => {
+  it('a concurrent deletion cannot take the source between its lookup and the management agent insert', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world({ store });
+    source(w, 'p1', 'openai');
+    const other = open();
+    const profile = other.getAIProfile('p1')!;
+    const changes = createSourceChanges({ store: other, keys: { put: async () => {}, delete: async () => {} }, pushModelList: vi.fn() });
+    let deletion: Promise<unknown> | undefined;
+    const read = store.getAIProfile.bind(store);
+    vi.spyOn(store, 'getAIProfile').mockImplementationOnce(id => {
+      const current = read(id);
+      deletion = changes.remove(profile).catch(err => err);
+      return current;
+    });
+    expect(await w.svc.create(OWNER, profile.id)).toHaveProperty('agent');
+    expect(await deletion).toMatchObject({ code: 'SQLITE_BUSY' });
+    expect(await changes.remove(profile)).toBe(false);
+    expect(other.getOpsAgent(OWNER)?.aiProfileId).toBe(profile.id);
+    expect(other.getAIProfile(profile.id)).toBeDefined();
+  });
+
+  it('refuses creation when deletion commits while the management door opens', async () => {
+    const { store, open } = sourceDatabase();
+    const w = world({ store });
+    source(w, 'p1', 'openai');
+    const other = open();
+    const creating = w.svc.create(OWNER, 'p1');
+    other.deleteAIProfile('p1');
+    expect(await creating).toMatchObject({ refusal: 'conflict' });
+    expect(other.listAllActiveAgents()).toEqual([]);
+    expect(w.kicked).toEqual([]);
+  });
+
+  it.each(['unshared', 'machine login'])('refuses a foreign %s at the final source check', async kind => {
+    const { store, open } = sourceDatabase();
+    const w = world({ store });
+    source(w, 'foreign', 'anthropic', { ownerId: 'neighbour', shared: true,
+      ...(kind === 'machine login' ? { kind: 'subscription', secretRef: undefined } : {}) });
+    const other = open();
+    const creating = w.svc.create(OWNER, 'foreign');
+    if (kind === 'unshared') other.setAIProfileShared('foreign', false);
+    expect(await creating).toMatchObject({ refusal: 'conflict' });
+    expect(other.listAllActiveAgents()).toEqual([]);
+    expect(w.kicked).toEqual([]);
+  });
+
   it('refuses a local model, and no source at all, in their own words', async () => {
     const w = world();
     expect(await w.svc.create(OWNER, undefined)).toEqual({ refusal: 'invalid', error: 'Add an AI source first (Settings → AI): Claude, OpenAI or Gemini.' });
@@ -164,6 +220,24 @@ describe('making the manager', () => {
     w.doorFails = new Error('no reason for a person');
     expect(await w.svc.create(OWNER, undefined)).toEqual({ refusal: 'conflict', error: 'Hatchabot could not open the management agent’s door on this machine.' });
     expect(w.store.listAllActiveAgents()).toEqual([]);
+  });
+
+  it('opens the door for the machine its build will run on, so on the gateway its doorman dials, and is refused, leaving nothing, when the machine cannot say where (HB-1716)', async () => {
+    const w = world();
+    source(w, 'p1', 'anthropic');
+    w.gateway = '203.0.113.7';
+    expect('agent' in await w.svc.create(OWNER, undefined)).toBe(true);
+    // Docker Desktop and rootless Docker: no gateway this machine can bind, so the door takes loopback.
+    const desk = world();
+    source(desk, 'p1', 'anthropic');
+    expect('agent' in await desk.svc.create(OWNER, undefined)).toBe(true);
+    expect([w.doorAsked, desk.doorAsked]).toEqual([[['203.0.113.7']], [[undefined]]]);
+    const unread = world();
+    source(unread, 'p1', 'anthropic');
+    unread.gateway = new Error('docker network inspect failed');
+    expect(await unread.svc.create(OWNER, undefined)).toEqual({ refusal: 'conflict', error: 'Hatchabot could not open the management agent’s door on this machine.' });
+    expect(unread.doorAsked).toEqual([]);
+    expect(unread.store.listAllActiveAgents()).toEqual([]);
   });
 
   it('makes it web-only, owner-only, seeded, with its morning task, pinned to today\'s image, and starts its setup', async () => {

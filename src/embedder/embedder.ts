@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../util/appShutdown.js';
 /**
  * One embedding service per machine, for every agent's semantic memory
  * search, instead of an engine baked into each agent (~290 MiB each;
@@ -21,11 +22,14 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync
 import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { EmbedderUntouchedError, type RuntimeProvider } from '../providers/provider.js';
+import { EmbedderUntouchedError, type EmbedderSpec, type EmbedderStatus, type EmbedKeyFiles, type EmbedderHost } from '../domain/embedding.js';
 import type { SecretStore } from '../secrets/secretStore.js';
 import type { Store } from '../store/store.js';
+import { envSettings } from '../config/envCatalog.js';
 import { processAlive } from '../domain/processAlive.js';
 import { keyedLock, revisions, underWay } from '../util/queues.js';
+
+export type { ContainerState, EmbedderSpec, EmbedderStatus, EmbedKeyFiles } from '../domain/embedding.js';
 
 /** llama.cpp's server image, by digest (proven 2026-09-18 on arm64 and amd64). */
 export const EMBEDDER_IMAGE = 'ghcr.io/ggml-org/llama.cpp:server@sha256:f26a6403915b6131b903717458aeeadd2527d2a6b8bf64bc9264bc6d16a40474';
@@ -39,55 +43,16 @@ export const EMBED_MODEL_ALIAS = 'embeddinggemma';
 /** The server's own key: a machine secret, known to Hatchabot and the door. */
 export const EMBEDDER_KEY_REF = 'embedder/key';
 
-export interface EmbedderSpec {
-  image: string;
-  /** Host path of the model file, mounted read-only. */
-  modelPath: string;
-  modelAlias: string;
-  /** The server's key (llama-server --api-key). */
-  key: string;
-  /** The door: the runtime image's node, this script, and where it listens. */
-  doorImage: string;
-  doorScript: string;
-  doorPort: number;
-  /** Host address the door is published on — where agents reach this machine. */
-  doorBind: string;
-  /** Host path of the keys file (sha256 → agent id), mounted read-only. */
-  keysFile: string;
-  /** Host path of the file holding the server's key (0600, beside keysFile). */
-  serverKeyFile: string;
-  perMin: number;
-  /** Request bodies a minute, per key, in MB (HB-0026). */
-  mbPerMin: number;
-  /** Run the door as this user so it can read the 0600 keys file. */
-  uid: number;
-  gid: number;
-  /** The model's checksum, so a runner's copy is compared without hashing this one again. */
-  modelSha256?: string;
-}
-
-/** What a runner's copy of the key files needs: the files, an image with a shell to write them, their owner. */
-export type EmbedKeyFiles = Pick<EmbedderSpec, 'keysFile' | 'serverKeyFile' | 'doorImage' | 'uid' | 'gid'>;
-
-export type ContainerState = 'running' | 'stopped' | 'absent';
-export interface EmbedderStatus {
-  embedder: ContainerState;
-  door: ContainerState;
-  /** `host:port` agents call, when the door is published. */
-  doorAddress?: string;
-  /**
-   * The engine runs on another memory limit than the one asked for now (a
-   * limit changed since it started): the health loop starts it again, and the
-   * start replaces it (HB-1021).
-   */
-  engineMemoryOff?: boolean;
-  /** From a start: it replaced the engine (on another key or memory limit). */
-  engineReplaced?: boolean;
-}
-
 export interface EmbedderServiceOpts {
   /** The host's provider (lazily: hosts are resolved per request). */
-  provider: () => RuntimeProvider;
+  provider: () => {
+    readonly embedding?: EmbedderHost;
+    readonly images?: { copyFromImage(image: string, srcPath: string, destPath: string): Promise<boolean> };
+    readonly runner?: {
+      reachable(): Promise<boolean>;
+      pushEmbedKeys(files: EmbedKeyFiles): Promise<void>;
+    };
+  };
   /**
    * A runner's service: its own state directory, only its own agents' keys,
    * and the key files copied over to it whenever they change. Absent: this
@@ -203,13 +168,13 @@ export class EmbedderService {
   /** The server's key: a file, never an argument (argv is world-readable in /proc). */
   get serverKeyFile(): string { return join(this.dir, 'server-key'); }
   get modelPath(): string { return join(this.#o.dataDir, 'models', EMBED_MODEL_FILE); }
-  get external(): string | undefined { return this.#o.hostId ? undefined : process.env.HATCHABOT_EMBED_URL?.trim() || undefined; }
+  get external(): string | undefined { return this.#o.hostId ? undefined : envSettings.embedUrl.read(); }
   get enabled(): boolean { return existsSync(this.enabledFile); }
   /** Written by Stop: the machine owner turned the service off on purpose,
    *  as opposed to a fresh install where nobody has touched it yet. */
   get stoppedFile(): string { return join(this.dir, 'stopped'); }
   get stoppedByOwner(): boolean { return existsSync(this.stoppedFile); }
-  get doorPort(): number { return Number(process.env.HATCHABOT_EMBED_PORT) || 8093; }
+  get doorPort(): number { return envSettings.embedPort.read(); }
 
   /** One operation at a time: a health tick must not race a Stop. */
   #serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -337,7 +302,7 @@ export class EmbedderService {
     writeFileSync(this.serverKeyFile, `${key}\n`, { mode: 0o600 });
     chmodSync(this.serverKeyFile, 0o600);
     return {
-      image: process.env.HATCHABOT_EMBEDDER_IMAGE?.trim() || EMBEDDER_IMAGE,
+      image: envSettings.embedderImage.read() ?? EMBEDDER_IMAGE,
       modelPath: this.modelPath,
       modelAlias: EMBED_MODEL_ALIAS,
       key,
@@ -345,10 +310,10 @@ export class EmbedderService {
       doorImage: this.#o.runtimeImage,
       doorScript: this.#o.doorScript,
       doorPort: this.doorPort,
-      doorBind: (!this.#o.hostId && process.env.HATCHABOT_EMBED_BIND?.trim()) || (await this.#o.doorBind()),
+      doorBind: (!this.#o.hostId && envSettings.embedBind.read()) || (await this.#o.doorBind()),
       keysFile: this.keysFile,
-      perMin: Number(process.env.HATCHABOT_EMBED_PER_MIN) || 600,
-      mbPerMin: Number(process.env.HATCHABOT_EMBED_MB_PER_MIN) || 8,
+      perMin: envSettings.embedPerMin.read(),
+      mbPerMin: envSettings.embedMbPerMin.read(),
       uid: typeof process.getuid === 'function' ? process.getuid() : 1000,
       gid: typeof process.getgid === 'function' ? process.getgid() : 1000,
       modelSha256: this.#o.modelSha256 ?? EMBED_MODEL_SHA256,
@@ -483,7 +448,7 @@ export class EmbedderService {
     if (p.runner && !(await p.runner.reachable())) return 'unreachable';
     const s = await this.status();
     if (s.embedder === 'running' && s.door === 'running') {
-      this.syncKeys(); // archive and delete rewrite the file at once (store.onEmbedKeyRetired); this catches any other change
+      this.syncKeys(); // archive and delete rewrite the file at once (store.embedKeyListeners); this catches any other change
       // On another memory limit than the one asked for now: a runner's engine
       // (no boot start visits one), or this machine's after a Restart Docker
       // refused, kept its old limit until it fell over (HB-1021). A start, not
@@ -560,22 +525,18 @@ export async function bootStartEmbedder(o: {
  * own function so a test can run it on fake timers (HB-0043). Returns a stop.
  */
 export function scheduleEmbedderBoot(o: Parameters<typeof bootStartEmbedder>[0] & {
+  shutdown?: AppShutdown;
   services: () => EmbedderService[];
   warn: (detail: Record<string, unknown>, msg: string) => void;
   bootMs: number;
   healthMs: number;
 }): () => void {
-  const boot = setTimeout(() => {
-    void bootStartEmbedder(o).catch((err) => o.warn({ err: String(err) }, 'embedder auto-start at boot failed'));
-  }, o.bootMs);
+  const boot = setTimeout(servicePass(o.shutdown, () =>
+    bootStartEmbedder(o).catch((err) => o.warn({ err: String(err) }, 'embedder auto-start at boot failed'))), o.bootMs);
   // An enabled service that fell over comes back; a fleet event says so.
-  const healthTicks = () => {
-    for (const svc of o.services()) {
-      if (!svc.enabled) continue;
-      void svc.healthTick().then((r) => { if (r === 'restarted') o.warn({ host: svc.hostId ?? 'local' }, 'embedder restarted by the health loop'); })
-        .catch((err) => o.warn({ err, host: svc.hostId ?? 'local' }, 'embedder health tick failed'));
-    }
-  };
+  const healthTicks = servicePass(o.shutdown, () => Promise.all(o.services().filter((svc) => svc.enabled).map((svc) =>
+      svc.healthTick().then((r) => { if (r === 'restarted') o.warn({ host: svc.hostId ?? 'local' }, 'embedder restarted by the health loop'); })
+        .catch((err) => o.warn({ err, host: svc.hostId ?? 'local' }, 'embedder health tick failed')))));
   const first = setTimeout(healthTicks, o.bootMs + 30_000);
   const every = setInterval(healthTicks, o.healthMs);
   for (const t of [boot, first, every]) t.unref();
@@ -583,8 +544,8 @@ export function scheduleEmbedderBoot(o: Parameters<typeof bootStartEmbedder>[0] 
 }
 
 /** Which engine a NEW agent gets: the fleet default (HATCHABOT_EMBED_DEFAULT), baked unless the owner flipped it. */
-export function embedDefault(env: NodeJS.ProcessEnv = process.env): 'baked' | 'shared' {
-  return env.HATCHABOT_EMBED_DEFAULT?.trim() === 'shared' ? 'shared' : 'baked';
+export function embedDefault(env?: NodeJS.ProcessEnv): 'baked' | 'shared' {
+  return envSettings.embedDefault.read(env);
 }
 
 /** Tests and the store use the same hashing as the door. */

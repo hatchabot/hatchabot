@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 /**
  * When does an agent need a rebuild, how badly, and may this machine do it on
  * its own?
@@ -99,8 +100,8 @@ export function rebuildNeed(
 export type RebuildPolicy = 'auto' | 'required-only' | 'manual';
 export const REBUILD_POLICIES: RebuildPolicy[] = ['required-only', 'auto', 'manual'];
 
-export function rebuildPolicy(env: NodeJS.ProcessEnv = process.env): RebuildPolicy {
-  const v = (env.HATCHABOT_REBUILD_POLICY ?? '').trim();
+export function rebuildPolicy(env?: NodeJS.ProcessEnv): RebuildPolicy {
+  const v = (readSetting('HATCHABOT_REBUILD_POLICY', env) ?? '').trim();
   return (REBUILD_POLICIES as string[]).includes(v) ? (v as RebuildPolicy) : 'required-only';
 }
 
@@ -115,8 +116,8 @@ export function inQuietHours(now: Date, spec = process.env.HATCHABOT_REBUILD_QUI
 export const REBUILD_MAX_AGE_DEFAULT = 30;
 export const REBUILD_MAX_AGE_MOST = 365;
 /** Days a container may reach before it is rebuilt on the machine's own initiative; 0 = no limit. A value that is none of those is the default. */
-export function rebuildMaxAgeDays(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = (env.HATCHABOT_REBUILD_MAX_AGE_DAYS ?? '').trim();
+export function rebuildMaxAgeDays(env?: NodeJS.ProcessEnv): number {
+  const raw = (readSetting('HATCHABOT_REBUILD_MAX_AGE_DAYS', env) ?? '').trim();
   const n = Number(raw);
   return raw && Number.isInteger(n) && n >= 0 && n <= REBUILD_MAX_AGE_MOST ? n : REBUILD_MAX_AGE_DEFAULT;
 }

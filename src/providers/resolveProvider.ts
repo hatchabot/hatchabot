@@ -1,6 +1,8 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
+import type { AppShutdown } from '../util/appShutdown.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { LocalDockerProvider } from './localDockerProvider.js';
+import { LocalDockerProvider, type VolumeEventSink } from './localDockerProvider.js';
 import { dockerConnArgs } from './runnerEndpoint.js';
 import type { RuntimeProvider } from './provider.js';
 import type { Host } from '../domain/types.js';
@@ -21,7 +23,7 @@ export async function pingRunner(
     const { stdout } = await execFileP(
       opts.docker ?? 'docker',
       [...dockerConnArgs(dockerHost), 'version', '--format', '{{.Server.Version}}'],
-      { timeout: opts.timeoutMs ?? 8000, killSignal: 'SIGKILL' },
+      { env: serviceEnvironment(), timeout: opts.timeoutMs ?? 8000, killSignal: 'SIGKILL' },
     );
     const version = stdout.trim();
     if (!version) return { ok: false, error: 'no server version reported' };
@@ -35,7 +37,7 @@ export async function pingRunner(
         opts.docker ?? 'docker',
         [...dockerConnArgs(dockerHost), 'image', 'inspect', opts.image ?? 'hatchabot-runtime:latest',
           '--format', 'ok'],
-        { timeout: opts.timeoutMs ?? 8000, killSignal: 'SIGKILL' },
+        { env: serviceEnvironment(), timeout: opts.timeoutMs ?? 8000, killSignal: 'SIGKILL' },
       );
       hasImage = true;
     } catch {
@@ -64,16 +66,23 @@ export function resolveProvider(
   host: Host,
   shared: Map<string, RuntimeProvider>,
   cache: Map<string, RuntimeProvider>,
-  opts: { image?: string; prefix?: string } = {},
+  opts: { volumeEventForHost: (hostId: string) => VolumeEventSink; image?: string; prefix?: string; shutdown?: AppShutdown },
 ): RuntimeProvider {
   const dockerHost = typeof host.settings?.dockerHost === 'string' ? host.settings.dockerHost.trim() : '';
+  const key = `${host.id}:${dockerHost}`;
+  const cached = dockerHost ? cache.get(key) : undefined;
+  if (cached) { opts.shutdown?.use(cached); return cached; }
+  for (const [previous, old] of cache) {
+    if (previous === key || !previous.startsWith(`${host.id}:`)) continue;
+    cache.delete(previous);
+    const dispose = () => old.runner?.dispose();
+    if (opts.shutdown) opts.shutdown.retire(old, dispose);
+    else dispose();
+  }
   if (dockerHost) {
-    const key = `${host.id}:${dockerHost}`;
-    let provider = cache.get(key);
-    if (!provider) {
-      provider = new LocalDockerProvider({ host: dockerHost, image: opts.image, prefix: opts.prefix });
-      cache.set(key, provider);
-    }
+    const provider = new LocalDockerProvider({ volumeEvent: opts.volumeEventForHost(host.id), host: dockerHost, image: opts.image, prefix: opts.prefix });
+    cache.set(key, provider);
+    opts.shutdown?.use(provider);
     return provider;
   }
   const provider = shared.get(host.provider);

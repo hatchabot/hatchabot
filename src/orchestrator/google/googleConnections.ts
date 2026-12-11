@@ -1,3 +1,4 @@
+import type { ConnectionStore } from '../../store/connectionStore.js';
 import { randomBytes } from 'node:crypto';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -248,8 +249,12 @@ export class OAuthStateJar {
   }
 }
 
+type AttachedConnections = Pick<Store, 'listAgentConnections'> & Pick<ConnectionStore, 'getConnection'>;
+
 export interface ConnectionSyncDeps {
-  store: Store;
+  store: Pick<ConnectionStore, 'getConnection' | 'markConnectionMaterialized' | 'recordAccessCheck'
+    | 'noteConnectionRemoved' | 'addConnectionRemoval' | 'clearConnectionRemoval'>
+    & Pick<Store, 'listAgentConnections' | 'listAccessChecks' | 'connectionRemovals' | 'getAgent' | 'listConnections'>;
   secrets: SecretStore;
   provider: RuntimeProvider;
   log?: (event: string, detail: Record<string, unknown>) => void;
@@ -381,7 +386,7 @@ export async function materializeConnections(
   return answer();
 }
 
-type Connection = NonNullable<ReturnType<Store['getConnection']>>;
+type Connection = NonNullable<ReturnType<ConnectionStore['getConnection']>>;
 type AccountImport = { connectionId: string; email: string; b64Token: string; noSend: boolean };
 
 /**
@@ -464,7 +469,7 @@ export const isAccountEmail = (email: string): boolean =>
  * agent's file. Only plain addresses and service names reach a file the model
  * reads as instructions.
  */
-export function attachedGoogleAccounts(store: Store, agentId: string): Array<{ email: string; services: string[]; gmailNoSend: boolean }> {
+export function attachedGoogleAccounts(store: AttachedConnections, agentId: string): Array<{ email: string; services: string[]; gmailNoSend: boolean }> {
   return store.listAgentConnections(agentId).flatMap((at) => {
     const conn = at.materializedAt ? store.getConnection(at.connectionId) : undefined;
     if (!conn || !isAccountEmail(conn.email)) return [];
@@ -502,7 +507,7 @@ export function gmailFailure(text: string, code?: number): GmailTestWhy {
  * which reads no mail and sends nothing.
  */
 export async function testGmail(
-  deps: { store: Pick<Store, 'listAgentConnections' | 'getConnection'>; provider: RuntimeProvider },
+  deps: { store: AttachedConnections; provider: RuntimeProvider },
   agent: { id: string; runtimeRef: string },
   email: string,
 ): Promise<GmailTest> {
@@ -576,7 +581,10 @@ export async function testGmail(
  * every account it names is present, and each of `also` it does not name is
  * absent. Emails are kept lower-cased (Google's are case-insensitive).
  */
-export function recordGoogleSeen(store: Store, agentId: string, held: string[], also: Iterable<string> = [], at = new Date().toISOString()): void {
+export function recordGoogleSeen(
+  store: Pick<ConnectionStore, 'recordAccessCheck'> & Pick<Store, 'listAccessChecks' | 'connectionRemovals'>,
+  agentId: string, held: string[], also: Iterable<string> = [], at = new Date().toISOString(),
+): void {
   const seen = new Set(held.map((e) => e.toLowerCase()));
   const prior = new Map(store.listAccessChecks(agentId).filter((c) => c.kind === 'google').map((c) => [c.subject, c]));
   const removing = new Set(store.connectionRemovals(agentId).map((e) => e.toLowerCase()));
@@ -599,7 +607,7 @@ export function goneDetail(prior: { present: boolean | null; detail: string | nu
 }
 
 /** The accounts gog holds on the volume, or null when that can't be read. */
-export async function gogAccounts(deps: ConnectionSyncDeps, runtimeRef: string): Promise<string[] | null> {
+export async function gogAccounts(deps: Pick<ConnectionSyncDeps, 'provider'>, runtimeRef: string): Promise<string[] | null> {
   try {
     const res = await deps.provider.execShell(
       runtimeRef,
@@ -752,7 +760,10 @@ export async function removeQueuedOnVolume(
  * owner's grant of the same account keeps its token alive. Returns the
  * emails queued.
  */
-export function queueRemovalsSince(store: Store, agentId: string, since: number): string[] {
+export function queueRemovalsSince(
+  store: AttachedConnections & Pick<ConnectionStore, 'connectionsRemovedFrom' | 'addConnectionRemoval'>,
+  agentId: string, since: number,
+): string[] {
   const attached = new Set(store.listAgentConnections(agentId).map((a) => store.getConnection(a.connectionId)?.email.toLowerCase()));
   const queued: string[] = [];
   for (const r of store.connectionsRemovedFrom(agentId)) {

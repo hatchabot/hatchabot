@@ -5,6 +5,7 @@ import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const worlds: World[] = [];
 const releases: Array<() => void> = [];
@@ -82,7 +83,7 @@ describe('owner-only runtime skill checks', () => {
       const w = await ready();
       if (kind === 'no runtime') db(w).prepare('UPDATE agents SET runtime_ref = NULL WHERE id = ?').run('a1');
       else if (kind === 'lock') markBusy('a1');
-      else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+      else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
       else state(w, kind);
       const before = w.store.getAgent('a1');
       expect((await read(w)).json()).toEqual({ status: ['PROVISIONING', 'REBUILDING', 'lock', 'operation'].includes(kind) ? 'busy' : 'not_running', skills: [] });
@@ -93,7 +94,7 @@ describe('owner-only runtime skill checks', () => {
   it.each(['owner', 'DELETING', 'DELETED', 'logout'] as const)('discards a delayed result after %s', async (kind) => {
     const w = await ready();
     let signedIn = true;
-    if (kind === 'logout') w.f.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
+    if (kind === 'logout') w.sessions!.principalFromCookieHeader = () => signedIn ? { ownerId: w.owner } as never : undefined;
     const pending = await hold(w);
     if (kind === 'owner') db(w).prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('new-owner', 'a1');
     else if (kind === 'logout') signedIn = false;
@@ -106,7 +107,7 @@ describe('owner-only runtime skill checks', () => {
     const w = await ready();
     const pending = await hold(w);
     if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(w.store, 'move-host', 'a1', {}, { queued: true });
+    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true });
     else state(w, kind);
     pending.release();
     expect((await pending.response).json()).toEqual({ status: kind === 'STOPPED' ? 'not_running' : 'busy', skills: [] });

@@ -90,7 +90,7 @@ What is different for a public request, everywhere in the code:
 
 | Place | Private (unchanged) | Public |
 |---|---|---|
-| "On this machine" (`onThisMachine`, the first-run set-up code) | loopback with no proxy headers, not through the listener for `tailscale serve` | never |
+| "On this machine" (`onThisMachine`, the first-run set-up code) | loopback with no proxy headers, not through the listener for `tailscale serve`, and only once Docker has said its containers are not loopback peers (the Docker every later docker call goes to: the start pins the docker client's current context) | never |
 | Creating the first account; the owner's first claim | allowed on the machine, or with the set-up code | refused |
 | In-process calls of the management agent (`internalPrincipal`) | accepted from loopback with the process secret | refused |
 | `x-hatchabot-owner` (test switch `HATCHABOT_ALLOW_OWNER_HEADER`) | read when the switch is on | never read; and the switch being on fails safeguard d |
@@ -344,6 +344,11 @@ Verify now, `POST /v1/agents/:id/access/verify`) is **signed-in**: it shows
 names, addresses and times — never a token or a value — and Verify now only
 reads inside the agent (docs/access-overview-design.md).
 
+"Rebuild here, empty" (`POST /v1/agents/:id/rebuild-empty`, its owner's yes in
+the body) is **signed-in**, as Retry and Rebuild are: for an agent held while
+Hatchabot's Docker has none of this machine's agents, it lets its next setup
+or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-memory.md).
+
 | Class | What |
 |---|---|
 | open | The app page and its static files |
@@ -357,7 +362,7 @@ reads inside the agent (docs/access-overview-design.md).
 | signed-in | Filing again a change a restart cut off (the new card waits for Confirm) |
 | signed-in | Your own account (who am I, sign out everywhere, security notices) |
 | signed-in | Command-line tokens: list and revoke |
-| signed-in | An agent's OpenClaw console (the owner, or a web-chat guest in their own conversation) |
+| signed-in | An agent's OpenClaw console and its legacy bookmarks (the owner, or a web-chat guest in their own conversation) |
 | signed-in | Web chat |
 | signed-in | An agent's voice configuration status (owner only; no audio or credentials) |
 | signed-in | Set up Talk and fixed manager voice-provider network access (owner only; no audio or credentials granted) |
@@ -495,38 +500,89 @@ never finished. It warns when chat-only guests are exempt, and when
 
 ### A crash while switching
 
-Turning public access on is several steps in two places that cannot change
-together: Tailscale's Funnel entry, and the setting in `.env`. A process that
-died between them used to leave Funnel pointing at a port nothing listens on:
-harmless until the next thing opens that port, which would then be on the
-internet.
+Hatchabot writes the listener and Funnel ports to a note beside its settings
+before turning public access on. It publishes the note by rename and keeps
+it until the switch passes its final checks and the security record says who
+turned it on. Until the attempt reaches its Funnel command, the note says so:
+a cleanup from it, then or after a restart, removes only what lands on the
+public listener and leaves another service's entry at that HTTPS port alone.
+So does an attempt whose listener cannot bind, or that Funnel's own last
+check refuses before the command (a private forward found).
 
-- **"On" writes a note first** (`<.env>.public-access-pending`,
-  `src/ops/publicIntent.ts`): before the listener, before Funnel, before the
-  setting. It is removed after the last step. A step that fails, or throws,
-  takes the earlier ones back and removes the note.
-- **At start**, before the public listener is opened, a note that is still
-  there means "on" never finished, at whichever step it died: everything "on"
-  touches is taken back (Funnel's entry, read from Tailscale and removed;
-  both lines of `.env`; the listener), the log says so, and it is on the
-  record (`public.recovered`). Public access ends up **off**, never half on;
-  turn it on again. If Tailscale will not let go of its entry, the note stays
-  and the next start tries again; the log names the command.
-- **With no note and public access off**, a Funnel entry that points at the
-  public listener's port is a leftover (an "off" Tailscale refused, an entry
-  made by hand): it is removed at start, whenever the owner looks
-  (`hatchabot reach status`, the settings page), and by `hatchabot doctor`,
-  which says so (`public.funnel_leftover` on the record). The doctor leaves it
-  alone while a switch is under way (a note less than five minutes old), and
-  never touches Funnel while public access is on. Other Funnel entries of
-  yours are not touched.
+At startup Hatchabot binds its private port before changing Funnel. With a
+pending note, connections accepted during rollback receive **503 starting**
+even if their first request arrives after rollback. This includes WebSocket
+upgrades and both loopback addresses. Recovery continues if a waiting
+upgrade disconnects. The wait for recovery is bounded by
+the Funnel command timeout. Retry on a fresh connection. If rollback fails,
+the private address serves fresh connections, the public listener stays
+closed, and the owner receives a security notice with the recovery command.
+With no note, ordinary private traffic proceeds during the leftover check.
 
-**Off** (`hatchabot reach off`, or the button): removes Funnel's entry (and
-confirms from Funnel's own configuration that nothing reaches the public
-listener), closes the listener, and takes the setting and the address out of
-`.env`. `tailscale serve` for the private address is not touched in either
-direction. If Tailscale refuses to remove its entry, Hatchabot still stops
-serving and says which command to run.
+**Off** and rollback suspend public admission, clear the saved setting and URL
+under their current and legacy names, and read the settings back. They record
+changed ports before asking Funnel to remove the old and current targets.
+A failed target stays in the note across restarts and further port changes.
+The public listener closes before a completed cleanup removes the note. An
+Off request made through the public address can receive its own response.
+
+When the note cannot be written or read (the settings folder is read-only, or
+the note is unreadable), the decision and the targets it could not take are
+kept in the database beside the data instead. While they are there, each
+start tries the cleanup again and keeps the public listener closed even if
+the saved setting still says `funnel`, **On** is refused, and the doctor says
+Off has not finished. Each status look tries again too. While the decision
+is held, the note, like the database, keeps every target: those still
+published unmarked, and those whose removal has been verified marked as such
+(today's included, which each retry adds again). Later retries turn off only
+what lands on the public listener at a marked target, so a service published
+on that HTTPS port meanwhile stays. A note written before the mark counts as
+never verified. They go once the settings are cleared and read back and
+every target's removal is verified. With no settings file at all, create an
+empty one, then run `hatchabot reach off`.
+
+- **Nothing could keep it.** When neither the note nor the database can be
+  written and the setting cannot be cleared (usually a full disk), Off's
+  answer ends "Nothing could keep this decision": until `hatchabot reach off`
+  succeeds, a restart can turn public access back on. The running Hatchabot
+  holds the decision meanwhile and refuses **On**: each status look runs Off
+  again, and its stop writes the decision to the database, or else clears the
+  saved setting, whichever has room. So free space, then look at Settings or
+  run `hatchabot reach off`, before restarting. A stop that could keep
+  neither says `public.off_unkept` in the log. Whether a restart could
+  reopen is the settings readback's to say, a failed write or not: an Off
+  whose saved settings already say off holds nothing. The doctor cannot see
+  what the running service holds: it still says public access is on, and its
+  Funnel line's fix names this case.
+- **A record that cannot be read** (damaged, or from a release with other
+  ports) keeps public access off for good: Off cannot tell what it was meant
+  to remove. Run `tailscale funnel status` and turn off every entry that
+  lands on the public port. Then stop Hatchabot, delete the record
+  (`sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup"`, or the
+  database `HATCHABOT_DB` names) and start it again.
+- **Restores and downgrades.** A database restored with such a record, or one
+  that still has it after a downgrade and a later upgrade, finishes that Off
+  at the next start: public access turned on meanwhile is turned off again,
+  with a `public.recovered` entry in the security record. Turn it on again.
+  A release before this one ignores the record.
+
+**If cleanup is incomplete**, use the private address. Check that the note
+beside the settings is a readable regular file containing the original ports.
+A symbolic link, FIFO or directory there requires repair. Off can still clear
+the settings and remove today's target. Once the note is readable,
+`hatchabot reach status` or `hatchabot reach off` retries cleanup. If Funnel
+keeps a forward, follow the displayed command. If the remaining forwards
+need different commands or their HTTPS port is uncertain, use
+`hatchabot reach off`. After an incomplete Off, Settings keeps the warning
+and **Retry cleanup** until status reports a completed rollback or confirms
+Off after a successful retry.
+
+With public access off and no note, startup, status and the doctor also
+check for an existing Funnel entry pointing at the configured public port,
+and remove each entry that lands there, on whichever HTTPS port. Another
+service published at Hatchabot's own HTTPS port is left alone.
+A successful removal appears in the security record as
+`public.funnel_leftover` when the app performs it.
 
 **Port 8443.** The public address is `https://<machine>.<tailnet>.ts.net:8443`.
 Funnel allows 443, 8443 and 10000; 443 is left to `tailscale serve`, your
@@ -604,8 +660,9 @@ Settings: the "Public access" group of `.env` (`src/config/envCatalog.ts`).
   code alone, by design, and are now reachable from the internet. The codes
   are random and expire; they are still bearer links: whoever holds one can
   use it.
-- **The OpenClaw console's own pages** are served without Hatchabot's content
-  security policy (it is another program's page).
+- **The OpenClaw console** opens under `/v1/agents/:id/console-ui/`. Hatchabot
+  serves the image's verified page with a console-specific policy. Legacy
+  console bookmarks under `/v1/agents/:id/ui/` redirect after sign-in.
 - **Malware on the machine itself**, or anything else that can connect to
   `127.0.0.1:8092` directly: it is treated as public (the least trust), and it
   can pick its own address for the per-address limits. The per-account
@@ -740,11 +797,6 @@ Known, and left as they are:
   route shows only what is the caller's, which for a guest is the agents they
   chat with; the allow-list is by class and method, not route by route.
 - **`hatchabot doctor` changes something**: it removes a leftover Funnel
-  entry on the closed public port. Everything else it does is read-only.
-- **The start-up call that takes back an unfinished switch** is one line of
-  `src/index.ts`, which no unit test loads. The function it calls is tested
-  at every crash point, and the line itself was checked by hand on
-  2026-10-01: a throwaway instance (its own ports, data directory and `.env`,
-  a stand-in for `tailscale`) started on the files a dead "on" leaves, and on
-  a leftover Funnel entry, took both back and logged it.
+  entry that lands on the closed public port, and nothing else Funnel
+  publishes. Everything else it does is read-only.
 - **The public trial has not happened**: everything under "Not verified yet".

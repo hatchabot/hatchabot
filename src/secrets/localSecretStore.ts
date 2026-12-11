@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { envSettings } from '../config/envCatalog.js';
 import { SecretNotFoundError, type SecretStore } from './secretStore.js';
 
 const ALGO = 'aes-256-gcm';
@@ -37,8 +38,8 @@ export class LocalSecretStore implements SecretStore {
    * any passphrase (stretched to 32 bytes with scrypt). Either way, the same
    * value must be used every run — it decrypts everything in the store.
    */
-  static keyFromEnv(env = process.env): Buffer {
-    const value = env.HATCHABOT_SECRET_KEY;
+  static keyFromEnv(env?: NodeJS.ProcessEnv): Buffer {
+    const value = envSettings.secretKey.read(env);
     if (!value) {
       throw new Error(
         'HATCHABOT_SECRET_KEY is not set. Use any passphrase, or generate a key with:\n' +
@@ -52,6 +53,11 @@ export class LocalSecretStore implements SecretStore {
   }
 
   async put(ref: string, value: string): Promise<void> {
+    this.putSync(ref, value);
+  }
+
+  /** Include a local credential in a transaction on the shared SQLite connection. */
+  putSync(ref: string, value: string): void {
     const iv = randomBytes(12);
     const cipher = createCipheriv(ALGO, this.#key, iv, { authTagLength: 16 });
     const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);

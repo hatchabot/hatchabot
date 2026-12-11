@@ -8,9 +8,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { scriptEnv } from './helpers/scriptEnv.js';
 import { opsTable, opStepLine, startedOperation } from '../src/cli.js';
 
 /** `stall`: the fake takes the request and then never finishes: no answer at all, or an answer whose body never ends. */
@@ -21,7 +22,10 @@ let server: Server;
 let base = '';
 const home = mkdtempSync(join(tmpdir(), 'hb-cli-ops-'));
 
+const bin = join(home, 'bin');
 beforeAll(async () => {
+  mkdirSync(bin);
+  symlinkSync(process.execPath, join(bin, 'node'));
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -39,7 +43,7 @@ beforeAll(async () => {
 });
 afterAll(() => { server.closeAllConnections(); server.close(); rmSync(home, { recursive: true, force: true }); });
 
-const AGENT = { id: 'agent-0001-test', name: 'Test Agent', slug: 'test-agent', hostId: 'h1', state: 'RUNNING', runtimeRef: 'fixture-runtime-1' };
+const AGENT = { role: 'owner', id: 'agent-0001-test', name: 'Test Agent', slug: 'test-agent', hostId: 'h1', state: 'RUNNING', runtimeRef: 'fixture-runtime-1' };
 /** What GET /v1/agents lists, when a test needs another agent than AGENT. */
 let listed: unknown[] | undefined;
 /** What GET /v1/hosts lists, when a test needs other machines. */
@@ -59,14 +63,29 @@ function cli(...args: string[]): Promise<{ code: number; out: string; err: strin
 }
 /** The same, killed after `ms`. */
 function cliWithin(ms: number, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+  return runNode(ms, ['--import', 'tsx', 'src/cli.ts', ...args]);
+}
+function runNode(ms: number, args: string[]): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, ['--import', 'tsx', 'src/cli.ts', ...args], {
+    execFile(process.execPath, args, {
       cwd: join(__dirname, '..'),
-      env: { HOME: home, PATH: dirname(process.execPath), HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' },
+      env: scriptEnv(home, bin, { HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' }),
       timeout: ms,
     }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, out: String(stdout), err: String(stderr) }));
   });
 }
+
+it('gives the CLI child a private PATH containing only node and disables Git hooks', async () => {
+  const keys = ['HOME', 'PATH', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
+  const r = await runNode(15_000, ['-p', 'JSON.stringify(process.env, ' + JSON.stringify(keys) + ')']);
+  expect(r.code, r.err).toBe(0);
+  const env = JSON.parse(r.out);
+  expect(env.HOME).toBe(home);
+  expect(env.PATH).toBe(bin);
+  expect(readdirSync(bin)).toEqual(['node']);
+  expect(realpathSync(join(bin, 'node'))).toBe(realpathSync(process.execPath));
+  expect(env).toMatchObject({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' });
+});
 
 const running = (n: number, label: string) => ({ id: 'op_move1', agentId: AGENT.id, kind: 'move-host', kindLabel: 'Move to another machine', title: 'Moving to Test Runner', status: 'running', stepN: n, steps: 10, stepLabel: label, requestedAt: new Date().toISOString() });
 
@@ -192,6 +211,33 @@ describe('hatchabot ops', () => {
 });
 
 describe('hatchabot backups restore', () => {
+  it('reports a restore started for another account without polling its owner-only operation', async () => {
+    seen.length = 0;
+    listed = [{ id: AGENT.id, name: AGENT.name, foreign: true }];
+    handler = req => req.method === 'POST' && req.url === '/v1/backups/restore'
+      ? { status: 202, json: { operation: { id: 'op_other', status: 'running' } } } : undefined;
+    try {
+      const r = await cli('backups', 'restore', AGENT.name, '2026-10-01', '--yes');
+      expect(r.code, r.err).toBe(0);
+      expect(r.out.trim()).toBe('Restore started for "Test Agent" from the 2026-10-01 backup.');
+      expect(seen.some(s => s.url.startsWith('/v1/operations/'))).toBe(false);
+    } finally { listed = undefined; }
+  }, 60_000);
+
+  it('exits unsuccessfully for an already held shared restore and directs the agent owner to Alerts', async () => {
+    seen.length = 0;
+    listed = [{ id: AGENT.id, name: AGENT.name, foreign: true }];
+    handler = req => req.method === 'POST' && req.url === '/v1/backups/restore'
+      ? { status: 202, json: { operation: { id: 'op_other', status: 'held' } } } : undefined;
+    try {
+      const r = await cli('backups', 'restore', AGENT.name, '2026-10-01', '--yes', '--no-wait');
+      expect(r.code).toBe(1);
+      expect(r.err).toMatch(/held.*agent.s owner.*Alerts/i);
+      expect(r.out).not.toContain('Restore started');
+      expect(seen.some(s => s.url.startsWith('/v1/operations/'))).toBe(false);
+    } finally { listed = undefined; }
+  }, 60_000);
+
   it("wants the agent's own name and --yes before it posts; then follows the restore", async () => {
     seen.length = 0;
     const op = { id: 'op_rb1', agentId: AGENT.id, kind: 'restore-backup', title: 'Restoring from the 2026-10-01 backup', status: 'running', stepN: 1, steps: 4, stepLabel: 'stopped for the restore', requestedAt: new Date().toISOString() };
@@ -304,6 +350,18 @@ describe('hatchabot browser <agent> on|off (HB-0357)', () => {
       } finally { listed = undefined; }
     }
   }, 120_000);
+  it.each(['user', 'admin'])('reports the server’s refusal when a %s turns a shared browser off', async role => {
+    listed = [{ id: AGENT.id, name: AGENT.name, role }];
+    seen.length = 0;
+    handler = req => req.method === 'PATCH' && req.url === `/v1/agents/${AGENT.id}`
+      ? { status: 403, json: { error: 'Only the owner can change the browser.' } } : undefined;
+    try {
+      const r = await cli('browser', AGENT.name, 'off');
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain('Only the owner can change the browser');
+      expect(seen).toContainEqual({ method: 'PATCH', url: `/v1/agents/${AGENT.id}`, body: JSON.stringify({ browser: false }) });
+    } finally { listed = undefined; }
+  }, 60_000);
   it('already so: changes nothing and claims no rebuild', async () => {
     seen.length = 0;
     handler = () => undefined;
@@ -312,6 +370,33 @@ describe('hatchabot browser <agent> on|off (HB-0357)', () => {
     expect(r.out).toMatch(/has no browser: nothing to change/);
     expect(seen.some((s) => s.method === 'PATCH')).toBe(false);
   }, 60_000);
+});
+
+describe('shared agent resource settings', () => {
+  it('shows the owner their swap override', async () => {
+    listed = [{ ...AGENT, swapAllowance: '2g', swapAllowanceEffective: '2g' }];
+    try {
+      const r = await cli('swap', AGENT.name, '--json');
+      expect(r.code, r.err).toBe(0);
+      expect(JSON.parse(r.out)).toEqual({ swapAllowance: '2g', effective: '2g' });
+    } finally { listed = undefined; }
+  }, 60_000);
+  it.each(['user', 'admin'])('shows the effective cap and allowance to a %s without inferring where they came from', async role => {
+    listed = [{ id: AGENT.id, name: AGENT.name, role, memoryCapEffective: '4g', swapAllowanceEffective: '1g' }];
+    try {
+      const memory = await cli('memory', AGENT.name);
+      expect(memory.code, memory.err).toBe(0);
+      expect(memory.out).toContain('container runs with 4g');
+      expect(memory.out).not.toMatch(/own cap|no cap of its own|default/i);
+      const swap = await cli('swap', AGENT.name);
+      expect(swap.code, swap.err).toBe(0);
+      expect(swap.out).toContain('allowance 1g');
+      expect(swap.out).not.toMatch(/own setting|no setting of its own|default/i);
+      const json = await cli('swap', AGENT.name, '--json');
+      expect(json.code, json.err).toBe(0);
+      expect(JSON.parse(json.out)).toEqual({ effective: '1g' });
+    } finally { listed = undefined; }
+  }, 120_000);
 });
 
 describe('commands an older server answers the old way', () => {

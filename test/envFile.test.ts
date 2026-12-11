@@ -3,13 +3,48 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { ENV_INTERNAL, ENV_SETTINGS } from '../src/config/envCatalog.js';
+import { ENV_INTERNAL, ENV_SETTINGS, envSettings } from '../src/config/envCatalog.js';
 import { activeValues, renderEnv, syncEnvFile, syncEnvText } from '../src/config/envFile.js';
 import { writeEnvVar } from '../src/ops/tailnet.js';
 
 // .env lists every setting, kept in order at each start (Chris, 2026-09-29).
 
 describe('the settings catalog', () => {
+  it('renders the same entries that supply defaults to the typed readers', () => {
+    for (const entry of Object.values(envSettings)) {
+      expect(ENV_SETTINGS.find((setting) => setting.name === entry.name)).toBe(entry);
+    }
+  });
+
+  it('takes turn-limit fallbacks from the documented defaults', () => {
+    for (const entry of [
+      envSettings.consultMaxConcurrent, envSettings.consultPerHour, envSettings.consultTimeoutMs,
+      envSettings.askTimeoutMs, envSettings.webChatPerHour, envSettings.checkpointTimeoutMs,
+    ]) {
+      const original = entry.default;
+      try {
+        entry.default = '45001';
+        expect(entry.read({})).toBe(45_001);
+        const malformed = entry.read({ [entry.name]: 'bad' });
+        expect(malformed).toBe(entry === envSettings.checkpointTimeoutMs ? NaN : 45_001);
+      } finally { entry.default = original; }
+    }
+  });
+
+  it('uses the documented defaults for embedder limits, the channel timeout and restart polling', () => {
+    for (const entry of [
+      envSettings.embedPort, envSettings.embedPerMin, envSettings.embedMbPerMin,
+      envSettings.channelHandlerTimeoutMs, envSettings.readyPollMs,
+    ]) {
+      const original = entry.default;
+      try {
+        entry.default = '81000';
+        expect(entry.read({})).toBe(81_000);
+        expect(entry.read({ [entry.name]: 'bad' })).toBe(entry === envSettings.readyPollMs ? NaN : 81_000);
+      } finally { entry.default = original; }
+    }
+  });
+
   it('names every HATCHABOT_* setting the code reads, or says why it is not a .env setting', () => {
     const out = execFileSync('grep', ['-rhoE', 'HATCHABOT_[A-Z0-9_]+[A-Z0-9]', 'src', 'scripts', 'install.sh', 'bin'], { encoding: 'utf8' });
     const found = new Set(out.split('\n').filter(Boolean));

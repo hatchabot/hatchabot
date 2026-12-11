@@ -4,6 +4,8 @@ import { Store } from '../src/store/store.js';
 import { APP_VERSION } from '../src/domain/appVersion.js';
 import { opsToolsFingerprint, opsDoorTools } from '../src/ops/opsTools.js';
 import { MANIFEST } from '../src/mgmt/tools.js';
+import { fixtureOpsDoor } from './helpers/opsDoors.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * A management agent reads its tool list once, when its gateway starts. After
@@ -35,13 +37,11 @@ describe('remembering which version an agent was built against', () => {
     const { buildRuntimeSpec } = await import('../src/orchestrator/provisioning/runtimeSpec.js');
     const { createAgentRecord } = await import('../src/orchestrator/provisioning/setup.js');
     const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const { setOpsHandlers } = await import('../src/ops/opsServer.js');
-    setOpsHandlers({ mcp: async () => undefined, allowedHosts: () => [] });
     const store = new Store(new Database(':memory:'));
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-    const secrets = { map: new Map<string, string>(), async put(r: string, v: string) { this.map.set(r, v); }, async get(r: string) { return this.map.get(r) ?? 'x'; }, async delete() {} };
-    const deps = { store, secrets, provider: new MockProvider(), channel: {}, sleep: async () => {} };
+    const secrets = new MemSecrets({ map: new Map([['ai/p1', 'made-up-key']]) });
+    const deps = { store, secrets, provider: new MockProvider(), channel: {}, sleep: async () => {}, opsDoor: fixtureOpsDoor() };
     const agent = createAgentRecord(store, { ownerId: 'o', name: 'Hatchabot', aiProfileId: 'p1', hostId: 'h1' });
     store.setAgentWebOnly(agent.id, true);
     store.setAgentOps(agent.id, true);

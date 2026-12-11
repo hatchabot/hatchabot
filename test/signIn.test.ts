@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { _loginStrikeKeys, _loginThrottleKeys, _resetLoginThrottle, noteFailure, reserve, throttled, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { createSignInThrottle, _loginStrikeKeys, _loginThrottleKeys, _resetLoginThrottle, noteFailure, reserve, throttled } from '../src/api/signIn/auth.js';
 import { principalOf } from '../src/api/principal.js';
 import { markPublicSocket } from '../src/api/trust.js';
 import { Store } from '../src/store/store.js';
@@ -17,7 +18,7 @@ const cookieOf = (res: { cookies: Array<{ name: string; value: string }> }) => {
 async function accounts() {
   const store = new Store(new Database(':memory:'));
   const f = Fastify();
-  await registerAuth(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
   f.get('/v1/whoami', async (req) => principalOf(req));
   const boot = await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'robin', password: 'correct-horse' } });
   return { f, store, owner: boot.json().id as string, recoveryCode: boot.json().recoveryCode as string, cookie: cookieOf(boot) };
@@ -217,11 +218,11 @@ describe('the throttle map keeps the account being guessed at', () => {
   it('a forwarded-for address that reads like a public count, the public ceiling or a shared bucket is an address on this side: its limit, and no lockout, strike or record of the public address (HB-1389 review)', async () => {
     const { store } = await accounts();
     const bursts: string[] = [];
-    const server = { publicAccess: { failureBurst: (_req: unknown, key: string) => { bursts.push(key); } } };
-    const forged = (addr: string) => servedRequest(addr, { server });
+    const count = createSignInThrottle((_req, key) => { bursts.push(key); });
+    const forged = (addr: string) => servedRequest(addr);
     const triesBeforeRefused = (addr: string) => {
       let n = 0;
-      while (!throttled(forged(addr)) && n < 500) { noteFailure(forged(addr)); n++; }
+      while (!throttled(forged(addr)) && n < 500) { count.noteFailure(forged(addr)); n++; }
       return n;
     };
     const plain = triesBeforeRefused('198.51.100.1');
@@ -231,14 +232,14 @@ describe('the throttle map keeps the account being guessed at', () => {
     expect(_loginThrottleKeys()).toContain('ip:fwd:unknown');
     // Was: for each address made up, a strike kept a day in the store, and a burst on the record.
     // 300 real addresses, each its own bucket at its limit (a look-alike is no address since HB-1435: one bucket).
-    for (let i = 0; i < 300; i++) for (let j = 0; j < 10; j++) noteFailure(forged(fwd(i)), undefined, 'link');
+    for (let i = 0; i < 300; i++) for (let j = 0; j < 10; j++) count.noteFailure(forged(fwd(i)), undefined, 'link');
     expect(_loginThrottleKeys().filter((k) => k.startsWith('link:ip:fwd:10.'))).toHaveLength(300);
     expect(store.rateCounts('signin:strike:', Date.now())).toEqual([]);
     expect(_loginStrikeKeys()).toEqual([]);
     expect(bursts).toEqual([]);
     // A count at the public address is one still: its lockout, strike and record.
-    const atPublic = () => Object.assign(pub('203.0.113.9') as object, { server }) as never;
-    for (let i = 0; i < 10; i++) noteFailure(atPublic(), undefined, 'link');
+    const atPublic = () => pub('203.0.113.9');
+    for (let i = 0; i < 10; i++) count.noteFailure(atPublic(), undefined, 'link');
     expect(throttled(atPublic(), undefined, 'link')).toBe(true);
     expect(_loginStrikeKeys()).toEqual(['link:pub:ip:203.0.113.9']);
     expect(bursts).toEqual(['link:pub:ip:203.0.113.9']);
@@ -256,7 +257,7 @@ describe('a name typed at the sign-in is never a shared bucket (HB-1434)', () =>
   async function fresh() {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
     return f;
   }
   const wrongCode = (f: Awaited<ReturnType<typeof fresh>>, i: number) =>
@@ -303,7 +304,7 @@ describe('a name typed at the sign-in is never a shared bucket (HB-1434)', () =>
 describe('password mode: one bucket for the one password', () => {
   it('forged forwarded-for addresses from a loopback peer do not buy fresh guesses', async () => {
     const f = Fastify();
-    await registerAuth(f, { password: 'the-real-one', secret: SECRET, mode: 'password' });
+    await registerInstallSignIn(f, { password: 'the-real-one', secret: SECRET, mode: 'password' });
     // The shared bucket is a ceiling at ten times the per-client limit (a lock
     // at the per-client limit let anyone shut the owner out): limit 1 here.
     process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '1';
@@ -323,14 +324,14 @@ describe('Google sign-in with local accounts beside it', () => {
     const store = new Store(new Database(':memory:'));
     const verifier = { verify: async () => ({ sub: 'g-owner', email: 'owner@example.com', emailVerified: true, expMs: Date.now() + 3_600_000 }) };
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: (t) => store.ownerForCliToken(t) });
+    const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: (t) => store.ownerForCliToken(t) });
     f.get('/v1/whoami', async (req) => principalOf(req));
     store.insertHost({ id: 'h1', ownerId: 'user-g-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
-    return { f, store, cookie: cookieOf(s) };
+    return { f, sessions, store, cookie: cookieOf(s) };
   }
   it('the Google owner of the machine may list and add local accounts; nobody else may', async () => {
-    const { f, cookie } = await mixed();
+    const { f, sessions, cookie } = await mixed();
     expect((await f.inject({ method: 'GET', url: '/v1/local-accounts', headers: { cookie } })).statusCode).toBe(200);
     const add = await f.inject({ method: 'POST', url: '/v1/local-accounts', headers: { cookie }, payload: { username: 'maria' } });
     expect(add.statusCode).toBe(201);
@@ -338,7 +339,7 @@ describe('Google sign-in with local accounts beside it', () => {
     const maria = cookieOf(claim);
     expect((await f.inject({ method: 'GET', url: '/v1/local-accounts', headers: { cookie: maria } })).statusCode).toBe(403);
     // …and her console's WebSocket resolves her from the cookie.
-    expect((f as any).principalFromCookieHeader(maria)?.ownerId).toBe(claim.json().id);
+    expect(sessions.principalFromCookieHeader(maria, false)?.ownerId).toBe(claim.json().id);
   });
   it('a Google account taken off the allowlist loses its command-line tokens too', async () => {
     const { f, store } = await mixed();
@@ -356,7 +357,7 @@ describe('Google sign-in sessions (2026-09-28)', () => {
     const store = new Store(new Database(':memory:'));
     const verifier = { verify: async () => ({ sub: 'g-owner', email: 'owner@example.com', emailVerified: true, expMs: Date.now() + 3_600_000 }) };
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
     const setCookie = String(s.headers['set-cookie']);

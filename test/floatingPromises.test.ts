@@ -2,11 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseAst } from 'vite';
-import Database from 'better-sqlite3';
 import Fastify from 'fastify';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { checkOpsDrift } from '../src/ops/opsDrift.js';
-import { Store } from '../src/store/store.js';
 
 /**
  * Node ends the process on an unhandled rejection, so one `void x.then(...)`
@@ -24,14 +22,12 @@ const CANNOT_REJECT: Record<string, string> = {
   // Their own bodies catch what can fail.
   'this.#reapOneShot': 'catches the docker call', 'this.#settleOneShot': 'catches every docker call, and its callback only notes the volume and resolves',
   browsersNow: 'ends in .catch', syncDocsHeld: 'ends in .catch', runUsageSample: 'ends in .catch',
-  // The first of these is proved below, with a store that throws.
-  runPausedReplies: 'try/catch', refreshDetectedUrl: 'catches the only await',
-  retargetCronSweep: 'try/catch per step', quickCronRetarget: 'try/catch per step',
-  postureSweep: 'try/catch per step', checkOpsDrift: 'try/catch per agent', runPendingApp: 'try/catch around each run',
+  // The app install and the timer passes are exercised below with a store that throws.
+  runPendingApp: 'try/catch around each run',
   explainFailedCheckpoint: 'catches the send',
   'recentTracker.note': 'note() catches everything', 'opsPush.waiting': 'catches its sends; the rest only reads',
   'opsNotifier.notify': 'its chain ends in .catch',
-  'api.stopListener': 'nothing in it rejects', 'worker.terminate': 'resolves once the worker has gone',
+  'worker.terminate': 'resolves once the worker has gone',
   // void (async () => {...})() whose whole body is inside a try/catch.
   'an async function in src/orchestrator/memory/compaction.ts': 'the summarise run: try/catch, and failed() catches its own',
   // Not a promise that matters: a Fastify reply is returned for chaining.
@@ -146,12 +142,14 @@ describe('void calls cannot end the process (HB-0374)', () => {
   describe('what the list says of the timers holds when the database fails (HB-0374)', () => {
     /** The real routes over a store whose reads all throw once `broken` is set, as a full or locked disk's do. */
     async function brokenStore() {
-      const store = new Store(new Database(':memory:'));
-      const f = Fastify();
       const secrets = { put: async () => {}, get: async () => 'made-up', delete: async () => {} };
-      const { services } = await registerRoutes(f, { store, secrets: secrets as never, providers: new Map(), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+      const { store, providers, f, register } = testWorld({ secrets });
+      providers.clear();
+      const { services } = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
       const fail = () => { throw new Error('SQLITE_FULL: database or disk is full'); };
-      for (const m of ['getAppPending', 'getAgent', 'setAppPendingError', 'listBudgetPauses', 'listAllActiveAgents', 'listAdoptPending'] as const) (store as never as Record<string, unknown>)[m] = fail;
+      for (const m of ['getAgent', 'listBudgetPauses', 'listAllActiveAgents', 'listAdoptPending'] as const) (store as never as Record<string, unknown>)[m] = fail;
+      // The waiting app install's reads and writes are its own store's (appPendingStore.ts), on the same connection.
+      for (const m of ['getAppPending', 'setAppPendingError'] as const) (store.appPending as never as Record<string, unknown>)[m] = fail;
       return {
         runPausedReplies: services.usage.budgets.runPausedReplies,
         retargetCronSweep: services.schedules.sweeps.retargetCronSweep,

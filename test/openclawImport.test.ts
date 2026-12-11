@@ -13,15 +13,8 @@ import {
   restartOpenclawGateway,
 } from '../src/orchestrator/transfer/openclawImport.js';
 import { openclawAgentIdForWorkspace } from '../src/orchestrator/transfer/cronImport.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { until } from './helpers/until.js';
-
-class MemSecrets implements SecretStore {
-  private m = new Map<string, string>();
-  async put(ref: string, val: string) { this.m.set(ref, val); }
-  async get(ref: string) { const v = this.m.get(ref); if (v === undefined) throw new Error(`no secret ${ref}`); return v; }
-  async delete(ref: string) { this.m.delete(ref); }
-}
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const root = mkdtempSync(join(tmpdir(), 'acl-oc-'));
 afterAll(() => rmSync(root, { recursive: true, force: true }));

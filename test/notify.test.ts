@@ -2,14 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { notifyAgentChat, ownerChatRoutes, tellOwner } from '../src/channels/notify.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
+import { MemSecrets } from './helpers/memSecrets.js';
 
 function seed() {
   const store = new Store(new Database(':memory:'));

@@ -1,3 +1,4 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, afterEach } from 'vitest';
 import { isCatalogued, parseRuntimeModels, runtimeModels } from '../src/orchestrator/sources/runtimeModels.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -58,7 +59,7 @@ describe('parseRuntimeModels', () => {
 describe('runtimeModels', () => {
   async function seeded() {
     const p = new MockProvider();
-    const { runtimeRef } = await p.provision({
+    const { runtimeRef } = await provisionRunning(p, {
       agentId: 'a1', slug: 'a1',
       workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {},
     } as any);

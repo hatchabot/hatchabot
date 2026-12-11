@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { cycleChanges, importsOf, sourceFiles, type CycleBaseline } from './helpers/importCycles.js';
 
 /**
  * The folders of src/orchestrator/ and which of them import each other
@@ -23,17 +24,28 @@ import { dirname, join, relative, resolve } from 'node:path';
  * channelIds.ts) and the memo of door policies asserted (coordination/
  * dmPolicyMemo.ts), so channels imports members and not the other way.
  *
- * MUTUAL holds the pairs that exist today. A new pair fails: import the
- * other way through a smaller module (a type or helper moved down to
- * src/domain/ or a folder of shared primitives), or pass a function in from
- * where the services are built (src/api/routes.ts). A pair that is no longer
- * mutual fails too, so it is taken off and the list only shrinks.
+ * FOLDER_CYCLES lists the directed edges within each existing strongly
+ * connected group. This catches cycles of any length, including new return
+ * edges inside an existing group. Edges that leave all cycles must be removed
+ * from the baseline.
  *
  * Type-only and dynamic imports count, as in the layers test: a type from
  * another folder still ties the two together.
  */
-const MUTUAL = new Set<string>([
-]);
+const FOLDER_CYCLES: CycleBaseline = {
+  backups: ['provisioning'],
+  channels: ['transfer'],
+  memory: ['channels', 'transfer', 'usage'],
+  provisioning: ['channels', 'memory', 'sources', 'usage'],
+  sources: ['usage'],
+  transfer: ['backups', 'provisioning', 'sources', 'usage'],
+  usage: ['channels'],
+
+  // The type import from members to console closes this cycle.
+  console: ['google'],
+  google: ['members'],
+  members: ['console'],
+};
 
 /**
  * The folders of shared primitives: what many features need and none owns
@@ -41,11 +53,12 @@ const MUTUAL = new Set<string>([
  * operations, a confirmed stop, a wait for a container, the rebuilds refused
  * at render, the compactions running now, the door policies last asserted).
  * They import no feature folder, so any folder may import them without
- * making a pair: only src/domain/, src/store/, src/util/, types from
- * src/providers/, and their own folder.
+ * making a pair: only src/domain/, src/config/ (the settings catalogue, rank 0
+ * like domain), src/store/, src/util/, types from src/providers/, and their
+ * own folder.
  */
 const PRIMITIVES = ['coordination'];
-const PRIMITIVES_MAY_IMPORT = ['domain', 'store', 'util'];
+const PRIMITIVES_MAY_IMPORT = ['domain', 'config', 'store', 'util'];
 const PRIMITIVES_MAY_IMPORT_TYPES = ['providers'];
 
 /**
@@ -64,71 +77,59 @@ const LIFECYCLE_IMPORTED_BY = 0;
 
 const ORCH = resolve(import.meta.dirname, '../src/orchestrator');
 
-function tsFiles(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-    e.isDirectory() ? tsFiles(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []);
-}
-
-/** Every relative module a file names: static, re-export, side-effect, dynamic and `import('…')` types. */
-function importsOf(text: string): string[] {
-  const out: string[] = [];
-  const forms = [
-    /\bfrom\s*['"](\.{1,2}\/[^'"]+)['"]/g,
-    /\bimport\s*['"](\.{1,2}\/[^'"]+)['"]/g,
-    /\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g,
-  ];
-  for (const re of forms) for (const m of text.matchAll(re)) out.push(m[1]!);
-  return out;
-}
-
 /** `from>to` for each folder of src/orchestrator/ that imports another, with the files that do it. */
-function folderEdges(): Map<string, string[]> {
-  const folders = new Set(readdirSync(ORCH, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name));
+function folderEdges(root: string): Map<string, string[]> {
+  const folders = new Set(readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name));
   const edges = new Map<string, string[]>();
-  for (const file of tsFiles(ORCH)) {
-    const from = relative(ORCH, file).split('/')[0]!;
+  for (const [file, specs] of importsOf(sourceFiles(root))) {
+    const from = relative(root, file).split(sep)[0]!;
     if (!folders.has(from)) continue;
-    for (const spec of importsOf(readFileSync(file, 'utf8'))) {
-      const target = relative(ORCH, resolve(dirname(file), spec));
+    for (const spec of specs) {
+      const target = relative(root, resolve(dirname(file), spec));
       if (target.startsWith('..')) continue;
-      const to = target.split('/')[0]!;
+      const to = target.split(sep)[0]!;
       if (to === from || !folders.has(to)) continue;
       const key = `${from}>${to}`;
-      edges.set(key, [...(edges.get(key) ?? []), relative(ORCH, file)]);
+      edges.set(key, [...(edges.get(key) ?? []), relative(root, file)]);
     }
   }
   return edges;
 }
 
-function mutualPairs(edges: Map<string, string[]>): Map<string, string> {
-  const out = new Map<string, string>();
+function folderGraph(edges: Map<string, string[]>): Map<string, Set<string>> {
+  const graph = new Map<string, Set<string>>();
   for (const key of edges.keys()) {
-    const [a, b] = key.split('>') as [string, string];
-    if (a < b && edges.has(`${b}>${a}`)) {
-      const files = (k: string) => [...new Set(edges.get(k))].slice(0, 3).join(', ');
-      out.set(`${a} <-> ${b}`, `${a}→${b}: ${files(`${a}>${b}`)}; ${b}→${a}: ${files(`${b}>${a}`)}`);
-    }
+    const [from, to] = key.split('>') as [string, string];
+    if (!graph.has(from)) graph.set(from, new Set());
+    if (!graph.has(to)) graph.set(to, new Set());
+    graph.get(from)!.add(to);
   }
-  return out;
+  return graph;
 }
 
-describe('src/orchestrator folders that import each other (HB-1620)', () => {
-  const edges = folderEdges();
-  const pairs = mutualPairs(edges);
+describe('src/orchestrator folder dependencies (HB-1620, HB-1655)', () => {
+  const edges = folderEdges(ORCH);
+
+  it('skips commented-out imports and reads dynamic imports containing comments', () => {
+    const fixtures = resolve(import.meta.dirname, 'fixtures/import-cycles');
+    const fixtureEdges = folderEdges(fixtures);
+    expect(fixtureEdges.get('a>b')).toContain(join('a', 'comments.ts'));
+    expect(folderGraph(fixtureEdges).get('a')).toEqual(new Set(['b']));
+  });
 
   it('reads the folders and their imports', () => {
     expect(edges.size).toBeGreaterThan(40);
     expect(edges.has('lifecycle>provisioning')).toBe(true);
   });
 
-  it('adds no new pair of folders that import each other', () => {
-    const added = [...pairs].filter(([p]) => !MUTUAL.has(p)).map(([p, why]) => `${p} (${why})`);
-    expect(added, 'Two orchestrator folders now import each other. Import one way only: move what both need to src/domain/ or a folder of shared primitives, or pass a function in where the services are built (src/api/routes.ts). See test/orchestratorFolders.test.ts.').toEqual([]);
-  });
-
-  it('lists no pair that no longer imports both ways (the list only shrinks)', () => {
-    const gone = [...MUTUAL].filter((p) => !pairs.has(p));
-    expect(gone, 'These folders no longer import each other: take them off MUTUAL in test/orchestratorFolders.test.ts.').toEqual([]);
+  it('allows only the existing folder cycles and retires stale baseline edges', () => {
+    const { added, stale } = cycleChanges(folderGraph(edges), FOLDER_CYCLES);
+    const imports = added.map((edge) => {
+      const files = [...new Set(edges.get(edge.replace(' -> ', '>')))].slice(0, 3);
+      return `${edge} (${files.join(', ')})`;
+    });
+    expect({ added: imports, stale }, 'Break added folder cycles by moving a shared dependency down or passing a function in. '
+      + 'Remove stale edges from FOLDER_CYCLES.').toEqual({ added: [], stale: [] });
   });
 
   it('no more folders import lifecycle than its ceiling (it only falls)', () => {
@@ -141,7 +142,7 @@ describe('src/orchestrator folders that import each other (HB-1620)', () => {
     const SRC = resolve(ORCH, '..');
     const bad: string[] = [];
     for (const folder of PRIMITIVES) {
-      const files = tsFiles(join(ORCH, folder));
+      const files = sourceFiles(join(ORCH, folder));
       expect(files.length, `${folder} has no files`).toBeGreaterThan(0);
       for (const file of files) {
         const text = readFileSync(file, 'utf8');
@@ -149,7 +150,7 @@ describe('src/orchestrator folders that import each other (HB-1620)', () => {
           const spec = (m[3] ?? m[4])!;
           const typeOnly = Boolean(m[2]);
           const to = relative(SRC, resolve(dirname(file), spec));
-          const [top, sub] = to.split('/');
+          const [top, sub] = to.split(sep);
           const ok = (top === 'orchestrator' && sub === folder)
             || PRIMITIVES_MAY_IMPORT.includes(top!)
             || (typeOnly && PRIMITIVES_MAY_IMPORT_TYPES.includes(top!));
@@ -157,6 +158,6 @@ describe('src/orchestrator folders that import each other (HB-1620)', () => {
         }
       }
     }
-    expect(bad, 'A folder of shared primitives imports only src/domain/, src/store/, src/util/, types from src/providers/ and itself: move what it needs down, or keep the code that needs a feature in that feature.').toEqual([]);
+    expect(bad, 'A folder of shared primitives imports only src/domain/, src/config/, src/store/, src/util/, types from src/providers/ and itself: move what it needs down, or keep the code that needs a feature in that feature.').toEqual([]);
   });
 });

@@ -3,6 +3,8 @@ import { clearStaleRuntimePins, clearStaleRuntimePinsWhenUp, createBootPinSweep,
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Stale runtime pins (runtimePins.ts): a conversation pinned to a runtime the
@@ -179,7 +181,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) 
 describe('an import clears conversations pinned to a runtime this machine does not configure (audit #100)', () => {
   it('a copy made on a machine-login source, imported onto an API key, answers at once', async () => {
     const source = await world(), target = await world();
-    const deps = (w: World) => ({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+    const deps = (w: World) => ({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
     const id = await seedRunningAgent(source);
     const ref = source.store.getAgent(id)!.runtimeRef!;
     source.store.insertAIProfile({ id: 'machine-login', ownerId: source.owner, name: 'Made-up machine login', vendor: 'anthropic', kind: 'subscription', model: 'claude-opus-4-8', createdAt: 'now' });

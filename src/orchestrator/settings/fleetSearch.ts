@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
@@ -16,6 +17,7 @@ import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgen
 export interface FleetSearch {
   /** The one search watch: the manager's own search (mgmtChat's opsWeb) reads and nudges it too. */
   watch: SearchWatch;
+  activeBraveKey(): Promise<string | undefined>;
   /** What the page shows: the watch's state, whether agents are moving, whether a key is set. */
   view(): Promise<SearchView>;
   /** Probe now (one at a time, however often it is pressed: a check spends one Brave query), then the view. */
@@ -37,6 +39,7 @@ export interface FleetSearch {
 export type SearchView = WebSearchState & { moving: boolean; keySet: boolean };
 
 export interface FleetSearchDeps {
+  shutdown?: AppShutdown;
   store: Store;
   secrets: Pick<SecretStore, 'get'>;
   providerFor: (hostId: string) => RuntimeProvider;
@@ -75,7 +78,7 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
     if (deps.recheckOn()) void searchWatch.recheck().catch((err) => deps.warn({ err: String(err) }, 'search check failed'));
   }
   const tick = deps.tickEveryMs > 0
-    ? setInterval(() => { void searchWatch.tick().catch((err) => deps.warn({ err: String(err) }, 'search check failed')); }, deps.tickEveryMs)
+    ? setInterval(servicePass(deps.shutdown, () => searchWatch.tick().catch((err) => deps.warn({ err: String(err) }, 'search check failed'))), deps.tickEveryMs)
     : undefined;
   tick?.unref();
   const searchView = async (): Promise<SearchView> => ({
@@ -93,6 +96,7 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
   });
   return {
     watch: searchWatch,
+    activeBraveKey: async () => searchWatch.state().active === 'brave' ? secrets.get(SEARCH_KEY_REF).catch(() => undefined) : undefined,
     view: searchView,
     hatchabotAgentSearched: (provider) => { store.addSearch(OPS_AGENT_SEARCHES, provider, new Date().toISOString()); },
     async check() {

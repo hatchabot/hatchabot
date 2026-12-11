@@ -1,3 +1,4 @@
+import { stopEach } from '../../util/appShutdown.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { UP_TRIES, sleepUnref, upEveryMs, type UpWait } from '../coordination/afterRestart.js';
@@ -86,12 +87,17 @@ export interface AgentSettingsDeps {
   owedRefused?: (agentId: string, ask: string, how: OwedRefusal) => void;
 }
 
-export function createAgentSettings(deps: AgentSettingsDeps): AgentSettings {
-  const { store, providerFor, trace, inFlight } = deps;
+export function createSettingsWait(sleep = sleepUnref) {
   let stopped = false;
-  const upWait: UpWait = { tries: UP_TRIES, everyMs: upEveryMs(), sleep: deps.sleep ?? sleepUnref, stopped: () => stopped };
+  const upWait: UpWait = { tries: UP_TRIES, everyMs: upEveryMs(), sleep, stopped: () => stopped };
+  return { upWait, stop: () => { stopped = true; } };
+}
+
+export function createAgentSettings(deps: AgentSettingsDeps, wait = createSettingsWait(deps.sleep), builtLimits?: MemoryLimits): AgentSettings {
+  const { store, providerFor, trace, inFlight, withAgentsMdTurn } = deps;
+  const { upWait } = wait;
   const models = createModelRuntime({ store, providerFor, trace, inFlight, upWait, ...(deps.owedRefused ? { owedRefused: deps.owedRefused } : {}) });
-  const limits = createMemoryLimits({ store, providerFor, trace, inFlight, withAgentsMdTurn: deps.withAgentsMdTurn, upWait });
+  const limits = builtLimits ?? createMemoryLimits({ store, providerFor, trace, inFlight, withAgentsMdTurn, upWait });
   const classes = createClassChanges({ store, trace, inFlight, agentGone: deps.agentGone, models, limits });
   const sourceHolds = createSourceHolds();
   return {
@@ -110,6 +116,6 @@ export function createAgentSettings(deps: AgentSettingsDeps): AgentSettings {
         deps.warn({ err: String((err as Error)?.message ?? err).slice(0, 300) }, 'settings.resume_failed');
       }
     },
-    stop: () => { stopped = true; models.stop(); limits.stop(); },
+    stop: () => { wait.stop(); stopEach(() => models.stop(), () => limits.stop()); },
   };
 }

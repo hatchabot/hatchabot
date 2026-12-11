@@ -1,5 +1,6 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { AccountStore } from '../../store/accountStore.js';
 import type { Store } from '../../store/store.js';
 import { sessionsReadShell } from '../conversation/unread.js';
 
@@ -28,12 +29,13 @@ export type RosterRow = {
 };
 
 export interface PeopleDeps {
-  store: Pick<Store, 'listAllActiveAgents' | 'listMemberships' | 'listAccounts' | 'machineOwners' | 'listRelatedAccounts'>;
+  store: Pick<AccountStore, 'listAccounts' | 'listRelatedAccounts'>;
+  support: Pick<Store, 'listAllActiveAgents' | 'listMemberships' | 'machineOwners'>;
   providerFor: (hostId: string) => RuntimeProvider;
 }
 
 export function createPeople(deps: PeopleDeps): People {
-  const { store, providerFor } = deps;
+  const { store, support, providerFor } = deps;
   /**
    * The people roster: every Telegram user across the caller's agents, with
    * membership detail and last activity where it is honestly knowable.
@@ -96,14 +98,14 @@ export function createPeople(deps: PeopleDeps): People {
   const roster = async (ownerId: string, wantAll: boolean): Promise<{ users: RosterRow[]; note: string }> => {
     forgetOldThreads();
     const agents = wantAll
-      ? store.listAllActiveAgents()
-      : store.listAllActiveAgents().filter((a) => a.ownerId === ownerId);
+      ? support.listAllActiveAgents()
+      : support.listAllActiveAgents().filter((a) => a.ownerId === ownerId);
 
     // Key by Telegram id when linked; an unlinked membership (invited, never
     // messaged) keys by its internal user id so it still shows on the roster.
     const rows = new Map<string, RosterRow>();
     for (const a of agents) {
-      for (const m of store.listMemberships(a.id)) {
+      for (const m of support.listMemberships(a.id)) {
         if (m.status !== 'active') continue;
         const key = m.channelUserId ? `tg:${m.channelUserId}` : `u:${m.userId}`;
         const row = rows.get(key) ?? {
@@ -147,7 +149,7 @@ export function createPeople(deps: PeopleDeps): People {
     roster,
     addressees: (me, ownsMachine) => {
       if (ownsMachine()) return { accounts: store.listAccounts(me) };
-      return { accounts: store.listRelatedAccounts(me, store.machineOwners()) };
+      return { accounts: store.listRelatedAccounts(me, support.machineOwners()) };
     },
   };
 }

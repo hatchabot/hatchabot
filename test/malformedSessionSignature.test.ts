@@ -9,7 +9,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { principalOf } from '../src/api/principal.js';
 import { safeEqual } from '../src/util/safeEqual.js';
 import { Store } from '../src/store/store.js';
@@ -28,7 +29,7 @@ describe('a malformed session signature is "not signed in", never a 500', () => 
   it('accounts mode', async () => {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const boot = await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'sample-owner', password: PASSWORD } });
     expect(boot.statusCode).toBe(201);
@@ -39,7 +40,7 @@ describe('a malformed session signature is "not signed in", never a 500', () => 
 
   it('password mode', async () => {
     const f = Fastify();
-    await registerAuth(f, { password: PASSWORD, secret: SECRET, mode: 'password' });
+    await registerInstallSignIn(f, { password: PASSWORD, secret: SECRET, mode: 'password' });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const res = await whoami(f, cookie(`${Date.now() + 60_000}.${WIDE}`));
     expect(res.statusCode).toBe(401);
@@ -51,7 +52,7 @@ describe('a malformed session signature is "not signed in", never a 500', () => 
     // Nobody signs in here: the cookie below is made by hand.
     const verifier = { verify: async () => { throw new Error('not used'); } };
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const payload = Buffer.from(`g-sample-1:${Date.now() + 60_000}:e0`).toString('base64url');
     const res = await whoami(f, cookie(`${payload}.${WIDE}`));
@@ -87,7 +88,7 @@ describe('a malformed session signature is "not signed in", never a 500', () => 
 describe('a sign-in password that is not a string is a wrong password, never a 500', () => {
   it('password mode /v1/login: an array or object of the right length, a number, null', async () => {
     const f = Fastify();
-    await registerAuth(f, { password: PASSWORD, secret: SECRET, mode: 'password' });
+    await registerInstallSignIn(f, { password: PASSWORD, secret: SECRET, mode: 'password' });
     for (const password of [PASSWORD.split(''), { length: PASSWORD.length }, 42, null]) {
       _resetLoginThrottle();
       const res = await f.inject({ method: 'POST', url: '/v1/login', payload: { password } });

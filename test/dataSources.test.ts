@@ -1,13 +1,13 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import type { SecretStore } from '../src/secrets/secretStore.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { scrubRemovedDataSources, syncGitDataSources } from '../src/orchestrator/apps/gitDataSources.js';
@@ -21,13 +21,6 @@ import { routesWorld } from './helpers/routesWorld.js';
  * the machine owner's privilege and pass the sharePathProblem blocklist.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 const tmps: string[] = [];
@@ -35,13 +28,11 @@ const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'ds-')); tmps.push(d); 
 afterEach(() => { while (tmps.length) rmSync(tmps.pop()!, { recursive: true, force: true }); });
 
 async function world(hostOwner = OWNER) {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: hostOwner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   return { store, secrets, f };
 }
 
@@ -386,10 +377,9 @@ describe('PATCH /v1/agents/:id/data-sources/:dsId (change access)', () => {
 describe('a removed repo source whose key could not be scrubbed is retried (A054)', () => {
   async function live() {
     const w = await world();
-    const provider = new MockProvider();
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
+    const { provider, f, register } = testWorld({ store: w.store, secrets: w.secrets });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
     w.store.setAgentRuntimeRef('a1', runtimeRef);
     const added = (await addSource(f, { kind: 'git', access: 'ro', repoUrl: 'git@example.org:example-owner/recipes.git' })).json();
     const src = w.store.listDataSources('a1')[0]!;
@@ -517,10 +507,9 @@ describe('a removed repo source whose key could not be scrubbed is retried (A054
 describe('removing a repo takes its clone off the agent too (HB-0002)', () => {
   async function live(repoUrl: string, pub = false) {
     const w = await world();
-    const provider = new MockProvider();
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
+    const { provider, f, register } = testWorld({ store: w.store, secrets: w.secrets });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
     w.store.setAgentRuntimeRef('a1', runtimeRef);
     const added = (await addSource(f, { kind: 'git', access: 'ro', repoUrl, ...(pub ? { public: true } : {}) })).json();
     return { ...w, f, provider, runtimeRef, id: added.dataSources[0].id as string };
@@ -568,10 +557,9 @@ describe('removing a repo takes its clone off the agent too (HB-0002)', () => {
 describe('a public repo added to a running agent (audit #096)', () => {
   it("holds the agent while its clone and AGENTS.md sync run: a save meanwhile is refused, not written over", async () => {
     const w = await world();
-    const provider = new MockProvider();
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
+    const { provider, f, register } = testWorld({ store: w.store, secrets: w.secrets });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
     w.store.setAgentRuntimeRef('a1', runtimeRef);
     w.store.setAgentWebOnly('a1', true);
     let text = '# Playbook\nOriginal instructions.\n';
@@ -621,10 +609,9 @@ describe('HB-0053: a folder shared at its own path cannot land on the agent\'s s
 describe('a public repo added to a running agent syncs only itself (HB-1126)', () => {
   it('each add clones the repo it added; the repos already there are not refreshed again', async () => {
     const w = await world();
-    const provider = new MockProvider();
-    const f = Fastify();
-    await registerRoutes(f, { store: w.store, secrets: w.secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
+    const { provider, f, register } = testWorld({ store: w.store, secrets: w.secrets });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
     w.store.setAgentRuntimeRef('a1', runtimeRef);
     const names = ['recipes', 'notes', 'garden'];
     for (const n of names) {
@@ -637,8 +624,11 @@ describe('a public repo added to a running agent syncs only itself (HB-1126)', (
       .map((c) => /git -C '\/home\/node\/\.openclaw\/([\w.-]+)' remote set-url/.exec(String(c[1]))?.[1]);
     expect(synced).toEqual(names);
     // A start or rebuild still syncs every one (its own path, unchanged).
+    w.store.setAgentName('a1', "Kitchen's\nassistant");
+    const events: string[] = [];
     const mark = provider.execLog.length;
-    await syncGitDataSources({ store: w.store, secrets: w.secrets, provider } as any, 'a1', runtimeRef, () => {});
+    await syncGitDataSources({ store: w.store, secrets: w.secrets, provider } as any, 'a1', runtimeRef, event => events.push(event));
+    expect(events).toEqual(names.map(() => 'datasource.git_synced'));
     expect(provider.execLog.slice(mark).filter((c) => c[0] === 'sh' && String(c[1]).includes('remote set-url origin'))).toHaveLength(3);
   });
 });

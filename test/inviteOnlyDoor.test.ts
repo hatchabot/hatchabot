@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import type { Agent } from '../src/domain/types.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * A bot username is findable, so strangers DM agents. An agent admits only
@@ -122,19 +123,14 @@ describe('adding someone you already know', () => {
     const { registerRoutes } = await import('../src/api/routes.js');
     const { MockProvider } = await import('../src/providers/mockProvider.js');
     const s = world();
-    const provider = new MockProvider();
+    const { provider, f, register } = testWorld({ store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     // Maria already uses a2; a1 has a bot and is running.
     s.insertMembership({ id: 'm1', agentId: 'a2', userId: 'user-maria', role: 'user', status: 'active', displayName: 'Maria' } as never);
     s.bindMembershipChannelUser('a2', 'user-maria', '555');
     s.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'TaxBot', secretRef: 's', deepLink: 'https://t.me/TaxBot', createdAt: 'now' } as never);
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
     s.setAgentRuntimeRef('a1', runtimeRef);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-    } as never);
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const H = { 'x-hatchabot-owner': OWNER };
 
     // The same Telegram id under two more member ids (one approval per agent
@@ -226,19 +222,14 @@ describe('reopening the door after a window lapses', () => {
     const { registerRoutes } = await import('../src/api/routes.js');
     const { MockProvider } = await import('../src/providers/mockProvider.js');
     const s = world();
-    const provider = new MockProvider();
+    const { provider, f, register } = testWorld({ store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
     s.setAgentRuntimeRef('a1', runtimeRef);
     s.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'TaxBot', secretRef: 's', deepLink: 'https://t.me/TaxBot', createdAt: 'now' } as never);
     s.insertMembership({ id: 'm1', agentId: 'a1', userId: 'user-late', role: 'user', status: 'active', displayName: 'Maria' } as never);
     s.insertMembership({ id: 'm2', agentId: 'a1', userId: 'user-here', role: 'user', status: 'active', displayName: 'Sam' } as never);
     s.bindMembershipChannelUser('a1', 'user-here', '555');
-    const f = Fastify();
-    await registerRoutes(f, {
-      store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-    } as never);
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const H = { 'x-hatchabot-owner': OWNER };
 
     const already = await f.inject({ method: 'POST', url: '/v1/agents/a1/members/user-here/reopen', headers: H });
@@ -264,7 +255,7 @@ describe('the first person into a fresh agent', () => {
     const { registerRoutes } = await import('../src/api/routes.js');
     const { MockProvider } = await import('../src/providers/mockProvider.js');
     const s = world();
-    const provider = new MockProvider();
+    const { provider, f, register } = testWorld({ store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
     s.setAgentRuntimeRef('a1', runtimeRef);
     s.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'TaxBot', secretRef: 's', deepLink: 'https://t.me/TaxBot', createdAt: 'now' } as never);
@@ -275,12 +266,7 @@ describe('the first person into a fresh agent', () => {
       code: 0, stdout: JSON.stringify({ version: 1, requests: [{ id: '4242', code: 'FIRST', meta: { firstName: 'Chris' } }] }), stderr: '',
     })) as never;
 
-    const f = Fastify();
-    await registerRoutes(f, {
-      store: s, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-      providers: new Map([['mock', provider]]),
-      channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
-    } as never);
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const pending = await f.inject({ method: 'GET', url: '/v1/pending', headers: { 'x-hatchabot-owner': OWNER } });
     expect(pending.json()).toHaveLength(1); // the owner knocking at their own new agent
 

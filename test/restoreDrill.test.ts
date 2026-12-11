@@ -629,6 +629,70 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
   });
 });
 
+describe('run by hand, the drill goes to the Docker the service runs its agents on: the context its start wrote down (HB-1728, HB-1732)', () => {
+  /**
+   * The world's docker behind a front that picks its daemon as the docker CLI
+   * does (DOCKER_HOST, then DOCKER_CONTEXT, then the current context: Docker
+   * Desktop's, `desktop-linux`) and writes it down for each call; `context
+   * inspect` answers for `default` and `desktop-linux`, and not for any other.
+   */
+  function onTwoDockers() {
+    const w = drillWorld();
+    w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'complete' });
+    const front = join(w.root, 'front'); mkdirSync(front);
+    const to = join(w.root, 'to.log');
+    writeFileSync(join(front, 'docker'), `#!/usr/bin/env bash
+if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT; else to=desktop-linux; fi
+if [ "$1 $2" = 'context inspect' ]; then
+  name="\${5:-$to}"
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+echo "$to" >> "${to}"
+exec "${join(w.root, 'bin', 'docker')}" "$@"
+`, { mode: 0o755 });
+    mkdirSync(join(w.install, 'data'));
+    const run = (env: Record<string, string> = {}) => w.run({ PATH: `${front}:${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, ...env });
+    const daemons = () => new Set(readFileSync(to, 'utf8').split('\n').filter(Boolean));
+    return { ...w, run, daemons };
+  }
+
+  it('after Docker Desktop became the current context, every docker call of the drill goes to Docker Engine, the service\'s', () => {
+    const w = onTwoDockers();
+    writeFileSync(join(w.install, 'data', 'hatchabot.sqlite.docker-context'), 'default\n');
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.lastRecord()).toMatchObject({ set: '2026-10-08', result: 'passed' });
+    expect(w.daemons()).toEqual(new Set(['default']));
+    expect(r.stderr).not.toContain('⚠');
+  });
+
+  it('the database .env names, and its record; DOCKER_CONTEXT set (the app\'s run, or .env) wins over it', () => {
+    const w = onTwoDockers();
+    const db = join(w.root, 'elsewhere', 'service.sqlite');
+    mkdirSync(dirname(db));
+    writeFileSync(`${db}.docker-context`, 'default\n');
+    writeFileSync(join(w.install, 'data', 'hatchabot.sqlite.docker-context'), 'desktop-linux\n');
+    writeFileSync(join(w.install, '.env'), `HATCHABOT_DB=${db}\n`);
+    expect(w.run().status).toBe(0);
+    expect(w.daemons()).toEqual(new Set(['default']));
+    const app = onTwoDockers();
+    writeFileSync(join(app.install, 'data', 'hatchabot.sqlite.docker-context'), 'default\n');
+    expect(app.run({ DOCKER_CONTEXT: 'desktop-linux', HATCHABOT_DRILL_TRIGGER: 'app' }).status).toBe(0);
+    expect(app.daemons()).toEqual(new Set(['desktop-linux']));
+  });
+
+  it('a record naming a context the client no longer has is said, and the drill goes on with the current one', () => {
+    const w = onTwoDockers();
+    const record = join(w.install, 'data', 'hatchabot.sqlite.docker-context');
+    writeFileSync(record, 'made-up-removed\n');
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain(`⚠ The docker context "made-up-removed" Hatchabot's service runs its agents on (${record}) is not in the docker client now (context "made-up-removed": context not found: fixture): this run goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept, for when it is back.`);
+    expect(w.daemons()).toEqual(new Set(['desktop-linux']));
+  });
+});
+
 describe('the drill lock', () => {
   it('two drills that find the same dead drill\'s lock: exactly one takes it over (HB-0347)', async () => {
     const root = tmp('hb-drilllock-');

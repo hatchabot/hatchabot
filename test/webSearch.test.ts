@@ -4,12 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { registerRoutes } from '../src/api/routes.js';
+import { scriptEnv } from './helpers/scriptEnv.js';
+import { testWorld } from './helpers/testWorld.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
 import { applySearchScript, createSearchWatch, ownSearchKeys, probeBrave, probeDuckDuckGo, readAgentSearchTest, readWebSearch, searchProviderFor, GATEWAY_SEARCH_SCRIPT, gatewaySearchShell, readGatewaySearchTest } from '../src/orchestrator/settings/webSearch.js';
 import { DDG_TURNED_AWAY, duckDuckGoTurnedAway } from '../src/domain/searchAdvice.js';
 import { urlHost } from './helpers/urlHost.js';
@@ -361,8 +358,9 @@ describe('the script that moves a running agent', () => {
     try {
       const r = spawnSync('/bin/bash', ['-s'], {
         input: script.replaceAll('/home/node/.openclaw/openclaw.json', join(home, 'openclaw.json')),
-        env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, ...opts.env }, encoding: 'utf8',
+        cwd: home, env: scriptEnv(home, bin, { TMPDIR: home, ...opts.env }), encoding: 'utf8', timeout: 10_000,
       });
+      if (r.error) throw r.error;
       return { code: r.status, out: r.stdout.trim(), err: r.stderr, cli: existsSync(calls) ? readFileSync(calls, 'utf8').trim() : '' };
     } finally { rmSync(home, { recursive: true, force: true }); }
   }
@@ -813,12 +811,10 @@ describe('reading an agent\'s test', () => {
 
 describe('the routes', () => {
   async function app(fetchImpl: typeof fetch) {
-    const store = new Store(new Database(':memory:'));
+    const { store, secrets, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-    const map = new Map<string, string>([['media/brave-api-key', 'made-up']]);
-    const secrets = { async put(r: string, v: string) { map.set(r, v); }, async get(r: string) { const v = map.get(r); if (v === undefined) throw new Error('none'); return v; }, async delete(r: string) { map.delete(r); } };
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } }, searchFetch: fetchImpl } as never);
+    await secrets.put('media/brave-api-key', 'made-up');
+    await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, searchFetch: fetchImpl });
     return f;
   }
   const as = (who: string) => ({ 'x-hatchabot-owner': who });
@@ -883,15 +879,15 @@ describe("the search asked of the agent's running gateway (HB-1598)", () => {
   });
 
   /** The script itself, against a stand-in gateway on loopback: a temp HOME with a made-up secret, nothing of the machine's. */
-  async function runScript(answer: (body: any, auth: string | undefined) => { status: number; json: unknown }, opts: { down?: boolean; token?: string } = {}) {
+  async function runScript(answer?: (body: any, auth: string | undefined) => { status: number; json: unknown }) {
     const { createServer } = await import('node:http');
     const { spawn } = await import('node:child_process');
-    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const home = mkdtempSync(join(tmpdir(), 'hb-searchtest-'));
     const seen: Array<{ url: string; auth?: string; body: any }> = [];
-    const server = createServer((req, res) => {
+    const server = answer && createServer((req, res) => {
       let raw = '';
       req.on('data', (c) => { raw += c; });
       req.on('end', () => {
@@ -901,19 +897,34 @@ describe("the search asked of the agent's running gateway (HB-1598)", () => {
         res.writeHead(a.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.json));
       });
     });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    const port = (server.address() as { port: number }).port;
-    if (opts.down) await new Promise((r) => server.close(r));
     try {
+      if (server) await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+      const address = server?.address();
+      const port = address && typeof address === 'object' ? String(address.port) : '65536';
+      const fetchRecord = join(home, 'fetch-url');
+      const script = server ? GATEWAY_SEARCH_SCRIPT : `
+        globalThis.fetch = async (url) => {
+          require('node:fs').writeFileSync(${JSON.stringify(fetchRecord)}, url);
+          throw new TypeError('gateway down', { cause: { code: 'ECONNREFUSED' } });
+        };
+      ` + GATEWAY_SEARCH_SCRIPT;
       mkdirSync(join(home, '.openclaw'));
-      writeFileSync(join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ gateway: { auth: { mode: 'token', token: opts.token ?? 'made-up-gateway-secret' } } }));
-      const child = spawn(process.execPath, ['--no-warnings', '-e', GATEWAY_SEARCH_SCRIPT], { env: { HOME: home, PATH: '', SLUG: 'meal-planner', GW_PORT: String(port) } });
+      writeFileSync(join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ gateway: { auth: { mode: 'token', token: 'made-up-gateway-secret' } } }));
+      const child = spawn(process.execPath, ['--no-warnings', '-e', script], {
+        cwd: home, env: { HOME: home, PATH: '', TMPDIR: home, SLUG: 'meal-planner', GW_PORT: port },
+      });
       let stdout = '', stderr = '';
       child.stdout.on('data', (c) => { stdout += c; }); child.stderr.on('data', (c) => { stderr += c; });
-      const code = await new Promise<number>((r) => child.on('close', (c) => r(c ?? -1)));
-      return { code, stdout, stderr, seen };
+      const code = await new Promise<number>((resolve, reject) => {
+        child.once('error', reject).once('close', (status, signal) => {
+          if (status === null) reject(new Error(`Search child stopped by ${signal}: ${stderr}`));
+          else resolve(status);
+        });
+      });
+      const refusedUrl = existsSync(fetchRecord) ? readFileSync(fetchRecord, 'utf8') : undefined;
+      return { code, stdout, stderr, seen, refusedUrl };
     } finally {
-      if (!opts.down) await new Promise((r) => server.close(r));
+      if (server?.listening) await new Promise((resolve) => server.close(resolve));
       rmSync(home, { recursive: true, force: true });
     }
   }
@@ -936,10 +947,13 @@ describe("the search asked of the agent's running gateway (HB-1598)", () => {
     const textOnly = await runScript(() => ({ status: 200, json: { ok: true, result: { content: [{ type: 'text', text: JSON.stringify({ error: 'missing_brave_api_key', message: 'web_search needs a Brave API key' }) }] } } }));
     expect(readGatewaySearchTest(textOnly, true)).toMatchObject({ ok: false, why: 'key' });
   });
-  it('a gateway that is not listening is said as that, and one with no tool route is left to a new process', async () => {
-    const down = await runScript(() => ({ status: 200, json: {} }), { down: true });
-    expect(down.code).toBe(22);
+  it('reports that the gateway is down when fetch refuses the connection', async () => {
+    const down = await runScript();
+    expect(down.code, down.stderr).toBe(22);
+    expect(down.refusedUrl).toBe('http://127.0.0.1:65536/tools/invoke');
     expect(readGatewaySearchTest(down)).toMatchObject({ ok: false, why: 'gateway' });
+  });
+  it('leaves a gateway with no tool route to a new process', async () => {
     const old = await runScript(() => ({ status: 404, json: { error: 'not found' } }));
     expect(old.code).toBe(0);
     expect(readGatewaySearchTest(old)).toBeUndefined();

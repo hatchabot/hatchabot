@@ -3,7 +3,7 @@
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: agentChannelLinks, chanIcon, editGroupName, httpsUrl, pendingTodoName, renderV2, retireMadeTodos,
-   V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP, V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2Find,
+   V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP, V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2DockerHeld, v2Find,
    v2IconHTML, v2LoadCosts, v2LoadRecent, v2Mine, v2Money, v2PlaceInGroup, v2Sort, v2Status, v2View, v2ViewKey */
 
 // ---- the home screen (v2) -----------------------------------------------------
@@ -24,6 +24,8 @@ function v2ColorFor(name) {
 const V2_ARCHIVE = '__archived__', V2_NEW_GROUP = '__new__';
 const v2Mine = (a) => (a.role ? a.role === 'owner' : true);
 const v2Find = (id) => agents.find(x => x.id === id);
+/** Held while Hatchabot's Docker has none of this machine's agents (HB-1733): Start and Retry are refused, "Rebuild here, empty" offered. */
+const v2DockerHeld = (a) => !!a.dockerHold && !a.dockerHold.emptyHere;
 
 /** One status per agent, for the ring, the badge and the tooltip — never colour alone. */
 function v2Status(a) {
@@ -986,11 +988,13 @@ function v2MenuItems(a) {
   const id = a.id, n = a.name, run = a.state === 'RUNNING', built = !!a.runtimeRef;
   const items = [['Open', () => v2Open(id)], ['Settings', () => openV2Agent(id)]];
   if (a.state === 'ARCHIVED') items.push(['Restore…', () => restoreAgent(id, n)]);
-  if (a.state === 'STOPPED' && a.hibernatedAt) items.push(['Wake', () => act(id, 'wake')]);
-  if (a.state === 'STOPPED' && !a.hibernatedAt) items.push(['Start', () => act(id, 'start')]);
-  if (a.state === 'FAILED') items.push(['Retry', () => act(id, 'provision')]);
+  // No Wake with any hold, "Rebuild here, empty" chosen too: the server wakes none (HB-1733 review 2); Rebuild makes it.
+  if (a.state === 'STOPPED' && a.hibernatedAt && !a.dockerHold) items.push(['Wake', () => act(id, 'wake')]);
+  if (a.state === 'STOPPED' && !a.hibernatedAt && !v2DockerHeld(a)) items.push(['Start', () => act(id, 'start')]);
+  if (a.state === 'FAILED' && !v2DockerHeld(a)) items.push(['Retry', () => act(id, 'provision')]);
   if (run) items.push(['Stop', () => act(id, 'stop')]);
-  if ((run || a.state === 'STOPPED') && built) items.push(['Rebuild', () => rebuild(id)]);
+  if ((run || a.state === 'STOPPED') && built && !v2DockerHeld(a)) items.push(['Rebuild', () => rebuild(id)]);
+  if (v2DockerHeld(a)) items.push(['Rebuild here, empty…', () => rebuildEmptyHere(id, n)]);
   if (['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving) items.push(['Archive…', () => archiveAgent(id, n, a.state)]);
   items.push(['Delete…', () => del(id, n), 'v2menudanger']);
   return items;
@@ -1077,7 +1081,8 @@ function v2Open(id) {
   // Asleep: its tile says opening it wakes it, so opening it does — the
   // console wakes it first and says so ("Waking it up — about a minute…").
   // It used to open the settings sheet and wake nothing (2026-09-30).
-  const asleep = a.hibernatedAt && a.state === 'STOPPED' && st.cls === 'stopped'; // not when something waits on you
+  // Nor one held while Hatchabot's Docker has none of this machine's agents, "Rebuild here, empty" chosen or not (HB-1733 review 2): its page says why.
+  const asleep = a.hibernatedAt && a.state === 'STOPPED' && st.cls === 'stopped' && !a.dockerHold; // not when something waits on you
   if (asleep && a.hasGateway && !a.opsDrift && window.isSecureContext) return openGateway(a.id, a.slug);
   if (asleep && !a.opsDrift) { // no console on plain http: wake it anyway, and show its settings
     toast(`Waking ${a.name} up — about a minute…`, 8000);

@@ -6,20 +6,11 @@ import { beginOperation, newBootForTests } from '../src/orchestrator/coordinatio
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { viaGlobalFetch, makeWorld, seedRunningAgent, as } from './support/world.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
 const PEER = { id: 'peer1', name: 'Desktop', url: 'http://desktop:8080', secretRef: 'peer/tok' };
@@ -58,7 +49,7 @@ async function world() {
   await provider.start(runtimeRef);
   store.setAgentState('a1', 'RUNNING');
   provider.stateStore.set(runtimeRef, Buffer.from('memory'));
-  return { store, secrets, provider, deps: { store, secrets, provider, channel: channelStub, sleep: async () => {}, peerFetch: viaGlobalFetch } };
+  return { store, secrets, provider, deps: { store, operations: quietOperations(store), secrets, provider, channel: channelStub, sleep: async () => {}, peerFetch: viaGlobalFetch } };
 }
 
 /** Stub the peer's HTTP surface. */
@@ -160,6 +151,34 @@ describe('migrateAgent', () => {
     expect(w.store.getAgent('a1')!.state).toBe('STOPPED');
     // and it still exists — deleting it is the owner's decision
     expect(w.store.getAgent('a1')).toBeTruthy();
+  });
+
+  it('keeps the shared preview on the receiving machine after the last declaration was removed', async () => {
+    const src = await world();
+    const dst = await makeWorld('importer');
+    const original = 'Tends {{folder}}';
+    src.store.setAgentPersona('a1', original);
+    src.store.setAgentParameters('a1', [{ key: 'folder', label: 'Folder', type: 'text', required: true, target: 'soul' }]);
+    src.store.setAgentParamState('a1', { folder: 'private seedlings' }, { persona: original }, original);
+    src.store.setAgentPersona('a1', 'Tends private seedlings');
+    src.store.setAgentParameters('a1', null);
+    try {
+      const moved = await migrateAgent({ opsDoor: NO_OPS_DOOR, ...src.deps, peerFetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/preflight')) return Response.json({ ok: true, reasons: [] });
+        if (path !== '/v1/agents/restore' || !(init?.body instanceof Uint8Array)) throw new Error('Unexpected fixture request');
+        const res = await dst.f.inject({ method: 'POST', url: path, headers: { ...init.headers, ...as('importer') }, payload: Buffer.from(init.body) });
+        return new Response(res.body, { status: res.statusCode });
+      } }, 'a1', PEER);
+      const id = moved.remoteAgentId!;
+      dst.store.insertMembership({ id: 'reader-seat', agentId: id, userId: 'reader', role: 'user', status: 'active' });
+      for (const url of ['/v1/agents', '/v1/agents/' + id]) {
+        const res = await dst.f.inject({ url, headers: as('reader') });
+        expect(res.statusCode, res.body).toBe(200);
+        expect((Array.isArray(res.json()) ? res.json()[0] : res.json()).persona).toBe('Tends …');
+        expect(res.body).not.toContain('private seedlings');
+      }
+    } finally { await dst.f.close(); }
   });
 
   it('refuses before touching anything when preflight says no', async () => {
@@ -665,7 +684,7 @@ describe('issue #19: an empty agent list is not proof the import aborted', () =>
     const gate = new Promise<void>((r) => { release = r; });
     const tags = provider.listImageTags.bind(provider);
     provider.listImageTags = async () => { await gate; return tags(); };
-    const deps = { store, secrets, provider, channel: channelStub, sleep: async () => {} };
+    const deps = { store, operations: quietOperations(store), secrets, provider, channel: channelStub, sleep: async () => {} };
     return { store, provider, deps, release };
   }
 
@@ -754,7 +773,7 @@ describe('issue #19: an empty agent list is not proof the import aborted', () =>
       aiProfileId: 'dp1', hostId: 'dh1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now',
     });
     const r = receiveMove(store, 'move-test-0002', DEST_OWNER);
-    const op = beginOperation(store, 'import', 'd1', { slug: 'test-agent' });
+    const op = beginOperation(quietOperations(store), 'import', 'd1', { slug: 'test-agent' });
     r.operation(op.id);
     expect(moveState(store, 'move-test-0002', DEST_OWNER)).toBe('running');
     op.rolledBack('Import failed.');
@@ -799,13 +818,13 @@ it('stale stopped record is quiesced before migration',async()=>{
   const path=new URL(String(u)).pathname;
   if(path.endsWith('/preflight'))return new Response(JSON.stringify({ok:true,reasons:[]}));
   if(path.endsWith('/restore')){
-   const a=await importAgent({store:dst.store,secrets:dst.secrets,provider:dst.provider,channel:dst.channel,sleep:async()=>{}},Buffer.from(init!.body as Uint8Array),{ownerId:dst.owner});
+   const a=await importAgent({store:dst.store,operations:quietOperations(dst.store), opsDoor: NO_OPS_DOOR,secrets:dst.secrets,provider:dst.provider,channel:dst.channel,sleep:async()=>{}},Buffer.from(init!.body as Uint8Array),{ownerId:dst.owner});
    targetRef=a.runtimeRef!;return new Response(JSON.stringify(a));
   }
   throw new Error('unexpected fixture request');
  });
  try {
-  await migrateAgent({store:src.store,secrets:src.secrets,provider:src.provider,channel:src.channel,sleep:async()=>{},peerFetch:viaGlobalFetch},id,{id:'fixture-peer',name:'Fixture peer',url:'http://fixture.invalid',secretRef:'fixture-peer'});
+  await migrateAgent({store:src.store,operations:quietOperations(src.store), opsDoor: NO_OPS_DOOR,secrets:src.secrets,provider:src.provider,channel:src.channel,sleep:async()=>{},peerFetch:viaGlobalFetch},id,{id:'fixture-peer',name:'Fixture peer',url:'http://fixture.invalid',secretRef:'fixture-peer'});
   expect(src.store.getAgent(id)!.migratedTo).toBeTruthy();
   expect(await src.provider.status(ref)).toMatchObject({phase:'stopped'});
   expect(await dst.provider.status(targetRef)).toMatchObject({phase:'running'});
@@ -837,7 +856,7 @@ it('failed destination cleanup holds a migration and keeps both identities until
     throw new Error('unexpected fixture request');
   });
   try {
-    await expect(migrateAgent({ store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel, sleep: async () => {}, peerFetch: viaGlobalFetch }, id,
+    await expect(migrateAgent({ store: src.store, operations: quietOperations(src.store), opsDoor: NO_OPS_DOOR, secrets: src.secrets, provider: src.provider, channel: src.channel, sleep: async () => {}, peerFetch: viaGlobalFetch }, id,
       { id: 'fixture-peer', name: 'Fixture peer', url: 'http://fixture.invalid', secretRef: 'fixture-peer' })).rejects.toThrow();
     expect(restoreCode).toBe(503);
     expect(await src.provider.status(ref)).toMatchObject({ phase: 'stopped' });

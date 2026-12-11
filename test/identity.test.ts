@@ -3,7 +3,8 @@ import { generateKeyPairSync, createSign } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { IdentityVerifier, IdentityError, IdentityUnavailableError, principalFor } from '../src/api/signIn/identity.js';
 import { installErrorHandler } from '../src/api/errorHandler.js';
-import { _resetLoginThrottle, registerAuth, sessionTtlMs } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle, sessionTtlMs } from '../src/api/signIn/auth.js';
 import { publicApp } from './helpers/publicApp.js';
 import { principalOf } from '../src/api/principal.js';
 import { Store } from '../src/store/store.js';
@@ -143,7 +144,7 @@ describe('IdentityVerifier', () => {
 describe('identity auth mode', () => {
   async function app() {
     const f = Fastify();
-    await registerAuth(f, {
+    await registerInstallSignIn(f, {
       secret: Buffer.alloc(32, 3),
       mode: 'identity',
       verifier: verifier(),
@@ -194,14 +195,14 @@ describe('identity auth mode', () => {
     // (2026-09-24). The cookie decides console requests; other paths still
     // judge a bearer as before.
     const f = await app();
-    f.get('/v1/agents/:id/ui/*', async (req) => principalOf(req));
+    f.get('/v1/agents/:id/console-ui/*', async (req) => principalOf(req));
     const login = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: makeToken() } });
     const cookie = `hatchabot_session=${login.cookies[0]!.value}`;
-    const icon = await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/__openclaw__/workspace-icon/x', headers: { cookie, authorization: 'Bearer gateway-token-of-the-agent' } });
+    const icon = await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/__openclaw__/workspace-icon/x', headers: { cookie, authorization: 'Bearer gateway-token-of-the-agent' } });
     expect(icon.statusCode).toBe(200);
     expect(icon.json()).toMatchObject({ ownerId: 'user-uid-abc' });
     // No cookie: still refused (the bearer is the gateway's business, not a session).
-    expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/ui/__openclaw__/workspace-icon/x', headers: { authorization: 'Bearer gateway-token-of-the-agent' } })).statusCode).toBe(401);
+    expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/console-ui/__openclaw__/workspace-icon/x', headers: { authorization: 'Bearer gateway-token-of-the-agent' } })).statusCode).toBe(401);
     // Off the console, a bad bearer is refused even with a cookie, as before.
     expect((await f.inject({ method: 'GET', url: '/v1/whoami', headers: { cookie, authorization: 'Bearer not-an-id-token' } })).statusCode).toBe(401);
   });
@@ -256,7 +257,7 @@ describe('identity auth mode', () => {
     });
 
     const f = Fastify();
-    await registerAuth(f, {
+    await registerInstallSignIn(f, {
       secret: Buffer.alloc(32, 3),
       mode: 'identity',
       verifier: verifier(),
@@ -316,7 +317,7 @@ describe('identity verification with malformed input and slow certificates (HB-0
   it('refuses non-string tokens, non-object JSON and inherited certificate names through the real session route', async () => {
     const f = Fastify();
     installErrorHandler(f);
-    await registerAuth(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifier() });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifier() });
     const header = { alg: 'RS256', kid: 'kid-1' };
     const payload = JSON.parse(Buffer.from(makeToken().split('.')[1]!, 'base64url').toString());
     try {
@@ -332,7 +333,7 @@ describe('identity verification with malformed input and slow certificates (HB-0
   it('reads a body that is not an object as without a token, as the cast did (HB-0814)', async () => {
     const f = Fastify();
     installErrorHandler(f);
-    await registerAuth(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifier() });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifier() });
     try {
       for (const payload of [[makeToken()], 'a sign-in token', 7]) {
         _resetLoginThrottle();
@@ -429,7 +430,7 @@ describe('a Google outage is not a failed sign-in (HB-0424)', () => {
   const session = (f: FastifyInstance, idToken: string) => f.inject({ method: 'POST', url: '/v1/session', payload: { idToken } });
   const appWith = async (verifierNow: IdentityVerifier) => {
     const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifierNow });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 3), mode: 'identity', verifier: verifierNow });
     return f;
   };
 
@@ -487,8 +488,8 @@ describe('a Google outage is not a failed sign-in (HB-0424)', () => {
       h.store.recordAccount('user-owner', 'made-up-owner@example.com');
       h.store.insertSecondFactor({ id: 'f', ownerId: 'user-owner', kind: 'totp', data: 'sealed' });
       h.store.recordAccount('user-uid-abc');
-      await h.app.publicAccess!.evaluate();
-      expect(h.app.publicAccess!.status().failing).toEqual([]);
+      await h.sessions.publicAccess.evaluate();
+      expect(h.sessions.publicAccess.status().failing).toEqual([]);
       for (let i = 0; i < LIMIT * 2; i++) {
         if (i % 3 === 0) outage.clock += 61_000;
         const r = await h.pub('/v1/session', { body: { idToken: makeToken() } });
@@ -516,9 +517,9 @@ async function identityApp(token: Record<string, unknown>) {
   const store = new Store(new Database(':memory:'));
   const verifier = { verify: async () => ({ sub: 'g-someone', email: 'someone@example.com', expMs: Date.now() + 3_600_000, ...token }) };
   const f = Fastify();
-  await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+  const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
   f.get('/v1/whoami', async (req) => principalOf(req));
-  return f;
+  return { f, sessions };
 }
 
 beforeEach(() => _resetLoginThrottle());
@@ -528,20 +529,20 @@ afterEach(() => { delete process.env.HATCHABOT_ALLOWED_EMAILS; delete process.en
 describe('Google sign-in', () => {
   it('an unverified email gets its 401 and no session cookie', async () => {
     process.env.HATCHABOT_ALLOWED_EMAILS = 'someone@example.com';
-    const f = await identityApp({ emailVerified: false });
+    const { f } = await identityApp({ emailVerified: false });
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
     expect(s.statusCode).toBe(401);
     expect(s.headers['set-cookie']).toBeUndefined();
   });
 
   it('a session cookie carries the signed-in email to the principal', async () => {
-    const f = await identityApp({ emailVerified: true });
+    const { f, sessions } = await identityApp({ emailVerified: true });
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
     expect(s.statusCode).toBe(200);
     const cookie = cookieOf(s);
     const me = await f.inject({ method: 'GET', url: '/v1/whoami', headers: { cookie } });
     expect(me.json()).toMatchObject({ ownerId: 'user-g-someone', email: 'someone@example.com' });
-    expect((f as any).principalFromCookieHeader(cookie)?.email).toBe('someone@example.com');
+    expect(sessions.principalFromCookieHeader(cookie, false)?.email).toBe('someone@example.com');
   });
 
   it('an empty or mistyped HATCHABOT_SESSION_DAYS still gives a 14-day session', async () => {
@@ -552,7 +553,7 @@ describe('Google sign-in', () => {
     expect(sessionTtlMs('0')).toBe(14 * day);
     expect(sessionTtlMs('3')).toBe(3 * day);
     process.env.HATCHABOT_SESSION_DAYS = '';
-    const f = await identityApp({ emailVerified: true });
+    const { f } = await identityApp({ emailVerified: true });
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
     const maxAge = Number(/Max-Age=(\d+)/i.exec(String(s.headers['set-cookie']))?.[1]);
     expect(maxAge).toBeGreaterThan(13 * 24 * 3600);

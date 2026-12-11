@@ -1,13 +1,14 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, beforeEach } from 'vitest';
-import { registerAuth, _resetLoginThrottle } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { Store } from '../src/store/store.js';
 import Database from 'better-sqlite3';
 import { viaServe } from './helpers/viaServe.js';
 
 async function app(password = 'pw') {
   const f = Fastify();
-  await registerAuth(f, { password, secret: Buffer.alloc(32, 7), mode: 'password' });
+  await registerInstallSignIn(f, { password, secret: Buffer.alloc(32, 7), mode: 'password' });
   f.get('/v1/x', async () => ({ ok: true }));
   await f.ready();
   return f;
@@ -33,7 +34,7 @@ describe('login throttle', () => {
   async function accounts() {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
     await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'robin', password: 'correct-horse' } });
     return f;
   }

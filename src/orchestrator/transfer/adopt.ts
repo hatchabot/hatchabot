@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, statSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -10,9 +11,11 @@ import { openclawConfigPath } from './openclawImport.js';
 import { openclawConfigAgents, openclawUserPath } from '../../openclaw/configWriter.js';
 import { RUNTIME_STATE_FILES } from '../files/agentFiles.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
-import { beginOperation, handleFor, oweStart, rethrowIfCrash, type OpHandle, type StartAfter } from '../coordination/operations.js';
+import { beginOperation, handleFor, oweStart, rethrowIfCrash, type OperationRecorder, type OpHandle, type StartAfter } from '../coordination/operations.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { openclawAgentEntryForWorkspace } from './cronImport.js';
+
+export { botPollState, POLL_STATE_DEADLINE_MS, type PollState } from './botPollState.js';
 
 /**
  * Adopt an OpenClaw agent that already exists on this machine — one you built
@@ -201,7 +204,7 @@ export async function packWorkspace(preview: Pick<WorkspacePreview, 'path' | 'fi
   const before = changed();
   if (before) throw moved(before);
   const tarball = await new Promise<Buffer>((done, fail) => {
-    const tar = spawn('tar', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const tar = spawn('tar', args, { env: serviceEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
     const out: Buffer[] = [];
     let size = 0;
     let err = '';
@@ -262,7 +265,7 @@ async function applyWorkspaceInner(
   // cut off in the copy — a failure, or a restart — is held, and Start waits
   // for the owner's choice (resumeAdoptWorkspace). In memory only, a restart
   // there left a half-copied workspace that started as if whole (HB-0980).
-  const op = beginOperation(store, 'adopt-workspace', agentId, { from: preview.path, wasRunning });
+  const op = beginOperation(deps.operations, 'adopt-workspace', agentId, { from: preview.path, wasRunning });
   try {
     await copyIn({ store, provider, log }, op, agentId, preview, tar, wasRunning, false);
   } catch (err) {
@@ -410,6 +413,8 @@ function holdCutOff(op: OpHandle, from: string, how: string): string {
 
 export interface AdoptResumeDeps {
   store: Store;
+  /** Who records the adopt's operation (its row and its journal lines). */
+  operations: OperationRecorder;
   provider: RuntimeProvider;
   log?: (event: string, detail: Record<string, unknown>) => void;
 }
@@ -453,7 +458,7 @@ function oweRepoint(store: Store, agentId: string, from: string): void {
  * left: finished.
  */
 export async function resumeAdoptWorkspace(deps: AdoptResumeDeps, opId: string): Promise<StartAfter | void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { from?: string; wasRunning?: boolean };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
@@ -487,7 +492,7 @@ export async function resumeAdoptWorkspace(deps: AdoptResumeDeps, opId: string):
  * goes; one stopped before the adopt stays stopped (Keep it as it is).
  */
 export async function recoverAdoptWorkspace(deps: AdoptResumeDeps, opId: string, action: string): Promise<StartAfter | void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { from?: string; wasRunning?: boolean };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
@@ -606,52 +611,4 @@ export function findExistingBot(
     enabledInSource: account.enabled !== false,
     channelOffInSource: cfg.channels?.telegram?.enabled === false,
   };
-}
-
-/**
- * Ask Telegram itself whether anyone else is polling this bot.
- *
- * Three-state on purpose: "couldn't reach Telegram" is not "nobody is polling",
- * and neither is "nobody answered in the split second we asked".
- *
- * This is the only authoritative answer: getUpdates replies 409 when another
- * process holds the poll, whatever manages that process. It matters most for
- * reuse, where the old instance is usually still running — and two pollers on
- * one token is not a clean failure, it is messages vanishing at random into
- * whichever copy won the race.
- *
- * No offset: that returns the waiting updates and confirms none of them. A
- * negative offset — what this used to send — tells Telegram to FORGET every
- * update before it, so a census or an inspect of a stopped or sleeping
- * agent's bot deleted the messages queued for it (night review, 2026-09-27).
- */
-export type PollState = 'busy' | 'quiet' | 'unknown';
-
-/** How long a look at a bot's poll may take (botPollState). A bot hand-over's post waits this before its token check (HB-1427). */
-export const POLL_STATE_DEADLINE_MS = 5000;
-
-/**
- * NOTE ON WHAT THIS CAN PROVE: 'quiet' is not 'safe'. Telegram answers 409 only
- * when a getUpdates call is in flight at that instant, so a poller resting
- * between long-polls is indistinguishable from no poller at all — verified
- * against a bot the running instance owned, which answered ok:true. Use this to
- * CONFIRM a conflict, never to clear one; `enabledInSource` is the deterministic
- * signal.
- */
-export async function botPollState(
-  botToken: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<PollState> {
-  try {
-    const res = await fetchImpl(
-      `https://api.telegram.org/bot${botToken}/getUpdates?limit=1&timeout=0`,
-      { signal: AbortSignal.timeout(POLL_STATE_DEADLINE_MS) },
-    );
-    if (res.status === 409) return 'busy';
-    const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error_code?: number };
-    if (body.error_code === 409) return 'busy';
-    return body.ok ? 'quiet' : 'unknown';
-  } catch {
-    return 'unknown';
-  }
 }

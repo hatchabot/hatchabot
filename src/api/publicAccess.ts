@@ -1,3 +1,8 @@
+import { bindLiveSettings } from '../config/liveSettings.js';
+import { switchErrorCode } from '../ops/publicIntent.js';
+import { envSettings } from '../config/envCatalog.js';
+import { closeHttpListener } from './appShutdown.js';
+import { currentShutdown, servicePass } from '../util/appShutdown.js';
 import { routedPath } from './routedPath.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -7,8 +12,9 @@ import { addressBucket, approximateSource, isPublic, markPublicSocket, publicCli
 import { guestMay, publicRuleFor, type PublicRule } from './publicRoutes.js';
 import { cookieFromHeader, readSessionCookie, sessionValue } from './signIn/sessionCookie.js';
 import { safeEqual } from '../util/safeEqual.js';
-import type { ConsoleSocketsApi } from '../orchestrator/console/consoleSockets.js';
-import { adminAccounts, evaluateSafeguards, failingSafeguards, hostOf, publicConfig, usableFactors, type PublicConfig, type SafeguardCheck } from './safeguards.js';
+import type { createConsoleSessionEvents } from './console/consoleSessionEvents.js';
+import type { PrincipalFromCookieHeader } from './principal.js';
+import { adminAccounts, evaluateSafeguards, failingSafeguards, hostOf, publicConfig as readPublicConfig, usableFactors, type PublicConfig, type SafeguardCheck } from './safeguards.js';
 import { proxyPort } from './proxyListener.js';
 
 /**
@@ -58,7 +64,12 @@ export const FACTOR_COOKIE = '__Host-hatchabot_factor';
 export const DEVICE_COOKIE = '__Host-hatchabot_device';
 const cookieOpts = { httpOnly: true, sameSite: 'strict' as const, path: '/', secure: true };
 
+export type PublicFailureBurst = (req: FastifyRequest, key: string, until: number) => void;
+
 export interface PublicAccessOptions {
+  record: ReturnType<typeof createPublicAccessRecord>['record'];
+  consoleEvents: ReturnType<typeof createConsoleSessionEvents>;
+  mainPort?: () => number;
   store?: Store;
   secret: Buffer;
   mode: 'password' | 'accounts' | 'identity';
@@ -112,8 +123,9 @@ export interface PublicAccessApi {
   evaluate(): Promise<SafeguardCheck[]>;
   setProbes(p: Partial<PublicProbes>): void;
   /** Open (or close) the public listener to match the configuration. */
-  syncListener(): Promise<{ listening: boolean; error?: string }>;
-  stopListener(): Promise<void>;
+  syncListener(port?: 0): Promise<{ listening: boolean; port?: number; error?: string }>;
+  suspendAdmission(): void;
+  stopListener(answering?: import('node:net').Socket): Promise<void>;
   /** A session was handed out (sessionCookie.ts): at the public address, hand out the pass with it. */
   sessionMinted(req: FastifyRequest, reply: FastifyReply, sessionValue: string): void;
   /**
@@ -122,8 +134,6 @@ export interface PublicAccessApi {
    * pass cookie is left as it is unless `anyway` (HB-0957).
    */
   sessionCleared(req: FastifyRequest, reply: FastifyReply, anyway?: boolean): boolean;
-  /** A public failure bucket filled (auth.ts): put it on the record. */
-  failureBurst(req: FastifyRequest, key: string, until: number): void;
   /** The second factor was just given by the signed-in person: note it on their public pass. */
   secondFactorPassed(req: FastifyRequest, reply: FastifyReply): void;
   /**
@@ -180,17 +190,13 @@ export interface PublicAccessApi {
   rpId(): string | undefined;
   /** Every https origin this Hatchabot is opened at on that host. */
   origins(): string[];
-  afterSignIn(): void;
+  afterSignIn(principalFromCookieHeader: PrincipalFromCookieHeader): void;
+  subscribeConsoles: PublicAccessOptions['consoleEvents']['subscribe'];
   throttle: PublicAccessOptions['throttle'];
   secret: Buffer;
 }
 
 declare module 'fastify' {
-  interface FastifyInstance {
-    publicAccess?: PublicAccessApi;
-    /** The open console sockets (routes.ts registers it with the console proxy). */
-    consoleSockets?: ConsoleSocketsApi;
-  }
   interface FastifyRequest {
     /** Set by the gate for public requests: the rule that classified this route. */
     publicRule?: PublicRule;
@@ -237,7 +243,7 @@ export function publicCsp(mode: string): string {
   ].join('; ');
 }
 
-const CONSOLE_PATH = /^\/v1\/agents\/[^/]+\/ui(\/|$|\?)/;
+const CONSOLE_PATH = /^\/v1\/agents\/[^/]+\/(?:ui|console-ui)(\/|$|\?)/;
 /** The largest body read from someone who has not finished signing in (a passkey answer is a few kilobytes). */
 const PRE_SIGNIN_BODY_MAX = 256 * 1024;
 /**
@@ -282,8 +288,28 @@ const NOTICE_DAILY_ALL = 100;
 const NOT_SERVING = 'Public access to this Hatchabot is paused. Open it at its private address.';
 const NOT_HERE = 'This is not available at the public address. Open Hatchabot at its private address for it.';
 
+export function createPublicAccessRecord(log: FastifyInstance['log'], store: Store | undefined) {
+  const record = (kind: string, ownerId: string | undefined, detail: Record<string, unknown>): void => {
+    try { store?.recordSecurity(kind, ownerId, detail); } catch (err) { log.error({ err: String(err), kind }, 'public.record_failed'); }
+    log.warn({ ownerId, ...detail }, kind);
+  };
+
+  const failureBurst: PublicFailureBurst = (req, key, until) => {
+    // Anchored, and any text: a name with a line break in it was put on the record as an address (HB-1389 review).
+    const account = /^(?:(?:link|2fa):)?pub:user:([\s\S]+)$/.exec(key)?.[1];
+    record('public.failure_burst', undefined, {
+      bucket: /^(?:(?:link|2fa):)?pub:all$/.test(key) ? 'all public sign-ins' : account ? `account ${account}` : `address ${approximateSource(publicClientAddress(req))}`,
+      lockedUntil: new Date(until).toISOString(),
+      path: routedPath(req.url),
+    });
+  };
+  return { record, failureBurst };
+}
+
 export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOptions): PublicAccessApi {
-  const { store, secret } = opts;
+  const publicConfig = bindLiveSettings(readPublicConfig);
+  const shutdown = currentShutdown();
+  const { store, secret, record } = opts;
   const sign = (body: string): string => createHmac('sha256', secret).update(`public-pass:${body}`).digest('base64url');
 
   let probes: PublicProbes = {
@@ -301,7 +327,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   let server: Server | undefined;
   let timer: NodeJS.Timeout | undefined;
 
-  const mainPort = (): number => Number(process.env.PORT ?? 8080) || 8080;
+  const mainPort = opts.mainPort ?? envSettings.appPort.read;
 
   const rpId = (): string | undefined => hostOf(publicConfig().url) ?? hostOf(probes.appUrl()) ?? hostOf(process.env.HATCHABOT_PUBLIC_URL);
   const origins = (): string[] => {
@@ -334,7 +360,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
 
   const evaluate = async (): Promise<SafeguardCheck[]> => {
     const [autoUpgrade, funnelOnPrivatePort] = await Promise.all([
-      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Automatic upgrades could not be checked (${String((err as Error)?.message ?? err).slice(0, 80)}).` })),
+      probes.autoUpgrade().catch((err: unknown) => ({ ok: false, why: `Check automatic upgrades (${switchErrorCode(err)}).` })),
       probes.funnelOnPrivatePort(mainPort()).catch(() => undefined),
     ]);
     // Read AFTER the probes answered: a judgement that began while public
@@ -366,7 +392,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     if (!cfg.on) announcedServing = undefined;
     else if (announcedServing !== serving) {
       announcedServing = serving;
-      if (serving) app.log.warn({ url: cfg.url }, 'public.serving');
+      if (serving) { if (server?.listening) app.log.warn({ url: cfg.url }, 'public.serving'); }
       else {
         dropUpgraded(); // open console sockets do not outlive the safeguard
         // Fail closed, and say why: in the log and on the record.
@@ -380,7 +406,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
 
   const status = (): PublicStatus => {
     const cfg = publicConfig();
-    return { on: cfg.on, serving, listening: !!server?.listening, url: cfg.url, port: cfg.port, funnelPort: cfg.funnelPort, checks, failing: failingSafeguards(checks), checkedAt };
+    return { on: cfg.on, serving: serving && !!server?.listening, listening: !!server?.listening, url: cfg.url, port: cfg.port, funnelPort: cfg.funnelPort, checks, failing: failingSafeguards(checks), checkedAt };
   };
 
   // ---- the pass ------------------------------------------------------------
@@ -497,13 +523,13 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
    * replaces it (setPass, clearPass).
    */
   const refreshPass = (req: FastifyRequest, p: Pass): void => { (req as WithRefresh)[PASS_REFRESH] = p; };
-  const writeRefresh = (req: FastifyRequest, reply: FastifyReply): void => {
+  const writeRefresh = (req: FastifyRequest, reply: FastifyReply, principalFromCookieHeader: PrincipalFromCookieHeader): void => {
     const p = (req as WithRefresh)[PASS_REFRESH];
     if (!p) return;
     delete (req as WithRefresh)[PASS_REFRESH];
     if (revoked.has(passName(p))) return;
-    let now: ReturnType<NonNullable<typeof app.principalFromCookieHeader>>;
-    try { now = app.principalFromCookieHeader?.(cookieHeaderOf(req), true); }
+    let now: ReturnType<PrincipalFromCookieHeader>;
+    try { now = principalFromCookieHeader(cookieHeaderOf(req), true); }
     catch (err) {
       // The session could not be read (the database, say): the answer stands, and the next request writes the pass.
       app.log.warn({ err: (err as Error)?.message ?? String(err) }, 'public.pass_refresh_skipped');
@@ -585,7 +611,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
       // and its record written again until it is saved (`unsaved`).
       try { store?.revokePublicPass(name, until); unsaved.delete(name); }
       catch (err) { saved = false; unsaved.set(name, until); app.log.error({ err: String(err) }, 'public.pass_revoke_failed'); }
-      app.consoleSockets?.revalidate();
+      opts.consoleEvents.revalidate();
     }
     if (saved || anyway) clearPass(reply);
     return saved;
@@ -618,21 +644,6 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   };
 
   // ---- the record and the notices -------------------------------------------
-
-  const record = (kind: string, ownerId: string | undefined, detail: Record<string, unknown>): void => {
-    try { store?.recordSecurity(kind, ownerId, detail); } catch (err) { app.log.error({ err: String(err), kind }, 'public.record_failed'); }
-    app.log.warn({ ownerId, ...detail }, kind);
-  };
-
-  const failureBurst = (req: FastifyRequest, key: string, until: number): void => {
-    // Anchored, and any text: a name with a line break in it was put on the record as an address (HB-1389 review).
-    const account = /^(?:(?:link|2fa):)?pub:user:([\s\S]+)$/.exec(key)?.[1];
-    record('public.failure_burst', undefined, {
-      bucket: /^(?:(?:link|2fa):)?pub:all$/.test(key) ? 'all public sign-ins' : account ? `account ${account}` : `address ${approximateSource(publicClientAddress(req))}`,
-      lockedUntil: new Date(until).toISOString(),
-      path: routedPath(req.url),
-    });
-  };
 
   const nameOf = (ownerId: string): string =>
     store?.localAccount(ownerId)?.username ?? store?.emailForOwner(ownerId) ?? ownerId;
@@ -769,8 +780,8 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
 
   // ---- the gate: second half (after the sign-in hook) --------------------------
 
-  const afterSignIn = (): void => {
-    app.addHook('onSend', async (req, reply, payload) => { writeRefresh(req, reply); return payload; });
+  const afterSignIn = (principalFromCookieHeader: PrincipalFromCookieHeader): void => {
+    app.addHook('onSend', async (req, reply, payload) => { writeRefresh(req, reply, principalFromCookieHeader); return payload; });
     app.addHook('onRequest', async (req, reply) => {
       if (!isPublic(req)) return;
       const rule = req.publicRule;
@@ -930,30 +941,40 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     for (const s of upgraded) s.destroy();
     upgraded.clear();
   }
-  const stopListener = async (): Promise<void> => {
+  const suspendAdmission = (): void => { serving = false; dropUpgraded(); };
+  const stopListener = async (drain = false, answering?: import('node:net').Socket): Promise<void> => {
     announcedServing = undefined;
     if (timer) { clearInterval(timer); timer = undefined; }
     const s = server;
     server = undefined;
-    serving = false;
-    dropUpgraded();
+    if (drain && shutdown?.stopping) {
+      if (s) {
+        await closeHttpListener(s, sockets, shutdown);
+        if (!server) serving = false;
+      }
+      return;
+    }
+    suspendAdmission();
     if (!s) return;
-    await new Promise<void>((resolve) => {
-      s.close(() => resolve());
-      for (const sock of sockets) sock.destroy();
-      sockets.clear();
-    });
+    const closed = new Promise<void>(resolve => s.close(() => resolve()));
+    // close() stops listening synchronously. A public Off response owns its socket until it finishes.
+    for (const sock of sockets) if (sock !== answering) sock.destroy();
+    if (!answering) await closed;
   };
 
-  const syncListener = async (): Promise<{ listening: boolean; error?: string }> => {
+  const syncListener = async (port?: 0): ReturnType<PublicAccessApi['syncListener']> => {
     const cfg = publicConfig();
     if (!cfg.on) { await stopListener(); return { listening: false }; }
     await evaluate();
+    if (shutdown?.stopping) return { listening: false };
     if (!timer) {
-      timer = setInterval(() => { saveUnsaved(Date.now(), true); void evaluate().catch((err: unknown) => { serving = false; app.log.error({ err: String(err) }, 'public.evaluate_failed'); }); }, 60_000);
+      timer = setInterval(servicePass(shutdown, async () => {
+        saveUnsaved(Date.now(), true);
+        await evaluate().catch((err: unknown) => { serving = false; app.log.error({ err: String(err) }, 'public.evaluate_failed'); });
+      }), 60_000);
       timer.unref();
     }
-    if (server?.listening) return { listening: true };
+    if (server?.listening) return { listening: true, port: (server.address() as { port: number }).port };
     const s = createServer((req, res) => {
       // An address the router cannot decode is answered by Fastify itself,
       // before any hook: here it would skip the gate. Refuse it first.
@@ -983,27 +1004,29 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
       await new Promise<void>((resolve, reject) => {
         s.once('error', reject);
         // Loopback only: tailscaled is on this machine. Nothing on the LAN or the tailnet can reach this port.
-        s.listen(cfg.port, '127.0.0.1', () => { s.off('error', reject); resolve(); });
+        s.listen(port ?? cfg.port, '127.0.0.1', () => { s.off('error', reject); resolve(); });
       });
     } catch (err) {
       serving = false;
-      const error = `The public listener could not open 127.0.0.1:${cfg.port}: ${String((err as Error)?.message ?? err)}`;
+      const error = `Open public listener (${switchErrorCode(err)})`;
       app.log.error({ port: cfg.port }, error);
       return { listening: false, error };
     }
     server = s;
-    app.log.warn({ port: cfg.port, serving }, 'public.listener_open');
-    return { listening: true };
+    if (shutdown?.stopping) { await stopListener(true); return { listening: false }; }
+    const bound = (s.address() as { port: number }).port;
+    app.log.warn({ port: bound, serving }, 'public.listener_open');
+    return { listening: true, port: bound };
   };
-  app.addHook('onClose', async () => { await stopListener(); });
+  shutdown?.onStop('public listener', () => stopListener(true));
+  app.addHook('onClose', () => stopListener(shutdown?.stopping));
 
   const api: PublicAccessApi = {
-    config: publicConfig, status, evaluate,
+    config: publicConfig, status, evaluate, subscribeConsoles: opts.consoleEvents.subscribe,
     setProbes: (p) => { probes = { ...probes, ...p }; },
-    syncListener, stopListener, sessionMinted, sessionCleared, failureBurst, secondFactorPassed, secondFactorsChanged, secondFactorNeed, secondFactorGiven, hasOwnerRights,
+    syncListener, suspendAdmission, stopListener: answering => stopListener(false, answering), sessionMinted, sessionCleared, secondFactorPassed, secondFactorsChanged, secondFactorNeed, secondFactorGiven, hasOwnerRights,
     refuseSession, factorRefusal, refuseOpenSocket, stepUpRefusal, rpId, origins, afterSignIn, throttle: opts.throttle, secret,
   };
-  app.decorate('publicAccess', api);
   return api;
 }
 

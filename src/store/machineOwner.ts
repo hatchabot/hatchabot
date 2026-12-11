@@ -31,3 +31,30 @@ export function machineOwners(db: Database.Database): string[] {
     ...ids(`SELECT id FROM local_accounts WHERE host_owner = 1 ORDER BY created_at`),
   ])];
 }
+
+export class IdentityOwnedDataError extends Error {
+  static readonly reason = 'This database records an owner from identity mode. Switching from identity mode (Google sign-in or Identity Platform email/password) to accounts is not supported.';
+
+  constructor() {
+    super(IdentityOwnedDataError.reason + ' Set HATCHABOT_AUTH=identity again, restore your original project and sign-in settings ' +
+      '(HATCHABOT_GCP_PROJECT, HATCHABOT_IDENTITY_API_KEY and, if configured, HATCHABOT_GOOGLE_CLIENT_ID), and restart Hatchabot.');
+  }
+}
+
+/** A pinned owner can receive the stand-in owner's rows during migration. Deleted agents survive only for usage history. */
+export function assertAccountsModeSupported(db: Database.Database): void {
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+  // A database opened before migration may predate some of these tables.
+  for (const [table, filter] of Object.entries({
+    first_account: '',
+    hosts: " AND kind = 'local'",
+    agents: " AND state <> 'DELETED'",
+    ai_profiles: '',
+    connections: '',
+  })) {
+    if (!hasTable.get(table)) continue;
+    if (db.prepare(`SELECT 1 FROM ${table} WHERE owner_id GLOB 'user-*'${filter} LIMIT 1`).get()) {
+      throw new IdentityOwnedDataError();
+    }
+  }
+}

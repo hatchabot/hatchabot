@@ -1,22 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 
 /** Adding, changing and removing Slack and Discord on an agent, with fake platforms. */
 
 const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
-
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('no secret'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 function fakeConnector(kind: 'slack' | 'discord', firstAccount = kind === 'slack' ? 'U0BOT' : '1234567890123456789'): ChannelConnector {
   return {
@@ -52,18 +41,13 @@ let verifyHold: Promise<void> | undefined;
 const renameCalls: Array<[string, string, string]> = [];
 
 async function setup(opts: { imageChannels?: string[]; dm?: ChannelConnector['dm'] } = {}) {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  const { store, secrets, provider, f, register } = testWorld({ localOwner: OWNER });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
-  const provider = new MockProvider();
   if (opts.imageChannels) provider.imageChannels = opts.imageChannels;
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: secrets as never, providers: new Map([['mock', provider]]),
-    channel: { kind: 'telegram', pool: { owns: () => false } } as never,
+
+  await register({
     connectors: { slack: fakeConnector('slack'), discord: { ...fakeConnector('discord'), ...(opts.dm ? { dm: opts.dm } : {}) } },
-  } as never);
+  });
   let n = 0;
   const add = (over: Record<string, unknown> = {}) => {
     const id = `chr-${++n}-${Math.random().toString(36).slice(2, 8)}`;
@@ -611,7 +595,7 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     expect(secrets.map.has(`channel/${id}/discord`)).toBe(false);
     const events = store.listEvents([id], 50).filter((e) => e.event === 'channel.park_failed' || e.event === 'channel.detached');
     expect(events.map((e) => e.event).sort()).toEqual(['channel.detached', 'channel.park_failed']);
-    expect(events.find((e) => e.event === 'channel.park_failed')!.detail).toMatchObject({ kind: 'discord', error: expect.stringContaining('no secret') });
+    expect(events.find((e) => e.event === 'channel.park_failed')!.detail).toMatchObject({ kind: 'discord', error: expect.stringContaining(`No secret stored under ref "channel/${id}/discord"`) });
     expect(events.find((e) => e.event === 'channel.detached')!.detail).toEqual({ kind: 'discord', accountId: '1234567890123456789', parked: true, told: 0, archived: true });
   });
 });

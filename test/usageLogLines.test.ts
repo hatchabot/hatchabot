@@ -80,7 +80,7 @@ printf 'tch] response provider=anthropic model=claude-opus-4-8 status=429 elapse
 sleep 0.2
 printf 'king\\n' >&2
 `, { mode: 0o755 });
-    const p = new LocalDockerProvider({ docker: stub, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
     const text = await p.modelCallLog('docker://hatchabot-pantry', '2026-09-15T15:00:00Z');
     expect(parseModelCalls(text).map((c) => [c.key, c.status])).toEqual([['2026-09-15T15:52:00.000000000Z', 429]]);
   });
@@ -96,7 +96,7 @@ describe('a log read Docker broke off (HB-1064)', () => {
     vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
     const docker = join(bin, 'docker');
     writeFileSync(docker, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(lines.map((l) => `${l}\n`).join(''))});\nprocess.exit(${code});\n`, { mode: 0o755 });
-    return new LocalDockerProvider({ docker, image: 'test-image:latest' });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' });
   }
   const COMPACT = '2026-09-15T15:01:00.000000000Z 2026-09-15T15:01:00.000+00:00 [agent] Auto-compaction failed: context overflow';
   /** The usage pass at 16:00, its cursor at 15:00, reading through `real`. */

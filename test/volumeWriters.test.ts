@@ -1,11 +1,13 @@
+import { writeDockerStandIn, type DockerReplies } from './helpers/dockerStandIn.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
-import { inFlightCountForTests, LocalDockerProvider, resetVolumeWritersForTests, restoreWaitsForTests, setVolumeEventSink, volumeEntriesForTests } from '../src/providers/localDockerProvider.js';
-import { runtimeEventLog } from '../src/orchestrator/coordination/operations.js';
+import { renderSeedScript } from '../src/openclaw/seedScript.js';
+import { inFlightCountForTests, LocalDockerProvider, resetVolumeWritersForTests, restoreWaitsForTests, volumeEntriesForTests } from '../src/providers/localDockerProvider.js';
+import { createRuntimeEventLog } from '../src/orchestrator/machines/hostProviders.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { Store } from '../src/store/store.js';
 import { until } from './helpers/until.js';
@@ -21,44 +23,11 @@ let C: string;
 let LOG: string;
 let bin: string;
 
-function stub(over: { rm?: string; run?: string; ps?: string; inspect?: string } = {}) {
-  writeFileSync(bin, `#!/usr/bin/env bash
-[ "$1" = -H ] && shift 2 # a runner's: logged as a local call
-printf '%s\\n' "$*" >> ${JSON.stringify(LOG)}
-C=${JSON.stringify(C)}
-name=; vol=; rw=true; vf=; prev=; fmt=
-for a in "$@"; do
-  case "$prev" in
-    --name) name=$a ;; --format) fmt=$a ;;
-    -v) [ -n "$vol" ] || { vol=\${a%%:*}; case "$a" in *:ro) rw=false ;; esac; } ;; # the first mount: the agent's volume
-    --filter) case "$a" in volume=*) vf=\${a#volume=} ;; esac ;;
-  esac
-  prev=$a
-done
-field() { cut -d"|" -f"$1" "$2"; }
-case "$1" in
-  volume) exit 0 ;;
-  ps)
-    ${over.ps ?? ':'}
-    for f in "$C"/*; do [ -f "$f" ] || continue; n=\${f##*/}; [ -z "$vf" ] || [ "$(field 2 "$f")" = "$vf" ] || continue; echo "$n|$(field 1 "$f")"; done ;;
-  container)
-    ${over.inspect ?? ':'}
-    shift 4; gone=0
-    for n in "$@"; do
-      [ -f "$C/$n" ] || { echo "Error: No such container: $n" >&2; gone=1; continue; }
-      case "$fmt" in *.Mounts*) echo "/$n|$(field 3 "$C/$n")" ;; *) echo "$(field 1 "$C/$n")|2026-11-06T08:00:00Z" ;; esac
-    done
-    exit $gone ;;
-  rm) ${over.rm ?? 'for n in "$@"; do case "$n" in rm|-f) ;; *) rm -f "$C/$n" ;; esac; done'} ;;
-  run) printf 'running|%s|%s\\n' "$vol" "$rw" > "$C/$name"; case " $* " in *" -i "*) cat >/dev/null ;; esac; ${over.run ?? ':'}; rm -f "$C/$name" ;;
-esac
-exit 0
-`, { mode: 0o755 });
-}
+const stub = (over?: DockerReplies) => { bin = writeDockerStandIn(dir, over); };
 const seed = (name: string, status: string, volume: string, rw: boolean) => writeFileSync(join(C, name), `${status}|${volume}|${rw}\n`);
 const left = () => readdirSync(C).sort();
 const argv = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8') : '');
-const provider = () => new LocalDockerProvider({ docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
+const provider = () => new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
 // What this process knows of each volume's writers is reset before each test
 // (resetVolumeWritersForTests), as a new process would start.
 const AGENT = { ref: 'docker://hatchabot-kitchen-helper-a0000001', vol: 'hatchabot-kitchen-helper-a0000001-vol' };
@@ -68,9 +37,7 @@ const lists = (vol: string) => argv().split('\n').filter((l) => l.startsWith(`ps
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'hb-writers-'));
   C = join(dir, 'containers');
-  mkdirSync(C);
   LOG = join(dir, 'argv.log');
-  bin = join(dir, 'docker');
   stub();
   resetVolumeWritersForTests();
 });
@@ -174,14 +141,12 @@ describe('an everyday write removes only one-shots known to write (HB-0509, sixt
     seed('hatchabot-io-0b0b0b0b0b0b', 'running', vol, true);
     const inspects = () => argv().split('\n').filter((l) => l.startsWith('container inspect ')).length;
     const warned: Array<[string, Record<string, unknown>]> = [];
-    setVolumeEventSink((e, d) => { warned.push([e, d]); });
     // Shell startup time must not consume the retry grace; process timers stay real.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', reapRetryMs: 10, listRetryMs: 400 });
+      const p = new LocalDockerProvider({ volumeEvent: (e, d) => warned.push([e, d]), docker: bin, image: 'test-image:latest', reapRetryMs: 10, listRetryMs: 400 });
       for (const fails of ['echo "context deadline exceeded" >&2; exit 1', 'exit 125']) {
         resetVolumeWritersForTests();
-        setVolumeEventSink((e, d) => { warned.push([e, d]); });
         warned.length = 0;
         writeFileSync(LOG, '');
         stub({ inspect: `case "$fmt" in *.Mounts*) ${fails} ;; esac` });
@@ -205,7 +170,6 @@ describe('an everyday write removes only one-shots known to write (HB-0509, sixt
       expect(warned).toHaveLength(1);
     } finally {
       vi.useRealTimers();
-      setVolumeEventSink(() => {});
     }
   });
 
@@ -255,17 +219,55 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
     expect(lists(vol)).toBe(2);
   });
 
+  it('delivers a listing failure to the provider that attempted the write on a shared endpoint', async () => {
+    stub({ ps: 'exit 1' });
+    const first = vi.fn(), second = vi.fn();
+    const runner = (volumeEvent: typeof first) =>
+      new LocalDockerProvider({ docker: bin, host: 'ssh://fixture.invalid', volumeEvent, reachProbe: async () => true });
+    const a = runner(first);
+    const b = runner(second);
+    await a.execShellOnVolume(AGENT.ref, 'echo fixture');
+    await b.execShellOnVolume(OTHER.ref, 'echo fixture');
+    expect(first).toHaveBeenCalledExactlyOnceWith('volume.writers_unlisted', expect.objectContaining({ runtimeRef: AGENT.ref }));
+    expect(second).toHaveBeenCalledExactlyOnceWith('volume.writers_unlisted', expect.objectContaining({ runtimeRef: OTHER.ref }));
+  });
+
+  it.each(['listing', 'mount inspection'])('records a %s warning on first provision before the runtime ref is saved', async failure => {
+    const error = expect.stringContaining('fixture ' + failure + ' failed');
+    if (failure === 'listing') {
+      stub({ ps: 'echo "fixture listing failed" >&2; exit 1' });
+    } else {
+      seed('hatchabot-io-0b0b0b0b0b0b', 'running', AGENT.vol, true);
+      stub({ inspect: 'case "$fmt" in *.Mounts*) echo "fixture mount inspection failed" >&2; exit 1 ;; esac' });
+    }
+    const db = new Database(':memory:');
+    try {
+      const store = new Store(db);
+      const id = 'a0000001', slug = 'kitchen-helper';
+      store.insertAgent({ id, ownerId: 'owner', name: 'Kitchen Helper', slug, state: 'PROVISIONING',
+        aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+      const warn = vi.fn();
+      const p = new LocalDockerProvider({ volumeEvent: createRuntimeEventLog(store, warn)('h'), docker: bin, image: 'fixture:latest' });
+      const { runtimeRef } = await p.provision({ renderSeedScript, agentId: id, slug, env: {},
+        workspace: { files: {}, configPatch: { agentId: slug, authMode: 'api-key' } } });
+      expect(store.getAgent(id)?.runtimeRef).toBeFalsy();
+      const detail = { agentId: id, runtimeRef, error };
+      expect(store.listEvents([id])).toMatchObject([{ agentId: id, event: 'volume.writers_unlisted', detail }]);
+      expect(warn).toHaveBeenCalledExactlyOnceWith('volume.writers_unlisted', expect.objectContaining(detail));
+    } finally { db.close(); }
+  });
+
   it("a listing that fails: the write goes ahead, the agent's Activity says so, writes go ahead unlooked for a while, then one looks again and finds the leftover (HB-0509 review)", async () => {
     const { ref, vol } = AGENT;
     stub({ ps: 'echo "error during connect" >&2; exit 1' });
     const store = new Store(new Database(':memory:'));
     store.insertAgent({ id: 'a1', ownerId: 'u1', name: 'Kitchen Helper', slug: 'kitchen-helper', state: 'RUNNING', aiProfileId: 'p', hostId: 'h', runtimeRef: ref, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     const warned: Array<[string, Record<string, unknown>]> = [];
-    setVolumeEventSink(runtimeEventLog(store, (e, d) => warned.push([e, d])));
+    const volumeEvent = createRuntimeEventLog(store, (e, d) => warned.push([e, d]))('h');
     // Advance only the retry clock; the Docker stub and its timeouts stay real.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', reapRetryMs: 10, listRetryMs: 400 });
+      const p = new LocalDockerProvider({ volumeEvent, docker: bin, image: 'test-image:latest', reapRetryMs: 10, listRetryMs: 400 });
       expect((await p.execShellOnVolume(ref, 'echo one > /home/node/a.md')).code).toBe(0);
       vi.setSystemTime(Date.now() + 399);
       expect((await p.writeToVolume(ref, ['sh', '-c', 'cat > /home/node/b.md'], Buffer.from('two'))).code).toBe(0);
@@ -300,7 +302,6 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
       expect(warned).toHaveLength(1);
     } finally {
       vi.useRealTimers();
-      setVolumeEventSink(() => {});
     }
   });
 
@@ -375,9 +376,9 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
     let holding = false;
-    const writer = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host, reapRetryMs: 10, reachProbe: async () => { if (++probes === 3) { holding = true; await held; } return true; } });
+    const writer = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host, reapRetryMs: 10, reachProbe: async () => { if (++probes === 3) { holding = true; await held; } return true; } });
     // The restore comes from another provider of the same process (the runner's is cached apart).
-    const restorer = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host, reapRetryMs: 10, reachProbe: async () => true });
+    const restorer = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host, reapRetryMs: 10, reachProbe: async () => true });
     const real = Date.now.bind(Date);
     let skew = 0;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + (skew += 40_000)); // each call asks the runner afresh
@@ -471,7 +472,7 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
   it('a runner that stops answering before a write starts: no entry is left, and nothing counts as given up (HB-0509, fourth review)', async () => {
     const { ref, vol } = AGENT;
     const answers: boolean[] = [];
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reapRetryMs: 10, reachProbe: async () => answers.shift() ?? true });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reapRetryMs: 10, reachProbe: async () => answers.shift() ?? true });
     // Each call asks the runner afresh.
     const real = Date.now.bind(Date);
     let skew = 0;
@@ -577,8 +578,9 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
     const { ref, vol } = AGENT;
     // The seed hangs past its deadline; removing a one-shot fails (a runner gone quiet).
     stub({ run: 'case "$*" in *seed.sh*) exec sleep 5 ;; esac', rm: 'echo "error during connect" >&2; exit 1' });
-    const p = new Fresh({ docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
+    const p = new Fresh({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
     await expect(p.provision({
+      renderSeedScript,
       agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper', previousRef: ref,
       workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } }, env: {},
     } as any)).rejects.toThrow();
@@ -597,8 +599,9 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
     vi.spyOn(process, 'getuid').mockReturnValue(1000);
     const { ref } = AGENT;
     stub({ run: 'case "$*" in *seed.sh*) exec sleep 5 ;; esac', rm: 'echo "error during connect" >&2; exit 1' });
-    const p = new Fresh({ docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
+    const p = new Fresh({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
     const spec = {
+      renderSeedScript,
       agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper', previousRef: ref,
       workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } }, env: {},
     } as any;
@@ -617,6 +620,7 @@ describe('a seed a restart left running is removed before a retry seeds (HB-1071
     // The process that ran it is gone (this one has looked at nothing yet).
     seed('hatchabot-vx-0b0b0b0b0b0b', 'running', vol, true);
     await provider().provision({
+      renderSeedScript,
       agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper', previousRef: ref,
       workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } }, env: {},
     } as any);
@@ -630,6 +634,7 @@ describe('a seed a restart left running is removed before a retry seeds (HB-1071
     // A rebuild after that in the same process does not ask again: nothing was given up.
     const looks = lines.filter((l) => l.startsWith(`ps -a --filter volume=${vol} `)).length;
     await provider().provision({
+      renderSeedScript,
       agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper', previousRef: ref,
       workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } }, env: {},
     } as any);
@@ -641,14 +646,14 @@ describe('two ssh users on one runner are two daemons (HB-1058)', () => {
   // Each user's own rootless Docker: the same volume name on both is two
   // volumes. Keyed by machine and port only, one's look for writers spared
   // the other's first look, and one's restore refused the other's writes.
-  const on = (who: string) => new LocalDockerProvider({ docker: bin, image: 'test-image:latest', reapRetryMs: 10, host: `ssh://${who}@10.0.0.9`, reachProbe: async () => true });
+  const on = (who: string) => new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10, host: `ssh://${who}@10.0.0.9`, reachProbe: async () => true });
   const { ref, vol } = AGENT;
 
   it("each looks for its own daemon's writers; one user's two addresses still share a look", async () => {
     expect(await on('alpha').execShellOnVolume(ref, 'echo a > /home/node/a.md')).toMatchObject({ code: 0 });
     expect(await on('beta').execShellOnVolume(ref, 'echo b > /home/node/b.md')).toMatchObject({ code: 0 });
     expect(lists(vol)).toBe(2);
-    const sameUser = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', host: 'ssh://alpha@10.0.0.9:22', reachProbe: async () => true });
+    const sameUser = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', host: 'ssh://alpha@10.0.0.9:22', reachProbe: async () => true });
     expect(await sameUser.execShellOnVolume(ref, 'echo c > /home/node/c.md')).toMatchObject({ code: 0 });
     expect(lists(vol)).toBe(2);
   });

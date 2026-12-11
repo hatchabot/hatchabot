@@ -1,3 +1,9 @@
+import { rebuildMaxAgeDays, rebuildPolicy } from '../src/domain/rebuildPolicy.js';
+import { envMap } from '../src/doctor.js';
+import { clearLiveSettings, readSetting } from '../src/config/liveSettings.js';
+import { AppShutdown } from '../src/util/appShutdown.js';
+import * as setup from '../src/orchestrator/provisioning/setup.js';
+import { gate } from './support/patchWorld.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,10 +15,18 @@ import { Store } from '../src/store/store.js';
 import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { createAgentLifecycle, type AgentLifecycle, type AgentLifecycleDeps } from '../src/orchestrator/lifecycle/agentLifecycle.js';
+import { createPower, type PowerDeps } from '../src/orchestrator/lifecycle/power.js';
+import { createAutoRebuilds, type AutoRebuildsDeps } from '../src/orchestrator/lifecycle/autoRebuilds.js';
+import { createRebuildQueue, type RebuildQueueDeps } from '../src/orchestrator/lifecycle/rebuildQueue.js';
+import * as listModule from '../src/orchestrator/lifecycle/agentList.js';
+import * as capacityModule from '../src/orchestrator/lifecycle/capacity.js';
+import { createAgentRecords, createRecordActivity, type AgentRecordsDeps } from '../src/orchestrator/lifecycle/agentRecords.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { semaphore } from '../src/util/queues.js';
 import { createDefaultAliases } from '../src/orchestrator/lifecycle/defaultAliases.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * The agent lifecycle service (HB-0808 step 11): the setup and rebuild
@@ -43,7 +57,12 @@ afterEach(() => {
   delete process.env.HATCHABOT_ENV_FILE;
 });
 
-function world(over: Partial<AgentLifecycleDeps> = {}): World {
+type Inputs = Omit<AgentLifecycleDeps, 'queue' | 'rebuilds' | 'power' | 'records' | 'channel'>
+  & Omit<AgentRecordsDeps, 'kickProvision' | 'provisionWhenFree' | 'inFlight' | 'callOff'> & RebuildQueueDeps
+  & Omit<PowerDeps, 'kickRebuild' | 'isInFlight' | 'rebuildNeedOf' | 'isArchiving'>
+  & Pick<AutoRebuildsDeps, 'shutdown' | 'switchPendingFor' | 'activityEvidence' | 'sweepEveryMs'>;
+
+function world(over: Partial<Inputs> = {}): World {
   // Ids unique per world: the busy flag is process-wide.
   const tag = ++worldNo;
   const store = new Store(new Database(':memory:'));
@@ -62,8 +81,10 @@ function world(over: Partial<AgentLifecycleDeps> = {}): World {
     isBusy: (id) => isBusy(id),
     log: (id) => (event, detail) => trace(id)(event, detail ?? {}),
   };
-  const life = createAgentLifecycle({
-    store, secrets, providerFor, trace,
+  const activity = createRecordActivity();
+  const inputs: Inputs = {
+    deleting: activity.isDeleting,
+    store, operations: quietOperations(store), secrets, providerFor, trace, opsDoor: NO_OPS_DOOR,
     channel: { kind: 'telegram', pool: { owns: () => false } } as never,
     embedder: () => undefined,
     runPendingApp: async (id) => { calls.push(`app ${id}`); },
@@ -88,7 +109,7 @@ function world(over: Partial<AgentLifecycleDeps> = {}): World {
     parkArchivedChannels: async () => {},
     forgetSettings: (id) => { calls.push(`forget ${id}`); },
     forgetConversations: (id) => { calls.push(`forget conversations ${id}`); },
-    publicAgent: (a, extra = {}) => ({ id: a.id, state: a.state, ...extra }),
+    publicAgent: (a, _viewer, extra = {}) => ({ id: a.id, state: a.state, ...extra }),
     noteSelfRestart: () => {},
     swapViewOf: async () => ({}),
     defaultAliasesFor: async () => new Set<string>(),
@@ -101,7 +122,15 @@ function world(over: Partial<AgentLifecycleDeps> = {}): World {
     capHitsSince: () => undefined,
     machineBudgetView: () => ({ spent: 0, lastMonth: 0 }),
     ...over,
-  });
+  };
+  const queue = createRebuildQueue(inputs);
+  const rebuilds = createAutoRebuilds({ ...inputs, kickRebuild: queue.kickRebuild, isInFlight: queue.isInFlight,
+    queueAtOnce: queue.atOnce, queueCounts: queue.counts, setQueueAtOnce: queue.setAtOnce });
+  const power = createPower({ ...inputs, kickRebuild: (id, acceptStart) => queue.kickRebuild(id, { acceptStart }), isInFlight: queue.isInFlight,
+    rebuildNeedOf: rebuilds.rebuildNeedOf, isArchiving: activity.isArchiving });
+  const records = createAgentRecords({ ...inputs, kickProvision: queue.kickProvision, provisionWhenFree: queue.provisionWhenFree,
+    inFlight: queue.inFlight, callOff: queue.callOff }, activity);
+  const life = createAgentLifecycle({ ...inputs, queue, rebuilds, power, records });
   built.push(life);
   const agent = (id: string, o: Partial<Agent> = {}): Agent => {
     const full = `${id}-${tag}`;
@@ -176,7 +205,7 @@ describe('the rebuild queue', () => {
       expect(w.life.queue.kickRebuild(w.agent('moved', { migratedTo: 'elsewhere' }).id)).toBe(false);
       expect(w.life.queue.kickRebuild(w.agent('bare', { runtimeRef: undefined }).id)).toBe(false);
       const held2 = w.agent('held');
-      beginOperation(w.store, 'move-host', held2.id, {});
+      beginOperation(quietOperations(w.store), 'move-host', held2.id, {});
       expect(w.life.queue.kickRebuild(held2.id)).toBe(false);
     } finally { held.releaseAll(); }
   });
@@ -267,7 +296,7 @@ describe('the rebuild queue', () => {
       expect(w.life.queue.rebuildOrOwe(w.agent('r'))).toBe('rebuilding');
       expect(w.life.queue.rebuildOrOwe(w.agent('n', { runtimeRef: undefined }))).toBe('not-started');
       const op = w.agent('op', { state: 'STOPPED' });
-      beginOperation(w.store, 'move-host', op.id, {});
+      beginOperation(quietOperations(w.store), 'move-host', op.id, {});
       expect(w.life.queue.rebuildOrOwe(op)).toBe('not-started');
       expect(w.store.getAgent(op.id)?.rebuildOnStart).toBeFalsy();
     } finally { held.releaseAll(); }
@@ -315,19 +344,42 @@ describe('the machine\'s own rebuilds', () => {
     expect(await w.life.rebuilds.rebuildSweep()).toEqual([]);
   });
 
+  it('refuses a rebuild policy edit inside a multiline value and keeps the previous policy', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-policy-'));
+    const file = join(dir, 'settings');
+    const original = 'OTHER="first line\nHATCHABOT_REBUILD_POLICY=manual\nlast line"\n';
+    writeFileSync(file, original);
+    vi.stubEnv('HATCHABOT_ENV_FILE', file);
+    vi.stubEnv('HATCHABOT_REBUILD_POLICY', 'manual');
+    try {
+      expect(await world().life.rebuilds.setPolicy('auto')).toMatchObject({ ok: false });
+      expect(readFileSync(file, 'utf8')).toBe(original);
+      expect(readSetting('HATCHABOT_REBUILD_POLICY')).toBe('manual');
+    } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('writes the policy and how many at once to .env, and the queue follows at once', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-life-'));
     try {
       process.env.HATCHABOT_ENV_FILE = join(dir, '.env');
       writeFileSync(join(dir, '.env'), '# made up\n');
+      vi.stubEnv('HATCHABOT_REBUILD_CONCURRENCY', '2');
+      vi.stubEnv('HATCHABOT_REBUILD_MAX_AGE_DAYS', '22');
+      vi.stubEnv('HATCHABOT_REBUILD_POLICY', 'auto');
       const w = world();
       expect(await w.life.rebuilds.setAtOnce(4)).toEqual({ ok: true });
       expect(w.life.queue.atOnce()).toBe(4);
-      expect(process.env.HATCHABOT_REBUILD_CONCURRENCY).toBe('4');
+      expect(world().life.queue.atOnce()).toBe(4);
       expect(await w.life.rebuilds.setPolicy('manual')).toEqual({ ok: true });
       expect(readFileSync(join(dir, '.env'), 'utf8')).toMatch(/HATCHABOT_REBUILD_CONCURRENCY=4[\s\S]*HATCHABOT_REBUILD_POLICY=manual/);
-      expect(w.events.map((e) => e.event)).toEqual(['rebuild.concurrency_set', 'rebuild.policy_set']);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(await w.life.rebuilds.setMaxAgeDays(11)).toEqual({ ok: true });
+      expect([rebuildPolicy(), rebuildMaxAgeDays()]).toEqual(['manual', 11]);
+      expect(w.events.map((e) => e.event)).toEqual(['rebuild.concurrency_set', 'rebuild.policy_set', 'rebuild.max_age_set']);
+      clearLiveSettings();
+      const saved = envMap(join(dir, '.env'));
+      for (const key of ['HATCHABOT_REBUILD_POLICY', 'HATCHABOT_REBUILD_MAX_AGE_DAYS', 'HATCHABOT_REBUILD_CONCURRENCY']) vi.stubEnv(key, saved[key]);
+      expect([rebuildPolicy(), rebuildMaxAgeDays(), world().life.queue.atOnce()]).toEqual(['manual', 11, 4]);
+    } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('the sweep\'s interval starts only when asked, and stop() ends it', () => {
@@ -435,7 +487,7 @@ describe('start, stop, sleep and wake', () => {
     expect(w.life.power.startRefusal(a)).toBe('Another operation is already running on this agent.');
     expect(w.life.power.startRefusal(a, true)).toBeUndefined();
     clearBusy(a.id);
-    beginOperation(w.store, 'move-host', a.id, {});
+    beginOperation(quietOperations(w.store), 'move-host', a.id, {});
     expect(w.life.power.startRefusal(a)).toMatch(/./);
     expect(w.life.power.startRefusal(a)).not.toBe('Another operation is already running on this agent.');
   });
@@ -477,7 +529,7 @@ describe('a held operation', () => {
   it('the owner\'s choice goes to the boot\'s recovery', async () => {
     const w = world();
     const a = w.agent('a');
-    const op = beginOperation(w.store, 'move-host', a.id, {});
+    const op = beginOperation(quietOperations(w.store), 'move-host', a.id, {});
     const after = await w.life.operations.recover(op.id, 'undo');
     expect(after.id).toBe(op.id);
     expect(w.calls).toEqual([`recover ${op.id} undo`]);
@@ -531,6 +583,7 @@ describe('an agent\'s record: create, archive, unarchive, delete', () => {
     expect(made.ok).toBe(true);
     if (!made.ok) return;
     const a = w.store.getAgent(made.agent.id)!;
+    expect(made.agent).toEqual(a);
     expect(a.webOnly).toBe(true);
     expect(w.store.agentHold(a.id, 'skip-pool')).toBe('1');
     expect(w.store.listMemberships(a.id).filter((m) => m.channelUserId).map((m) => m.channelUserId).sort()).toEqual(['101', '202']);
@@ -666,4 +719,45 @@ describe('the agent list', () => {
     await w.life.list.view(OWNER, { all: false, machineOwner: () => true });
     expect(w.life.list.hostKnownAway('h1')).toBe(true);
   });
+});
+
+it('keeps the owner watch when setup completes during stop and drains its detached app install', async () => {
+  const shutdown = new AppShutdown(vi.fn());
+  const install = gate(), provision = gate();
+  const w = world({ runPendingApp: async () => { install.reach(); await install.held; } });
+  const a = w.agent('new');
+  w.store.insertChannel({ id: 'channel', agentId: a.id, kind: 'telegram', accountId: 'kitchenbot', secretRef: 'made-up', deepLink: 'https://example.invalid/bot', createdAt: 'now' });
+  vi.spyOn(setup, 'runProvisionSteps').mockImplementation(async () => { provision.reach(); await provision.held; return { agent: a }; });
+  const poll = vi.spyOn(w.provider, 'execShellOnVolume');
+  shutdown.during(() => w.life.queue.kickProvision(a.id));
+  await provision.reached;
+  const closed = vi.fn();
+  shutdown.last('database', closed);
+  const stop = shutdown.stop();
+  provision.open();
+  await w.life.queue.inFlight(a.id);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    expect(w.store.pairingWindows(a.id)).toHaveLength(1);
+    expect(w.store.agentHold(a.id, 'first-contact')).toContain('kitchenbot');
+    expect(poll).not.toHaveBeenCalled();
+    expect(closed).not.toHaveBeenCalled();
+  } finally { install.open(); await stop; }
+  await install.reached;
+  expect(closed).toHaveBeenCalledOnce();
+});
+
+it('hands list and capacity only their declared inputs', () => {
+  const list = vi.spyOn(listModule, 'createAgentList');
+  const capacity = vi.spyOn(capacityModule, 'createCapacity');
+  const w = world({ channel: { kind: 'telegram', get pool(): never { throw Error('pool is still starting'); } } as never });
+  const listInputs = list.mock.calls[0]![0];
+  expect(Object.keys(listInputs).sort()).toEqual([
+    'store', 'providerFor', 'channel', 'publicAgent', 'rebuildNeedOf', 'isQueued', 'progressOf', 'noteSelfRestart',
+    'swapViewOf', 'defaultAliasesFor', 'lastActiveFor', 'lastActivityFor', 'unreadFor', 'botDisplayNameFor',
+    'warmLocalModels', 'peakSinceClear', 'capHitsSince', 'machineBudgetView',
+  ].sort());
+  expect(Object.keys(listInputs.channel)).toEqual(['pool']);
+  expect(() => listInputs.channel.pool).toThrow('pool is still starting');
+  expect(capacity.mock.calls[0]).toEqual([{ store: w.store }]);
 });

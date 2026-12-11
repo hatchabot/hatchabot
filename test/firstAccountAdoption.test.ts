@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { ADOPTION_RETRY_MAX_MS, ADOPTION_RETRY_MS, firstAccountAdoption } from '../src/api/signIn/firstAccount.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const pins = (db: Database.Database) => (db.prepare(`SELECT owner_id FROM first_account`).all() as Array<{ owner_id: string }>).map((r) => r.owner_id);
 
@@ -303,8 +304,7 @@ describe('the hand-over counts everything it moves', () => {
     const store = new Store(db);
     store.insertAgent({ id: 'agent-gone', ownerId: 'dev-owner', name: 'Example', slug: 'example', state: 'DELETED', aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     store.insertConnection({ id: 'conn-left', ownerId: 'dev-owner', kind: 'google', email: 'person@example.org', services: ['gmail'], secretRef: 'connection/conn-left' });
-    const held = new Map<string, string>();
-    const pool = new TelegramPoolProvisioner(db, { put: async (r: string, v: string) => { held.set(r, v); }, get: async (r: string) => held.get(r) ?? '', delete: async (r: string) => { held.delete(r); } } as never);
+    const pool = new TelegramPoolProvisioner(db, new MemSecrets());
     await pool.addToPool('made_up_spare_bot', 'not-a-real-token', 'dev-owner');
     expect(store.localOwnerHasData()).toBe(false);
     expect(store.localOwnerHasAnything()).toBe(true);

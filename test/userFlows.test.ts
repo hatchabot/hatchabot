@@ -4,7 +4,7 @@
  * real HTTP routes the web UI and CLI call. Runtime is MockProvider and the
  * channel is a stub; no Docker or Telegram. Peers are faked by stubbing fetch.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { gunzipSync } from 'node:zlib';
 import { makeWorld, seedRunningAgent, as, OWNER } from './support/world.js';
 
@@ -13,7 +13,6 @@ function decode(raw: Buffer): any {
 }
 const octet = (owner?: string) => ({ ...as(owner), 'content-type': 'application/octet-stream' });
 
-afterEach(() => vi.restoreAllMocks());
 
 // ---------------------------------------------------------------- Clone ------
 
@@ -247,20 +246,19 @@ describe('Rehost — POST /v1/agents/:id/rehost', () => {
     return w.secrets.put('peer/tok', 'hatchabot_peertoken');
   }
   function peerResponds(handlers: { preflight?: any; import?: any; importStatus?: number; landed?: any }) {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
+    return async (url: string) => {
       const u = String(url);
       if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify(handlers.preflight ?? { ok: true, reasons: [] }), { status: 200 });
       if (u.endsWith('/v1/agents/restore')) return new Response(JSON.stringify(handlers.import ?? { id: 'r1', name: 'Kitchen', slug: 'kitchen', state: 'RUNNING' }), { status: handlers.importStatus ?? 201 });
       if (u.endsWith('/v1/agents')) return new Response(JSON.stringify(handlers.landed ?? [{ slug: 'kitchen', state: 'RUNNING' }]), { status: 200 });
       throw new Error(`unexpected fetch ${u}`);
-    });
+    };
   }
 
   it('moves the agent and leaves the source STOPPED, not deleted', async () => {
-    const w = await makeWorld();
+    const w = await makeWorld(OWNER, 0, { peerFetch: peerResponds({}) });
     await seedRunningAgent(w);
     await registerPeer(w);
-    peerResponds({});
     const res = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/rehost?wait=1', headers: as(), payload: { peerId: 'peer1' } });
     expect(res.statusCode).toBe(200);
     // source retained but stopped — deleting it is a deliberate manual step
@@ -269,10 +267,9 @@ describe('Rehost — POST /v1/agents/:id/rehost', () => {
   });
 
   it('refuses up front when the peer preflight says no, leaving the source RUNNING', async () => {
-    const w = await makeWorld();
+    const w = await makeWorld(OWNER, 0, { peerFetch: peerResponds({ preflight: { ok: false, reasons: ['Bot @kitchenbot is already wired to an agent here.'] } }) });
     await seedRunningAgent(w);
     await registerPeer(w);
-    peerResponds({ preflight: { ok: false, reasons: ['Bot @kitchenbot is already wired to an agent here.'] } });
     const res = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/rehost', headers: as(), payload: { peerId: 'peer1' } });
     expect(res.statusCode).toBe(400);
     expect(w.store.getAgent('a1')!.state).toBe('RUNNING');

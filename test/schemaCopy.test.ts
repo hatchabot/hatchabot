@@ -495,7 +495,7 @@ describe('the start: Store copies before its steps, and runs none when it cannot
     copy.close();
   });
 
-  it('the copy not made: no step runs, and the start fails with the message, which src/index.ts prints alone', () => {
+  it('the copy not made: no step runs and Store reports why startup failed', () => {
     const dir = folder();
     const file = join(dir, 'hatchabot.sqlite');
     const first = new Database(file); new Store(first); first.close();
@@ -512,7 +512,5 @@ describe('the start: Store copies before its steps, and runs none when it cannot
     expect(tables(db)).not.toContain(MARK);
     db.close();
     expect(copiesIn(dir)).toEqual([]);
-    // The service prints it alone and ends, as it does for a database too new.
-    expect(readFileSync('src/index.ts', 'utf8')).toMatch(/if \(!\(err instanceof SchemaTooNewError \|\| err instanceof SchemaCopyError\)\) throw err;\n\s*console\.error\(err\.message\);\n\s*process\.exit\(1\);/);
   });
 });

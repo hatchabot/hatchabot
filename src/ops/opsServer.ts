@@ -1,3 +1,4 @@
+import type { AppShutdown } from '../util/appShutdown.js';
 import http from 'node:http';
 import net from 'node:net';
 import { underWay } from '../util/queues.js';
@@ -16,6 +17,7 @@ import { underWay } from '../util/queues.js';
  */
 
 export interface OpsHandlers {
+  shutdown?: AppShutdown;
   /** JSON-RPC in, JSON-RPC out (undefined for a notification). Throws OpsAuthError for a bad key. */
   mcp(token: string, message: unknown): Promise<unknown>;
   /** Hosts this key may CONNECT to, or undefined for a bad key. */
@@ -53,6 +55,7 @@ export function withDoormanPreamble(httpServer: http.Server, keyOk: (key: string
     let decided = false;
     const timer = setTimeout(() => { if (!decided) { decided = true; sock.destroy(); } }, 5000);
     timer.unref();
+    sock.once('close', () => clearTimeout(timer));
     const hand = (rest: Buffer, signed: boolean) => {
       decided = true; clearTimeout(timer);
       sock.removeListener('data', onData);
@@ -96,11 +99,12 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
       res.writeHead(code, body === undefined ? {} : { 'content-type': 'application/json' });
       res.end(body === undefined ? undefined : JSON.stringify(body));
     };
+    if (handlers.shutdown?.stopping) return send(503);
     if (req.url !== '/mcp') return send(404, { error: 'Not found' });
     // Streamable HTTP without a server-initiated stream: POST only.
     if (req.method !== 'POST') return send(405, { error: 'POST only' });
 
-    void (async () => {
+    const handle = async () => {
       // Only a management agent's own doorman may use the door: anything else
       // on this machine is turned away before its key is looked at
       // (docs/ops-agent-design.md).
@@ -145,7 +149,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
         log('ops.mcp_error', { error: String((e as Error).message ?? e).slice(0, 300) });
         return send(500, { error: 'Internal error' });
       }
-    })().catch((err) => { // an answer that cannot be written (headers sent, then a body that will not serialize): not the process's end (HB-0374)
+    };
+    void (handlers.shutdown ? handlers.shutdown.run(handle) : handle()).catch((err) => { // an answer that cannot be written (headers sent, then a body that will not serialize): not the process's end (HB-0374)
       log('ops.mcp_error', { error: String((err as Error)?.message ?? err).slice(0, 300) });
       res.destroy();
     });
@@ -164,6 +169,7 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
   /** Each key's open tunnels (counted). */
   const tunnelsBy = underWay();
   server.on('connect', (req, client, head) => {
+    if (handlers.shutdown?.stopping) { client.destroy(); return; }
     const sock = client as net.Socket;
     const deny = (code: string) => { sock.end(`HTTP/1.1 ${code}\r\n\r\n`); };
     sock.on('error', () => {});
@@ -213,7 +219,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     // anything is dialled (docs/ops-agent-design.md). A signed connection
     // already proved it.
     if (!handlers.peerOk || (sock as SignedSocket).hbSigned === true) return openTunnel();
-    void handlers.peerOk(peer)
+    const check = () => handlers.peerOk!(peer);
+    void (handlers.shutdown ? handlers.shutdown.run(check) : check())
       .then((ok) => {
         if (!ok) { log('ops.peer_refused', { peer, path: 'connect' }); return deny('403 Forbidden'); }
         openTunnel();
@@ -224,17 +231,227 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
   return server;
 }
 
-// ---- one per process, started the first time a management agent needs it ----
-let started: Promise<{ host: string; port: number }> | undefined;
-let handlersRef: OpsHandlers | undefined;
-let boundHost = '';
+// ---- the door: one listener, built with its handlers (HB-1654) ----------------
 
 /**
- * Where the door ended up listening. `127.0.0.1` means no Docker address could
- * be bound — Docker Desktop — and a doorman therefore reaches it through the
- * VM's forwarder, which rewrites the source address. See `loopbackDoorman`.
+ * The management agents' door as a process has it: one listener, built with
+ * the handlers it answers with (createOpsListener), opened the first time
+ * something needs it: the boot when a management agent exists (index.ts),
+ * making one (orchestrator/ops/hatchabotAgent.ts `openDoor`), or building
+ * one (orchestrator/provisioning/runtimeSpec.ts). It answers only with the
+ * handlers it was built with: there is no door without them. Until HB-1654
+ * the handlers were set on this module once the manager routes were
+ * registered, and a door opened before that was refused.
  */
-export const opsBoundHost = (): string => boundHost;
+export interface OpsListener {
+  /** What the door answers with: the handlers it was built with. */
+  readonly handlers: OpsHandlers;
+  /**
+   * Start it (once) where `opsDoorCandidates` says for this machine: the
+   * first of its addresses that binds, else this machine's loopback;
+   * management agents reach it through their doorman container
+   * (src/providers/doorman.ts). Loopback is deliberate: it works on Docker
+   * Desktop, where no Docker address can be bound from the host, and it keeps
+   * the door off every other container's reach. A later call gets the door
+   * the first one opened, wherever that is. An opener hands the machine, not
+   * addresses: the door reads them itself, so no opener can decide for the
+   * others by asking elsewhere (HB-1716). A gateway that cannot be read
+   * rejects (`OpsDoorUnread`), and the door stays closed for the next opener:
+   * nothing settles on an address nobody read (HB-1718).
+   */
+  open(machine: OpsDoorMachine | undefined): Promise<{ host: string; port: number }>;
+  /**
+   * The boot's open (index.ts, HB-1718): `open`, and while the machine's
+   * gateway cannot be read (Docker not answering yet: a start before dockerd,
+   * a daemon restarting) the same again, after 1 s, then twice as long each
+   * time up to 10 s apart, until the door opens (here or by another opener)
+   * or Hatchabot stops. Its waits are the app's (`AppShutdown.sleep`), so a
+   * stop ends the one under way and leaves no timer. Logged when it starts
+   * waiting, and when the wait ends, by an open or the stop. Resolves with
+   * where the door listens and how many waits it took (more than none: Docker
+   * may have started a manager that asked for its tools while the door was
+   * closed, and the boot restarts them), or undefined once Hatchabot stopped
+   * first; rejects when the door could not listen. `wait`: other times (tests).
+   */
+  openWhenReadable(machine: OpsDoorMachine | undefined, wait?: { firstMs?: number; maxMs?: number }): Promise<{ host: string; port: number; waits: number } | undefined>;
+  /**
+   * Where the door ended up listening ('' until it is open). `127.0.0.1`
+   * means no Docker address could be bound — Docker Desktop — and a doorman
+   * therefore reaches it through the VM's forwarder, which rewrites the
+   * source address. See `loopbackDoorman`.
+   */
+  boundHost(): string;
+  /** `loopbackDoorman` for this door: where it is bound now. */
+  loopbackDoorman(ip: string, env?: NodeJS.ProcessEnv): boolean;
+}
+
+/** What a build of a management agent opens: the door, and nothing else of it. */
+export type OpsDoor = Pick<OpsListener, 'open'>;
+
+/** The machine whose managers the door is for, as `open` reads it: its runtime (a RuntimeProvider), by its addresses. */
+export interface OpsDoorMachine {
+  readonly hostAddresses?: { hostGatewayAddress(): Promise<string | undefined> };
+}
+
+/** What making or building a manager says when the door will not open. */
+export const OPS_DOOR_UNOPENED = 'Hatchabot could not open the management agent’s door on this machine.';
+
+/**
+ * The door was not opened because the machine could not say where it is to
+ * listen (HB-1718): Docker did not answer the read of its bridge's gateway, or
+ * could not be asked. Nothing was settled: the next open reads again. Making
+ * or building a manager is refused with the door's message, and the read's
+ * own words for a person after it when it has some ("Docker did not answer.
+ * Try again once it is running.", "Docker is not available on this host.");
+ * the boot waits and opens again (`openWhenReadable`).
+ */
+export class OpsDoorUnread extends Error {
+  readonly userMessage: string;
+  constructor(cause: unknown) {
+    super(`ops door not opened: where to listen could not be read (${String((cause as Error)?.message ?? cause).slice(0, 300)})`, { cause });
+    this.name = 'OpsDoorUnread';
+    const said = (cause as { userMessage?: unknown } | undefined)?.userMessage;
+    this.userMessage = typeof said === 'string' && said ? `${OPS_DOOR_UNOPENED} ${said}` : OPS_DOOR_UNOPENED;
+  }
+}
+
+/**
+ * Where the door is to listen, as the runtime of the machine its managers run
+ * on tells it: the docker bridge's gateway when this machine can bind it
+ * (rootful Linux, where a doorman's `host.docker.internal` is that address),
+ * else nothing, and the door takes loopback (Docker Desktop and rootless
+ * Docker, whose doormen reach this machine's loopback). The one rule, which
+ * the door's `open` applies for every opener: the boot (index.ts), making a
+ * manager (hatchabotAgent.ts `create`) and building one (runtimeSpec.ts).
+ * The door opens once and a later opener gets that door, so an opener that
+ * asked elsewhere decided for all of them: making the first manager asked
+ * nothing, its door went on loopback, and on rootful Linux its doorman found
+ * nobody there until a restart (HB-1716). A read that fails names nothing:
+ * it rejects (`OpsDoorUnread`), for every opener. The boot used to take
+ * loopback for it, and a Docker that had not answered yet kept a rootful
+ * Linux door on loopback for the whole run (HB-1718); Docker Desktop and
+ * rootless Docker, where loopback is right, answer "nothing" without failing
+ * (the provider's `hostGatewayAddress`).
+ */
+export async function opsDoorCandidates(machine: OpsDoorMachine | undefined): Promise<Array<string | undefined>> {
+  try {
+    return [await machine?.hostAddresses?.hostGatewayAddress()];
+  } catch (err) {
+    throw new OpsDoorUnread(err);
+  }
+}
+
+/**
+ * The door of a build that never builds a management agent: a move, an
+ * import, an export, a copy or an adopt, each of which refuses the manager
+ * before it builds. Opening it refuses, saying so, so a manager's build
+ * that reached one makes nothing of the manager (runtimeSpec.ts opens the
+ * door first).
+ */
+export const NO_OPS_DOOR: OpsDoor = Object.freeze({
+  open: () => Promise.reject(Object.assign(new Error('no ops door for this build'), {
+    userMessage: 'Hatchabot could not open the management agent’s door for this build. Rebuild it from its page.',
+  })),
+});
+
+export function createOpsListener(handlers: OpsHandlers): OpsListener {
+  let started: Promise<{ host: string; port: number }> | undefined;
+  let boundHost = '';
+  const open = async (machine: OpsDoorMachine | undefined): Promise<{ host: string; port: number }> => {
+    if (handlers.shutdown?.stopping) throw new Error('Hatchabot is stopping');
+    if (started) return started;
+    // Each opener's own read, by the one rule (HB-1716), before the door
+    // starts, as when each opener read before opening: one whose read fails
+    // leaves the door to the next, and never takes another's loopback from
+    // it. Where HATCHABOT_OPS_BIND says, there is nothing to read.
+    const bind = process.env.HATCHABOT_OPS_BIND;
+    const candidates = bind ? [] : await opsDoorCandidates(machine);
+    // Another opener's door started during the read: that is the door.
+    if (started) return started;
+    const listen = async () => {
+      const port = opsPort();
+      // Where a doorman can reach this machine differs by platform: on Linux it
+      // is the docker bridge's gateway (an address on the host); on Docker
+      // Desktop no Docker address can be bound here, and `host.docker.internal`
+      // reaches the host's loopback instead. Take the first that binds.
+      const wanted = bind ? [bind] : [...candidates.filter((x): x is string => !!x), '127.0.0.1'];
+      const server = createOpsServer(handlers);
+      // The listener reads the doorman's preamble first, then hands the
+      // connection to the HTTP server (signed or not).
+      const raw = withDoormanPreamble(server, (key) => handlers.doormanKeyOk?.(key) ?? false);
+      const sockets = new Set<net.Socket>();
+      raw.on('connection', (socket) => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
+      let host = '';
+      let last: Error | undefined;
+      for (const candidate of wanted) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onError = (err: NodeJS.ErrnoException) => reject(opsListenError(err, candidate, port));
+            raw.once('error', onError);
+            raw.listen(port, candidate, () => { raw.off('error', onError); resolve(); });
+          });
+          host = candidate;
+          break;
+        } catch (err) {
+          last = err as Error;
+        }
+      }
+      if (!host) throw last ?? new Error('ops server could not bind');
+      const close = async () => {
+        const closed = new Promise<void>((resolve) => raw.close(() => resolve()));
+        for (const socket of sockets) socket.destroy();
+        await closed;
+        started = undefined;
+        boundHost = '';
+      };
+      if (handlers.shutdown?.stopping) {
+        await close();
+        throw new Error('Hatchabot is stopping');
+      }
+      handlers.shutdown?.onStop('ops listener', close);
+      boundHost = host;
+      // With port 0 the kernel picked one: report what it actually bound.
+      const bound = raw.address();
+      const actualPort = typeof bound === 'object' && bound ? bound.port : port;
+      raw.unref(); server.unref();
+      return { host, port: actualPort };
+    };
+    const owner = handlers.shutdown;
+    started = (owner ? owner.run(listen) : listen()).catch((err) => { started = undefined; throw err; });
+    return started;
+  };
+  const openWhenReadable = async (machine: OpsDoorMachine | undefined, wait: { firstMs?: number; maxMs?: number } = {}) => {
+    const owner = handlers.shutdown;
+    const log = handlers.log ?? (() => {});
+    const firstMs = wait.firstMs ?? 1000, maxMs = wait.maxMs ?? 10_000;
+    let waits = 0;
+    while (!owner?.stopping) {
+      try {
+        const at = await open(machine);
+        if (waits) log('ops.door_wait_ended', { opened: true, host: at.host, waits });
+        return { ...at, waits };
+      } catch (err) {
+        if (owner?.stopping) break;
+        // Only a gateway that could not be read is waited out: a door that
+        // could not listen says so to the boot, as before.
+        if (!(err instanceof OpsDoorUnread)) throw err;
+        if (!waits) log('ops.door_waiting', { error: err.message });
+        const ms = Math.min(maxMs, firstMs * 2 ** Math.min(waits, 30));
+        waits++;
+        await (owner ? owner.sleep(ms) : new Promise<void>((resolve) => { setTimeout(resolve, ms).unref(); }));
+      }
+    }
+    if (waits) log('ops.door_wait_ended', { opened: false, waits });
+    return undefined;
+  };
+  return Object.freeze({
+    handlers,
+    open,
+    openWhenReadable,
+    boundHost: () => boundHost,
+    loopbackDoorman: (ip: string, env?: NodeJS.ProcessEnv) => loopbackDoorman(ip, boundHost, env),
+  });
+}
 
 /**
  * On Docker Desktop a container's connection to `host.docker.internal` arrives
@@ -246,16 +463,17 @@ export const opsBoundHost = (): string => boundHost;
  * outside this machine can reach it at all, and both paths still demand the
  * per-agent key that is the actual authorisation. On Linux the door binds a
  * Docker address, this returns false, and the doorman check is unchanged.
+ * `bound` is where the door is listening (its listener's `boundHost`).
  */
-export const loopbackDoorman = (ip: string): boolean =>
+export const loopbackDoorman = (ip: string, bound: string, env = process.env): boolean =>
   // Under a rootless daemon every container is a loopback peer: there the
   // doorman's preamble is the proof, and a bare loopback peer is nobody.
-  process.env.HATCHABOT_CONTAINERS_ON_LOOPBACK !== '1' &&
+  env.HATCHABOT_CONTAINERS_ON_LOOPBACK !== '1' &&
   // Only Docker Desktop: a door that fell back to 127.0.0.1 on Linux would
   // otherwise let every local process past the peer check (HB-0019). A
   // doorman's preamble still gets it in there.
-  dockerDesktop() &&
-  boundHost === '127.0.0.1' && (normalizeIp(ip) === '127.0.0.1' || ip === '::1');
+  dockerDesktop(env) &&
+  bound === '127.0.0.1' && (normalizeIp(ip) === '127.0.0.1' || ip === '::1');
 
 /**
  * Docker in a VM on this machine (Docker Desktop: macOS, Windows, or its Linux
@@ -265,15 +483,12 @@ export const loopbackDoorman = (ip: string): boolean =>
  * macOS and Windows count as Desktop: Docker runs in a VM there anyway, and a
  * probe asked before Docker Desktop has started would have said no.
  */
-export function dockerDesktop(): boolean {
-  const forced = process.env.HATCHABOT_DOCKER_DESKTOP;
+export function dockerDesktop(env = process.env): boolean {
+  const forced = env.HATCHABOT_DOCKER_DESKTOP;
   if (forced === '1' || forced === 'true') return true;
   if (forced === '0' || forced === 'false') return false;
   return process.platform === 'darwin' || process.platform === 'win32';
 }
-export function setOpsHandlers(h: OpsHandlers): void { handlersRef = h; }
-/** The registered handlers (tests drive the door through these). */
-export const getOpsHandlers = (): OpsHandlers | undefined => handlersRef;
 
 export const opsPort = (): number => {
   const set = process.env.HATCHABOT_OPS_PORT;
@@ -295,52 +510,4 @@ export function opsListenError(err: NodeJS.ErrnoException, host: string, port: n
       ? `Something else is already using ${host}:${port}, which the management agent needs. Stop it, or set HATCHABOT_OPS_PORT to a free port and try again.`
       : `Hatchabot could not open the management agent's door on ${host}:${port} (${err?.code ?? 'unknown error'}).`;
   return Object.assign(new Error(`ops listen failed on ${host}:${port}: ${err?.code ?? err?.message}`), { userMessage: why });
-}
-
-/**
- * Start (once) on this machine's loopback; management agents reach it through
- * their doorman container (src/ops/doorman.ts). Loopback is deliberate: it
- * works on Docker Desktop, where no Docker address can be bound from the host,
- * and it keeps the door off every other container's reach.
- */
-export function ensureOpsServer(candidates: Array<string | undefined> = []): Promise<{ host: string; port: number }> {
-  started ??= (async () => {
-    if (!handlersRef) throw new Error('ops handlers not registered');
-    const port = opsPort();
-    // Where a doorman can reach this machine differs by platform: on Linux it
-    // is the docker bridge's gateway (an address on the host); on Docker
-    // Desktop no Docker address can be bound here, and `host.docker.internal`
-    // reaches the host's loopback instead. Take the first that binds.
-    const wanted = process.env.HATCHABOT_OPS_BIND
-      ? [process.env.HATCHABOT_OPS_BIND]
-      : [...candidates.filter((x): x is string => !!x), '127.0.0.1'];
-    const server = createOpsServer(handlersRef);
-    // The listener reads the doorman's preamble first, then hands the
-    // connection to the HTTP server (signed or not).
-    const handlers = handlersRef;
-    const raw = withDoormanPreamble(server, (key) => handlers.doormanKeyOk?.(key) ?? false);
-    let host = '';
-    let last: Error | undefined;
-    for (const candidate of wanted) {
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const onError = (err: NodeJS.ErrnoException) => reject(opsListenError(err, candidate, port));
-          raw.once('error', onError);
-          raw.listen(port, candidate, () => { raw.off('error', onError); resolve(); });
-        });
-        host = candidate;
-        break;
-      } catch (err) {
-        last = err as Error;
-      }
-    }
-    if (!host) throw last ?? new Error('ops server could not bind');
-    boundHost = host;
-    // With port 0 the kernel picked one: report what it actually bound.
-    const bound = raw.address();
-    const actualPort = typeof bound === 'object' && bound ? bound.port : port;
-    raw.unref(); server.unref();
-    return { host, port: actualPort };
-  })().catch((e) => { started = undefined; throw e; });
-  return started;
 }

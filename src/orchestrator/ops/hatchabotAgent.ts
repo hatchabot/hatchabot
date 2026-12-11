@@ -1,10 +1,12 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
+import { machineLoginOnly } from '../../domain/sourceRules.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import { OPS_AGENT_ICON, OPS_AGENT_NAME, OPS_AGENT_PERSONA, OPS_AGENTS_MD, OPS_DIGEST_MESSAGE, OPS_SOUL, OPS_SUGGEST_MESSAGE } from '../../ops/opsAgent.js';
 import { checkOpsDrift } from '../../ops/opsDrift.js';
 import { createOpsNotifier, type OpsNotifier } from '../../ops/notify.js';
-import { loopbackDoorman } from '../../ops/opsServer.js';
+import type { OpsDoor } from '../../ops/opsServer.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
@@ -48,7 +50,8 @@ export type SuggestOutcome =
  *
  * Built once per process (`registerRoutes` in src/api/routes.ts) and handed
  * to the route file on the shared context (`ctx.hatchabotAgent`). The
- * registry calls it too: the door (registerMgmtChat) asks `peerOk`, and a
+ * registry calls it too: the door's handlers (createOpsDoorHandlers,
+ * src/api/ops/mgmtChat.ts) ask `peerOk`, and a
  * build, a confirmed card and an adopt post through `notifier`. Nothing here
  * knows about HTTP: who is asking and the reply's words are the route file's
  * (src/api/ops/opsAgentRoutes.ts). `stop()` ends the lockdown check's timer.
@@ -77,6 +80,7 @@ export interface HatchabotAgent {
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface HatchabotAgentDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -84,8 +88,10 @@ export interface HatchabotAgentDeps {
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** The agent list's cached read of an agent's sessions, forgotten around a turn (routes.ts's `sessionsCache`). */
   forgetSessions: (agentId: string) => void;
-  /** Open the management agents' door (src/ops/opsServer.ts `ensureOpsServer`). Throws with a `userMessage` when it cannot. */
-  openDoor: () => Promise<unknown>;
+  /** Open the management agents' door for this machine (src/ops/opsServer.ts, its listener's `open`, which reads where). Throws, with a `userMessage` when it can say why, when it cannot. */
+  openDoor: OpsDoor['open'];
+  /** Is this loopback peer a doorman, by where that door is bound (its listener's `loopbackDoorman`)? */
+  loopbackDoorman: (ip: string) => boolean;
   /** A runtime with no network jail may still host the manager (tests, and `allowUnjailedOps`). */
   unjailedOk: () => boolean;
   /** The fleet's default runtime image, which the manager is pinned to as it is born. */
@@ -104,8 +110,46 @@ export interface HatchabotAgentDeps {
   driftEveryMs: number;
 }
 
-export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
-  const { store, providerFor, trace } = deps;
+export function unjailedOpsAllowed(allow: boolean | undefined): boolean {
+  return process.env.NODE_ENV === 'test' || !!allow;
+}
+
+export function createOpsTurns(
+  listActiveAgents: () => Agent[], providerFor: HatchabotAgentDeps['providerFor'],
+  forgetSessions: HatchabotAgentDeps['forgetSessions'], info: HatchabotAgentDeps['log']['info'],
+) {
+  /**
+   * Notes to the owner's management agent, in its own conversation: the
+   * outcome of a change it filed, and the end of a build that ran for minutes.
+   * Best-effort — the home screen carries the outcome regardless.
+   */
+  const opsAgentOf = (ownerId: string) => listActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
+  /** Hand the management agent one turn, in its own conversation. */
+  const runOpsTurn = async (agent: OpsTurnAgent, message: string) => {
+    if (isBusy(agent.id)) return { ok: false, error: 'busy' };
+    // It lands in the agent's main conversation, so the console shows it — and
+    // it stays unread, which is the point: it is for the owner to read.
+    forgetSessions(agent.id);
+    const res = await providerFor(agent.hostId).exec(
+      agent.runtimeRef!, ['agent', '--agent', agent.slug, '-m', message], { timeoutMs: 180_000 },
+    );
+    forgetSessions(agent.id);
+    return { ok: res.code === 0 && !res.timedOut, error: (res.stderr || res.stdout || '').slice(0, 200) };
+  };
+  const opsNotifier = createOpsNotifier({
+    opsAgent: opsAgentOf,
+    runTurn: runOpsTurn,
+    log: (event, detail) => info(detail, event),
+  });
+
+  return { opsAgentOf, runTurn: runOpsTurn, notifier: opsNotifier };
+}
+
+export function createHatchabotAgent(deps: HatchabotAgentDeps,
+  turns = createOpsTurns(() => deps.store.listAllActiveAgents(), deps.providerFor, deps.forgetSessions, (detail, event) => deps.log.info(detail, event)),
+): HatchabotAgent {
+  const { opsAgentOf, runTurn: runOpsTurn, notifier: opsNotifier } = turns;
+  const { store, providerFor, trace, loopbackDoorman: allowsLoopback } = deps;
   const operatorFanout = keyedLock(); // per-owner turns for the operator-profile push
 
   /**
@@ -159,34 +203,10 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
     // Docker Desktop: the door is on loopback and the doorman's connection
     // arrives from the VM's forwarder, so no container address can ever match.
     // The key still authorises; this only decides who may present one.
-    if (loopbackDoorman(ip)) return true;
+    if (allowsLoopback(ip)) return true;
     // A runtime with no doormen at all (the mock in tests) keeps the old behaviour.
     return !doormen.supported;
   };
-
-  /**
-   * Notes to the owner's management agent, in its own conversation: the
-   * outcome of a change it filed, and the end of a build that ran for minutes.
-   * Best-effort — the home screen carries the outcome regardless.
-   */
-  const opsAgentOf = (ownerId: string) => store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
-  /** Hand the management agent one turn, in its own conversation. */
-  const runOpsTurn = async (agent: OpsTurnAgent, message: string) => {
-    if (isBusy(agent.id)) return { ok: false, error: 'busy' };
-    // It lands in the agent's main conversation, so the console shows it — and
-    // it stays unread, which is the point: it is for the owner to read.
-    deps.forgetSessions(agent.id);
-    const res = await providerFor(agent.hostId).exec(
-      agent.runtimeRef!, ['agent', '--agent', agent.slug, '-m', message], { timeoutMs: 180_000 },
-    );
-    deps.forgetSessions(agent.id);
-    return { ok: res.code === 0 && !res.timedOut, error: (res.stderr || res.stdout || '').slice(0, 200) };
-  };
-  const opsNotifier = createOpsNotifier({
-    opsAgent: opsAgentOf,
-    runTurn: runOpsTurn,
-    log: (event, detail) => deps.log.info(detail, event),
-  });
 
   /**
    * "Help me decide what agents to add." Hands the management agent the opener
@@ -227,31 +247,45 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
     }
     // Open the door BEFORE minting an agent, so a machine that cannot run one
     // leaves nothing behind and says why (reported on a laptop, 2026-09-19).
+    // For the machine its build will run on: the build gets this door, and the
+    // door reads where to listen itself (HB-1716). A gateway it cannot read
+    // refuses here, as the build would.
     try {
-      await deps.openDoor();
+      await deps.openDoor(provider);
     } catch (err) {
       const why = (err as { userMessage?: string }).userMessage;
       trace()('ops.door_unavailable', { ownerId, error: String((err as Error)?.message ?? err).slice(0, 200) });
       return { refusal: 'conflict', error: why ?? 'Hatchabot could not open the management agent’s door on this machine.' };
     }
-    const taken = new Set(store.listAllActiveAgents().filter((a) => a.ownerId === ownerId).map((a) => a.slug));
-    const name = [OPS_AGENT_NAME, 'Hatchabot agent', 'Hatchabot manager'].find((n) => !taken.has(slugify(n)));
-    if (!name) return { refusal: 'conflict', error: 'Rename your agent called "Hatchabot" first.' };
-    const agent = createAgentRecord(store, { ownerId, name, persona: OPS_AGENT_PERSONA, aiProfileId: profile.id, hostId: host.id, ownerOnlyMemory: true });
-    store.setAgentWebOnly(agent.id, true);
-    store.setAgentOps(agent.id, true);
-    // The machine's default budget for new agents may say pause or cheaper: the manager's can only warn.
-    { const b = store.getBudget(agent.id); if (b && b.atLimit !== 'warn') store.setBudget(agent.id, b.ownerId, b.usd, 'warn', new Date().toISOString(), b.setBy); }
-    store.setAgentIcon(agent.id, OPS_AGENT_ICON, '#e0a13a');
-    store.setAgentSeed(agent.id, { 'SOUL.md': OPS_SOUL, 'AGENTS.md': OPS_AGENTS_MD });
-    // A morning look at the fleet. Created by Hatchabot (the agent itself has
-    // no scheduling tools); an ordinary task the owner can pause or delete.
-    store.setPendingSchedules(agent.id, [{
-      name: 'Morning fleet check',
-      message: OPS_DIGEST_MESSAGE,
-      cron: '0 8 * * *',
-      tz: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
-    }]);
+    const made = store.transact<OpsRefusal | { agent: Agent }>(() => {
+      // The door can take time to open. Hold the writer lock from the final
+      // visibility check until deletion can see the management agent's row.
+      const current = store.getAIProfile(profile.id);
+      if (!current || (current.ownerId !== ownerId && (!current.shared || machineLoginOnly(current)))) {
+        return { refusal: 'conflict', error: 'That AI source is no longer available. Pick another one and try again.' };
+      }
+      const taken = new Set(store.listAllActiveAgents().filter((a) => a.ownerId === ownerId).map((a) => a.slug));
+      const name = [OPS_AGENT_NAME, 'Hatchabot agent', 'Hatchabot manager'].find((n) => !taken.has(slugify(n)));
+      if (!name) return { refusal: 'conflict', error: 'Rename your agent called "Hatchabot" first.' };
+      const agent = createAgentRecord(store, { ownerId, name, persona: OPS_AGENT_PERSONA, aiProfileId: profile.id, hostId: host.id, ownerOnlyMemory: true });
+      store.setAgentWebOnly(agent.id, true);
+      store.setAgentOps(agent.id, true);
+      // The machine's default budget for new agents may say pause or cheaper: the manager's can only warn.
+      { const b = store.getBudget(agent.id); if (b && b.atLimit !== 'warn') store.setBudget(agent.id, b.ownerId, b.usd, 'warn', new Date().toISOString(), b.setBy); }
+      store.setAgentIcon(agent.id, OPS_AGENT_ICON, '#e0a13a');
+      store.setAgentSeed(agent.id, { 'SOUL.md': OPS_SOUL, 'AGENTS.md': OPS_AGENTS_MD });
+      // A morning look at the fleet. Created by Hatchabot (the agent itself has
+      // no scheduling tools); an ordinary task the owner can pause or delete.
+      store.setPendingSchedules(agent.id, [{
+        name: 'Morning fleet check',
+        message: OPS_DIGEST_MESSAGE,
+        cron: '0 8 * * *',
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
+      }]);
+      return { agent };
+    }, 'immediate');
+    if ('refusal' in made) return made;
+    const { agent } = made;
     // Pinned to the version it was born on: it never follows a promote or a
     // candidate, so a bad OpenClaw upgrade can't take the manager down with it.
     const DEFAULT_BASE = deps.defaultBase;
@@ -309,7 +343,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps): HatchabotAgent {
 
   // The manager's tool lockdown, checked every ten minutes (ops/opsDrift.ts): loosened, its key is suspended.
   const driftTimer = deps.driftEveryMs > 0
-    ? setInterval(() => { void checkOpsDrift({ store, providerFor, log: (e, d) => deps.log.warn(d, e) }); }, deps.driftEveryMs).unref()
+    ? setInterval(servicePass(deps.shutdown, () => checkOpsDrift({ store, providerFor, log: (e, d) => deps.log.warn(d, e) })), deps.driftEveryMs).unref()
     : undefined;
 
   return {

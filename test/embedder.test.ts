@@ -1,13 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { bootStartEmbedder, EmbedderService, scheduleEmbedderBoot, embedKeyHash, fileMode, sha256File, EMBED_MODEL_FILE } from '../src/embedder/embedder.js';
 
 /**
@@ -16,13 +15,6 @@ import { bootStartEmbedder, EmbedderService, scheduleEmbedderBoot, embedKeyHash,
  */
 
 const OWNER = 'o';
-class MemSecrets {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
-
 function world() {
   const store = new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
@@ -210,12 +202,10 @@ describe('what provisioning is handed', () => {
   async function app() {
     // The service keeps its files beside the database: a scratch one, never the checkout's data/.
     process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-embed-app-')), 'hatchabot.sqlite');
-    const store = new Store(new Database(':memory:'));
+    const { store, provider, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const provider = new MockProvider();
-    const f = Fastify();
-    const routes = await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } } as never);
+    const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
     const adapter = routes.services.memorySearch.forProvision;
     const svc = routes.services.memorySearch.local;
     return { store, provider, adapter, svc };
@@ -291,13 +281,18 @@ describe('guest keys: other Hatchabots on the host share this engine', () => {
 
 describe('over the API', () => {
   it('anyone signed in sees the status; only the machine owner starts or stops it', async () => {
-    const store = new Store(new Database(':memory:'));
+    const dir = mkdtempSync(join(tmpdir(), 'hb-embed-guests-'));
+    vi.stubEnv('HATCHABOT_DB', join(dir, 'hatchabot.sqlite'));
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const { store, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
-      channel: { kind: 'telegram', pool: { owns: () => false } },
-    } as never);
+    const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
+    const svc = routes.services.memorySearch.local;
+    expect(svc.guestsFile).toBe(join(dir, 'embed', 'guests.json'));
+    expect(svc.keysFile).toBe(join(dir, 'embed', 'keys.json'));
     const st = await f.inject({ method: 'GET', url: '/v1/embedder', headers: { 'x-hatchabot-owner': 'member' } });
     expect(st.json()).toMatchObject({ enabled: false, embedder: 'absent', door: 'absent' });
     expect((await f.inject({ method: 'POST', url: '/v1/embedder/start', headers: { 'x-hatchabot-owner': 'member' }, payload: {} })).statusCode).toBe(403);
@@ -305,6 +300,7 @@ describe('over the API', () => {
     expect((await f.inject({ method: 'POST', url: '/v1/embedder/guests', headers: { 'x-hatchabot-owner': 'member' }, payload: { name: 't2' } })).statusCode).toBe(403);
     const made = await f.inject({ method: 'POST', url: '/v1/embedder/guests', headers: { 'x-hatchabot-owner': OWNER }, payload: { name: 't2' } });
     expect(made.statusCode).toBe(201);
+    expect(JSON.parse(readFileSync(join(dir, 'embed', 'keys.json'), 'utf8'))).toEqual({ [embedKeyHash(made.json().key)]: 'guest:t2' });
     expect(made.json().env).toMatch(/^HATCHABOT_EMBED_URL=http:\/\/[\w.]+:8093\/v1\nHATCHABOT_EMBED_KEY=[A-Za-z0-9_-]{32}\nHATCHABOT_EMBED_MODEL=embeddinggemma$/);
     expect((await f.inject({ method: 'GET', url: '/v1/embedder/guests', headers: { 'x-hatchabot-owner': OWNER } })).json().guests.map((g: { name: string }) => g.name)).toEqual(['t2']);
     expect((await f.inject({ method: 'POST', url: '/v1/embedder/guests', headers: { 'x-hatchabot-owner': OWNER }, payload: { name: 'bad name' } })).statusCode).toBe(400);
@@ -608,7 +604,7 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
     const removed = svc.remove(true);
     await new Promise((r) => setTimeout(r, 5));
     tokens = [{ tokenHash: 'b'.repeat(64), agentId: 'a2', state: 'RUNNING', hostId: 'runner-1' }];
-    const late = svc.syncKeysNow(); // a key retired or minted while removal waits (store.onEmbedKeyRetired)
+    const late = svc.syncKeysNow(); // a key retired or minted while removal waits (store.embedKeyListeners)
     release();
     expect(await removed).toEqual({});
     await expect(Promise.all([first, late])).resolves.toEqual([undefined, undefined]);

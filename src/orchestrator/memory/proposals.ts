@@ -1,17 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { MemoryProposal, MemoryProposalStore } from '../../store/memoryProposalStore.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer, type Refusal } from '../consult/answers.js';
 import type { AgentTurns } from '../consult/consults.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
-import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
+import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent, type SnapshotStore } from '../files/snapshots.js';
 import { TransferError } from '../transfer/transfer.js';
 
 /** A proposal waiting on a master, as the store lists it. */
-export type Proposal = ReturnType<Store['listProposals']>[number];
+export type Proposal = MemoryProposal;
+
+/**
+ * What the proposals service reads and writes: the proposals' own operations
+ * (MemoryProposalStore, on the Store's connection), and of the shared Store
+ * the agents as they are now, the master's template layer a merge appends
+ * to, and what the snapshot a merge takes first reads and writes
+ * (files/snapshots.ts). Nothing else of the Store is within its reach.
+ */
+export type ProposalsStore = {
+  memoryProposals: Pick<MemoryProposalStore,
+    'insertProposal' | 'listProposals' | 'resolveProposal' | 'finishProposalMerge' | 'reopenProposal' | 'reopenInterruptedMerges'>;
+} & Pick<Store, 'getAgent' | 'setAgentParamFile'> & SnapshotStore;
 
 /**
  * Child → master distillation and the owner's review (HB-0808 step 13): a
@@ -26,6 +39,10 @@ export type Proposal = ReturnType<Store['listProposals']>[number];
  * shutdown, for a release that starts next and knows no 'merging' (HB-1171).
  */
 export interface Proposals {
+  /** The master's proposals waiting on the owner's review, oldest first. */
+  list(master: Agent): Proposal[];
+  /** A waiting proposal turned away. False when it was no longer waiting: a merge or another dismissal took it first. */
+  dismiss(master: Agent, id: string): boolean;
   /** Why this child cannot distill now (no master, or three proposals already waiting), or nothing. */
   cannotDistill(child: Agent): Refusal | undefined;
   /** Run the distillation turn in a running child and park its text on the master. */
@@ -37,7 +54,7 @@ export interface Proposals {
 }
 
 export interface ProposalsDeps {
-  store: Store;
+  store: ProposalsStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -54,16 +71,20 @@ export interface ProposalsDeps {
 
 export function createProposals(deps: ProposalsDeps): Proposals {
   const { store, providerFor, trace, turns, withCoreFilesTurn, freshRunning } = deps;
+  const waiting = store.memoryProposals;
   const ASK_TIMEOUT_MS = deps.askTimeoutMs;
   // Built once per process, at its start: a merge the last one was in the
   // middle of is waiting for the owner again, not hidden as merged (HB-0888).
-  const reopened = store.reopenInterruptedMerges();
+  const reopened = waiting.reopenInterruptedMerges();
   if (reopened) trace()('proposal.merges_reopened', { count: reopened });
   const snapshotDeps = (agent: Agent) => ({
     store,
     provider: providerFor(agent.hostId),
     log: trace(agent.id),
   });
+
+  const list: Proposals['list'] = (master) => waiting.listProposals(master.id);
+  const dismiss: Proposals['dismiss'] = (master, id) => waiting.resolveProposal(master.id, id, 'dismissed');
 
   /**
    * Child → master distillation (the return half of the lineage flows). The
@@ -81,7 +102,7 @@ export function createProposals(deps: ProposalsDeps): Proposals {
     // record lineage too), and its owner is the one who has to review
     // these. Cap pending per child so a looped endpoint can't flood the
     // master's queue with 20KB blobs (10th audit).
-    const alreadyPending = store.listProposals(child.parentAgentId)
+    const alreadyPending = waiting.listProposals(child.parentAgentId)
       .filter((p) => p.childAgentId === child.id).length;
     if (alreadyPending >= 3) {
       return refused(409, 'This agent already has 3 proposals waiting on its master — they need review (or dismissal) first.');
@@ -121,7 +142,7 @@ export function createProposals(deps: ProposalsDeps): Proposals {
       return refused(409, 'Its master was deleted, or it was taken off it, while it wrote this: nothing was proposed.');
     }
     const id = randomUUID();
-    store.insertProposal({
+    waiting.insertProposal({
       id, masterAgentId: child.parentAgentId!, childAgentId: child.id, childName: child.name,
       text: text.slice(0, 20_000),
     });
@@ -137,7 +158,7 @@ export function createProposals(deps: ProposalsDeps): Proposals {
     // of the race now 404s here; a failed write below reopens the claim, and
     // one a restart cut off is reopened at the next start (HB-0888). It is
     // 'merged' only once the text is in.
-    if (!store.resolveProposal(master.id, proposal.id, 'merging')) {
+    if (!waiting.resolveProposal(master.id, proposal.id, 'merging')) {
       return refused(404, 'No such pending proposal.');
     }
     const stamp = new Date().toISOString().slice(0, 10);
@@ -194,14 +215,14 @@ export function createProposals(deps: ProposalsDeps): Proposals {
         if (layerAgents !== undefined) store.setAgentParamFile(master.id, 'agents', layerAgents);
       }));
     } catch (err) {
-      store.reopenProposal(master.id, proposal.id);
+      waiting.reopenProposal(master.id, proposal.id);
       if (err instanceof TurnRefused) return refused(err.status, err.message);
       if (err instanceof AgentBusyError) return refused(409, err.userMessage);
       if (err instanceof TransferError) return refused(400, err.userMessage);
       if (err instanceof SnapshotError) return refused(502, `Couldn't read the master's playbook: ${err.userMessage} Nothing was merged; the proposal is still waiting.`);
       throw err;
     }
-    store.finishProposalMerge(master.id, proposal.id);
+    waiting.finishProposalMerge(master.id, proposal.id);
     trace(master.id)('proposal.merged', { proposalId: proposal.id, from: proposal.childName });
     return said({ merged: true });
   };
@@ -218,10 +239,10 @@ export function createProposals(deps: ProposalsDeps): Proposals {
    */
   const stop: Proposals['stop'] = () => {
     try {
-      const reopened = store.reopenInterruptedMerges();
+      const reopened = waiting.reopenInterruptedMerges();
       if (reopened) trace()('proposal.merges_reopened', { count: reopened, at: 'shutdown' });
     } catch { /* the next start of a release that knows 'merging' puts them back */ }
   };
 
-  return { cannotDistill, distill, merge, stop };
+  return { list, dismiss, cannotDistill, distill, merge, stop };
 }

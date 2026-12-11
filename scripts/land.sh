@@ -4,31 +4,19 @@
 # test, ui, secrets, upgrade, and the publish kit's kit-checks (known
 # vulnerable pins, unsafe code patterns) — whoever or whatever made it. This
 # pushes the commits as a branch, opens the pull request, and has it
-# rebase-merged once
-# its checks pass: by GitHub's auto-merge when main's rules require checks
-# and the repository allows it; otherwise (the dev repo has no such rule)
-# it waits for every check itself and merges. Then it brings local main to
-# what landed. Work not yet committed is left as it was. Before it pushes,
-# it runs CI's gitleaks scans when gitleaks is installed, and a hit refuses.
+# rebase-merged at the checked head SHA. It then brings local main to what
+# landed. Work not yet committed is left as it was. Before it pushes, it
+# runs CI's gitleaks scans when gitleaks is installed, and a hit refuses.
 #
-# --no-wait opens the pull request and stops there. That is enough only with
-# GitHub's auto-merge on: otherwise the merge is this script's own, so it exits 3
-# with the command to merge by hand, and local main stays as it is either way.
-#
-# A failed check (or a pull request closed meanwhile) turns auto-merge off,
-# closes the pull request and deletes its branch: nothing merges later
-# behind your back; the commits stay on local main to fix and land again.
-# When GitHub does not confirm it closed, that is said, with its address.
+# --no-wait opens the pull request and leaves local main in place. With a
+# required-check rule it inspects checks once. A failed check closes the
+# pull request and deletes its branch if the head still matches (exit 1).
+# An open PR exits 3. Merge queues are unsupported.
 #
 #   scripts/land.sh [--no-wait] [--timeout <minutes>] [--footer <text>]
 #
-# Exit: 0 landed (or nothing to land), or with --no-wait auto-merge is on and
-# GitHub merges it; 1 a check failed and the pull request
-# is closed, the pull request was closed, or a push / merge failed; 2 refused
-# before anything was pushed; 3 the pull request is still open: still waiting
-# at the timeout (with auto-merge it merges by itself, else the message says
-# how to merge it), --no-wait with nothing that will merge it, or a check failed
-# and it could not be closed.
+# Exit: 0 landed or nothing to land; 1 a confirmed closure or push / merge
+# failure; 2 refused before pushing; 3 waiting ended or closure failed.
 # HATCHABOT_LAND_DIRECT=1 pushes straight to main instead — only for a
 # remote with no such rule (the script tests' throwaway remote).
 set -euo pipefail
@@ -37,6 +25,7 @@ die() { echo "✗ $1" >&2; exit "${2:-2}"; }
 WAIT=1; TIMEOUT=45; FOOTER=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --help) sed -n '/^# --no-wait /,/^# Exit:/ { /^# Exit:/!s/^# *//p; }' scripts/land.sh; exit 0 ;;
     --no-wait) WAIT=0; shift ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --footer) FOOTER="$2"; shift 2 ;;
@@ -118,73 +107,101 @@ BODY="$(git log --reverse --format='- %s' origin/main..HEAD)"
 [ -z "$FOOTER" ] || BODY="$BODY
 
 $FOOTER"
+SHA="$(git rev-parse HEAD)"
 BRANCH="land/$(date -u +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD)"
 
-git push -q origin "HEAD:refs/heads/$BRANCH" || die "Could not push the branch $BRANCH." 1
+git push -q origin "$SHA:refs/heads/$BRANCH" || die "Could not push the branch $BRANCH." 1
 URL="$(gh pr create --repo "$SLUG" --base main --head "$BRANCH" --title "$TITLE" --body "$BODY")" \
   || die "Could not open the pull request (the branch $BRANCH is pushed)." 1
 URL="$(printf '%s\n' "$URL" | grep -oE 'https://[^ ]+/pull/[0-9]+' | tail -1)"
 [ -n "$URL" ] || die "gh pr create gave no pull request address (the branch $BRANCH is pushed)." 1
 
-# GitHub's auto-merge only when main's rules require checks (otherwise a
-# pull request with nothing required is mergeable at once, before CI) and
-# the repository allows it; else this script waits for the checks itself.
-AUTO=0
-# Rules that cannot be read count as none: then this script waits for every
-# check itself, the stricter of the two paths.
-REQUIRED="$(gh api "repos/$SLUG/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks")] | length' 2>/dev/null || echo 0)"
-if [ "${REQUIRED:-0}" != 0 ] && gh pr merge "$URL" --repo "$SLUG" --auto --rebase --delete-branch >/dev/null 2>&1; then
-  AUTO=1
-  echo "→ $URL: GitHub merges it (rebase) once its required checks pass"
-  [ "$WAIT" = 1 ] || { echo "  Not waiting for it: once it has merged, git pull --rebase."; exit 0; }
+PR_NUMBER="${URL##*/}"
+# With no required checks (the dev repo), --no-wait just opens the PR.
+if [ "$WAIT" = 0 ]; then
+  REQUIRED="$(gh api "repos/$SLUG/rules/branches/main" --jq '[.[] | select(.type == "required_status_checks")] | length' 2>/dev/null || echo 0)"
+  [ "${REQUIRED:-0}" != 0 ] || die "Nothing will merge $URL by itself. Once CI's test, ui, secrets, upgrade and kit-checks have passed: gh pr merge $URL --repo $SLUG --rebase --match-head-commit $SHA, then git pull --rebase." 3
 else
-  # The merge below is the only one on this path: leaving "landed" here left the
-  # pull request open for good, with the caller believing otherwise (HB-0439).
-  [ "$WAIT" = 1 ] || die "Nothing will merge $URL by itself (no auto-merge here), and --no-wait does not stay to do it. Once its checks pass: gh pr merge $URL --repo $SLUG --rebase --delete-branch, then git pull --rebase." 3
   echo "→ $URL: merging it (rebase) here once every check has passed"
 fi
 
-fail() {   # fail MESSAGE — nothing may merge later behind the caller's back
-  local now
-  [ "$AUTO" = 0 ] || gh pr merge "$URL" --repo "$SLUG" --disable-auto >/dev/null 2>&1 || true
-  gh pr close "$URL" --repo "$SLUG" --delete-branch >/dev/null 2>&1 || true
-  # Closed only when GitHub says so: with both requests refused (an outage, a
-  # token without the right) this said "closed" of a pull request still open
-  # with auto-merge on, which GitHub could merge later (audit #046).
-  now="$(gh pr view "$URL" --repo "$SLUG" --json state,autoMergeRequest -q '.state + " " + (if .autoMergeRequest then "auto" else "noauto" end)' 2>/dev/null || echo UNKNOWN)"
-  case "$now" in
-    CLOSED*) die "$1 — the pull request is closed and its branch deleted; the commits stay on local main: fix, commit, and land again." 1 ;;
-    MERGED*) die "$1 — but GitHub merged the pull request meanwhile ($URL): git pull --rebase, then fix it on main." 3 ;;
-    "OPEN auto") now="still open, with auto-merge on: it can still merge by itself" ;;
-    OPEN*) now="still open" ;;
+# Read state and identity together, including the rebased commit once merged.
+read_pr() {
+  local view
+  view="$(gh pr view "$URL" --repo "$SLUG" --json state,baseRefName,headRefOid,mergeCommit,autoMergeRequest \
+    -q '[.state, .baseRefName, .headRefOid, (.mergeCommit.oid // "-"), (if .autoMergeRequest then "auto" else "noauto" end)] | join(" ")' 2>/dev/null)" || view=UNKNOWN
+  read -r STATE BASE PR_HEAD MERGE_OID AUTO <<< "$view"
+}
+require_main_head() {
+  [ "$BASE" = main ] || die "$URL targets ${BASE:-an unknown base}. Inspect the pull request before continuing." 3
+  [ "$PR_HEAD" = "$SHA" ] || die "The head changed for $URL. Its branch was kept. Check the jobs on the new head." 3
+}
+
+# Git checks the lease on the server. Even a push made during cleanup survives.
+delete_checked_branch() {
+  local ref="refs/heads/$BRANCH" tip rc
+  git push -q --force-with-lease="$ref:$SHA" origin ":$ref" 2>/dev/null && return 0
+  tip="$(git ls-remote --exit-code origin "$ref")" || { rc=$?; [ "$rc" = 2 ]; return; }
+  [ "${tip%%[[:space:]]*}" = "$SHA" ] || return 2
+  return 1
+}
+
+fail() {
+  local now closed_here=0 cleanup=0
+  read_pr
+  if [ "$STATE" = OPEN ]; then
+    require_main_head
+    gh pr close "$URL" --repo "$SLUG" >/dev/null 2>&1 && closed_here=1
+    read_pr
+  fi
+  case "$STATE" in
+    CLOSED)
+      delete_checked_branch || cleanup=$?
+      case "$cleanup" in
+        0) die "$1 — the pull request is closed and its branch deleted; the commits stay on local main: fix, commit, and land again." 1 ;;
+        2) # A push raced the close. Keep the new head available for review.
+           if [ "$closed_here" = 1 ] && gh pr reopen "$URL" --repo "$SLUG" >/dev/null; then
+             die "$1 — the head changed during closure. The PR was reopened and its branch kept." 3
+           fi
+           die "$1 — the head changed during closure. Inspect $URL to reopen it. Its branch was kept." 3 ;;
+        *) die "$1 — the pull request is closed. Could not confirm cleanup of $BRANCH." 1 ;;
+      esac ;;
+    MERGED) die "$1 — but GitHub merged the pull request meanwhile ($URL): git pull --rebase, then fix it on main." 3 ;;
+    OPEN) now="still open"; [ "$AUTO" != auto ] || now="$now, with auto-merge on: it can still merge by itself" ;;
     *) now="not confirmed closed (GitHub did not say)" ;;
   esac
-  die "$1 — and closing the pull request failed: $URL is $now. Close it: gh pr close $URL --repo $SLUG --delete-branch (the commits stay on local main)." 3
+  die "$1 — and closing the pull request failed: $URL is $now. Check its head before closing it: gh pr close $URL --repo $SLUG." 3
 }
-# Every check of the pushed commit, one "name<TAB>pass|fail|cancel|skipping|pending" line each:
-# the jobs of its Actions runs on this branch, and its commit statuses. Not `gh pr checks`: the
+# Every check of the pushed commit: name, result, and (for a job) its workflow, tab-separated.
+# The jobs of its Actions runs on this branch, and its commit statuses. Not `gh pr checks`: the
 # check-runs API it reads needs a permission fine-grained personal tokens cannot have, and the
 # everyday token is one (publish kit D8, 2026-10-17). A run not finished yet, or one whose jobs
 # cannot be read, counts as pending; one that ended with no job is a failure (a broken workflow).
-SHA="$(git rev-parse HEAD)"
 # A read that fails, and CI with no run yet, is a pending line, never nothing: with nothing from
 # one source, the other's green alone passed the gate, and this script is the dev repo's only
 # gate (review of an external audit, A01, 2026-10-22).
 checks() {
-  local id status name jobs runs statuses
+  local id status workflow job jobs runs statuses
   runs="$(gh api "repos/$SLUG/actions/runs?branch=$BRANCH&head_sha=$SHA&per_page=100" \
-      --jq '.workflow_runs[] | [(.id | tostring), .status, .name] | @tsv' 2>/dev/null)" \
+      --jq '.workflow_runs | map(select(.event != "pull_request" or any(.pull_requests[]?; .number == '"$PR_NUMBER"'))) |
+        group_by(if .event == "pull_request" then (.path | split("@")[0]) else .id end)[] |
+        max_by(.run_number) |
+        [(.id | tostring), .status, (if .event == "pull_request" then (.path | split("@")[0]) else ("other event: " + .name) end)] | @tsv' 2>/dev/null)" \
     || { printf 'Actions runs (unreadable)\tpending\n'; runs=""; }
   [ -n "$runs" ] || printf 'Actions runs (none yet)\tpending\n'
   printf '%s\n' "$runs" |
-  while IFS="$(printf '\t')" read -r id status name; do
+  while IFS="$(printf '\t')" read -r id status workflow; do
     [ -n "$id" ] || continue
-    [ "$status" = completed ] || { printf '%s\tpending\n' "$name"; continue; }
+    [ "$status" = completed ] || { printf '%s\tpending\n' "$workflow"; continue; }
     jobs="$(gh api "repos/$SLUG/actions/runs/$id/jobs?per_page=100" --jq '.jobs[] | [.name,
-        (if .status != "completed" then "pending" elif .conclusion == "success" or .conclusion == "neutral" then "pass"
+        (if .status != "completed" then "pending" elif .conclusion == "success" then "pass" elif .conclusion == "neutral" then "neutral"
          elif .conclusion == "skipped" then "skipping" elif .conclusion == "cancelled" then "cancel" else "fail" end)] | @tsv' 2>/dev/null)" \
-      || { printf '%s\tpending\n' "$name"; continue; }
-    [ -n "$jobs" ] && printf '%s\n' "$jobs" || printf '%s\tfail\n' "$name"
+      || { printf '%s\tpending\n' "$workflow"; continue; }
+    if [ -n "$jobs" ]; then
+      while IFS= read -r job; do printf '%s\t%s\n' "$job" "$workflow"; done <<< "$jobs"
+    else
+      printf '%s\tfail\n' "$workflow"
+    fi
   done
   statuses="$(gh api "repos/$SLUG/commits/$SHA/status" --jq '.statuses[] | [.context,
       (if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end)] | @tsv' 2>/dev/null)" \
@@ -192,35 +209,66 @@ checks() {
   [ -z "$statuses" ] || printf '%s\n' "$statuses"
 }
 END=$(( $(date +%s) + TIMEOUT * 60 ))
+MERGE_SENT=0
 while :; do
-  VIEW="$(gh pr view "$URL" --repo "$SLUG" --json state,autoMergeRequest -q '.state + " " + (if .autoMergeRequest then "auto" else "noauto" end)' 2>/dev/null || echo UNKNOWN)"
-  STATE="${VIEW%% *}"
+  read_pr
   case "$STATE" in
     MERGED) break ;;
+    OPEN) require_main_head ;;
     CLOSED) die "The pull request was closed without merging: $URL" 1 ;;
   esac
+  if [ "$MERGE_SENT" = 1 ]; then
+    [ "$(date +%s)" -lt "$END" ] || die "GitHub accepted the merge of $URL. Check its merge commit on origin/main before continuing." 3
+    sleep "${HATCHABOT_LAND_POLL_SECS:-20}"
+    continue
+  fi
   CHECKS="$(checks)"
   FAILED="$(printf '%s\n' "$CHECKS" | awk -F'\t' '$2 == "fail" || $2 == "cancel" { printf "%s, ", $1 }')"
   [ -z "$FAILED" ] || fail "Check(s) failed: ${FAILED%, } ($URL)"
-  # Counted whole (wc reads everything): `grep -q` would stop early and,
-  # with pipefail, turn a writer's SIGPIPE into "every check passed".
-  NOTPASS="$(printf '%s\n' "$CHECKS" | awk -F'\t' 'NF >= 2 && $2 != "pass" && $2 != "skipping"' | wc -l)"
-  if [ -n "$CHECKS" ] && [ "$NOTPASS" -eq 0 ]; then
-    if [ "$AUTO" = 0 ]; then
-      gh pr merge "$URL" --repo "$SLUG" --rebase --delete-branch >/dev/null \
-        || die "Every check passed but the merge failed: $URL (merge it on GitHub, then git pull --rebase)." 1
-    elif [ "$VIEW" = "OPEN noauto" ]; then
-      # Every check passed and GitHub dropped the auto-merge (it does when it
-      # cannot merge, e.g. a rebase it refuses): nothing will merge it.
-      die "Its checks passed but GitHub turned auto-merge off, so it will not merge by itself: see $URL (gh pr merge --rebase says why)." 1
+  # Only a successful PR job from its own workflow satisfies a required check.
+  # The private repo skips CI's public-only privacy job. Other reported checks
+  # still block on failure, cancellation or a pending/unreadable answer.
+  WAITING="$(printf '%s\n' "$CHECKS" | awk -F'\t' '
+    BEGIN {
+      split("test ui secrets upgrade", ci, " ")
+      for (i in ci) required[".github/workflows/ci.yml", ci[i]] = "CI / " ci[i]
+      required[".github/workflows/kit-checks.yml", "kit-checks"] = "kit-checks"
+    }
+    $2 == "pass" { delete required[$3, $1]; next }
+    $2 != "skipping" && $2 != "neutral" { print $1 " (" $2 ")" }
+    END { for (key in required) print required[key] " (no successful job)" }
+  ')"
+  if [ -z "$WAITING" ] && [ "$STATE" = OPEN ]; then
+    [ "$WAIT" = 1 ] || die "Nothing will merge $URL by itself. Its checks passed: gh pr merge $URL --repo $SLUG --rebase --match-head-commit $SHA, then git pull --rebase." 3
+    # A rule can require only a subset of these jobs. Asking GitHub for a
+    # deferred merge could let a different head land after a later approval.
+    read_pr
+    case "$STATE" in
+      MERGED) break ;;
+      OPEN) require_main_head ;;
+      *) die "Could not confirm $URL is open against main. Check its state before retrying." 3 ;;
+    esac
+    if gh pr merge "$URL" --repo "$SLUG" --rebase --match-head-commit "$SHA" >/dev/null; then
+      # Confirm immediately, even at the deadline. Never submit the merge twice.
+      MERGE_SENT=1
+      continue
     fi
+    read_pr
+    [ "$STATE" != MERGED ] || break
+    die "Every check passed for ${SHA:0:9} but the merge failed: $URL. Check the head and outstanding approvals before retrying." 1
   fi
-  if [ "$(date +%s)" -ge "$END" ]; then
-    [ "$AUTO" = 0 ] || die "Still waiting after $TIMEOUT min: $URL merges by itself when its checks pass." 3
-    die "Still waiting after $TIMEOUT min: once $URL's checks pass, merge it (gh pr merge $URL --rebase --delete-branch), then git pull --rebase." 3
+  if [ "$WAIT" = 0 ] || [ "$(date +%s)" -ge "$END" ]; then
+    die "Still waiting for $URL:
+${WAITING:-Waiting for GitHub to confirm the pull request state.}
+Once every expected check has passed: gh pr merge $URL --repo $SLUG --rebase --match-head-commit $SHA, then git pull --rebase." 3
   fi
   sleep "${HATCHABOT_LAND_POLL_SECS:-20}"
 done
-# What landed is the rebased copy of these commits: rebasing onto it drops ours.
-git pull -q --rebase --autostash origin main
+# A rebase merge has a new commit ID, and main may already be ahead of it.
+require_main_head
+git fetch -q origin +refs/heads/main:refs/remotes/origin/main || die "Could not fetch origin/main to confirm the merge of $URL." 3
+[[ "$MERGE_OID" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$MERGE_OID" origin/main \
+  || die "Could not confirm the merge commit of $URL on origin/main. Inspect the merged PR and its base." 3
+delete_checked_branch || echo "• Kept $BRANCH: its head changed or Git could not confirm cleanup." >&2
+git rebase -q --autostash origin/main
 echo "✓ landed $AHEAD commit(s): $URL"

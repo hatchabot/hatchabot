@@ -54,7 +54,7 @@ describe('a burst of guesses cannot outrun the sign-in limit', () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const bob = await h.addAccount('bob', { totp: false });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const burst = await Promise.all(Array.from({ length: 60 }, (_, i) =>
       h!.pub('/v1/login', { body: { username: 'bob', password: i === 59 ? bob.password : `guess-number-${i}` }, from: '198.51.100.77' })));
     const count = (code: number) => burst.filter((r) => r.status === code).length;
@@ -69,7 +69,7 @@ describe('a burst of guesses cannot outrun the sign-in limit', () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     await h.addAccount('bob', { totp: false });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const priv = await Promise.all(Array.from({ length: 40 }, (_, i) =>
       h!.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'bob', password: `guess-number-${i}` } })));
     expect(priv.filter((r) => r.statusCode === 401).length).toBeLessThanOrEqual(10);
@@ -83,7 +83,7 @@ describe('a burst of guesses cannot outrun the sign-in limit', () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
     const bob = await h.addAccount('bob', { totp: false });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     for (let i = 0; i < 3; i++) expect((await h.pub('/v1/login', { body: { username: 'bob', password: 'wrong-wrong-wrong' } })).status).toBe(401);
     for (let i = 0; i < 12; i++) expect((await h.pub('/v1/login', { body: { username: 'bob', password: bob.password } })).status).toBe(200);
   }, 30_000);
@@ -93,7 +93,7 @@ describe('signing out at the public address ends that sign-in for every copy of 
   it('cookies copied before "Sign out" stop working, step-up included; the private address and other sign-ins are untouched', async () => {
     h = await publicApp({ fullRoutes: true });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     const copied = jar.header();
     expect((await h.pub('/v1/security/log', { headers: { cookie: copied } })).status).toBe(200); // a step-up route
@@ -119,7 +119,7 @@ describe('signing out at the public address ends that sign-in for every copy of 
     await h.addAccount('owner', { owner: true });
     const bob = await h.addAccount('bob', { totp: true });
     const eve = await h.addAccount('eve', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const je = await h.signIn('eve', eve.password, { totpSecret: eve.totpSecret });
     // Eve's session with Bob's pass; a pass with a bad signature; no cookies at all.
@@ -135,7 +135,7 @@ describe('a sign-out at the public address that could not be saved (HB-0957)', (
   it('is refused, with the cookies left as they were, and works when tried again', async () => {
     h = await publicApp();
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     const copied = jar.header();
     // The database does not take the revocation (a full disk, say).
@@ -157,7 +157,7 @@ describe('a sign-out at the public address that could not be saved (HB-0957)', (
   it('stays refused until it is saved: a request between does not lose it, and it is written once the database takes it', async () => {
     h = await publicApp();
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     const copied = jar.header();
     const revoke = h.store.revokePublicPass.bind(h.store);
@@ -180,7 +180,7 @@ describe('a sign-out at the public address that could not be saved (HB-0957)', (
     const store = h.store;
     await h.close();
     h = await publicApp({ store });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect((await h.pub('/v1/agents', { headers: { cookie: copied } })).status).toBe(401);
   }, 30_000);
 
@@ -194,7 +194,7 @@ describe('a sign-out at the public address that could not be saved (HB-0957)', (
     try {
       h = await publicApp();
       const owner = await h.addAccount('owner', { owner: true });
-      await h.app.publicAccess!.evaluate();
+      await h.sessions.publicAccess.evaluate();
       const jar = new Jar();
       expect((await h.pub('/v1/login', { body: { username: 'owner', password: owner.password }, jar })).status).toBe(200);
       const code = totp(owner.totpSecret!, Date.now() + 30_000);
@@ -221,7 +221,7 @@ describe('a slow request that began before a second factor was given (HB-0934)',
       extra: (app) => app.get('/v1/agents/:id', async () => { entered(); await new Promise<void>((r) => { release = r; }); return { slow: true }; }),
     });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     // Later: the step-up has run out, and the pass was last refreshed over a minute ago.
     const real = Date.now.bind(Date);
@@ -264,7 +264,7 @@ describe('the public pass and a password change (HB-1245)', () => {
     h = await publicApp({ env: { HATCHABOT_PUBLIC_IDLE_MINUTES: '5' }, extra });
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     return { h, m, jar: await h.signIn('member', m.password, { totpSecret: m.totpSecret }) };
   }
   const changePassword = (app: PublicApp, jar: Jar, current: string, password: string) =>
@@ -336,16 +336,20 @@ describe('the public pass and a password change (HB-1245)', () => {
   }, 30_000);
 
   it('a refresh that cannot read the session as the answer goes out is skipped: the answer stands (HB-1245 review)', async () => {
-    const { h, jar } = await world();
+    const locked = vi.fn(() => { throw new Error('database is locked'); });
+    const { h, m, jar } = await world(app => app.get('/v1/agents/:id', async req => {
+      // Authentication has finished. Fail the captured reader's next account lookup, in onSend.
+      read.mockImplementationOnce(locked);
+      return { me: req.principal?.ownerId };
+    }));
+    const read = vi.spyOn(h.store, 'localAccount');
     const real = Date.now.bind(Date);
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + 2 * 60_000); // a refresh is due
-    const app = h.app as unknown as { principalFromCookieHeader: (c: string | undefined, https: boolean) => unknown };
-    const read = vi.spyOn(app, 'principalFromCookieHeader').mockImplementation(() => { throw new Error('database is locked'); });
     try {
       const before = jar.cookies.get(PASS);
-      const r = await h.pub('/v1/agents', { jar });
-      expect([r.status, JSON.stringify(r.json)]).toEqual([200, expect.not.stringContaining('database is locked')]);
-      expect(read).toHaveBeenCalled();
+      const r = await h.pub('/v1/agents/fixture', { jar });
+      expect([r.status, r.json]).toEqual([200, { me: m.id }]);
+      expect(locked).toHaveBeenCalledExactlyOnceWith(m.id);
       expect(jar.cookies.get(PASS)).toBe(before); // not written: the next request writes it
     } finally {
       read.mockRestore();
@@ -407,7 +411,7 @@ async function consoleWorld(env: Record<string, string> = {}) {
   const owner = await h.addAccount('owner', { owner: true });
   const bob = await h.addAccount('bob', { totp: true });
   const dana = await h.addAccount('dana', { totp: true });
-  await h.app.publicAccess!.evaluate();
+  await h.sessions.publicAccess.evaluate();
   h.store.insertAIProfile({ id: 'p1', ownerId: owner.id, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' } as never);
   for (const [id, o] of [['a1', owner.id], ['b1', bob.id], ['d1', dana.id]] as const) {
     h.store.insertAgent({ id, ownerId: o, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'host-local', runtimeRef: `mock://${id}`, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
@@ -431,13 +435,13 @@ describe('an open console socket ends when what let it in ends', () => {
     expect(await alive(pubSock)).toBe(true);
     expect(await alive(privSock)).toBe(true);
     expect(await alive(ownerSock)).toBe(true);
-    expect(h.app.consoleSockets!.size()).toBe(3);
+    expect(h.routes!.services.consoles.gateway.socketCount()).toBe(3);
 
     expect((await h.pub('/v1/logout/everywhere', { body: {}, jar: jb })).status).toBe(200);
     expect(await closedSoon(pubSock)).toBe(true);
     expect(await closedSoon(privSock)).toBe(true);
     expect(await alive(ownerSock)).toBe(true);
-    expect(h.app.consoleSockets!.size()).toBe(1);
+    expect(h.routes!.services.consoles.gateway.socketCount()).toBe(1);
   }, 30_000);
 
   it('the owner signing someone out everywhere, a password change, and a plain sign-out at the public address', async () => {
@@ -508,8 +512,8 @@ describe('an open console socket ends when what let it in ends', () => {
       h.store.recordAccount(`user-${who}`, `${who}@example.com`);
       h.store.insertSecondFactor({ id: `f-${who}`, ownerId: `user-${who}`, kind: 'totp', data: _sealForTest(h.secret, secrets[who]) });
     }
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().failing).toEqual([]);
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().failing).toEqual([]);
     h.store.insertAgent({ id: 'g1', ownerId: 'user-gina', name: 'g1', slug: 'g1', state: 'RUNNING', aiProfileId: 'p1', hostId: 'host-local', runtimeRef: 'mock://g1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     h.store.rawDb().prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(gw, 'gw-token', 'g1');
     await h.app.listen({ port: 0, host: '127.0.0.1' });
@@ -545,7 +549,7 @@ describe('an open console socket ends when what let it in ends', () => {
     try {
       Date.now = () => realNow() + 6 * 60_000;
       expect(await alive(used)).toBe(true); // the browser sent something: not idle
-      expect(h.app.consoleSockets!.revalidate()).toBe(1);
+      expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
       expect(await closedSoon(idle)).toBe(true);
       expect(await alive(used)).toBe(true);
     } finally { Date.now = realNow; }
@@ -560,7 +564,7 @@ describe('an open console socket ends when what let it in ends', () => {
     const s1 = await openConsole(h.port, 'b1', jb.header());
     expect(await alive(s1)).toBe(true);
     h.store.rawDb().prepare('UPDATE local_accounts SET disabled = 1 WHERE id = ?').run(bob.id);
-    expect(h.app.consoleSockets!.revalidate()).toBe(1);
+    expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
     expect(await closedSoon(s1)).toBe(true);
 
     // Carol's own agent, then her account is removed by the owner.
@@ -581,9 +585,9 @@ describe('an open console socket ends when what let it in ends', () => {
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const s1 = await openConsole(h.port, 'b1', jb.header());
     expect(await alive(s1)).toBe(true);
-    const real = h.app.principalFromCookieHeader!;
-    (h.app as unknown as { principalFromCookieHeader: unknown }).principalFromCookieHeader = () => { throw new Error('database is gone'); };
-    try { expect(h.app.consoleSockets!.revalidate()).toBe(1); } finally { (h.app as unknown as { principalFromCookieHeader: unknown }).principalFromCookieHeader = real; }
+    const real = h.sessions.principalFromCookieHeader;
+    h.sessions.principalFromCookieHeader = () => { throw new Error('database is gone'); };
+    try { expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1); } finally { h.sessions.principalFromCookieHeader = real; }
     expect(await closedSoon(s1)).toBe(true);
   }, 30_000);
 });
@@ -610,7 +614,7 @@ describe('a second factor given before a reset or a removal', () => {
     h = await publicApp();
     const owner = await h.addAccount('owner', { owner: true });
     const dana = await h.addAccount('dana', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const old = await h.signIn('dana', dana.password, { totpSecret: dana.totpSecret });
     expect((await h.pub('/v1/agents', { jar: old })).status).toBe(200);
     const reset = await h.app.inject({ method: 'POST', url: `/v1/second-factor/reset/${dana.id}`, headers: { cookie: await privCookie(h, 'owner', owner.password) }, payload: {} });
@@ -619,7 +623,7 @@ describe('a second factor given before a reset or a removal', () => {
     expect((await h.pub('/v1/agents', { jar: old })).json.secondFactor).toBe('enrol-link');
     // She adds a new authenticator app at the private address.
     const fresh = await enrolAt(h, await privCookie(h, 'dana', dana.password), dana.password);
-    expect(h.app.publicAccess!.secondFactorNeed(dana.id)).toBe('yes');
+    expect(h.sessions.publicAccess.secondFactorNeed(dana.id)).toBe('yes');
     // The cookie verified with the factor that was reset is not verified now.
     const r = await h.pub('/v1/agents', { jar: old });
     expect(r.status).toBe(401);
@@ -637,7 +641,7 @@ describe('a second factor given before a reset or a removal', () => {
     const dana = await h.addAccount('dana', { totp: true });
     const { _sealForTest } = await import('../src/api/signIn/secondFactor.js');
     h.store.insertSecondFactor({ id: 'sf-spare', ownerId: dana.id, kind: 'totp', label: 'Spare', data: _sealForTest(h.secret, Buffer.alloc(20, 6)) });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const here = await h.signIn('dana', dana.password, { totpSecret: dana.totpSecret });
     const elsewhere = await signInAgain(h, 'dana', dana.password, dana.totpSecret!);
     expect((await h.pub('/v1/agents', { jar: elsewhere })).status).toBe(200);
@@ -666,7 +670,7 @@ describe('a second factor given before a reset or a removal', () => {
     expect(await alive(s3)).toBe(true);
     // The generation moving by any road (here, as another process would) closes it at the next judgement.
     h.store.bumpSecondFactorGeneration(dana.id);
-    expect(h.app.consoleSockets!.revalidate()).toBe(1);
+    expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
     expect(await closedSoon(s3)).toBe(true);
   }, 40_000);
 });
@@ -675,7 +679,7 @@ describe('what a stranger can hold open', () => {
   it('a sign-in form sent a byte at a time is cut off in seconds, not minutes; a prompt one is untouched', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // The limit is a timer of the gate's: a faked one, which the test moves on, so "seconds, not minutes" is the
     // gate's own time and not how long a loaded machine took (HB-1631).
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -699,7 +703,7 @@ describe('what a stranger can hold open', () => {
   it('the public listener holds a bounded number of connections; the rest are refused at the door', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // 2026-10-09 (#24): a socket is watched from the moment it is made. Close listeners added after
     // Promise.all missed the ones the server had already shut, and counted them as held (572 > 512 under load).
     const closed = new Set<Socket>();
@@ -744,7 +748,7 @@ describe('smaller things', () => {
     // Through the route: counted as a failed attempt (401), not answered 500.
     h = await publicApp({ fullRoutes: true });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const login = await h.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'owner', password: owner.password } });
     const hdr = { cookie: String(login.headers['set-cookie']).split(';')[0]!, origin: PUBLIC_URL, host: `${PUBLIC_HOST}:8443` };
     const o = await h.app.inject({ method: 'POST', url: '/v1/second-factor/passkey/options', headers: hdr, payload: { current: owner.password } });
@@ -777,7 +781,7 @@ describe('smaller things', () => {
     const s1 = await openConsole(h.port, 'b1', jb.header());
     expect(await alive(s1)).toBe(true);
     h.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(owner.id, 'b1');
-    expect(h.app.consoleSockets!.revalidate()).toBe(1);
+    expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
     expect(await closedSoon(s1)).toBe(true);
     // …and the agent's timeline says why: Bob's standing on it ended (the
     // standing check), not that its runtime changed (the socket's own
@@ -789,7 +793,7 @@ describe('smaller things', () => {
   it('giving an agent a folder of this machine needs the second factor again at the public address; the rest of its settings do not', async () => {
     h = await publicApp({ fullRoutes: true });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     h.store.insertAgent({ id: 'a1', ownerId: owner.id, name: 'Kitchen', slug: 'kitchen', state: 'STOPPED', aiProfileId: 'p1', hostId: 'host-local', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
     const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
     const folder = mkdtempSync(join(tmpdir(), 'hb-folder-'));
@@ -820,7 +824,7 @@ describe('smaller things', () => {
   it('the request ceiling counts an IPv6 visitor by their /64, not by an address they can change at will', async () => {
     h = await publicApp({ env: { HATCHABOT_PUBLIC_REQS_PER_MIN_PER_ADDRESS: '8' } });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const codes: number[] = [];
     for (let i = 0; i < 12; i++) codes.push((await h.pub('/v1/config', { from: `2001:db8:1:2::${(i + 1).toString(16)}` })).status);
     expect(codes.filter((c) => c === 200).length).toBe(8);
@@ -833,14 +837,14 @@ describe('smaller things', () => {
     let answer!: (v: { ok: boolean }) => void;
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().serving).toBe(true);
-    h.app.publicAccess!.setProbes({ autoUpgrade: () => new Promise((res) => { answer = res; }) });
-    const judging = h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().serving).toBe(true);
+    h.sessions.publicAccess.setProbes({ autoUpgrade: () => new Promise((res) => { answer = res; }) });
+    const judging = h.sessions.publicAccess.evaluate();
     await sleep(20);
     delete process.env.HATCHABOT_PUBLIC_ACCESS; // "off", while the probes are still out
     answer({ ok: true });
     await judging;
-    expect(h.app.publicAccess!.status().serving).toBe(false);
+    expect(h.sessions.publicAccess.status().serving).toBe(false);
   });
 });

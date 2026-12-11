@@ -30,6 +30,8 @@ import { Store } from '../src/store/store.js';
 import { MemSecrets, makeWorld, seedRunningAgent, viaGlobalFetch } from './support/world.js';
 import { rmSync } from 'node:fs';
 import { dirs, closers, world } from './helpers/agentRoutesWorld.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 afterEach(() => {
   setStepHookForTests(undefined);
@@ -46,7 +48,7 @@ describe('the operation record', () => {
   it('records each step on disk and as a timeline line carrying the operation id', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
-    const op = beginOperation(w.store, 'move-host', id, { to: 'h2', wasRunning: true }, { hostId: 'h2', requestedBy: w.owner });
+    const op = beginOperation(quietOperations(w.store), 'move-host', id, { to: 'h2', wasRunning: true }, { hostId: 'h2', requestedBy: w.owner });
     op.step('checked');
     op.step('stopped', { note: 'x' });
     const row = w.store.getOperation(op.id)!;
@@ -65,9 +67,9 @@ describe('the operation record', () => {
   it('a running row from another process is interrupted at boot, and still refuses Start', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
-    const op = beginOperation(w.store, 'import', id, {});
+    const op = beginOperation(quietOperations(w.store), 'import', id, {});
     newBootForTests();
-    expect(markInterrupted(w.store).map((o) => o.id)).toEqual([op.id]);
+    expect(markInterrupted(quietOperations(w.store)).map((o) => o.id)).toEqual([op.id]);
     expect(w.store.getOperation(op.id)!.status).toBe('interrupted');
     expect(operationRefusal(w.store, id)).toMatch(/interrupted by a restart/);
   });
@@ -110,11 +112,11 @@ async function moveWorld(running = true) {
   const up = { h1: true, h2: true };
   const byHost: Record<string, MockProvider> = { h1: w.provider, h2: target };
   const ctx: ResumeContext = {
-    store: w.store, secrets: w.secrets, channel: w.channel, sleep: async () => {},
+    store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {},
     providerForHost: (h) => byHost[h],
     answers: async (p: RuntimeProvider) => (p === target ? up.h2 : up.h1),
   };
-  const deps = { store: w.store, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
+  const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
   const running2 = async () => [
     (await w.provider.status(ref)).phase === 'running',
     (await target.status(ref)).phase === 'running',
@@ -290,7 +292,7 @@ describe('move-host: killed at every step, then a restart', () => {
     // The target's build mints its key, then the process dies before the flip.
     m.w.store.restoreEmbedToken(m.id, { tokenHash: 'hash-target', prevTokenHash: 'hash-before', hostId: 'h2', createdAt: '2026-10-09T00:00:00.000Z' });
     crashAt('state-copied');
-    const op = beginOperation(m.w.store, 'move-host', m.id, {
+    const op = beginOperation(quietOperations(m.w.store), 'move-host', m.id, {
       from: 'h1', to: 'h2', fromName: 'box', toName: 'Test Runner', wasRunning: true, oldRef: m.ref,
       keyBefore: { tokenHash: 'hash-before', prevTokenHash: null, hostId: 'h1', createdAt: '2026-10-01T00:00:00.000Z' },
     });
@@ -492,8 +494,8 @@ async function migrateWorld() {
   await provider.start(runtimeRef);
   store.setAgentState('a1', 'RUNNING');
   const channel = { kind: 'telegram' } as any;
-  const deps = { store, secrets, provider, channel, sleep: async () => {}, peerFetch: viaGlobalFetch };
-  const ctx: ResumeContext = { store, secrets, channel, sleep: async () => {}, peerFetch: viaGlobalFetch, providerForHost: (h) => (h === 'h1' ? provider : undefined) };
+  const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel, sleep: async () => {}, peerFetch: viaGlobalFetch };
+  const ctx: ResumeContext = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, channel, sleep: async () => {}, peerFetch: viaGlobalFetch, providerForHost: (h) => (h === 'h1' ? provider : undefined) };
   // The other server: did the import reach it, and does it answer now?
   const peer = { received: false, answers: 'yes' as 'yes' | 'no' | 'down' };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
@@ -668,7 +670,7 @@ async function importWorlds() {
     store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'not-a-key');
-    return { store, secrets, provider, deps: { store, secrets, provider, channel: { kind: 'telegram' } as any, sleep: async () => {} } };
+    return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as any, sleep: async () => {} } };
   };
   const src = await mk('o');
   src.store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Test Agent', slug: 'test-agent', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'helps', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -685,7 +687,7 @@ async function importWorlds() {
   src.provider.stateStore.set(runtimeRef, Buffer.from('remembered'));
   const { data } = await exportAgent(src.deps, 'a1');
   const dst = await mk('importer');
-  const ctx: ResumeContext = { store: dst.store, secrets: dst.secrets, channel: dst.deps.channel, sleep: async () => {}, providerForHost: () => dst.provider };
+  const ctx: ResumeContext = { store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, channel: dst.deps.channel, sleep: async () => {}, providerForHost: () => dst.provider };
   return { data, dst, ctx };
 }
 
@@ -700,7 +702,7 @@ describe('import: killed at every step, then a restart', () => {
       reboot(id);
       // Boot order: interrupted rows first, then reconcile (which must leave
       // the half-made agent alone), then the recovery.
-      markInterrupted(dst.store);
+      markInterrupted(quietOperations(dst.store));
       await reconcileAgents(dst.store, new Map([['mock', dst.provider]]), () => {});
       const midway = dst.store.getAgent(id)!.state;
       expect(midway).toBe(key === '#succeeded' ? 'RUNNING' : 'PROVISIONING');
@@ -785,9 +787,9 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
     const w = await world();
     await w.agent('resume', { state: 'REBUILDING' });
     w.store.setPendingSchedules('resume', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
-    const op = beginOperation(w.store, 'rebuild', 'resume', {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', 'resume', {});
     newBootForTests();
-    await resumeOperations({ store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} });
+    await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} });
     expect(w.store.getAgent('resume')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/rest of its rebuild ran again/) });
     expect(w.store.getPendingSchedules('resume')).toHaveLength(0);
@@ -798,10 +800,10 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
     const w = await world();
     await w.agent('held', { state: 'REBUILDING' });
     w.store.setPendingSchedules('held', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
-    const op = beginOperation(w.store, 'rebuild', 'held', {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', 'held', {});
     // What resumeOne leaves when putting it right threw (a runner that did not answer).
-    handleFor(w.store, op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
-    const ctx = { store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    handleFor(quietOperations(w.store), op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+    const ctx = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
     await recoverOperation(ctx, op.id, 'retry');
     expect(w.store.getAgent('held')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
@@ -811,9 +813,9 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
   it('a held setup whose container is up settles on "Try again" too', async () => {
     const w = await world();
     await w.agent('setup', { state: 'PROVISIONING' });
-    const op = beginOperation(w.store, 'provision', 'setup', {});
-    handleFor(w.store, op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
-    const ctx = { store: w.store, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    const op = beginOperation(quietOperations(w.store), 'provision', 'setup', {});
+    handleFor(quietOperations(w.store), op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+    const ctx = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
     await recoverOperation(ctx, op.id, 'retry');
     expect(w.store.getAgent('setup')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)?.status).toBe('succeeded');

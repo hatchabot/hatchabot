@@ -6,6 +6,12 @@
 import { createHash } from 'node:crypto';
 import type { GroupAccess } from '../domain/types.js';
 
+import { ProviderError, type ContainerStats } from '../domain/runtimeHost.js';
+import type { EmbedderHost, EmbedKeyFiles } from '../domain/embedding.js';
+
+export { ProviderError, type ContainerStats } from '../domain/runtimeHost.js';
+export { EmbedderUntouchedError, type ContainerState, type EmbedderHost, type EmbedderSpec, type EmbedderStatus, type EmbedKeyFiles } from '../domain/embedding.js';
+
 export interface RuntimeSpec {
   /** Stable id of the agent this runtime serves. */
   agentId: string;
@@ -67,6 +73,15 @@ export interface HostMount {
   source: string;
   target: string;
   readonly?: boolean;
+}
+
+/** A spec ready to provision. Render from its final patch when the provider stages the seed. */
+export interface ProvisionSpec extends RuntimeSpec {
+  renderSeedScript(workspace: WorkspaceSeed, seedBase: string): {
+    script: string;
+    /** Indexed by the command number in the seed's stderr marker. */
+    optionalWarnings: Array<string | undefined>;
+  };
 }
 
 export interface WorkspaceSeed {
@@ -274,7 +289,7 @@ export interface RuntimeProvider {
    * leave it stopped. Must be idempotent: calling twice with the same spec
    * returns the same ref without creating a second runtime.
    */
-  provision(spec: RuntimeSpec): Promise<{ runtimeRef: string }>;
+  provision(spec: ProvisionSpec): Promise<{ runtimeRef: string }>;
 
   /** The ref provision() would answer for this agent, before it has run: so a
    *  provision that failed after making the volume can still be torn down. */
@@ -287,6 +302,28 @@ export interface RuntimeProvider {
   destroy(runtimeRef: string, opts?: { purge?: boolean }): Promise<void>;
 
   status(runtimeRef: string): Promise<RuntimeStatus>;
+
+  /**
+   * Which of these runtimes' volumes are on this provider's Docker now, from
+   * one listing of its volumes: none made, no container asked. Throws when
+   * Docker does not answer: none read is not none there. Reconcile asks it
+   * before it takes this machine's every agent for gone (HB-1733), and a
+   * setup or a rebuild before it makes an agent's volume again (HB-1739).
+   */
+  volumesThere(runtimeRefs: string[]): Promise<Set<string>>;
+
+  /**
+   * The docker context this provider's calls go to, named in what a person
+   * is told when an agent's volume is not there (HB-1739); undefined for a
+   * runner's, or with none set (DOCKER_HOST instead, or no pin).
+   */
+  dockerContext(): string | undefined;
+  /**
+   * The docker volume an agent's data is in on this provider (its runtime
+   * ref's, by the install's prefix: `dockerNames`), named in the copy an
+   * agent held by itself is told of (HB-1739 review 1 #3).
+   */
+  volumeName(runtimeRef: string): string;
 
   /**
    * Run an `openclaw` subcommand inside the runtime. This is how the control
@@ -415,7 +452,7 @@ export interface RuntimeProvider {
   readonly files?: VolumeFiles;
   /** The one-shot containers this install starts on volumes: swept when left behind, stopped before a restore. */
   readonly oneShots?: OneShots;
-  /** A management agent's jail: its network and doorman (src/ops/doorman.ts). */
+  /** A management agent's jail: its network and doorman (src/providers/doorman.ts). */
   readonly opsJails?: OpsJails;
   /** Where this machine is, as its containers see it: the addresses its services bind and agents reach. */
   readonly hostAddresses?: HostAddresses;
@@ -477,7 +514,7 @@ export interface OneShots {
 export interface OpsJails {
   /**
    * Put a management agent's jail in place and return how it is reached
-   * (src/ops/doorman.ts). One jailed network per management agent, with a
+   * (src/providers/doorman.ts). One jailed network per management agent, with a
    * doorman container as its only neighbour: that works the same on Linux and
    * on Docker Desktop, where the host cannot listen on a Docker address.
    */
@@ -503,16 +540,32 @@ export interface OpsJails {
 /** RuntimeProvider['hostAddresses']: this machine's addresses as its containers see them. */
 export interface HostAddresses {
   /** The address a container reaches this machine on, if the host can bind it
-   *  (Linux: the docker bridge's gateway; Docker Desktop: nothing bindable). */
+   *  (Linux: the docker bridge's gateway; Docker Desktop, rootless: nothing
+   *  bindable, undefined). Throws when Docker did not answer: that says
+   *  nothing of what is bindable, and is never read as "nothing" (HB-1718). */
   hostGatewayAddress(): Promise<string | undefined>;
   /** Docker Desktop (macOS, Windows): no bridge address can be bound on that machine, so a door binds loopback. */
   desktop(): Promise<boolean>;
+  /** Whether this machine's containers reach its loopback, and how: as
+   *  HATCHABOT_DOCKER_ROOTLESS and HATCHABOT_DOCKER_DESKTOP say, else as the
+   *  daemon answers. Throws when Docker did not answer and a setting does
+   *  not say: that is never read as "neither" (HB-1720). */
+  loopbackPeers(): Promise<LoopbackPeers>;
   /** The address a container uses to reach services on this machine's
    *  loopback — the bridge gateway, or under rootless Docker the slirp4netns
-   *  host address. Undefined when there is none (Docker Desktop). */
+   *  host address. Undefined when there is none (Docker Desktop). Throws
+   *  where hostGatewayAddress does. */
   hostAddressForAgents(): Promise<string | undefined>;
   /** The address an agent's gateway sees this machine's connections come from (its network's gateway). */
   agentProxySource(): Promise<string | undefined>;
+}
+
+/** HostAddresses['loopbackPeers']: what reaches this machine's loopback from its containers. */
+export interface LoopbackPeers {
+  /** A rootless daemon: its containers reach 127.0.0.1 through slirp4netns or pasta. */
+  readonly rootless: boolean;
+  /** Docker Desktop: its containers reach 127.0.0.1 through its VM's forwarder. */
+  readonly desktop: boolean;
 }
 
 /** RuntimeProvider['containers']: an agent's container, by name and address. */
@@ -543,6 +596,10 @@ export interface ImageBuilds {
   buildImage(tag: string, dockerfile: string, labels: Record<string, string>): Promise<{ ok: boolean; error?: string }>;
   /** What an image runs as and its layers, by any name (a build's check, HB-1032). Throws when Docker cannot say. */
   inspectImage(ref: string): Promise<ImageFacts>;
+  /** Refuse a cache that an existing local agent container can write into. */
+  checkConsoleMounts?(runtimeRefs: string[], database: string, cacheDir: string): Promise<void>;
+  /** Copy the console directory to a new host path and return its independent size and SHA-256 inventory. */
+  copyControlUi?(imageId: string, dest: string): Promise<string>;
   /** Copy one file out of an image (docker create + cp). False when the image or path is missing. */
   copyFromImage(image: string, srcPath: string, destPath: string): Promise<boolean>;
 }
@@ -575,18 +632,6 @@ export interface ContainerResources {
   compressedSwap(opts?: { fresh?: boolean }): Promise<import('../domain/swap.js').CompressedSwap>;
 }
 
-/** RuntimeProvider['embedding']: the machine's embedding service (src/embedder). */
-export interface EmbedderHost {
-  /** Bring both containers up, idempotently. */
-  ensureEmbedder(spec: import('../embedder/embedder.js').EmbedderSpec): Promise<import('../embedder/embedder.js').EmbedderStatus>;
-  embedderStatus(): Promise<import('../embedder/embedder.js').EmbedderStatus>;
-  stopEmbedder(): Promise<void>;
-  /** The service gone for good, with its volumes and network (a runner being removed from this Hatchabot). */
-  removeEmbedder(): Promise<void>;
-  /** The engine container's live memory and CPU (from `docker stats`), for the health loop's memory guard. */
-  embedderStats(): Promise<ContainerStats | undefined>;
-}
-
 /** RuntimeProvider['agentBrowsers']: each agent's own browser. */
 export interface AgentBrowsers {
   /** An agent's own browser (src/orchestrator/console/browser.ts): start it, or keep the one sharing the agent's current network. */
@@ -617,7 +662,7 @@ export interface RunnerMachine {
   /** Its host is removed: let go of what it holds for the process (its console tunnels). */
   dispose(): void;
   /** Its copy of the memory search key files, after they changed here. */
-  pushEmbedKeys(files: import('../embedder/embedder.js').EmbedKeyFiles): Promise<void>;
+  pushEmbedKeys(files: EmbedKeyFiles): Promise<void>;
 }
 
 export interface LiveMemoryLimits {
@@ -628,26 +673,6 @@ export interface LiveMemoryLimits {
   /** The cgroup's own limits (null = "max"), when they could be read: this machine
    *  directly, a runner through `docker exec` (its own cgroup namespace). */
   cgroup?: { memoryMax: number | null; swapMax: number | null };
-}
-
-export interface ContainerStats {
-  /** The container name (an agent's runtimeRef is `docker://<name>`). */
-  name: string;
-  /** Percent of one core, e.g. 12.5. */
-  cpuPct: number;
-  memBytes: number;
-  memLimitBytes: number;
-  pids: number;
-  /** Highest memory the container has used since it started (cgroup memory.peak), when readable. */
-  memPeakBytes?: number;
-  /** Times the container hit its memory cap and the kernel had to reclaim (cgroup memory.events `max`), when readable. */
-  memCapHits?: number;
-  /** Times the kernel killed a process in it for memory (memory.events `oom_kill`), when readable. */
-  memOomKills?: number;
-  /** How much of it sits in swap now (cgroup memory.swap.current; with zswap, before compression), when readable. */
-  swapBytes?: number;
-  /** When the container last started (docker State.StartedAt): its cgroup counters count from then. */
-  startedAt?: string;
 }
 
 /** cgroup v2 memory.events + memory.peak (+ memory.swap.current) text → the ContainerStats memory fields. */
@@ -844,33 +869,6 @@ export function isDiskFull(err: unknown): boolean {
     if (/ENOSPC|EDQUOT|no space left|quota exceeded/i.test(e instanceof Error ? e.message : String(e))) return true;
   }
   return false;
-}
-
-export class ProviderError extends Error {
-  constructor(
-    message: string,
-    /** Plain-English text safe to show a non-technical user (§11.3). */
-    readonly userMessage: string,
-    options?: { cause?: unknown },
-  ) {
-    super(message, options);
-    this.name = 'ProviderError';
-  }
-}
-
-/**
- * A memory search start that stopped before it changed anything: the engine
- * and its door are as they were (the old engine Docker would not remove, a
- * runner's files that could not be copied there, the service's network that
- * could not be checked). The health loop's start of an engine off its memory
- * limit leaves a service so as it was, serving on its old limit, and tries
- * again at its next tick (HB-1021).
- */
-export class EmbedderUntouchedError extends ProviderError {
-  constructor(message: string, userMessage: string, options?: { cause?: unknown }) {
-    super(message, userMessage, options);
-    this.name = 'EmbedderUntouchedError';
-  }
 }
 
 /**

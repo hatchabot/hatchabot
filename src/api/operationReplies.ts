@@ -1,5 +1,6 @@
+import type { AgentView } from '../orchestrator/lifecycle/agentView.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { Agent } from '../domain/types.js';
+import { ownerIdOf } from './principal.js';
 import { publicOperation } from '../orchestrator/coordination/operations.js';
 import type { Store } from '../store/store.js';
 
@@ -18,7 +19,7 @@ export interface OperationReplies {
   /** `?wait=1` (or true, yes): answer when it is over, as older CLIs and scripts expect, not 202. */
   waitAsked(req: FastifyRequest): boolean;
   /** The 202: the operation as the page shows it, and its agent when there is one. */
-  accepted(reply: FastifyReply, opId: string): FastifyReply;
+  accepted(reply: FastifyReply, opId: string, extra?: Record<string, unknown>): FastifyReply;
   /** What a background operation threw (runInBackground's onError): its outcome is on its row; the journal gets the rest. */
   backgroundError(err: unknown, opId: string): void;
 }
@@ -26,7 +27,7 @@ export interface OperationReplies {
 export interface OperationRepliesDeps {
   store: Pick<Store, 'getOperation' | 'getAgent'>;
   /** The only shape an Agent leaves this process in. */
-  publicAgent: (agent: Agent) => Record<string, unknown>;
+  publicAgent: AgentView['publicAgent'];
   /** The server's log. */
   warn: (detail: Record<string, unknown>, event: string) => void;
 }
@@ -35,10 +36,16 @@ export function createOperationReplies(deps: OperationRepliesDeps): OperationRep
   const { store, publicAgent, warn } = deps;
   return {
     waitAsked: (req) => ['1', 'true', 'yes'].includes(String((req.query as { wait?: unknown } | undefined)?.wait ?? '')),
-    accepted: (reply, opId) => {
+    accepted: (reply, opId, extra) => {
       const op = store.getOperation(opId);
       const agent = op?.agentId ? store.getAgent(op.agentId) : undefined;
-      return reply.code(202).send({ operation: publicOperation(op), ...(agent ? { agent: publicAgent(agent) } : {}) });
+      const viewer = ownerIdOf(reply.request);
+      const operation = publicOperation(op);
+      return reply.code(202).send({
+        operation: operation && agent?.ownerId !== viewer ? { id: operation.id, status: operation.status } : operation,
+        ...(agent ? { agent: publicAgent(agent, viewer) } : {}),
+        ...extra,
+      });
     },
     backgroundError: (err, opId) => {
       warn({ op: opId, err: String(err instanceof Error ? err.message : err).slice(0, 300) }, 'operation.background_ended');

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { registerPublicAccess } from '../src/api/publicAccess.js';
+import { createConsoleSessionEvents } from '../src/api/console/consoleSessionEvents.js';
+import { createPublicAccessRecord, registerPublicAccess } from '../src/api/publicAccess.js';
 
 let app: FastifyInstance | undefined;
 afterEach(async () => { await app?.close(); app = undefined; });
@@ -9,12 +10,12 @@ afterEach(async () => { await app?.close(); app = undefined; });
  * response hook on main-listener requests while public access is not serving. */
 function world(mode: 'accounts' | 'identity' | 'password') {
   app = Fastify();
-  registerPublicAccess(app, { mode, secret: Buffer.alloc(32, 7), throttle: { throttled: () => false, noteFailure() {} } });
-  for (const path of ['/', '/join/fixture', '/signin', '/v1/agents/fixture/ui/', '/v1/agents/fixture/ui/assets/index.js']) {
+  registerPublicAccess(app, { mode, record: createPublicAccessRecord(app.log, undefined).record, consoleEvents: createConsoleSessionEvents(), secret: Buffer.alloc(32, 7), throttle: { throttled: () => false, noteFailure() {} } });
+  for (const path of ['/', '/join/fixture', '/signin', '/v1/agents/fixture/console-ui/', '/v1/agents/fixture/console-ui/assets/index.js']) {
     app.get(path, async (_req, reply) => reply.type('text/html').send('<html>fixture</html>'));
   }
   app.get('/custom', async (_req, reply) => reply.header('content-security-policy', "default-src 'none'").type('text/html').send('fixture'));
-  app.get('/v1/agents/fixture/ui/custom', async (_req, reply) => reply.header('content-security-policy', "script-src 'sha256-fixture'").send('fixture'));
+  app.get('/v1/agents/fixture/console-ui/custom', async (_req, reply) => reply.header('content-security-policy', "script-src 'sha256-fixture'").send('fixture'));
   return app;
 }
 
@@ -37,9 +38,9 @@ describe('app script policy on the main listener (HB-1585)', () => {
   it('preserves an explicit page policy and leaves console pages and assets to their upstream policy', async () => {
     const f = world('accounts');
     expect((await f.inject('/custom')).headers['content-security-policy']).toBe("default-src 'none'");
-    for (const path of ['/v1/agents/fixture/ui/', '/v1/agents/fixture/ui/assets/index.js']) {
+    for (const path of ['/v1/agents/fixture/console-ui/', '/v1/agents/fixture/console-ui/assets/index.js']) {
       expect((await f.inject(path)).headers['content-security-policy']).toBeUndefined();
     }
-    expect((await f.inject('/v1/agents/fixture/ui/custom')).headers['content-security-policy']).toBe("script-src 'sha256-fixture'");
+    expect((await f.inject('/v1/agents/fixture/console-ui/custom')).headers['content-security-policy']).toBe("script-src 'sha256-fixture'");
   });
 });

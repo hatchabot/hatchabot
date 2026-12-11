@@ -1,8 +1,18 @@
+import { currentShutdown, servicePass, trackedWork } from '../../util/appShutdown.js';
 import type { ChannelKind } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { expectedHandle, normalizeHandle, Store } from '../../store/store.js';
+import { expectedHandle, normalizeHandle, pairingSeat, type MemberStore } from '../../store/memberStore.js';
+import type { Store } from '../../store/store.js';
+import type { MemberData } from './memberServiceTypes.js';
 import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
+import { approvePairing, listPairingRequests, type PairingRequest } from './pairingRequests.js';
+
+export {
+  approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, PAIRING_STORE,
+  pairingListShell, pairingStorePath, parsePairingList,
+} from './pairingRequests.js';
+export type { PairingRequest } from './pairingRequests.js';
 
 /**
  * First-contact claim (the §12.4 owner-lockout fix), built on OpenClaw's
@@ -21,15 +31,11 @@ import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
  * which stays pending until explicitly approved via the app.
  */
 
-export interface PairingRequest {
-  /** Telegram user id of the requester. */
-  id: string;
-  code: string;
-  meta?: { username?: string; firstName?: string; lastName?: string; accountId?: string };
-}
-
 export interface ClaimDeps {
-  store: Store;
+  store: MemberData<'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow',
+    'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'clearAgentHold'
+    | 'closePairingWindow' | 'getActiveMembershipByChannelUser' | 'getAgent' | 'getChannelForAgent' | 'getMembership'
+    | 'listAllowedChannelUserIds' | 'listMemberships' | 'memberIdentities' | 'pairingWindows' | 'setAgentHold' | 'transact'>;
   provider: RuntimeProvider;
   /** Each machine's provider: the door is put back on the machine an agent moved to while its window waited (HB-0468, sixth review). */
   providerFor?: (hostId: string) => RuntimeProvider;
@@ -96,132 +102,6 @@ export interface ClaimOptions {
    * `at`; `down` then, that time is not running (HB-0838).
    */
   onKept?: (time: WatchTime) => void;
-}
-
-/** Where OpenClaw keeps pending Telegram pairing requests, on the volume. */
-export const PAIRING_STORE = '/home/node/.openclaw/credentials/telegram-pairing.json';
-/** The same store for any channel: OpenClaw names it `<channel>-pairing.json`. */
-export const pairingStorePath = (kind: ChannelKind = 'telegram') => `/home/node/.openclaw/credentials/${kind}-pairing.json`;
-/**
- * OpenClaw 2026.9 keeps pairing requests and approvals in its state database
- * instead of the credentials files (tables `channel_pairing_requests` and
- * `channel_pairing_allow_entries`); the files are simply absent. Every read
- * or surgery below tries the file first, then the database — a missing file
- * is not "nothing there" (one agent's Discord knock was invisible, and the
- * owner's own first message was never claimed, 2026-09-24).
- */
-export const PAIRING_DB = '/home/node/.openclaw/state/openclaw.sqlite';
-/** JS for the on-volume scripts (no single quotes: they sit inside `node -e '…'`). */
-export const PAIRING_DB_JS = {
-  // A read waits for OpenClaw's write too: without it a busy database read as
-  // no requests at all (HB-1050).
-  open: (readOnly: boolean) => `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(PAIRING_DB)}${readOnly ? ', { readOnly: true }' : ''}); db.exec("PRAGMA busy_timeout=${readOnly ? 3000 : 5000}");`,
-};
-
-/**
- * The shell that prints a channel's pending requests in the file's JSON shape:
- * the database's rows first, then the file's not already listed. Both, not
- * whichever exists: 2026.7 creates the tables but keeps requests in the file,
- * and a 2026.9 volume can keep a 2026.7 file its migration left in place
- * (unreadable, say), which used to hide every request in the database (HB-0033).
- * An unreadable file or database adds nothing, and is named in `unread`: a
- * store that is there but could not be read is not "nobody knocking" (HB-1050).
- * A query the database's tables do not fit (SQLITE_ERROR from prepare: no
- * such table, no such column) is not this version's store, as a missing one
- * is not, and is not unread: a 2026.7 volume whose table has other columns
- * keeps its requests in the file, and failing on it failed every strict read
- * there. Busy, damaged, not a database or not openable stays unread.
- * Only the columns scripts/candidate-gate.sh checks before a version is
- * promoted are read (request_id, code, meta_json, and channel_key): any
- * other renamed in a later OpenClaw would make the query not fit, and every
- * knock on every upgraded agent read as nobody knocking, with no gate to
- * catch it. Nothing used created_at or last_seen_at.
- * Neither store found (no table the query fits, no file) is said as `none`:
- * an agent with no knock yet, or a migration between its steps, its table
- * gone for a moment (HB-1369). Nobody is knocking there, as far as a read
- * can tell, but the sweep does not take it for its told knocks gone.
- */
-export function pairingListShell(kind: ChannelKind): string {
-  const node = [
-    'const fs = require("fs"); const out = []; const seen = new Set(); const unread = []; let found = false;',
-    `try { if (fs.existsSync(${JSON.stringify(PAIRING_DB)})) { ${PAIRING_DB_JS.open(true)}`,
-    'let q = null; try { q = db.prepare("select request_id, code, meta_json from channel_pairing_requests where channel_key = ?"); }',
-    'catch (e) { if (!(e && (e.errcode === 1 || /no such (table|column)/i.test(String(e.message))))) throw e; }',
-    `if (q) for (const r of q.all(${JSON.stringify(kind)})) {`,
-    'let meta = {}; try { meta = JSON.parse(r.meta_json || "{}"); } catch (e) {} seen.add(String(r.code)); out.push({ id: r.request_id, code: r.code, meta }); }',
-    'if (q) found = true; } }',
-    'catch (e) { unread.push("db"); }',
-    `try { const d = JSON.parse(fs.readFileSync(${JSON.stringify(pairingStorePath(kind))}, "utf8")); found = true; for (const r of (d && Array.isArray(d.requests) ? d.requests : [])) { if (r && !seen.has(String(r.code))) { seen.add(String(r.code)); out.push(r); } } }`,
-    'catch (e) { if (!e || e.code !== "ENOENT") unread.push("file"); }',
-    'process.stdout.write(JSON.stringify(unread.length ? { version: 1, requests: out, unread } : found ? { version: 1, requests: out } : { version: 1, requests: out, none: true }));',
-  ].join(' ');
-  return `node -e '${node}' 2>/dev/null || true`;
-}
-
-/**
- * Read pending pairing requests by reading the store FILE, not by running
- * `openclaw pairing list`.
- *
- * This is polled for every running agent on a timer, and booting the OpenClaw
- * Node CLI inside a container costs ~2s each — measured 7.7s of wall time and
- * 26 concurrent `docker exec`s per sweep on a 26-agent fleet, which made every
- * button press in the app 6x slower while it ran. Reading the file is ~0.04s,
- * and it is the same JSON the CLI would print (`{version, requests:[…]}`);
- * denyPairing already edits this exact file.
- *
- * Approving still goes through the CLI — that mutates state and updates the
- * allowlist, which is the CLI's job, not ours.
- */
-export async function listPairingRequests(
-  provider: RuntimeProvider,
-  runtimeRef: string,
-  accountId: string,
-  kind: ChannelKind = 'telegram',
-  opts: { strict?: boolean; needsStore?: boolean } = {},
-): Promise<PairingRequest[]> {
-  const res = await provider.execShell(runtimeRef, pairingListShell(kind));
-  // The shell always prints {version, requests} when it ran. `strict`: a read
-  // that did not run (an exec that failed, no output, not that shape), or
-  // found a store it could not read, throws, rather than answering "nobody
-  // is knocking" (HB-1050). Otherwise it is what could be read.
-  // `needsStore` (the knock sweep): one that found no store at all throws
-  // too, so the knocks it told are kept as told (HB-1369).
-  if (opts.strict) {
-    const a = pairingListAnswer(res.code, res.stdout);
-    // The database unread (busy past its wait, damaged) is a failed read. The
-    // file is one when the database had none: with the database's rows, a
-    // file that cannot be read is the 2026.7 one a 2026.9 upgrade left, and
-    // failing on it would hide those rows every sweep (HB-0033).
-    const failed = !a ? `exit ${res.code}${res.stdout.trim() ? '' : ', no output'}`
-      : a.unread.includes('db') ? 'its database could not be read'
-      : a.unread.includes('file') && !a.requests.length ? 'its file could not be read'
-      : a.none && opts.needsStore ? 'no store of them was found' : '';
-    if (failed) throw new Error(`the pairing requests could not be read (${failed})`);
-  }
-  if (res.code !== 0 || !res.stdout.trim()) return [];
-  // The file holds every account's requests for this agent; the CLI filtered by
-  // --account, so keep that behaviour where the entry says which one it is.
-  return parsePairingList(res.stdout).filter(
-    (r) => !r.meta?.accountId || r.meta.accountId.toLowerCase() === accountId.toLowerCase(),
-  );
-}
-
-export async function approvePairing(
-  provider: RuntimeProvider,
-  runtimeRef: string,
-  accountId: string,
-  code: string,
-  kind: ChannelKind = 'telegram',
-): Promise<boolean> {
-  const res = await provider.exec(runtimeRef, [
-    'pairing',
-    'approve',
-    kind,
-    code,
-    '--account',
-    accountId,
-  ]);
-  return res.code === 0;
 }
 
 /**
@@ -293,7 +173,7 @@ interface KeptWatch extends WatchTime {
 export interface WatchTime { generation: string; left: number; down: boolean; at: number }
 /** The up-time a kept watch has left now: what it had at its last look, less the time since, unless the agent was down then. */
 export const watchTimeLeft = (t: Pick<WatchTime, 'left' | 'down' | 'at'>, now = Date.now()): number => (t.down ? t.left : t.left - (now - t.at));
-const keptWatches = (store: Store, agentId: string): KeptWatch[] => {
+const keptWatches = (store: Pick<Store, 'agentHold'>, agentId: string): KeptWatch[] => {
   try {
     const list: unknown = JSON.parse(store.agentHold(agentId, 'first-contact') ?? '[]');
     return Array.isArray(list)
@@ -303,11 +183,11 @@ const keptWatches = (store: Store, agentId: string): KeptWatch[] => {
       : [];
   } catch { return []; }
 };
-const keepWatch = (store: Store, agentId: string, watch: KeptWatch): void => {
+const keepWatch = (store: Pick<Store, 'agentHold' | 'setAgentHold'>, agentId: string, watch: KeptWatch): void => {
   store.setAgentHold(agentId, 'first-contact', JSON.stringify([...keptWatches(store, agentId).filter((w) => w.seat !== watch.seat), watch]));
 };
 /** This watch's entry goes; a later watch of the seat keeps its own. */
-const letWatchGo = (store: Store, agentId: string, seat: string, generation: string): void => {
+const letWatchGo = (store: Pick<Store, 'agentHold' | 'setAgentHold' | 'clearAgentHold'>, agentId: string, seat: string, generation: string): void => {
   const all = keptWatches(store, agentId);
   const rest = all.filter((w) => !(w.seat === seat && w.generation === generation));
   if (rest.length === all.length) return;
@@ -327,10 +207,13 @@ export async function claimFirstContact(
   deps: ClaimDeps,
   opts: ClaimOptions,
 ): Promise<string | null> {
-  const mine: { generation?: string } = {};
-  const bound = await watchFirstContact(deps, opts, mine);
-  if (mine.generation && !opts.kept) letWatchGo(deps.store, opts.agentId, Store.pairingSeat(opts.kind ?? 'telegram', opts.forUserId), mine.generation);
-  return bound;
+  return trackedWork(async () => {
+    currentShutdown()?.use(deps.provider);
+    const mine: { generation?: string } = {};
+    const bound = await watchFirstContact(deps, opts, mine);
+    if (mine.generation && !opts.kept) letWatchGo(deps.store, opts.agentId, pairingSeat(opts.kind ?? 'telegram', opts.forUserId), mine.generation);
+    return bound;
+  });
 }
 
 /**
@@ -344,7 +227,7 @@ export async function claimFirstContact(
  * now, is let go.
  */
 export function resumeFirstContacts(deps: {
-  store: Store;
+  store: ClaimDeps['store'] & Pick<Store, 'agentHolds'>;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: (agentId: string) => (event: string, detail: Record<string, unknown>) => void;
   logError: (obj: Record<string, unknown>, msg: string) => void;
@@ -385,7 +268,8 @@ async function watchFirstContact(
   mine: { generation?: string },
 ): Promise<string | null> {
   const log = deps.log ?? (() => {});
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const shutdown = currentShutdown();
+  const sleep = deps.sleep ?? ((ms: number) => shutdown ? shutdown.sleep(ms) : new Promise<void>((r) => setTimeout(r, ms)));
   const timeoutMs = opts.timeoutMs ?? 10 * 60_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
   // The window's time runs only while the agent is up: a Telegram attached to a
@@ -411,7 +295,7 @@ async function watchFirstContact(
   const kindHere = opts.kind ?? 'telegram';
   // This window is one seat's: the owner's first contact and an invitee's
   // run side by side, and closing one must not close the other (30th audit).
-  const seat = Store.pairingSeat(kindHere, opts.forUserId);
+  const seat = pairingSeat(kindHere, opts.forUserId);
   /** The ids its row says it never takes as its knock: a join's only (excludeKnocks). */
   const rowExcludes = opts.excludeKnocks ? opts.excludeIds : undefined;
   /** This window's generation, written as it opens (below). */
@@ -433,9 +317,11 @@ async function watchFirstContact(
   // opens (a join to a stopped agent, a bot attached to one): its time does
   // not run yet.
   deps.store.transact(() => {
-    generation = deps.store.openPairingWindow(opts.agentId, until, opts.forUserId, { expect: opts.expect, kind: kindHere, excludeIds: rowExcludes });
+    generation = deps.store.members.openPairingWindow(opts.agentId, until, opts.forUserId, { expect: opts.expect, kind: kindHere, excludeIds: rowExcludes });
     keep(deps.store.getAgent(opts.agentId)?.state !== 'RUNNING');
   });
+  // A setup finishing during shutdown still promises this contact on the next boot.
+  if (shutdown?.stopping) throw new Error('Hatchabot is stopping; the next start resumes this watch');
   mine.generation = generation;
   /**
    * This seat's stored window, expired or not. The owner's Reopen, or Telegram attached
@@ -473,10 +359,18 @@ async function watchFirstContact(
     const w = Date.parse(written);
     const cap = (t: number) => Math.min(t, anyoneEnds ?? t);
     if (exact ? w === deadline : w >= cap(deadline + downLead)) return;
-    if (!storedWindow()) return; // closed by someone else: not reopened here
-    written = new Date(exact ? deadline : cap(deadline + downLead + renewEvery)).toISOString();
-    deps.store.openPairingWindow(opts.agentId, written, opts.forUserId, { expect: opts.expect, kind: kindHere, generation, excludeIds: rowExcludes });
-    keep(!exact);
+    const next = new Date(exact ? deadline : cap(deadline + downLead + renewEvery)).toISOString();
+    // Only while the window is still this watcher's, and where the watch
+    // stands with it, or neither: closed by someone else (its person let in
+    // by hand) or taken over by a later watcher, it is not brought back. Read
+    // first and then written over, one closed or taken over in between came
+    // back, this watcher's again (HB-1708).
+    const renewed = deps.store.transact(() => {
+      if (!deps.store.members.renewPairingWindow(opts.agentId, seat, generation, next)) return false;
+      keep(!exact);
+      return true;
+    }, 'immediate');
+    if (renewed) written = next;
   };
   let downSince: number | undefined; // when it was last seen down, while it still is
   let downFrom: number | undefined; // when this stretch of down time began
@@ -523,8 +417,11 @@ async function watchFirstContact(
     // closeKnockWindow does since HB-1372: the door as the store says it is now.
     await doorAsItIs({ store: deps.store, provider, log: deps.log }, { ...door, hostId: agent.hostId }, 'allowlist');
   };
+  /** The seat this window is for is still an active member's. */
+  const seatActive = (): boolean => deps.store.listMemberships(opts.agentId).some((m) => m.userId === opts.forUserId && m.status === 'active');
   let readFailed = false; // said once a window, not every round
   for (;;) {
+    if (shutdown?.stopping) throw new Error('Hatchabot is stopping; the next start resumes this watch');
     // Before any close or renewal too: even an expired replacement is not
     // this watcher's window, and identical deadlines can be different invites.
     if (windowLost()) return null;
@@ -655,16 +552,16 @@ async function watchFirstContact(
         // stranger's first message would become the owner's identity, seed
         // every later agent, and receive the owner's recovery links
         // (2026-09-25).
-        if (!expect && deps.store.channelUserBoundAnywhere(kind, r.id)) return false;
+        if (!expect && deps.store.members.channelUserBoundAnywhere(kind, r.id)) return false;
         return kind === 'telegram'
           ? !deps.store.getActiveMembershipByChannelUser(opts.agentId, r.id)
-          : !deps.store.getMemberByIdentity(opts.agentId, kind, r.id);
+          : !deps.store.members.getMemberByIdentity(opts.agentId, kind, r.id);
       });
       const first = claimable[0];
       // The seat must still be there to bind: approving first let a knock in
       // after the invitee was removed, with no member row to remove them by
       // (night review, 2026-09-28). The window closes instead.
-      if (first && !deps.store.listMemberships(opts.agentId).some((m) => m.userId === opts.forUserId && m.status === 'active')) {
+      if (first && !seatActive()) {
         log('claim.seat_gone', { agentId: opts.agentId, kind });
         deps.store.closePairingWindow(opts.agentId, seat);
         await restoreDoor();
@@ -672,25 +569,72 @@ async function watchFirstContact(
       }
       if (first) {
         const ok = await approvePairing(deps.provider, opts.runtimeRef, opts.accountId, first.code, kind).catch(() => false);
-        if (windowLost()) {
+        // What the claim was decided on, read again with its binding in one
+        // write transaction (HB-1708): the window still this watcher's, the
+        // seat still there, and, for a window that names nobody, the id still
+        // nobody's on this machine. Read only before the approval, two owners'
+        // windows on two agents, the same person knocking at both bots, each
+        // found the id unknown, and both bound it: one stranger the owner of
+        // two people's agents, recovery links and all. The binding asked only
+        // this agent's members again.
+        /** The approval taken back, unless the id is somebody's on this agent: nobody here to remove it by otherwise (A088). */
+        const takeBack = async (): Promise<void> => {
+          if (ok && !deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) await scrubApproval(deps, opts, kind, first.id, log);
+        };
+        /**
+         * An approval that failed has nothing to bind: what the round comes
+         * to is read, as before, never waiting for the writer lock (HB-1708
+         * review 2). Locked, a busy moment ended the watcher, its window and
+         * door left with nothing watching them until the next start.
+         */
+        const unbound = (): 'gone' | 'superseded' | 'failed' => {
+          const w = storedWindow();
+          return !w ? 'gone' : w.generation !== generation ? 'superseded' : 'failed';
+        };
+        let settled: 'gone' | 'superseded' | 'failed' | 'seat-gone' | 'taken' | 'bound';
+        try {
+          settled = !ok ? unbound() : deps.store.transact((): typeof settled => {
+            const w = storedWindow();
+            if (!w) return 'gone';
+            if (w.generation !== generation) return 'superseded';
+            if (!seatActive()) return 'seat-gone';
+            // Bound to this very seat meanwhile (their "That's me" on this
+            // knock, or their link on another of their agents, which binds
+            // this seat too): it is theirs, as the binding would have found it.
+            const onSeat = kind === 'telegram'
+              ? deps.store.getMembership(opts.agentId, opts.forUserId)?.channelUserId === first.id
+              : deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] === first.id;
+            if (onSeat) { deps.store.closePairingWindow(opts.agentId, seat); return 'bound'; }
+            if (!expect && deps.store.members.channelUserBoundAnywhere(kind, first.id)) return 'taken';
+            const bound = kind === 'telegram'
+              ? deps.store.bindMembershipChannelUser(opts.agentId, opts.forUserId, first.id)
+              : deps.store.bindMemberIdentity(opts.agentId, opts.forUserId, kind, first.id);
+            if (!bound) return 'taken';
+            deps.store.closePairingWindow(opts.agentId, seat);
+            return 'bound';
+          }, 'immediate');
+        } catch (error) {
+          // The write that decides failed (a full disk, the writer lock not
+          // had in time): the approval it was to bind stays in the runtime,
+          // with no member row to remove it by, unless taken back here.
+          await takeBack().catch(() => undefined);
+          throw error;
+        }
+        if (settled === 'gone' || settled === 'superseded') {
+          if (settled === 'superseded') tookOver();
+          else log('claim.window_gone', { agentId: opts.agentId, kind: kindHere });
           // The runtime accepted an obsolete invite while the approval was
           // in flight. Remove it unless a current member legitimately owns it.
-          if (ok && !deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) {
-            await scrubApproval(deps, opts, kind, first.id, log);
-          }
+          await takeBack();
           return null;
         }
-        const didBind = ok && (kind === 'telegram'
-          ? deps.store.bindMembershipChannelUser(opts.agentId, opts.forUserId, first.id)
-          : deps.store.bindMemberIdentity(opts.agentId, opts.forUserId, kind, first.id));
-        if (didBind) {
+        if (settled === 'bound') {
           log('claim.bound', {
             agentId: opts.agentId,
             kind,
             channelUserId: first.id,
             username: first.meta?.username,
           });
-          deps.store.closePairingWindow(opts.agentId, seat);
           await restoreDoor();
           // Slack/Discord rooms carry their own users list: let them in there
           // now, not at the next rebuild (2026-09-30).
@@ -700,14 +644,13 @@ async function watchFirstContact(
             // asked for while their removal scrubbed, it waited for it, and put
             // them back in the rooms after the flip (HB-1554); an id unlinked
             // meanwhile is not let in either.
-            const seatActive = () => deps.store.listMemberships(opts.agentId).some((m) => m.userId === opts.forUserId && m.status === 'active');
             const stillTheirs = () => seatActive() && deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] === first.id;
             await grantRoomAccess(policyDeps, { agentId: opts.agentId, runtimeRef: opts.runtimeRef, kind, channelUserId: first.id, onlyIf: stillTheirs });
             // Removed while the grant was on its way: the removal's last scrub
             // ran before it landed, and the id stayed in the rooms' users lists
             // until the next build. Taken out again, rooms and all, unless the
             // id is somebody else's here (HB-1522 review).
-            if (!deps.store.listMemberships(opts.agentId).some((m) => m.userId === opts.forUserId && m.status === 'active')) {
+            if (!seatActive()) {
               if (!deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) await scrubApproval(deps, opts, kind, first.id, log);
               log('claim.seat_gone', { agentId: opts.agentId, kind });
               return null;
@@ -732,22 +675,24 @@ async function watchFirstContact(
           return first.id;
         }
         if (ok) {
-          // Approved but not bound: the seat was removed (or someone else's
-          // window took the id) while the approval was in flight. OpenClaw's
-          // pairing store now admits a person with no member row to remove
-          // them by, so take the approval back unless the id is somebody
-          // else's on this agent (A088).
-          if (!deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) {
-            await scrubApproval(deps, opts, kind, first.id, log);
-          }
-          if (!deps.store.listMemberships(opts.agentId).some((m) => m.userId === opts.forUserId && m.status === 'active')) {
+          // Approved but not bound: the seat was removed, or the id became
+          // somebody's (another window here, or, for a window that names
+          // nobody, anywhere on this machine), while the approval was in
+          // flight. OpenClaw's pairing store now admits a person with no
+          // member row to remove them by, so take the approval back unless
+          // the id is somebody else's on this agent (A088).
+          await takeBack();
+          if (!seatActive()) {
             log('claim.seat_gone', { agentId: opts.agentId, kind });
             deps.store.closePairingWindow(opts.agentId, seat);
             await restoreDoor();
             return null;
           }
         }
-        log('claim.approve_failed', { agentId: opts.agentId, code: first.code });
+        log('claim.approve_failed', {
+          agentId: opts.agentId, code: first.code,
+          ...(settled === 'taken' ? { error: 'that chat account was linked on this machine at the same moment, so it was not let in here' } : {}),
+        });
       }
     }
     // Down, there is nothing to read: a slower look, for what can be days.
@@ -763,6 +708,12 @@ async function watchFirstContact(
   await restoreDoor();
   return null;
 }
+
+type CloseKnockDeps = Pick<ClaimDeps, 'provider' | 'providerFor' | 'log'> & {
+  store: Pick<Store, 'closePairingWindow' | 'getAgent' | 'getChannelForAgent' | 'listAllowedChannelUserIds' | 'pairingWindows'>;
+};
+
+type HoldKnockDeps = CloseKnockDeps & { store: { members: Pick<MemberStore, 'openPairingWindow'> } };
 
 /**
  * A door held open to be LOOKED AT, never walked through on its own
@@ -783,7 +734,7 @@ async function watchFirstContact(
  * the door goes back to silence unless something else still holds it open.
  */
 export async function holdDoorForKnocks(
-  deps: ClaimDeps,
+  deps: HoldKnockDeps,
   opts: {
     agentId: string; runtimeRef: string; accountId: string;
     /** The invite this window belongs to. */
@@ -800,7 +751,7 @@ export async function holdDoorForKnocks(
 ): Promise<{ seat: string; until: string }> {
   const kind = opts.kind ?? 'telegram';
   const openedFor = knockSeatFor(opts.key);
-  const seat = Store.pairingSeat(kind, openedFor);
+  const seat = pairingSeat(kind, openedFor);
   const timeoutMs = opts.timeoutMs ?? 30 * 60_000;
   const until = new Date(Date.now() + timeoutMs).toISOString();
   // A window's close, half a second after it ends: pressed again meanwhile,
@@ -811,15 +762,19 @@ export async function holdDoorForKnocks(
   // land after a later press's (HB-1365).
   const closeAt = (end: string) => {
     if (opts.noTimer) return;
-    setTimeout(() => {
+    const owner = currentShutdown();
+    const close = servicePass(owner, async () => {
       const rows = deps.store.pairingWindows(opts.agentId, new Date(0)).filter((w) => w.seat === seat);
       if (!rows.length || rows.some((w) => Date.parse(w.until) > Date.now() + 1000)) return;
-      void closeKnockWindow(deps, opts.agentId, seat, kind).catch(() => {});
-    }, Math.max(0, Date.parse(end) - Date.now()) + 500).unref?.();
+      await closeKnockWindow(deps, opts.agentId, seat, kind);
+    });
+    const delay = Math.max(0, Date.parse(end) - Date.now()) + 500;
+    if (owner) owner.later(close, delay);
+    else setTimeout(close, delay).unref();
   };
   // The window first, so a door rest meanwhile leaves the door it opens.
   const before = deps.store.pairingWindows(opts.agentId).find((w) => w.seat === seat);
-  const mine = deps.store.openPairingWindow(opts.agentId, until, openedFor, { expect: opts.expect, kind });
+  const mine = deps.store.members.openPairingWindow(opts.agentId, until, openedFor, { expect: opts.expect, kind });
   const { ChannelConfigBusyError, writeDmPolicy } = await import('./members.js');
   let busy = '';
   const out = await writeDmPolicy({ store: deps.store, provider: deps.provider, log: deps.log }, {
@@ -846,11 +801,11 @@ export async function holdDoorForKnocks(
     const now = deps.store.pairingWindows(opts.agentId, new Date(0)).find((w) => w.seat === seat);
     if (now?.generation === mine) {
       if (before && Date.parse(before.until) > Date.now()) {
-        deps.store.openPairingWindow(opts.agentId, before.until, openedFor, { expect: before.expect, kind, generation: before.generation, excludeIds: before.excludeIds });
+        deps.store.members.openPairingWindow(opts.agentId, before.until, openedFor, { expect: before.expect, kind, generation: before.generation, excludeIds: before.excludeIds });
         closeAt(before.until);
       } else if (before && busy) {
         // Refused for its wait (HB-1554): the close would wait as long again, so it goes on by itself.
-        void closeKnockWindow(deps, opts.agentId, seat, kind).catch(() => {});
+        void trackedWork(() => closeKnockWindow(deps, opts.agentId, seat, kind)).catch(() => {});
       } else if (before) await closeKnockWindow(deps, opts.agentId, seat, kind).catch(() => {});
       else deps.store.closePairingWindow(opts.agentId, seat);
     }
@@ -884,7 +839,7 @@ export const isKnockWindow = (w: { openedFor?: string }): boolean => !!w.openedF
  * holds it open. Read afresh: 30 minutes on, the container may have been
  * rebuilt (a new runtimeRef) or stopped (the next build writes the door).
  */
-export async function closeKnockWindow(deps: ClaimDeps, agentId: string, seat: string, kind: ChannelKind = 'telegram'): Promise<void> {
+export async function closeKnockWindow(deps: CloseKnockDeps, agentId: string, seat: string, kind: ChannelKind = 'telegram'): Promise<void> {
   deps.store.closePairingWindow(agentId, seat);
   forgetDmPolicy(agentId);
   const agent = deps.store.getAgent(agentId);
@@ -901,6 +856,7 @@ export async function closeKnockWindow(deps: ClaimDeps, agentId: string, seat: s
   if (deps.providerFor) {
     try { provider = deps.providerFor(agent.hostId); } catch { return; }
   }
+  currentShutdown()?.use(provider);
   const { setDmPolicy } = await import('./members.js');
   const { CHANNEL_ACCOUNT } = await import('../../openclaw/configWriter.js');
   const door = { agentId, runtimeRef: agent.runtimeRef, kind, accountId: kind === 'telegram' ? ch.accountId : CHANNEL_ACCOUNT };
@@ -939,7 +895,7 @@ export async function closeKnockWindow(deps: ClaimDeps, agentId: string, seat: s
  * with no limit, and the press is answered.
  */
 export async function doorAsItIs(
-  deps: { store: Store; provider: RuntimeProvider; log?: ClaimDeps['log'] },
+  deps: { store: Pick<Store, 'getAgent' | 'pairingWindows' | 'listAllowedChannelUserIds'>; provider: RuntimeProvider; log?: ClaimDeps['log'] },
   door: { agentId: string; runtimeRef: string; hostId: string; kind: ChannelKind; accountId: string },
   wrote: 'allowlist' | 'pairing',
   opts: { waitMs?: number } = {},
@@ -965,39 +921,4 @@ export async function doorAsItIs(
     }
     wrote = want;
   }
-}
-
-/**
- * Tolerant parser for `openclaw pairing list --json`. Verified 2026.6.11 shape
- * (from credentials/telegram-pairing.json): {version, requests: [{id, code,
- * meta}]}. Also accepts a bare array in case the CLI wraps differently.
- */
-/** The pairing list shell's answer ({version, requests: […], unread?, none?}), or undefined when it did not run. */
-function pairingListAnswer(code: number, stdout: string): { requests: unknown[]; unread: string[]; none: boolean } | undefined {
-  if (code !== 0 || !stdout.trim()) return undefined;
-  try {
-    const j = JSON.parse(stdout) as { requests?: unknown; unread?: unknown; none?: unknown } | unknown[];
-    // A bare list is an answer too, as parsePairingList reads one.
-    if (Array.isArray(j)) return { requests: j, unread: [], none: false };
-    if (!j || typeof j !== 'object' || !Array.isArray(j.requests)) return undefined;
-    return { requests: j.requests, unread: Array.isArray(j.unread) ? j.unread.map(String) : [], none: j.none === true };
-  } catch { return undefined; }
-}
-
-export function parsePairingList(stdout: string): PairingRequest[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    return [];
-  }
-  const arr = Array.isArray(parsed)
-    ? parsed
-    : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).requests)
-      ? (parsed as any).requests
-      : [];
-  return arr
-    .filter((r: any) => r && typeof r.id !== 'undefined' && typeof r.code === 'string')
-    // Discord's meta says `tag`/`name` where Telegram's says `username`/`firstName`; the app reads the latter.
-    .map((r: any) => ({ id: String(r.id), code: r.code, meta: r.meta && typeof r.meta === 'object' ? { ...r.meta, username: r.meta.username ?? r.meta.tag, firstName: r.meta.firstName ?? r.meta.name } : r.meta }));
 }

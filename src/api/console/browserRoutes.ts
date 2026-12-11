@@ -1,3 +1,4 @@
+import { waitAtMost } from '../../util/appShutdown.js';
 import { PassThrough } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Agent } from '../../domain/types.js';
@@ -27,12 +28,11 @@ import { isPublic } from '../trust.js';
  * `browsers` and `panels`. Registered where these routes stood in
  * registerRoutes, so the panels' hooks keep their place among the others.
  */
-export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): void {
+export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext, loopbackIsRemote?: () => boolean): void {
   const { store, trace, providerFor, ownedAgent, agentGone } = ctx;
   const { browsersNow } = ctx.consoles.browsers;
   const {
     panels, panelSessionValid, panelAccessValid, revalidatePanels, panelAccessOf, rememberPanel, pendingPanelOpen, signedOut,
-    stop: stopPanelSweep,
   } = ctx.consoles.panels;
   // ---- each agent's own browser (src/orchestrator/console/browser.ts) -----------------
   app.get<{ Params: { id: string } }>('/v1/agents/:id/browser', async (req, reply) => {
@@ -86,14 +86,12 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     } catch (err) { app.log.warn({ err }, 'browser.panel_revalidate_failed'); }
     return payload;
   });
-  // The 30-second sweep is the service's; it ends with the app as before.
-  app.addHook('onClose', async () => { stopPanelSweep(); panels.closeAll('shutdown'); });
   const PANEL_PLAIN_HTTP = 'The sign-in panel opens only over an encrypted connection: this Hatchabot\'s https address, a device on your tailnet, or this machine itself. What you type in it is a password, so over plain http on your network it stays shut.';
   const PANEL_SESSION = 'Sign in to Hatchabot in this browser to open the sign-in panel.';
   const PANEL_GONE = 'That panel has closed. Open it again.';
   /** The open panel a request names: that person's, on that agent, over a connection fit to type a password on. */
   const openPanel = (req: FastifyRequest<{ Params: { id: string; panel: string } }>, reply: FastifyReply) => {
-    if (!panelTransportOk(req, requestIsHttps(req), onThisMachine(req))) { void reply.code(403).send({ error: PANEL_PLAIN_HTTP }); return undefined; }
+    if (!panelTransportOk(req, requestIsHttps(req), onThisMachine(req, loopbackIsRemote))) { void reply.code(403).send({ error: PANEL_PLAIN_HTTP }); return undefined; }
     const agent = ownedAgent(req, req.params.id);
     if (agent && !panelSessionValid(panelRequestAccess(req), agent.ownerId)) { void reply.code(401).send({ error: PANEL_SESSION }); return undefined; }
     revalidatePanels();
@@ -104,7 +102,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.post<{ Params: { id: string }; Body: { w?: unknown; h?: unknown; mobile?: unknown; dpr?: unknown; url?: unknown } | undefined }>('/v1/agents/:id/browser/panel', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
-    if (!panelTransportOk(req, requestIsHttps(req), onThisMachine(req))) return reply.code(403).send({ error: PANEL_PLAIN_HTTP });
+    if (!panelTransportOk(req, requestIsHttps(req), onThisMachine(req, loopbackIsRemote))) return reply.code(403).send({ error: PANEL_PLAIN_HTTP });
     const access = panelRequestAccess(req);
     if (!panelSessionValid(access, agent.ownerId)) return reply.code(401).send({ error: PANEL_SESSION });
     if (agent.ops || !agent.browser) return reply.code(409).send({ error: 'Its browser is off: turn it on under Advanced → Browser first.' });
@@ -119,6 +117,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     const browsers = p.agentBrowsers;
     if (!browsers || !c) return reply.code(409).send({ error: 'This machine cannot show an agent\'s browser.' });
     const pending = pendingPanelOpen(readSessionCookie(access.cookie, access.https)?.value);
+    if (!pending) return reply.code(503).send({ error: 'Hatchabot is stopping' });
     try {
       const b = (await browsers.listBrowsers().catch(() => [])).find((x) => x.agentContainer === c);
       // Listing a runner can take time. Ownership, the session and the exact
@@ -202,7 +201,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext): 
     const p = providerFor(agent.hostId);
     const c = containerOf(agent.runtimeRef, p);
     const oldVol = was && c ? browserLoginsVolume(c, was) : undefined;
-    const swept = await Promise.race([browsersNow(agent.id), new Promise<undefined>((r) => setTimeout(() => r(undefined), 20_000).unref())]);
+    const swept = await waitAtMost(() => browsersNow(agent.id), 20_000);
     // Still there, or not known to be gone: a machine that does not answer lists nothing.
     const answers = p.runner ? await p.runner.reachable().catch(() => false) : true;
     const listed = answers ? await p.agentBrowsers?.listBrowserLogins().catch(() => undefined) : undefined;

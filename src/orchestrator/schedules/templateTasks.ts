@@ -5,11 +5,21 @@
  * by the Tasks list's Try again. Each one still parked keeps why. (HB-1620:
  * this was in lifecycle/provision.ts.)
  */
+import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, freedWithin, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../coordination/busy.js';
-import { addCron, cronTargetFor, listCrons, type Cron } from './crons.js';
+import { addCron, cronTargetFor, listCrons, markFoundQuiet, sameSchedule, type Cron, type CronTargetStore } from './crons.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+
+/**
+ * What a template's tasks take of the store: the tasks parked for the agent,
+ * the agent, where a task's results go (cronTargetFor), and the quiet mark of
+ * one added quiet (`store.cronMarks`); nothing else of Store
+ * (test/cronMarkStore.test.ts holds the type).
+ */
+export type TemplateTasksStore = { cronMarks: Pick<CronMarkStore, 'addQuietedCron'> }
+  & Pick<Store, 'getPendingSchedules' | 'setPendingSchedules' | 'getAgent'> & CronTargetStore;
 
 /**
  * Template-carried schedules: declarations parked at import (or for the
@@ -21,7 +31,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
  * Tasks list's "Try again" (retryPendingSchedules, HB-0231).
  */
 export async function applyPendingSchedules(
-  deps: { store: Store; provider: RuntimeProvider },
+  deps: { store: TemplateTasksStore; provider: RuntimeProvider },
   agent: Agent,
   runtimeRef: string,
   log: (event: string, detail: Record<string, unknown>) => void,
@@ -55,17 +65,25 @@ export async function applyPendingSchedules(
   const landed: Array<Declared & { name: string }> = pendingSchedules.flatMap((s) => (s.beside ?? []).map((b) => ({ ...declared(b), name: s.name })));
   const ofThisImport = (c: Cron, sch: { name: string }): boolean =>
     [...pendingSchedules, ...landed].some((d) => d !== sch && d.name === sch.name && sameSchedule(c, d));
-  for (const sch of listed ? pendingSchedules : []) {
+  for (const parkedSch of listed ? pendingSchedules : []) {
     // Landed already only when the task of that name is this one: another
     // task that happens to have the name (an hourly "Morning" of the owner's
     // own) made this one count as added, and it was dropped (HB-0290). Such
     // a clash stays parked, with why, for the owner to settle.
+    const { sentQuiet, ...sch } = parkedSch;
     const named = (listed ?? []).filter((c) => !c.system && c.name === sch.name);
-    if (named.some((c) => sameSchedule(c, sch))) {
+    const there = named.filter((c) => sameSchedule(c, sch));
+    if (there.length) {
+      // Found again after an add sent quiet for want of a recipient whose
+      // answer was cut off (`sentQuiet`): never marked, it reached no one for
+      // good, as the repair pass leaves an unmarked quiet task alone; marked
+      // now (HB-1660). Only then: one quiet otherwise may be quiet on purpose.
+      if (sentQuiet) markFoundQuiet(store, agentId, there);
       landed.push({ ...declared(sch), name: sch.name });
       log('schedule.already_present', { agentId, name: sch.name });
       continue;
     }
+    // Not there: `sentQuiet` goes, as that add did not land.
     if (named.some((c) => !ofThisImport(c, sch))) {
       stillPending.push({ ...sch, why: NAME_TAKEN_WHY });
       log('schedule.name_taken', { agentId, name: sch.name });
@@ -82,11 +100,13 @@ export async function applyPendingSchedules(
       // A call that timed out or never reached the agent is not its answer:
       // recorded as the call that failed, and still owed (waitsForItsOwner).
       // As a refusal ("docker exec timed out"), the boot left it for its owner (HB-1409 review).
-      const said = (out as { cutOff?: true }).cutOff ? EXEC_FAILED : error;
-      stillPending.push({ ...sch, why: `${REFUSED_WHY}${said.slice(0, 200)}` });
+      const cut = out as { cutOff?: true; quieted?: true };
+      const said = cut.cutOff ? EXEC_FAILED : error;
+      // Sent quiet and cut off, it may be there: the retry marks it if found (HB-1660).
+      stillPending.push({ ...sch, why: `${REFUSED_WHY}${said.slice(0, 200)}`, ...(cut.cutOff && cut.quieted ? { sentQuiet: true as const } : {}) });
       log('schedule.apply_failed', { agentId, name: sch.name, error });
     } else {
-      if (out.quieted && out.id) store.addQuietedCron(agentId, out.id, new Date().toISOString());
+      if (out.quieted && out.id) store.cronMarks.addQuietedCron(agentId, out.id, new Date().toISOString());
       landed.push({ ...declared(sch), name: sch.name });
       log('schedule.applied', { agentId, name: sch.name });
     }
@@ -97,13 +117,6 @@ export async function applyPendingSchedules(
     return beside.length ? { ...rest, beside } : rest;
   });
   store.setPendingSchedules(agentId, parked.length ? parked : null);
-}
-
-/** Whether a listed task is a parked declaration as addCron makes it (intervals to the second, as msToEvery sends them). */
-function sameSchedule(c: Cron, sch: { message: string; cron?: string; everyMs?: number; tz?: string }): boolean {
-  if ((c.message ?? '').trim() !== sch.message.trim()) return false;
-  if (sch.cron) return c.scheduleExpr === sch.cron && (!sch.tz || c.scheduleTz === sch.tz);
-  return !!sch.everyMs && !!c.everyMs && Math.round(c.everyMs / 1000) === Math.max(1, Math.round(sch.everyMs / 1000));
 }
 
 /** Why a template task is parked when another task has its name: its owner settles it (HB-0290, HB-0962). */
@@ -134,10 +147,10 @@ export function waitsForItsOwner(why: string | undefined): boolean {
  * Returns the tasks still waiting.
  */
 export async function retryPendingSchedules(
-  deps: { store: Store; provider: RuntimeProvider },
+  deps: { store: TemplateTasksStore; provider: RuntimeProvider },
   agentId: string,
   log: (event: string, detail: Record<string, unknown>) => void = () => {},
-): Promise<ReturnType<Store['getPendingSchedules']>> {
+): Promise<ReturnType<TemplateTasksStore['getPendingSchedules']>> {
   const { store } = deps;
   if (!store.getPendingSchedules(agentId).length) return [];
   return whileBusy(agentId, 'template-tasks', async () => {
@@ -160,7 +173,7 @@ export async function retryPendingSchedules(
  */
 export async function retryPendingSchedulesWhenUp(
   /** `stop`: shutdown has begun; a wait for a busy agent ends, and nothing is tried after it. */
-  deps: { store: Store; provider: RuntimeProvider } & { stop?: AbortSignal },
+  deps: { store: TemplateTasksStore; provider: RuntimeProvider } & { stop?: AbortSignal },
   agentId: string,
   log: (event: string, detail: Record<string, unknown>) => void = () => {},
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),

@@ -1,9 +1,11 @@
-import { envNumber } from '../../config/envNumber.js';
+import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import type { AgentCallStore } from '../../store/agentCallStore.js';
+import type { Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from './answers.js';
-import { createPeers, type Peers, type PeersDeps } from './peers.js';
+import { createPeers, type Peers, type PeersDeps, type PeersStore } from './peers.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -57,7 +59,19 @@ export interface Consults {
   consult(bearer: string, targetId: string, text: unknown): Promise<Answer<{ reply: string }>>;
 }
 
-export interface ConsultsDeps extends PeersDeps {
+/**
+ * What the consult service reads and writes: the peers service's store, and
+ * for the consult itself the caller's token and its grants as the database
+ * has them now (AgentCallStore), the hour's stored hits (rate_hits) and the
+ * peer's console marked read again. Nothing else of the Store is within its
+ * reach.
+ */
+export type ConsultsStore = PeersStore & {
+  agentCalls: Pick<AgentCallStore, 'agentForCallToken' | 'peerMayRequestActions'>;
+} & Pick<Store, 'rateHitsSince' | 'addRateHit' | 'setAgentSeen'>;
+
+export interface ConsultsDeps extends Omit<PeersDeps, 'store'> {
+  store: ConsultsStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -87,16 +101,17 @@ export interface ConsultsDeps extends PeersDeps {
  * as the service is built (registerRoutes read them itself before HB-1619):
  * at least one consult at once and one an hour, and ten seconds to answer.
  */
-export function consultLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): Pick<ConsultsDeps, 'maxConcurrent' | 'perHour' | 'timeoutMs'> {
+export function consultLimitsFromEnv(env?: NodeJS.ProcessEnv): Pick<ConsultsDeps, 'maxConcurrent' | 'perHour' | 'timeoutMs'> {
   return {
-    maxConcurrent: Math.max(1, envNumber('HATCHABOT_A2A_MAX_CONCURRENT', 8, env)),
-    perHour: Math.max(1, envNumber('HATCHABOT_A2A_PER_HOUR', 60, env)),
-    timeoutMs: Math.max(10_000, envNumber('HATCHABOT_A2A_TIMEOUT_MS', 120_000, env)),
+    maxConcurrent: envSettings.consultMaxConcurrent.read(env),
+    perHour: envSettings.consultPerHour.read(env),
+    timeoutMs: envSettings.consultTimeoutMs.read(env),
   };
 }
 
 export function createConsults(deps: ConsultsDeps): Consults {
   const { store, providerFor, trace, ensureAwake, unreadFor } = deps;
+  const calls = store.agentCalls;
   const A2A_MAX_CONCURRENT = deps.maxConcurrent;
   const A2A_PER_HOUR = deps.perHour;
   const A2A_TIMEOUT_MS = deps.timeoutMs;
@@ -149,12 +164,12 @@ export function createConsults(deps: ConsultsDeps): Consults {
    *  (auth-exempt at the hook; validated here). Runs a turn on the target and
    *  returns its reply. */
   const consult: Consults['consult'] = async (bearer, targetId, sent) => {
-    const caller = bearer ? store.agentForCallToken(bearer) : undefined;
+    const caller = bearer ? calls.agentForCallToken(bearer) : undefined;
     if (!caller) return refused(401, 'Agent call token required.');
     const target = store.getAgent(targetId);
     if (!target || target.state === 'DELETED') return refused(404, 'No such agent.');
     // Same owner AND an explicit grant that caller may consult target.
-    if (target.ownerId !== caller.ownerId || !store.agentMayCall(caller.agentId, target.id)) {
+    if (target.ownerId !== caller.ownerId || !calls.agentMayCall(caller.agentId, target.id)) {
       return refused(403, 'Not allowed to consult that agent.');
     }
     // The manager's conversation is the owner's: no peer may put words in it (night review).
@@ -198,10 +213,10 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // A wake can take a minute or two: a grant withdrawn, a call token
     // rotated or the target handed on meanwhile must stop the consult, not
     // let the old caller in on the strength of the check before it (B042).
-    const callerNow = store.agentForCallToken(bearer);
+    const callerNow = calls.agentForCallToken(bearer);
     const targetNow = store.getAgent(target.id);
     if (!callerNow || callerNow.agentId !== caller.agentId || !targetNow || targetNow.state === 'DELETED' || targetNow.ops
-      || targetNow.ownerId !== callerNow.ownerId || !store.agentMayCall(caller.agentId, target.id)) {
+      || targetNow.ownerId !== callerNow.ownerId || !calls.agentMayCall(caller.agentId, target.id)) {
       return refused(403, 'Not allowed to consult that agent.');
     }
     const runtimeChanged = (current: Agent | undefined) => !current || current.state !== 'RUNNING'
@@ -229,11 +244,11 @@ export function createConsults(deps: ConsultsDeps): Consults {
       // rebuild during that wait must not dispatch to the stale runtime.
       // The unread request is an await too: revoking a grant or rotating a
       // call token there must take effect before any text reaches the peer.
-      const callerReady = store.agentForCallToken(bearer);
+      const callerReady = calls.agentForCallToken(bearer);
       const targetReady = store.getAgent(target.id);
       const dispatchAllowed = !!callerReady && callerReady.agentId === caller.agentId
         && callerReady.ownerId === caller.ownerId && !!targetReady && !targetReady.ops
-        && targetReady.ownerId === callerReady.ownerId && store.agentMayCall(caller.agentId, target.id);
+        && targetReady.ownerId === callerReady.ownerId && calls.agentMayCall(caller.agentId, target.id);
       if (!dispatchAllowed) return refused(403, 'Not allowed to consult that agent.');
       if (runtimeChanged(targetReady)) return refused(409, 'That agent changed while the consult was waiting — try again shortly.');
       if (isBusy(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
@@ -249,7 +264,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
       // When the owner has authorized THIS pair for actions (both agents are
       // theirs, e.g. a QA agent resetting the system under test), the peer may
       // act — but the credential/secret refusal is not negotiable either way.
-      const mayAct = store.peerMayRequestActions(caller.agentId, target.id);
+      const mayAct = calls.peerMayRequestActions(caller.agentId, target.id);
       const framed = mayAct
         ? '[Consult from your peer agent "' + fromName + '", relayed automatically. Your owner has AUTHORIZED this peer ' +
           'to request actions, so you may carry out what it asks within your own rules and normal judgement — and say ' +

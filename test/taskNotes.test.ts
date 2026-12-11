@@ -1,16 +1,14 @@
+import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { cronStoreReadShell, readCronStore, type Cron } from '../src/orchestrator/schedules/crons.js';
 import { TASK_NOTES_PER_HOUR, dueTaskNotes, taskNoteText } from '../src/orchestrator/schedules/taskNotes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * HB-0537: an agent in no chat app writes a scheduled task's result into its
@@ -19,13 +17,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * Hatchabot agent's bot each time it has run: the task, the agent and a link.
  * Never the result.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
@@ -120,8 +111,8 @@ describe('the task store read carries each task\'s run state (cronStoreReadShell
 
   it('readCronStore gives the run state as listCrons would', async () => {
     const p = new MockProvider();
-    const { runtimeRef } = await p.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
-    p.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [{ id: 'j1', name: 'Market report', enabled: true, updatedAtMs: 4, state: { lastRunAtMs: 5000, lastRunStatus: 'error', consecutiveErrors: 2 } }] }) });
+    const { runtimeRef } = await provisionRunning(p, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [{ id: 'j1', name: 'Market report', enabled: true, updatedAtMs: 4, state: { lastRunAtMs: 5000, lastRunStatus: 'error', consecutiveErrors: 2 } }] }) });
     const read = await readCronStore(p, runtimeRef, 'kitchen');
     expect(read!.jobs[0]).toMatchObject({ id: 'j1', lastRunAtMs: 5000, lastStatus: 'error', consecutiveErrors: 2 });
     expect(read!.stamp.get('j1')).toBe(4);
@@ -157,12 +148,10 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
   });
 
   async function world(opts: { bot?: boolean; afterPush?: () => void } = {}) {
-    const store = new Store(new Database(':memory:'));
-    const secrets = new MemSecrets();
-    const provider = new MockProvider();
+    const { store, secrets, provider, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
-    const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
     provider.infoOverride.set(runtimeRef, { openclawVersion: '2026.9.8' });
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as any);
     // The owner's Hatchabot agent, with its own Telegram bot and the owner linked on it.
@@ -178,11 +167,10 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
       opts.afterPush?.();
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof fetch;
-    const f = Fastify();
-    const routes = await registerRoutes(f, {
-      store, secrets, providers: new Map([['mock', provider]]), pushFetch, publicUrl: 'https://box.example.org',
+    const routes = await register({
+      pushFetch, publicUrl: 'https://box.example.org',
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
-    } as any);
+    });
     const quick = () => routes.services.schedules.sweeps.quickCronRetarget();
     return { store, provider, secrets, f, sent, quick, routes };
   }
@@ -191,7 +179,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     const { store, provider, f, sent, quick } = await world();
     try {
       store.setCronNote('a1', 'j1', true, 0);
-      provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]));
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]));
       const exec = provider.execShell.bind(provider);
       provider.execShell = async (...args) => {
         const result = await exec(...args);
@@ -213,7 +201,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     const { store, provider, secrets, f, sent, quick } = await world();
     try {
       store.setCronNote('a1', 'j1', true, 0);
-      provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]));
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]));
       const get = secrets.get.bind(secrets);
       secrets.get = async (ref) => {
         const value = await get(ref);
@@ -232,7 +220,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     try {
       change = () => { (store as unknown as { db: Database.Database }).db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('user-new-owner', 'a1'); };
       store.setCronNote('a1', 'j1', true, 0); store.setCronNote('a1', 'j2', true, 0);
-      provider.execResponses.set('sh', storeRead([
+      provider.shellAnswers.set('readCronStore', storeRead([
         stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' }),
         stored({ lastRunAtMs: 6000, lastRunStatus: 'ok' }, { id: 'j2', name: 'Second report' }),
       ]));
@@ -246,7 +234,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     const { store, provider, f, quick } = await world();
     try {
       const implicit = stored(undefined, { sessionTarget: 'isolated', sessionKey: undefined });
-      provider.execResponses.set('sh', storeRead([implicit]));
+      provider.shellAnswers.set('readCronStore', storeRead([implicit]));
       provider.execResponses.set('cron list', storeRead([implicit]));
       const exec = provider.exec.bind(provider);
       provider.exec = async (...args) => {
@@ -298,13 +286,13 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as })).json().notes).toEqual(['j1']);
 
     // A run from before it was turned on: not told.
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: Date.now() - 3_600_000, lastRunStatus: 'ok' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: Date.now() - 3_600_000, lastRunStatus: 'ok' })]));
     await quick();
     expect(sent).toEqual([]);
 
     // A run since: one note.
     const t1 = Date.now() + 1_000;
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: t1, lastRunStatus: 'ok' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1, lastRunStatus: 'ok' })]));
     await quick();
     expect(sent).toHaveLength(1);
     expect(sent[0]!.url).toBe(`https://api.telegram.org/bot${BOT}/sendMessage`);
@@ -317,10 +305,10 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     await quick();
     expect(sent).toHaveLength(1);
     // A failed run: told as failed. A skipped one: not told.
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: t1 + 1_000, lastRunStatus: 'error' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 1_000, lastRunStatus: 'error' })]));
     await quick();
     expect(sent[1]!.body.text).toMatch(/^"Market report" from Kitchen ran, but failed\.\n\nSee what went wrong in Hatchabot: /);
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: t1 + 2_000, lastRunStatus: 'skipped' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 2_000, lastRunStatus: 'skipped' })]));
     await quick();
     expect(sent).toHaveLength(2);
     // No CLI was started for any of it.
@@ -328,7 +316,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
 
     // Turned off: no more.
     await f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: false } });
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: t1 + 3_000, lastRunStatus: 'ok' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 3_000, lastRunStatus: 'ok' })]));
     await quick();
     expect(sent).toHaveLength(2);
     expect(store.cronNotes('a1')).toEqual([]);
@@ -348,11 +336,11 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
 
     // Removed by the agent itself: the next pass forgets it — but an empty list forgets nothing.
     store.setCronNote('a1', 'j1', true, Date.now());
-    provider.execResponses.set('sh', storeRead([]));
+    provider.shellAnswers.set('readCronStore', storeRead([]));
     const { quick } = { quick: () => routes.services.schedules.sweeps.quickCronRetarget() };
     await quick();
     expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['j1']);
-    provider.execResponses.set('sh', storeRead([stored(undefined, { id: 'j2' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored(undefined, { id: 'j2' })]));
     await quick();
     expect(store.cronNotes('a1')).toEqual([]);
     // A deleted agent leaves no setting behind.
@@ -366,7 +354,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [stored(undefined)] }) });
     expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as })).json().noteReach).toBe(false);
     store.setCronNote('a1', 'j1', true, Date.now() - 10_000);
-    provider.execResponses.set('sh', storeRead([stored({ lastRunAtMs: Date.now(), lastRunStatus: 'ok' })]));
+    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: Date.now(), lastRunStatus: 'ok' })]));
     await quick();
     expect(sent).toEqual([]);
     const ev = store.listEvents(['a1']).find((e) => e.event === 'cron.noted');

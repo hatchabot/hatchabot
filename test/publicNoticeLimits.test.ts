@@ -24,7 +24,7 @@ describe('new-device notices cannot be used to spam', () => {
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');   // a valid password is all this takes: the second factor comes after the notice
     const m2 = await h.addAccount('second');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     for (let i = 0; i < 6; i++) await newBrowser(h, 'member', m.password);
     expect(sent.map((s) => s.to).sort()).toEqual([m.id, o.id].sort());
     expect(h.store.listSecurityNotices(m.id)).toHaveLength(1);
@@ -53,7 +53,7 @@ describe('new-device notices cannot be used to spam', () => {
     const o = await h.addAccount('owner', { owner: true });
     const members = [] as Array<{ id: string; password: string; name: string }>;
     for (const name of ['m1', 'm2', 'm3', 'm4', 'm5']) members.push({ ...(await h.addAccount(name)), name });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // Start at the top of a day, so the whole run is inside one.
     const dayStart = (Math.floor(Date.now() / 86_400_000) + 2) * 86_400_000 - Date.now();
     // A sign-in every eleven minutes, 25 times, for five accounts: 125 sign-ins, each a new browser.

@@ -121,7 +121,7 @@ describe('createAgentChecks, asked directly (HB-1619)', () => {
   /** A reply that keeps what was sent. */
   const replyStub = () => {
     const sent: { status?: number; body?: unknown } = {};
-    const reply = { code(n: number) { sent.status = n; return reply; }, send(b: unknown) { sent.body = b; return reply; } };
+    const reply = { request: { principal: { ownerId: OWNER, via: 'identity' } }, code(n: number) { sent.status = n; return reply; }, send(b: unknown) { sent.body = b; return reply; } };
     return { reply: reply as unknown as FastifyReply, sent };
   };
   const world = () => {

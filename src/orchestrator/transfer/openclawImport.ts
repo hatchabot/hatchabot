@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
 /**
  * Discovering and quiescing the OpenClaw agents installed for the user this
  * server runs as — the "bring in everything" side of adopt. Discovery reads the
@@ -10,7 +11,7 @@ import { accessSync, closeSync, constants as fsConstants, copyFileSync, existsSy
 import { homedir } from 'node:os';
 import { delimiter, resolve } from 'node:path';
 import { openclawConfigAgents, openclawUserPath } from '../../openclaw/configWriter.js';
-import { botPollState } from './adopt.js';
+import { botPollState } from './botPollState.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 
@@ -227,7 +228,7 @@ export function gatewayRestart(platform: NodeJS.Platform = process.platform, env
 export async function restartOpenclawGateway(how: ReturnType<typeof gatewayRestart> = gatewayRestart()): Promise<void> {
   if ('problem' in how) throw new Error(how.problem);
   await new Promise<void>((res, rej) => {
-    const child = spawn(how.cmd, how.args, { stdio: ['ignore', 'ignore', 'pipe'], ...(how.timeoutMs ? { timeout: how.timeoutMs } : {}) });
+    const child = spawn(how.cmd, how.args, { env: serviceEnvironment(), stdio: ['ignore', 'ignore', 'pipe'], ...(how.timeoutMs ? { timeout: how.timeoutMs } : {}) });
     let err = '';
     child.stderr?.on('data', (d) => (err += d));
     child.on('error', rej);

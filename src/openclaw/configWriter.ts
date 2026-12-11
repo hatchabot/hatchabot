@@ -1057,7 +1057,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
   return cmds;
 }
 
-const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * The shell text that runs one command in the seed, keeping secrets off every

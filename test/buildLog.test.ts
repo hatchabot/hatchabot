@@ -9,6 +9,7 @@ import { Store } from '../src/store/store.js';
 import { appendBuildLogLine, buildDerivedImage, openBuildLog, readLogTail } from '../src/orchestrator/machines/derivedImage.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { until } from './helpers/until.js';
+import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
 
 /**
  * A build log's own file work (derivedImage.ts, BuildLog): what it does
@@ -273,7 +274,7 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
       return undefined;
     };
     const images = createRuntimeImages({
-      store: new Store(new Database(':memory:')),
+      ...withQuietOperations(new Store(new Database(':memory:'))),
       providerFor: () => { throw new Error('no machine in this test'); },
       defaultBase: 'hatchabot-runtime:latest',
       dataDir: join(dir, 'data'),
@@ -320,7 +321,7 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
     let reads = 0;
     const spy = vi.spyOn(proto, 'stat').mockImplementation(() => { reads++; return new Promise(() => {}); });
     const images = createRuntimeImages({
-      store: new Store(new Database(':memory:')),
+      ...withQuietOperations(new Store(new Database(':memory:'))),
       providerFor: () => { throw new Error('no machine in this test'); },
       defaultBase: 'hatchabot-runtime:latest',
       dataDir: join(dir, 'data'),
@@ -370,7 +371,7 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     };
     const store = new Store(new Database(':memory:'));
     const start = () => createRuntimeImages({
-      store, providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('no machine in this test'); }, defaultBase: 'hatchabot-runtime:latest', dataDir: join(dir, 'data'),
       notify: async () => {}, log: { info: () => {}, error: () => {} },
     });
     const images = start();

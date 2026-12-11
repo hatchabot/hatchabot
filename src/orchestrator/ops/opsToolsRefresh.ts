@@ -12,12 +12,17 @@ const HOLD = 'ops-tools-restart';
  * the restart on disk before stopping it (HB-1478): after a process exits,
  * reconcile may correctly record STOPPED, but the next boot still owes a
  * start. An owner's Stop, a budget pause or a machine drain takes it over.
+ * `force`: restart a running manager even when it has this tool list
+ * already: its gateway may have asked for it while the door was closed (the
+ * boot's door opened only once Docker answered, after Docker had started
+ * the manager: HB-1718).
  */
 export async function refreshOpsAgentTools(
   store: Store,
   providerFor: (host: Host) => RuntimeProvider | undefined,
   agentId: string,
   toolsKey: string,
+  opts: { force?: boolean } = {},
 ): Promise<boolean> {
   return whileBusy(agentId, 'ops-tools-restart', async () => {
     const agent = store.getAgent(agentId);
@@ -33,7 +38,7 @@ export async function refreshOpsAgentTools(
       return false;
     }
     // A deliberate stopped state with no owed restart is never started here.
-    if (!kept && (agent.state !== 'RUNNING' || store.appliedAppVersion(agentId) === toolsKey)) return false;
+    if (!kept && (agent.state !== 'RUNNING' || (!opts.force && store.appliedAppVersion(agentId) === toolsKey))) return false;
     if (store.activeOperationFor(agentId)) return false;
     const host = store.getHost(agent.hostId);
     const provider = host && providerFor(host);

@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { computeUsagePeriod, localDay, snapshotDailyUsage } from '../src/orchestrator/usage/fleetUsage.js';
 import { HOUR_FIELDS } from '../src/orchestrator/usage/usage.js';
 
@@ -18,8 +16,7 @@ const NOW = Date.parse('2026-09-25T12:00:00.000Z');
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
 const MIN = 60_000, H = 3_600_000;
 
-function world() {
-  const store = new Store(new Database(':memory:'));
+function world(store = new Store(new Database(':memory:'))) {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'api', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/api', createdAt: 'now' });
   store.insertAIProfile({ id: 'sub', ownerId: OWNER, name: 'Max', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/sub', createdAt: 'now' });
@@ -304,9 +301,9 @@ describe('computeUsagePeriod', () => {
 
 describe('GET /v1/usage/periods', () => {
   it('answers from the store for a valid period and refuses a bad one', async () => {
-    const store = world();
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never, providers: new Map([['mock', new MockProvider()]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
+    const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
+    world(store);
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER; process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
     // The route reads the real clock; the fixture's samples are a week before NOW (this failed on its own on 2026-10-02).
     const realNow = Date.now; Date.now = () => NOW;

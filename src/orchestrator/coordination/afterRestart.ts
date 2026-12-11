@@ -1,3 +1,4 @@
+import { envSettings } from '../../config/envCatalog.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 
 /**
@@ -21,7 +22,7 @@ export interface UpWait {
 }
 
 export const UP_TRIES = 10;
-export const upEveryMs = (): number => Number(process.env.HATCHABOT_READY_POLL_MS ?? 3000);
+export const upEveryMs = (): number => envSettings.readyPollMs.read();
 /** A wait that does not hold the process open. */
 export const sleepUnref = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms).unref?.(); });
 

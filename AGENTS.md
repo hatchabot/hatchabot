@@ -83,12 +83,17 @@ key that expired), not a bug. Say which it is.
   `python3 -I scripts/kit_checks.py`. Fix a hit rather than except it
   (docs/releasing.md, "The kit checks").
 - **A change to a public-access guard** (the sign-in and its limits in
-  `src/api/signIn/auth.ts` and `src/api/signIn/accountsAuth.ts`, `src/api/publicAccess.ts`,
+  `src/api/signIn/auth.ts`, `src/api/signIn/accountsAuth.ts` and `src/api/signIn/signInGuards.ts`,
+  `src/api/publicAccess.ts`,
   `src/api/safeguards.ts`, `src/api/machine/reachRoutes.ts`, `src/api/publicRoutes.ts`,
   the second factor (`src/api/signIn/secondFactor.ts`, and its changes and
   passkey ceremonies in `src/orchestrator/accounts/secondFactors.ts`), the
   sign-in's other changes (`src/orchestrator/accounts/localAccounts.ts`,
-  `src/orchestrator/accounts/security.ts`), or any file
+  `src/orchestrator/accounts/security.ts`), the account storage checks
+  (`src/store/accountStore.ts`), the invite and pairing storage checks
+  (`src/store/memberStore.ts`), the inbox recipient checks
+  (`src/store/inboxStore.ts`), the agents' call tokens and consult grants
+  (`src/store/agentCallStore.ts`), or any file
   `scripts/public-access-mutants.mjs` names):
   run `node scripts/public-access-mutants.mjs --check` (each mutant's text
   is still there, once), then the whole run, `node

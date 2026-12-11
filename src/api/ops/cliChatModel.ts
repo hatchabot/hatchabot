@@ -3,7 +3,7 @@ import { defaultDbPath } from '../../envCompat.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { MgmtChatRequest, MgmtChatResponse } from './mgmtLlm.js';
+import type { MgmtChatRequest, MgmtChatResponse } from './mgmtCompletion.js';
 
 /**
  * The mgmt assistant's NO-NEW-CREDENTIAL completion backend: drive the Claude

@@ -1,9 +1,12 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
-import { SecretNotFoundError } from '../../secrets/secretStore.js';
-import { REMOVED_OWNER, type ConnectionCleanup } from '../../store/store.js';
-import { COPY_NOT_DELETED, materializeConnection, offAgainIfDetached, removeQueuedNow, revokeGoogleToken, sameGoogleGrant, withConnectionLock, withGoogleGrantTurn, withVaultTurn } from './googleConnections.js';
-import type { GoogleDeps, GoogleHelpers } from './connectionsAndAccess.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
+import { REMOVED_OWNER, type ConnectionCleanup, type ConnectionStore } from '../../store/connectionStore.js';
+import type { Store } from '../../store/store.js';
+import type { Trace } from '../coordination/trace.js';
+import { COPY_NOT_DELETED, materializeConnection, offAgainIfDetached, removeQueuedNow, revokeGoogleToken, sameGoogleGrant, withConnectionLock, withGoogleGrantTurn, withVaultTurn, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -103,8 +106,29 @@ const REVOKE_TRIED_FOR_MS = REVOKE_TRIED_FOR_DAYS * DAY_MS;
  */
 export const REVOKE_TRIES_AT_LEAST = 144;
 
-export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers): ConnectionVault {
-  const { store, secrets, providerFor, trace, oauthFetch } = deps;
+interface ConnectionVaultDeps {
+  shutdown?: AppShutdown;
+  store: Pick<ConnectionStore, 'connectionCleanupFailed' | 'giveUpConnectionCleanup' | 'settleConnectionCleanup'
+    | 'connectionClientsOf' | 'connectionCleanups' | 'connectionCleanup' | 'getConnection'
+    | 'addConnectionRemoval' | 'detachConnection' | 'connectionsOwedClientSecret'
+    | 'connectionCleanupsOf' | 'dismissGivenUpCleanup' | 'listAgentsForConnection'
+    | 'retireConnection' | 'attachConnection' | 'clearConnectionRemoval'>;
+  reads: Pick<Store, 'listAgentConnections' | 'getAgent' | 'listConnections' | 'listConnectionAttachments' | 'getAgentApp'>;
+  secrets: SecretStore;
+  providerFor: (hostId: string) => RuntimeProvider;
+  trace: Trace;
+  oauthFetch: typeof fetch;
+  warn: (detail: Record<string, unknown>, msg: string) => void;
+  sweepEveryMs: number;
+  tellOwner: (ownerId: string, text: string) => Promise<boolean>;
+}
+
+export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
+  getOAuthClient: () => Promise<OAuthClient | null>;
+  connSyncDeps: (hostId: string) => ConnectionSyncDeps;
+  syncGoogleDocs: (agentId: string) => Promise<void>;
+}): ConnectionVault {
+  const { store, reads, secrets, providerFor, trace, oauthFetch } = deps;
   const { getOAuthClient, connSyncDeps, syncGoogleDocs } = helpers;
 
   /**
@@ -226,7 +250,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
   // (test/wiringOrder.test.ts runs it so, with the sweeps on).
   let cleanupTimer: ReturnType<typeof setInterval> | undefined;
   if (deps.sweepEveryMs > 0) {
-    const pass = () => { void retryCleanups().catch((err: unknown) => deps.warn({ err: String(err) }, 'connection cleanup pass failed')); };
+    const pass = servicePass(deps.shutdown, () => retryCleanups().catch((err: unknown) => deps.warn({ err: String(err) }, 'connection cleanup pass failed')));
     pass();
     cleanupTimer = setInterval(pass, deps.sweepEveryMs);
     cleanupTimer.unref();
@@ -245,7 +269,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     try { parsed = res?.code === 0 ? JSON.parse(res.stdout) as { accounts?: unknown } | null : null; } catch { parsed = null; }
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.accounts)) return null;
     // gog names no services for an imported account: what was granted is on the connection.
-    const attachedServices = new Map(store.listAgentConnections(agent.id).flatMap((at) => {
+    const attachedServices = new Map(reads.listAgentConnections(agent.id).flatMap((at) => {
       const c = store.getConnection(at.connectionId);
       return c ? [[c.email.toLowerCase(), c.services] as const] : [];
     }));
@@ -276,7 +300,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     // Detach route does: only taking it out of gog left the attachment,
     // and the next start, wake or rebuild imported it again. The removal
     // is recorded first, so a failed or deferred one is retried.
-    const platform = store.listAgentConnections(agent.id)
+    const platform = reads.listAgentConnections(agent.id)
       .map((a) => store.getConnection(a.connectionId))
       .filter((c): c is NonNullable<typeof c> => !!c && c.email.toLowerCase() === email.toLowerCase());
     if (platform.length) {
@@ -285,7 +309,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
           store.addConnectionRemoval(agent.id, c.email);
           store.detachConnection(agent.id, c.id);
         }
-        const now = store.getAgent(agent.id) ?? agent;
+        const now = reads.getAgent(agent.id) ?? agent;
         let all = true;
         for (const e of new Set(platform.map((c) => c.email))) all = (await removeQueuedNow(connSyncDeps(now.hostId), now, e)) && all;
         return all;
@@ -311,23 +335,23 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
   };
 
   const list: ConnectionVault['list'] = async (ownerId) => {
-    const mine = store.listConnections(ownerId);
+    const mine = reads.listConnections(ownerId);
     const client = await getOAuthClient();
     // Who still holds the old client secret: the query the pass that delivers
     // it reads, so the two cannot disagree (HB-0463).
     const owedSecret = new Set(client ? store.connectionsOwedClientSecret('google', client.clientId, { ownerId }).map((p) => `${p.agentId}\n${p.connectionId}`) : []);
     return {
       connections: mine.map(({ clientId, clientSecretAt, ...c }) => {
-        const attachedTo = store
+        const attachedTo = reads
           .listConnectionAttachments(c.id)
-          .map((at) => ({ at, a: store.getAgent(at.agentId) }))
+          .map((at) => ({ at, a: reads.getAgent(at.agentId) }))
           .filter((x) => x.a && x.a.state !== 'DELETED')
           .map(({ at, a }) => ({
             id: a!.id,
             name: a!.name,
             state: a!.state,
             // The app it runs (apps in agents): two copies of one app on one account both answer every email.
-            app: store.getAgentApp(a!.id)?.app ?? null,
+            app: reads.getAgentApp(a!.id)?.app ?? null,
             attachedAt: at.attachedAt,
             materializedAt: at.materializedAt,
             // Stale = the agent's materialized token predates the connection's
@@ -384,7 +408,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     let tokenLeft = false, stillEnding = false;
     try {
       const holders = store.listAgentsForConnection(conn.id)
-        .map((aid) => store.getAgent(aid))
+        .map((aid) => reads.getAgent(aid))
         .filter((a): a is NonNullable<typeof a> => !!a);
       for (const a of holders) store.addConnectionRemoval(a.id, conn.email);
       for (const a of holders) {
@@ -396,7 +420,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
         // that access (issue #18, 2026-10-09).
         const off = await withConnectionLock(a.id, async () => {
           store.detachConnection(a.id, conn.id);
-          const now = store.getAgent(a.id);
+          const now = reads.getAgent(a.id);
           return !!now && removeQueuedNow(connSyncDeps(now.hostId), now, conn.email);
         });
         if (!off) pendingOn++;
@@ -459,7 +483,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
       // The agent as it is now, judged before anything is written: one
       // deleted while this waited had its attachments scrubbed, and the row
       // put back here outlived it, with nothing left to take it off (HB-0899).
-      const now = store.getAgent(agent.id);
+      const now = reads.getAgent(agent.id);
       if (!now || now.ownerId !== ownerId || now.state === 'DELETING' || now.state === 'DELETED') return { agentGone: true as const };
       store.attachConnection(agent.id, conn.id, gmailNoSend);
       // Attached again on purpose: a removal still pending from an earlier
@@ -492,7 +516,7 @@ export function createConnectionVault(deps: GoogleDeps, helpers: GoogleHelpers):
     const removed = await withConnectionLock(agent.id, async () => {
       store.addConnectionRemoval(agent.id, conn.email);
       store.detachConnection(agent.id, conn.id);
-      const now = store.getAgent(agent.id) ?? agent;
+      const now = reads.getAgent(agent.id) ?? agent;
       return removeQueuedNow(connSyncDeps(now.hostId), now, conn.email);
     });
     trace(agent.id)('connection.detached', { email: conn.email, removed });

@@ -7,6 +7,7 @@ import {
   formatSwapAllowance, limitsDrift, parseCgroupLimit, parseSwapAllowance, parseSwapProbe, procCgroupPath, SWAP_PROBE_SCRIPT, wantedLimits,
   type CompressedSwap,
 } from '../src/domain/swap.js';
+import { renderSeedScript } from '../src/openclaw/seedScript.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { hibernateAgent, resetHibernateState, wakeAgent, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
@@ -174,12 +175,13 @@ const argv = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8') : '');
 const createLine = () => argv().split('\n').find((l) => l.startsWith('create ') || / create --name /.test(l)) ?? '';
 const updateLine = () => argv().split('\n').find((l) => / ?update /.test(l)) ?? '';
 const spec = (over: Record<string, unknown> = {}) => ({
+  renderSeedScript,
   agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper',
   workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' as const } }, env: {}, ...over,
 });
 const withProbe = (out: string | undefined) => {
   let calls = 0;
-  const p = new LocalDockerProvider({ docker: STUB, image: 'test-image:latest', swapProbe: async () => { calls++; return out; } });
+  const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: STUB, image: 'test-image:latest', swapProbe: async () => { calls++; return out; } });
   return { p, calls: () => calls };
 };
 
@@ -217,7 +219,7 @@ describe('docker flags at create (provision: create, rebuild, move, restore all 
 
   it('a probe that throws is unknown: withheld, and the create still goes through', async () => {
     writeFileSync(LOG, '');
-    const p = new LocalDockerProvider({ docker: STUB, image: 'test-image:latest', swapProbe: async () => { throw new Error('boom'); } });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: STUB, image: 'test-image:latest', swapProbe: async () => { throw new Error('boom'); } });
     await p.provision(spec({ memory: '3g', memorySwap: '2g' }) as never);
     expect(createLine()).toContain('--memory 3g --memory-swap 3g');
     expect((await p.compressedSwap()).kind).toBe('unknown');
@@ -258,7 +260,7 @@ describe('a runner (remote daemon) is probed through its own daemon', () => {
     writeFileSync(join(dir, 'probe.out'), probe({ zswap: 'Y', compressor: 'zstd', swaps: [SWAPFILE] }));
     try {
       writeFileSync(LOG, '');
-      const remote = new LocalDockerProvider({ docker: STUB, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
+      const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: STUB, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
       const s = await remote.compressedSwap();
       expect(s.kind).toBe('zswap');
       const run = argv().split('\n').find((l) => l.includes('zswap.%s'))!;
@@ -271,7 +273,7 @@ describe('a runner (remote daemon) is probed through its own daemon', () => {
 
   it('a runner whose probe answers nothing gets no swap', async () => {
     writeFileSync(LOG, '');
-    const remote = new LocalDockerProvider({ docker: STUB, image: 'test-image:latest', host: 'ssh://runner@10.0.0.10', reachProbe: async () => true });
+    const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: STUB, image: 'test-image:latest', host: 'ssh://runner@10.0.0.10', reachProbe: async () => true });
     await remote.provision(spec({ memory: '3g', memorySwap: '1g' }) as never);
     expect(createLine()).toContain('--memory 3g --memory-swap 3g');
   });
@@ -558,7 +560,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     const refs: [string, string, string, string] = ['docker://hatchabot-kitchen-helper-df918a55', 'docker://hatchabot-other-11111111', 'docker://hatchabot-sleepy-22222222', 'docker://hatchabot-gone-33333333'];
-    const local = new LocalDockerProvider({ docker: st, image: 'test-image:latest', hostRoot: d });
+    const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest', hostRoot: d });
     const live = await local.memoryLimitsLive(refs);
     expect(live.get(refs[0])).toEqual({ running: true, dockerMemory: 3 * GiB, dockerMemorySwap: 3 * GiB, cgroup: { memoryMax: 3 * GiB, swapMax: null } });
     expect(live.get(refs[1])?.cgroup).toEqual({ memoryMax: 2 * GiB, swapMax: 0 });
@@ -569,12 +571,12 @@ exit 0
     expect([...(await local.memoryLimitsLive(refs, { missing })).keys()]).toEqual(refs.slice(0, 3));
     expect(missing).toEqual(new Set([refs[3]]));
     expect(readFileSync(join(d, 'argv'), 'utf8')).not.toContain('exec'); // this machine: files, no process in the agent
-    const remote = new LocalDockerProvider({ docker: st, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
+    const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => true });
     const r = await remote.memoryLimitsLive(refs.slice(0, 1));
     expect(r.get(refs[0])?.cgroup).toEqual({ memoryMax: 3 * GiB, swapMax: null });
     expect(readFileSync(join(d, 'argv'), 'utf8')).toContain('-H ssh://runner@10.0.0.9 exec hatchabot-kitchen-helper-df918a55 cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max');
     // A read that failed as a whole: empty for a caller that did not ask, an error for one that did (HB-1106).
-    const asleep = new LocalDockerProvider({ docker: st, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => false });
+    const asleep = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest', host: 'ssh://runner@10.0.0.9', reachProbe: async () => false });
     expect((await asleep.memoryLimitsLive(refs)).size).toBe(0);
     const none = new Set<string>();
     await expect(asleep.memoryLimitsLive(refs, { missing: none })).rejects.toThrow(/docker inspect failed/);

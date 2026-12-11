@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { ENV_GROUPS, ENV_SETTINGS, type EnvSetting } from './envCatalog.js';
 import { keyedLock } from '../util/queues.js';
 
@@ -229,14 +230,14 @@ const ASSIGN = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
  * the value while every single line still compares equal (#79).
  */
 export function multilineSetting(text: string): { name: string; partWay: boolean } | undefined {
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     // `export NAME="…` too: the tidy keeps it, but the lines inside the value
     // would be read (and moved) as settings of their own (audit, 2026-10-22);
     // and a lowercase name's, kept and moved the same way (audit, 2026-10-29).
     const m = ASSIGN.exec(line);
     if (!m) continue;
-    const v = m[2]!.trim();
-    if (/(^|[^\\])(\\\\)*\\$/.test(v)) return { name: m[1]!, partWay: false };
+    const raw = m[2]!;
+    if (/(^|[^\\])(\\\\)*\\$/.test(raw)) return { name: m[1]!, partWay: false };
     // The quote state through the whole value, as a shell reads it: a quote
     // opened after a prefix (`pw=prefix"first`) runs on too, and was split
     // from its second line (audit, 2026-10-29). A `#` after a space starts a
@@ -244,17 +245,19 @@ export function multilineSetting(text: string): { name: string; partWay: boolean
     // the value). Opened part-way (`the family's house`), systemd reads the
     // quote as a plain character on one line; a shell (the macOS launcher)
     // reads on.
-    const raw = m[2]!;
-    let q = '', at = 0;
+    let q = '', at = 0, afterSeparator = false;
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i]!;
+      if (!q && c === '#' && afterSeparator) break;
+      afterSeparator = !q && (c === ' ' || c === '\t');
       if (q === "'") { if (c === "'") q = ''; }
+      else if (q === "$'") { if (c === '\\') i++; else if (c === "'") q = ''; }
       else if (q === '"') { if (c === '\\') i++; else if (c === '"') q = ''; }
       else if (c === '\\') i++;
+      else if (c === '$' && raw[i + 1] === "'") { q = "$'"; at = i; i++; }
       else if (c === '"' || c === "'") { q = c; at = i; }
-      else if (c === '#' && i > 0 && /\s/.test(raw[i - 1]!)) break;
     }
-    if (q) return { name: m[1]!, partWay: raw.slice(0, at).trim() !== '' };
+    if (q) return { name: m[1]!, partWay: /\S/.test(raw.slice(0, at)) };
   }
   return undefined;
 }
@@ -364,6 +367,17 @@ export function syncEnvText(existing: string): SyncResult {
 }
 
 const envLocks = keyedLock();
+
+/**
+ * The .env this install reads and the app writes its changes to:
+ * HATCHABOT_ENV_FILE as the process has it (tests point it elsewhere), else
+ * .env in the folder the process runs from now; empty is kept as written.
+ * Never a live value: it is where the settings are kept, not one of them, and
+ * every writer of the file (the public switch and its note, machine defaults,
+ * the automatic rebuild settings, the start's sync) must name the same one.
+ * src/ops/publicIntent.ts hands this one on.
+ */
+export const envFilePath = (env: NodeJS.ProcessEnv = process.env): string => env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
 
 /**
  * Run one read-modify-write of the .env at `path` with no other in flight on

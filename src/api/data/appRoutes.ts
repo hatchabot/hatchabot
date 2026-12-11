@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { dropAppPending } from '../../orchestrator/apps/appPending.js';
 import { AppError } from '../../orchestrator/apps/apps.js';
 import type { SourceRefusal } from '../../orchestrator/apps/dataSources.js';
 import { isPublicGitUrl, PUBLIC_REPO_READ_ONLY } from '../../orchestrator/apps/gitSource.js';
@@ -56,8 +55,8 @@ const SetAccess = z.object({ access: z.enum(['ro', 'rw']) });
  * and `dataSources`.
  */
 export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, secrets, ownedAgent, ownsLocalHost, busyNow, agentGone, publicAgent } = ctx;
-  const { appView, inspect, installFromSource, savePending, update, rollback, remove, runPendingApp } = ctx.apps.installed;
+  const { store, ownedAgent, ownsLocalHost, busyNow, agentGone, publicAgent } = ctx;
+  const { appView, pendingView, inspect, installNow, retryPending, savePending, update, rollback, remove } = ctx.apps.installed;
   const { dataSources } = ctx.apps;
 
   // ---- apps in agents (docs/apps-in-agents.md) --------------------------------------
@@ -110,28 +109,18 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
   app.get<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
     const a = ownedAgent(req, req.params.id);
     if (!a) return reply.code(404).send({ error: 'Not found' });
-    const p = store.getAppPending(a.id);
-    return { app: appView(a), pending: p ? { source: p.source, since: p.createdAt, error: p.error ?? null } : null,
-      canChange: ownsLocalHost(req) };
+    return { app: appView(a), pending: pendingView(a), canChange: ownsLocalHost(req) };
   });
 
   /** Install an app into this agent (or replace the one it has, from a new source). */
   app.post<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
     const a = appTarget(req, reply); if (!a) return reply;
     const body = appBody(InstallApp, req, reply); if (!body) return reply;
-    // An install waiting for this agent (a new agent's, failed or not yet
-    // run) is superseded by this one once it is in: kept, the next start
-    // installed it again, over this one or after Stop app (HB-0252).
-    const waiting = store.getAppPending(a.id);
+    // A waiting install it supersedes goes once it is in; one saved while it runs goes in after it (installNow).
     try {
-      const done = await installFromSource(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req));
-      if (waiting) await dropAppPending(store, secrets, a.id, waiting.gen);
+      const done = await installNow(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req));
       return { app: appView(a), test: done.test ?? null };
-    } catch (e) { return appFail(reply, e, 'The install'); } finally {
-      // A request saved while this one ran found the agent busy: it goes in now.
-      const now = store.getAppPending(a.id);
-      if (now && !now.error && now.gen !== waiting?.gen) void runPendingApp(a.id);
-    }
+    } catch (e) { return appFail(reply, e, 'The install'); }
   });
 
   /** Install it when the agent is ready (a new agent from a repo): checked now, run after setup. */
@@ -140,12 +129,12 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     const a = ownedAgent(req, req.params.id);
     if (!a || a.state === 'DELETED' || a.state === 'ARCHIVED') return reply.code(404).send({ error: 'Not found' });
     const body = appBody(InstallApp, req, reply); if (!body) return reply;
-    // No source: try the waiting one again (its page's "Try again").
-    const waiting = store.getAppPending(a.id);
-    if (!body.source && waiting) {
-      store.setAppPendingError(a.id, null);
-      if (a.state === 'RUNNING') void runPendingApp(a.id);
-      return { pending: true, retried: true };
+    // No source: try the waiting one again (its page's "Try again"). None
+    // waits (it went in, or was stopped or replaced since the page was read):
+    // said so, not taken for an install with no repo given.
+    if (!body.source) {
+      if (retryPending(a)) return { pending: true, retried: true };
+      return reply.code(409).send({ error: 'Nothing is waiting to install in it any more: it went in, or was stopped or replaced.' });
     }
     try {
       const ref = body.ref || 'HEAD';
@@ -217,7 +206,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     const refused = await dataSources.add(agent, parsed.data, () => ownsLocalHost(req));
     if (refused) return refuse(reply, refused);
-    return publicAgent(store.getAgent(agent.id)!);
+    return publicAgent(store.getAgent(agent.id)!, ownerIdOf(req));
   });
 
   // Flip a source between read-only and writable, without the remove-and-re-add
@@ -247,7 +236,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
         return reply.code(400).send({ error: PUBLIC_REPO_READ_ONLY });
       }
       store.setDataSourceAccess(agent.id, src.id, parsed.data.access);
-      return publicAgent(store.getAgent(agent.id)!);
+      return publicAgent(store.getAgent(agent.id)!, ownerIdOf(req));
     },
   );
 
@@ -270,7 +259,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
       if (!src) return reply.code(404).send({ error: 'No such data source.' });
       const r = await dataSources.remove(agent, src);
       if ('refused' in r) return refuse(reply, r);
-      return { ...publicAgent(store.getAgent(agent.id)!), ...r };
+      return { ...publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)), ...r };
     },
   );
 }

@@ -631,7 +631,14 @@
         ok('B opened', $('consoleDlg').open && $('consoleTitle').textContent === 'Garden Club');
         await h.free(); await first;
         eq("A's late answer leaves B's chat open", [$('consoleTitle').textContent, $('consoleFrame').getAttribute('src')],
-          ['Garden Club', '/v1/agents/w2/ui/chat?session=agent%3Agarden-club%3Aguest%3Afedcba9876543210']);
+          ['Garden Club', '/v1/agents/w2/console-ui/chat?session=agent%3Agarden-club%3Aguest%3Afedcba9876543210']);
+        const closed = new Promise(resolve => consoleDlg.addEventListener('close', resolve, { once: true }));
+        closeConsole();
+        await closed;
+        location.hash = '#console=w1';
+        await until(() => consoleDlg.open && consoleGuestAgentId === 'w1');
+        eq('the CLI link opens the guest conversation', $('consoleFrame').getAttribute('src'),
+          '/v1/agents/w1/console-ui/chat?session=agent%3Abook-club%3Aguest%3A0123456789abcdef');
       } finally {
         await h.free();
         if ($('consoleDlg').open) closeConsole();

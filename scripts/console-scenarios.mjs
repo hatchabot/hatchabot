@@ -131,7 +131,7 @@ async function main() {
       [`signed in: its scripts ran, naming the server's version (${inn.served})`, inn.ran && !!inn.served && inn.version === inn.served && inn.meta === inn.served && inn.label === `v${inn.served}`, JSON.stringify({ version: inn.version, meta: inn.meta, label: inn.label })],
       ['signed in: nothing refused by the policy', !inn.refused.length, inn.refused.join(' | ')],
     ]);
-    const url = `${PUBLIC}/v1/agents/${agent.id}/ui/chat?session=${encodeURIComponent(`agent:${agent.slug}:main`)}`;
+    const url = `${PUBLIC}/v1/agents/${agent.id}/console-ui/chat?session=${encodeURIComponent(`agent:${agent.slug}:main`)}`;
     await c.send('Page.navigate', { url });
     await sleep(25_000);
     const ev = await c.send('Runtime.evaluate', {
@@ -157,7 +157,7 @@ async function main() {
       return;
     }
     await scenario('C2 it connects to the agent: its live connection opens and carries messages', async () => [
-      [`a live connection to the agent's gateway (${sockets.length} opened)`, sockets.some((s) => s.url.includes(`/v1/agents/${agent.id}/ui`))],
+      [`a live connection to the agent's gateway (${sockets.length} opened)`, sockets.some((s) => s.url.includes(`/v1/agents/${agent.id}/console-ui`))],
       ['the connection was accepted (101)', opened.length > 0],
       [`messages flow (${frames} received)`, frames > 0],
       ['no "Approve this browser" wall for the owner', !page.approve, page.text],

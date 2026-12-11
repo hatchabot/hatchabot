@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
@@ -82,7 +82,7 @@ describe('scripts/migrate-rename-host.sh', () => {
     // The new release, at a tag, in a local origin.
     const src = join(root, 'src'); mkdirSync(join(src, 'deploy'), { recursive: true });
     writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
-    writeFileSync(join(src, 'deploy', 'hatchabot.service'), '[Service]\nWorkingDirectory=__HATCHABOT_DIR__\n');
+    copyFileSync('deploy/hatchabot.service', join(src, 'deploy/hatchabot.service'));
     const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     git(src, 'init', '-q', '-b', 'main'); git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', 'v1.1.0');
     // The old AgentClaw install.
@@ -105,6 +105,10 @@ describe('scripts/migrate-rename-host.sh', () => {
       encoding: 'utf8', timeout: 60_000, env: { ...env, HATCHABOT_REPO: src },
     });
     expect(r.status, r.stdout + r.stderr).toBe(timeout ? 1 : 0);
+    const install = join(home, 'hatchabot-prod');
+    const unit = readFileSync(join(home, '.config/systemd/user/hatchabot.service'), 'utf8');
+    expect(unit.split('\n')).toContain(`WorkingDirectory=${install}`);
+    expect(unit.split('\n')).toContain(`ExecStart="${install}/scripts/with-docker.sh" node --import ./node_modules/tsx/dist/loader.mjs src/index.ts`);
     if (timeout) {
       expect(r.stdout).toMatch(/health checks.*timed out \(5 seconds per request\)/);
       expect(r.stdout).not.toContain('serving Hatchabot 1.1.0');
@@ -129,7 +133,7 @@ describe('scripts/migrate-rename-host.sh', () => {
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
     const src = join(root, 'src'); mkdirSync(join(src, 'deploy'), { recursive: true });
     writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
-    writeFileSync(join(src, 'deploy', 'hatchabot.service'), '[Service]\nWorkingDirectory=__HATCHABOT_DIR__\n');
+    copyFileSync('deploy/hatchabot.service', join(src, 'deploy/hatchabot.service'));
     const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     git(src, 'init', '-q', '-b', 'main'); git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', 'v1.1.0');
     const old = join(home, 'agentclaw'); mkdirSync(join(old, 'data'), { recursive: true });

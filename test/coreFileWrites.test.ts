@@ -87,6 +87,7 @@ describe('big files are written on stdin, not in one shell argument (night revie
     const { writeCoreFile } = await import('../src/orchestrator/files/snapshots.js');
     const provider = new MockProvider();
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} });
+    await provider.start(runtimeRef);
     const big = 'x'.repeat(150_000);
     await writeCoreFile(provider, runtimeRef, 'kitchen', 'MEMORY.md', big);
     expect(provider.written).toHaveLength(1);

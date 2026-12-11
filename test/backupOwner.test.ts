@@ -11,6 +11,7 @@ import { listDrills } from '../src/orchestrator/backups/drills.js';
 import { computeReadiness } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Two installs that share a backup folder each write their own sets there,
@@ -88,7 +89,7 @@ describe('a set of another install, in a shared backup folder (HB-0540)', () => 
     provider.stateStore.set(runtimeRef, Buffer.from('current-memory'));
 
     set('2026-11-02', { owner: mark(THEIRS), archive: agentArchiveName(runtimeRef) });
-    const refused = restoreAgentFromBackup({ store, provider }, 'a1', '2026-11-02');
+    const refused = restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-11-02');
     await expect(refused).rejects.toBeInstanceOf(RestoreError);
     await expect(refused).rejects.toMatchObject({ code: 'other_key' });
     // Why, and that its key does not stop it: only the agent's archive goes back, and its current settings over it.
@@ -97,7 +98,7 @@ describe('a set of another install, in a shared backup folder (HB-0540)', () => 
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
 
     set('2026-11-01', { owner: mark(OURS), archive: agentArchiveName(runtimeRef) });
-    await restoreAgentFromBackup({ store, provider }, 'a1', '2026-11-01');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-11-01');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('archive of 2026-11-01');
     // This install's own set: what adopts carried into it is recorded here (HB-0985).
     expect(store.mayHoldUnrecordedCarriedTasks('a1')).toBe(false);
@@ -127,9 +128,9 @@ describe('a set of another install, in a shared backup folder (HB-0540)', () => 
     expect(r.newestSet).toBeUndefined(); // not this install's newest set: its own backups are still late
     expect(r.agents[0]!.leftOut.of).toBe(0);
 
-    await expect(restoreAgentFromBackup({ store, provider }, 'a1', '2026-11-02')).rejects.toMatchObject({ code: 'other_key' });
+    await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-11-02')).rejects.toMatchObject({ code: 'other_key' });
     expect(store.mayHoldUnrecordedCarriedTasks('a1')).toBe(false);
-    await restoreAgentFromBackup({ store, provider, otherKey: true }, 'a1', '2026-11-02');
+    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, otherKey: true }, 'a1', '2026-11-02');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('archive of 2026-11-02');
     // Its tasks may be copies an adopt carried under the other key's database: matched by look on the next adopt (HB-0985).
     expect(store.mayHoldUnrecordedCarriedTasks('a1')).toBe(true);

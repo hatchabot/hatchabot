@@ -4,11 +4,12 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { exportAgent, ImageDecisionNeeded, importAgent, TransferError } from '../src/orchestrator/transfer/transfer.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { chainId, formatBuildInputs, type BuildInputs } from '../src/orchestrator/machines/buildInputs.js';
 import { derivedByTag, ensureImageOn, recipeProblem } from '../src/orchestrator/machines/imageRecipe.js';
 import { recipeStamp } from '../src/orchestrator/machines/derivedImage.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * A downloaded copy carries its pinned image as a RECIPE. The file is
@@ -17,12 +18,6 @@ import { recipeStamp } from '../src/orchestrator/machines/derivedImage.js';
  * image name, shell in a package name) can never be built at all.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error(`no secret ${ref}`); return v; }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
 const BASE = 'hatchabot-runtime:2026.7.1-2';
 
@@ -33,7 +28,7 @@ async function installation(owner = 'o') {
   store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', 'sk-test');
-  const deps = { store, secrets, provider, channel: channelStub, sleep: async () => {} };
+  const deps = { store, operations: quietOperations(store), secrets, provider, channel: channelStub, sleep: async () => {} };
   return { store, secrets, provider, deps };
 }
 

@@ -45,6 +45,141 @@
         ok('it says Delete finishes it: ' + document.querySelector('#v2AgentDlg .v2danger').textContent, document.querySelector('#v2AgentDlg .v2danger').textContent.includes('Delete… finishes it'));
       } finally { v2Close(); await agentsCleanup(); }
     },
+    dockerHeldOffersRebuildEmpty: async () => {
+      // HB-1733: an agent held while Hatchabot's Docker has none of this machine's agents offers no Start, Retry or
+      // Rebuild (the server refuses each: they would make an empty volume under its name). Its page says the move,
+      // and "Rebuild here, empty…" asks first, with its yes in the body; a no sends nothing.
+      const words = 'Held: Hatchabot\'s Docker (the docker context "desktop-linux") has none of this machine\'s agents, neither container nor volume, so they are likely on another Docker.';
+      const held = (state) => withAgents((a) => a.id === 'a1' ? { ...a, state, hibernatedAt: undefined, stateReason: words, dockerHold: { context: 'desktop-linux' } } : undefined);
+      const re = /\/v1\/agents\/a1\/rebuild-empty$/;
+      try {
+        await held('STOPPED');
+        let menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('the menu: no Start or Rebuild, and Rebuild here, empty: ' + menu.join(', '), !menu.includes('Start') && !menu.includes('Rebuild') && menu.includes('Rebuild here, empty…'));
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('dockerHold-a1'));
+        ok('no Start in its bar', !byText('#v2AgentDlg .v2sbar button', 'Start'));
+        ok('no Rebuild on its page', !byText('#v2AgentDlg button', 'Rebuild') || byText('#v2AgentDlg button', 'Rebuild').textContent.includes('here, empty'));
+        const note = document.getElementById('dockerHold-a1').textContent;
+        ok('the notice says the move: ' + note, note.includes('set DOCKER_CONTEXT in .env') && note.includes('restart Hatchabot'));
+        // Said no to: nothing is sent.
+        window.__confirmAnswer = false;
+        const n = calls('POST', re).length, asked = window.__confirms.length;
+        byText('#dockerHold-a1 button', 'Rebuild here, empty').click();
+        await until(() => window.__confirms.length > asked);
+        await sleep(50);
+        eq('a no sends nothing', calls('POST', re).length, n);
+        const q = window.__confirms[asked];
+        ok('the question says where its data likely is, and what is lost: ' + q, q.includes('most likely on another Docker') && q.includes('DOCKER_CONTEXT') && q.includes('not brought back'));
+        ok('and to stop its container on the other Docker first (review 1 #5): ' + q, q.includes('stop it there first') && q.includes('or both answer its bot'));
+        // Said yes to: its yes in the body.
+        window.__confirmAnswer = true;
+        window.__answer = { 'POST /v1/agents/a1/rebuild-empty': [{ status: 202, body: { id: 'a1', state: 'STOPPED', rebuilding: true } }] };
+        byText('#dockerHold-a1 button', 'Rebuild here, empty').click();
+        await until(() => calls('POST', re).length > n);
+        eq('its yes is sent', calls('POST', re).at(-1).body, { confirm: true });
+        await until(() => $('toastBox').textContent.includes('is being set up again here, empty'));
+        v2Close();
+        // A failed one: no Retry.
+        await held('FAILED');
+        menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('failed and held: no Retry: ' + menu.join(', '), !menu.includes('Retry') && menu.includes('Rebuild here, empty…'));
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('dockerHold-a1'));
+        ok('no Retry in its bar', !byText('#v2AgentDlg .v2sbar button', 'Retry'));
+        v2Close();
+        // Asleep and held (review 1 #6): no Wake in its menu or bar, no Move…, and opening it wakes nothing.
+        await withAgents((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', hibernatedAt: '2026-12-01T03:00:00.000Z', stateReason: words, dockerHold: { context: 'desktop-linux' } } : undefined);
+        menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('asleep and held: no Wake: ' + menu.join(', '), !menu.includes('Wake') && !menu.includes('Start') && menu.includes('Rebuild here, empty…'));
+        const wakes = calls('POST', /\/v1\/agents\/a1\/wake$/).length;
+        v2Open('a1');
+        await until(() => document.getElementById('dockerHold-a1'));
+        await sleep(50);
+        eq('opening it sends no wake', calls('POST', /\/v1\/agents\/a1\/wake$/).length, wakes);
+        ok('no Wake in its bar', !byText('#v2AgentDlg .v2sbar button', 'Wake'));
+        v2Close();
+        // Its alert cleared by its owner, so its tile reads asleep: opening it still wakes nothing.
+        await withAgents((a) => { if (a.id !== 'a1') return undefined; const b = { ...a, state: 'STOPPED', hibernatedAt: '2026-12-01T03:00:00.000Z', stateReason: words, dockerHold: { context: 'desktop-linux' } }; return { ...b, attentionAck: attentionFingerprint(b) }; });
+        eq('cleared, its tile reads asleep', v2Status(v2Find('a1')).cls, 'stopped');
+        v2Open('a1');
+        await until(() => document.getElementById('dockerHold-a1'));
+        await sleep(50);
+        eq('opening it, cleared, sends no wake', calls('POST', /\/v1\/agents\/a1\/wake$/).length, wakes);
+        // Move… (a runner here too): offered for it unheld, not held.
+        try {
+          const moveOffered = async () => {
+            // A refresh reads the hosts again: the runner is put in each time.
+            if (!hosts.some((h) => h.id === 'h-shed')) hosts = [...hosts, { id: 'h-shed', name: 'Shed runner', kind: 'cloud', online: true, status: 'online' }];
+            openV2Agent('a1', 'advanced');
+            await until(() => document.querySelector('#v2AgentDlg')?.textContent.includes('Machine'));
+            return !!byText('#v2AgentDlg button', 'Move…');
+          };
+          ok('no Move… on its page while held', !(await moveOffered()));
+          v2Close();
+          await withAgents((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', hibernatedAt: undefined, stateReason: undefined, dockerHold: undefined } : undefined);
+          ok('Move… on its page once not held', await moveOffered());
+          v2Close();
+        } finally { hosts = hosts.filter((h) => h.id !== 'h-shed'); }
+        // Its owner chose it already (the setup has not begun): no second offer.
+        await withAgents((a) => a.id === 'a1' ? { ...a, state: 'FAILED', dockerHold: { context: 'desktop-linux', emptyHere: true } } : undefined);
+        menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('chosen: Retry again, no offer: ' + menu.join(', '), menu.includes('Retry') && !menu.includes('Rebuild here, empty…'));
+        // Chosen while asleep, and its rebuild has not made the volume (review 2 #4): Rebuild, not a Wake the server refuses.
+        await withAgents((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', hibernatedAt: '2026-12-01T03:00:00.000Z', stateReason: undefined, dockerHold: { context: 'desktop-linux', emptyHere: true } } : undefined);
+        menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('chosen and asleep: Rebuild, no Wake: ' + menu.join(', '), menu.includes('Rebuild') && !menu.includes('Wake'));
+        const before = calls('POST', /\/v1\/agents\/a1\/wake$/).length;
+        v2Open('a1');
+        await until(() => v2AgentDlg.open);
+        await sleep(50);
+        eq('opening it, chosen, sends no wake', calls('POST', /\/v1\/agents\/a1\/wake$/).length, before);
+        ok('no Wake in its bar, chosen', !byText('#v2AgentDlg .v2sbar button', 'Wake'));
+      } finally { window.__answer = {}; window.__confirmAnswer = true; v2Close(); await agentsCleanup(); }
+    },
+    volumeHeldOffersRebuildEmpty: async () => {
+      // HB-1739: an agent held by itself, its own volume not on Hatchabot's Docker while it had one, offers no Start, Retry
+      // or Rebuild (the server refuses each: a Retry would start it empty). Its notice and its question speak of its own
+      // volume, not of a Docker with none of this machine's agents; "Rebuild here, empty…" asks first, its yes in the body.
+      const words = 'Held: its volume is not on Hatchabot\'s Docker (the docker context "desktop-linux"), so a Retry here would start it empty.';
+      const held = (state) => withAgents((a) => a.id === 'a1' ? { ...a, state, hibernatedAt: undefined, stateReason: words, dockerHold: { context: 'desktop-linux', alone: true } } : undefined);
+      const re = /\/v1\/agents\/a1\/rebuild-empty$/;
+      try {
+        await held('FAILED');
+        let menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('failed, its volume not here: no Retry, and Rebuild here, empty: ' + menu.join(', '), !menu.includes('Retry') && menu.includes('Rebuild here, empty…'));
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('dockerHold-a1'));
+        ok('no Retry in its bar', !byText('#v2AgentDlg .v2sbar button', 'Retry'));
+        await until(() => document.getElementById('v2AgentDlg').textContent.includes(words));
+        const note = document.getElementById('dockerHold-a1').textContent;
+        ok('the notice speaks of its own volume, and the move: ' + note, note.includes('Its volume is not on Hatchabot\'s Docker, so a Retry here would start it empty') && note.includes('set DOCKER_CONTEXT in .env') && !note.includes('Held until Hatchabot\'s Docker has its volume'));
+        // Review 1 #3, review 2 #1: the move only where the others' volumes are too; else a copy of its volume with Hatchabot stopped, as the playbook says (no command); else empty, then its backup.
+        ok('the notice gives the move\'s condition, the copy and the backup: ' + note, note.includes('that has the other agents\' volumes too') && note.includes('copy it here with Hatchabot stopped and its container on the other Docker stopped') && note.includes('docs/troubleshooting/docker-disk-and-memory.md') && note.includes('restore its newest backup') && !note.includes('docker run') && !note.includes('|'));
+        // Said no to: nothing is sent.
+        window.__confirmAnswer = false;
+        const n = calls('POST', re).length, asked = window.__confirms.length;
+        byText('#dockerHold-a1 button', 'Rebuild here, empty').click();
+        await until(() => window.__confirms.length > asked);
+        await sleep(50);
+        eq('a no sends nothing', calls('POST', re).length, n);
+        const q = window.__confirms[asked];
+        ok('the question speaks of its own volume, the move and what is lost: ' + q, q.includes('Its volume is not on Hatchabot\'s Docker') && !q.includes('none of this machine\'s agents') && q.includes('DOCKER_CONTEXT') && q.includes('not brought back'));
+        ok('the question gives the move\'s condition, the copy and the backup: ' + q, q.includes('that has the other agents\' volumes too') && q.includes('copy it here instead, with Hatchabot stopped and its container on the other Docker stopped') && q.includes('Its newest backup can then be restored onto it.') && !q.includes('docker run') && !q.includes('|'));
+        // Said yes to: its yes in the body.
+        window.__confirmAnswer = true;
+        window.__answer = { 'POST /v1/agents/a1/rebuild-empty': [{ status: 202, body: { id: 'a1', state: 'FAILED', rebuilding: true } }] };
+        byText('#dockerHold-a1 button', 'Rebuild here, empty').click();
+        await until(() => calls('POST', re).length > n);
+        eq('its yes is sent', calls('POST', re).at(-1).body, { confirm: true });
+        await until(() => $('toastBox').textContent.includes('is being set up again here, empty'));
+        v2Close();
+        // Stopped, its volume not here: no Start or Rebuild either.
+        await held('STOPPED');
+        menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('stopped, its volume not here: no Start or Rebuild: ' + menu.join(', '), !menu.includes('Start') && !menu.includes('Rebuild') && menu.includes('Rebuild here, empty…'));
+      } finally { window.__answer = {}; window.__confirmAnswer = true; v2Close(); await agentsCleanup(); }
+    },
     rebuildAllOwesStoppedAgents: async () => {
       // HB-0466: Rebuild all says a stopped agent is rebuilt when it next starts: it asks the server to owe it that.
       // Fourth review: only one a rebuild would change (here: on an older image); one already current is left as it is.
@@ -150,11 +285,25 @@
         // HB-0476: the toast says what the server did, not what it should have.
         const failed = await go(bot, 'RUNNING', {}, { ok: true, botReturn: { username: bot.botUsername, outcome: 'not-parked' } });
         ok('a bot the pool could not take is not "back in the pool": ' + failed.toast, failed.toast.includes('could not be put back in the pool') && failed.toast.includes(bot.botUsername) && !failed.toast.includes('is back in the pool'));
+        // HB-1733 review 1: held, its container may still answer on its bot from the other Docker: not put back, and why.
+        const held = await go(bot, 'STOPPED', { dockerHold: { context: 'desktop-linux' } }, { ok: true, botReturn: { username: bot.botUsername, outcome: 'left-to-other-docker' } });
+        ok('a held one says its bot is not put back: ' + held.said, held.said.includes('NOT put back in the pool') && held.said.includes('Stop it there first'));
+        ok('and after: ' + held.toast, held.toast.includes('not put back in the pool: its container may still answer on it from the other Docker') && !held.toast.includes('is back in the pool'));
         const told = await go(bot, 'RUNNING', {}, { ok: true, botReturn: { username: bot.botUsername, outcome: 'pool' } });
         ok('one it took: ' + told.toast, told.toast.includes('its bot is back in the pool'));
         const none = await go(web, 'RUNNING', {}, { ok: true, botReturn: null });
         eq('no bot: the dialog says nothing of one', none.said, '');
         eq('and nor does the toast', none.toast, '"' + web.name + '" archived.');
+        // HB-1733 review 2: Delete of a held one asks, and says after, that its bot is not parked, and why.
+        window.__override['/v1/agents'] = list.map((x) => x.id === bot.id ? { ...x, state: 'STOPPED', dockerHold: { context: 'desktop-linux' } } : x);
+        await refresh(false);
+        const realPrompt = window.prompt;
+        let asked = '';
+        window.prompt = (text) => { asked = text; return bot.name; };
+        window.__answer = { ['DELETE /v1/agents/' + bot.id]: [{ body: { ok: true } }] };
+        try { await del(bot.id, bot.name); } finally { window.prompt = realPrompt; }
+        ok('Delete of a held one asks with its bot not parked: ' + asked, asked.includes(`bot @${bot.botUsername} is NOT parked for reuse here`) && asked.includes('Stop it there first') && !asked.includes('kept in the Bot pool'));
+        ok('and after: ' + toastSays(), toastSays().includes('was not parked: its container may still answer on it from the other Docker') && !toastSays().includes('parked in the Bot pool'));
       } finally { window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false); }
     },
     plannedNameInUseIsKept: async () => {

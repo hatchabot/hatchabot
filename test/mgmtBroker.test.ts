@@ -873,7 +873,7 @@ describe('proposals: a waiting card is not pushed out by a busy day (audit #080)
 
     const f = Fastify();
     try {
-      registerMgmtChat(f, { store, cards: createMgmtCards({ store }), secrets: new MemSecrets() });
+      registerMgmtChat(f, { store, cards: createMgmtCards({ store }) });
       const res = await f.inject({ method: 'GET', url: '/v1/proposals', headers: as() });
       expect(res.statusCode).toBe(200);
       expect(res.json().pending.map((p: { confirmId: string }) => p.confirmId)).toEqual(['waiting-2', 'waiting-1', 'waiting-0']);

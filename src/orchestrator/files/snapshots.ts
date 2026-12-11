@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { VOLUME_GONE, type ExecResult, type RuntimeProvider } from '../../providers/provider.js';
 import type { TemplateParam } from '../../domain/types.js';
 import type { SnapshotParams, Store, StoredSnapshot } from '../../store/store.js';
-import { beginOperation, handleFor, rethrowIfCrash } from '../coordination/operations.js';
+import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder } from '../coordination/operations.js';
 
 /**
  * Version history for what makes an agent *itself*: SOUL.md (who it is),
@@ -33,14 +33,32 @@ export type SnapshotReason =
   | 'pre-params' // before re-rendering files from edited setup values
   | 'scheduled';
 
-export interface SnapshotDeps {
-  store: Store;
+/**
+ * What taking a snapshot reads and writes of the Store: the agent as it is
+ * now, the newest snapshot (an automatic one the same as it adds nothing),
+ * the new one, and the pruning, which spares what the agent's unfinished
+ * operation still needs.
+ */
+export type SnapshotStore = Pick<Store, 'getAgent' | 'latestSnapshot' | 'insertSnapshot' | 'pruneAutoSnapshots' | 'activeOperationFor'>;
+
+/** What taking a snapshot needs (captureSnapshot, autoSnapshot): a restore needs the rest of SnapshotDeps. */
+export interface SnapshotTakeDeps {
+  store: SnapshotStore;
   provider: RuntimeProvider;
   log?: (event: string, detail: Record<string, unknown>) => void;
+}
+
+export interface SnapshotDeps extends SnapshotTakeDeps {
+  store: Store;
   /** Who asked, for a restore's operation record. */
   requestedBy?: string;
   /** Told a restore's operation id once it begins (the route answers 202 with it). */
   onOperation?: (id: string) => void;
+}
+
+/** A restore's: who records its operation (its row, and the journal its lines go to). */
+export interface SnapshotRestoreDeps extends SnapshotDeps {
+  operations: OperationRecorder;
 }
 
 export class SnapshotError extends Error {
@@ -246,7 +264,7 @@ function filesHash(files: Record<string, string>): string {
  * delete route refuses them — deleted by hand, a held restore had neither
  * Finish nor Revert left, and nothing could clear it (audit #020).
  */
-export function snapshotsInUse(store: Store, agentId: string): string[] {
+export function snapshotsInUse(store: Pick<Store, 'activeOperationFor'>, agentId: string): string[] {
   const active = store.activeOperationFor(agentId);
   return Object.entries(active?.params ?? {})
     .filter(([k, v]) => /snapshotId$/i.test(k) && typeof v === 'string')
@@ -254,7 +272,7 @@ export function snapshotsInUse(store: Store, agentId: string): string[] {
 }
 
 export async function captureSnapshot(
-  deps: SnapshotDeps,
+  deps: SnapshotTakeDeps,
   agentId: string,
   opts: {
     label?: string;
@@ -332,7 +350,7 @@ export async function captureSnapshot(
  * it was protecting (an unsnapshottable agent is still editable).
  */
 export async function autoSnapshot(
-  deps: SnapshotDeps,
+  deps: SnapshotTakeDeps,
   agentId: string,
   reason: SnapshotReason,
 ): Promise<void> {
@@ -344,7 +362,7 @@ export async function autoSnapshot(
 }
 
 export async function restoreSnapshot(
-  deps: SnapshotDeps,
+  deps: SnapshotRestoreDeps,
   agentId: string,
   snapshotId: string,
 ): Promise<{ restored: string[]; safetySnapshotId?: string }> {
@@ -361,7 +379,7 @@ export async function restoreSnapshot(
   // taken just before (resumeSnapshotRestore).
   // Its name as the owner sees it, in every word of the restore (HB-1467).
   const label = snapshotLabel(snapshot);
-  const op = beginOperation(store, 'restore-snapshot', agentId, { snapshotId, label }, { requestedBy: deps.requestedBy });
+  const op = beginOperation(deps.operations, 'restore-snapshot', agentId, { snapshotId, label }, { requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
 
   // A restore is itself destructive — capture the current state first so an
@@ -517,8 +535,8 @@ const SNAPSHOT_CHOICES = {
  * cannot be read) → held for the owner, with [Finish] and [Revert to the copy
  * taken before] — that snapshot is already saved.
  */
-export async function resumeSnapshotRestore(deps: SnapshotDeps, opId: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+export async function resumeSnapshotRestore(deps: SnapshotRestoreDeps, opId: string): Promise<void> {
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
@@ -556,8 +574,8 @@ export async function resumeSnapshotRestore(deps: SnapshotDeps, opId: string): P
 }
 
 /** The owner's choice on a held snapshot restore. */
-export async function recoverSnapshotRestore(deps: SnapshotDeps, opId: string, action: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+export async function recoverSnapshotRestore(deps: SnapshotRestoreDeps, opId: string, action: string): Promise<void> {
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;

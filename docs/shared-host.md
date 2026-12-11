@@ -132,7 +132,8 @@ account, no trust in a forwarded-for header on its own port, nor on its
 listener for a proxy from its own user: a container there is counted as
 itself) — set
 `HATCHABOT_CONTAINERS_ON_LOOPBACK=1` in the tenant's `.env` to say so
-explicitly; it is detected at boot otherwise.
+explicitly; it is detected once the tenant's Docker answers otherwise, and
+until it has, loopback is not "this machine" either.
 
 Each Hatchabot also opens a listener for a proxy on `127.0.0.1`
 (`HATCHABOT_PROXY_PORT`, 8094 by default), the only port where it reads the

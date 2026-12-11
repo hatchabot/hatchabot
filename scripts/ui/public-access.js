@@ -111,6 +111,33 @@
         tailnet = null; setupOpen = false; renderSetup();
       }
     },
+    reachSwitchRetriesIncompleteOff: async () => {
+      const off = { on: false, serving: false, listening: false, safeguards: [], failing: [] };
+      const warning = 'Public cleanup is incomplete. Run hatchabot reach off.';
+      window.__override['/v1/public-access'] = { ...off, on: true, serving: true, listening: true, url: 'https://box.example.com:8443' };
+      window.__answer = { 'POST /v1/public-access/off': [
+        { status: 409, body: { ...off, error: warning, warning } },
+        { body: off },
+      ] };
+      try {
+        await openAiDlg('access');
+        await until(() => $('reachStatus').textContent.startsWith('On.') && !$('reachAddress').hidden);
+        window.__override['/v1/public-access'] = off;
+        const button = $('reachOffBtn');
+        button.click();
+        await until(() => $('reachStatus').textContent.includes('closed') && $('reachAddress').hidden && !button.disabled);
+        await loadReach();
+        eq('an inconclusive status keeps the Off warning', $('reachErr').textContent, warning);
+        eq('the owner can retry cleanup', button.textContent, 'Retry cleanup');
+        button.click();
+        await until(() => $('reachStatus').textContent.startsWith('Off.') && $('reachAddress').hidden);
+        eq('a successful retry clears the warning', $('reachErr').textContent, '');
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/public-access'];
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     publicAccessLeftoverIsSaid: async () => {
       // HB-0449: Tailscale kept its entry after a failed turn-on: the warning and the command are shown.
       const off = { on: false, serving: false, safeguards: [], failing: [], invitedOnly: false };
@@ -126,6 +153,12 @@
         reachRender({ ...off, recovered: { funnelError: 'made up', command: 'tailscale funnel --https=443 off' } });
         const found = $('reachErr').textContent;
         ok('a leftover found on looking is said: ' + found, found.includes('could not be removed') && found.includes('Run: tailscale funnel --https=443 off'));
+        const cleanup = 'Public cleanup is incomplete. Check the note permissions, then run hatchabot reach off.';
+        reachRender({ ...off, on: true, listening: false, recovered: { warning: cleanup } });
+        eq('the owner sees the cleanup advice', $('reachErr').textContent, cleanup);
+        ok('the listener is closed', $('reachStatus').textContent.includes('closed'));
+        reachRender({ ...off, recovered: { warning: cleanup } });
+        ok('Off can finish cleanup', !$('reachOffBtn').hidden && $('reachOnBtn').disabled);
         reachRender(off);
         eq('and is gone when it is', $('reachErr').textContent, '');
       } finally { window.__answer = {}; delete window.__override['/v1/public-access']; $('reachErr').textContent = ''; }

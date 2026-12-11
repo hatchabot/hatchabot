@@ -1,11 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { envSettings } from '../src/config/envCatalog.js';
+import { setLiveSetting } from '../src/config/liveSettings.js';
 
 /**
  * Rebuilding the fleet is a queue: several at a time, and the ones waiting say
@@ -22,10 +21,9 @@ async function fleet(n: number, env: Record<string, string> = {}) {
   // world's rebuilds may still hold it when the next test starts.
   const tag = ++fleetNo;
   for (const [k, v] of Object.entries(env)) process.env[k] = v;
-  const store = new Store(new Database(':memory:'));
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-  const provider = new MockProvider();
   // Hold every rebuild open so the test can see how many run at once.
   let running = 0;
   let peak = 0;
@@ -35,11 +33,9 @@ async function fleet(n: number, env: Record<string, string> = {}) {
     await new Promise<void>((r) => release.push(() => { running--; r(); }));
     return { runtimeRef: `docker://${spec.agentId}` };
   });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-    providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } },
-  } as never);
+  await register({
+    channel: { kind: 'telegram', pool: { owns: () => false } } as never,
+  });
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {
     const id = `rq-${tag}-${i}`;
@@ -48,6 +44,8 @@ async function fleet(n: number, env: Record<string, string> = {}) {
       id, ownerId: OWNER, name: `A${i}`, slug: id, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now',
     } as never);
+    // Its volume on this Docker, where a rebuild's first look asks for it (HB-1739).
+    provider.seedVolume(`docker://${id}`);
   }
   /** How many the app lists as waiting their turn. */
   const queued = async () => ((await f.inject({ method: 'GET', url: '/v1/agents', headers: H })).json() as Array<{ queuedForRebuild?: boolean }>)
@@ -55,6 +53,40 @@ async function fleet(n: number, env: Record<string, string> = {}) {
   /** The rebuild.skipped reasons of these agents, sorted. */
   const skipped = (of: string[]) => store.listEvents(of).filter((e) => e.event === 'rebuild.skipped').map((e) => (e.detail as { why?: string }).why).sort();
   return { store, f, ids, provider, peak: () => peak, running: () => running, queued, skipped, releaseAll: () => release.splice(0).forEach((r) => r()) };
+}
+
+/** Every checkpoint turn of the fleet held open, and counted: how many now, the most at once, and letting go of those held. */
+function holdCheckpointTurns(w: Awaited<ReturnType<typeof fleet>>) {
+  let turns = 0, turnPeak = 0;
+  const turnRelease: Array<() => void> = [];
+  const realExec = w.provider.exec.bind(w.provider);
+  vi.spyOn(w.provider, 'exec').mockImplementation(async (ref: string, argv: string[], o?: { timeoutMs?: number }) => {
+    if (argv[0] !== 'agent') return realExec(ref, argv, o);
+    turns++; turnPeak = Math.max(turnPeak, turns);
+    await new Promise<void>((r) => turnRelease.push(() => { turns--; r(); }));
+    return { code: 0, stdout: '', stderr: '' };
+  });
+  return { turns: () => turns, peak: () => turnPeak, release: () => turnRelease.splice(0).forEach((r) => r()) };
+}
+
+/**
+ * How many checkpoint turns the fleet's queue runs at once: every agent is
+ * rebuilt with a checkpoint, each turn held, until `expected` turns are held
+ * and the rest listed as waiting (a gate of another size never shows that),
+ * and none has started since.
+ */
+async function checkpointTurnsAtOnce(w: Awaited<ReturnType<typeof fleet>>, expected: number): Promise<number> {
+  const turns = holdCheckpointTurns(w);
+  try {
+    for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: { checkpoint: true } })).statusCode).toBe(202);
+    const held = async () => turns.turns() === expected && await w.queued() === w.ids.length - expected;
+    await until(`${expected} checkpoint turns held and the rest listed as waiting`, held);
+    expect(await held()).toBe(true);
+    return turns.peak();
+  } finally {
+    turns.release();
+    w.releaseAll();
+  }
 }
 
 describe('rebuilding the fleet', () => {
@@ -77,34 +109,58 @@ describe('rebuilding the fleet', () => {
   it('keeps checkpoint turns few, whatever the general limit is — and frees their slot once the turn ends', async () => {
     const w = await fleet(6, { HATCHABOT_REBUILD_CONCURRENCY: '6', HATCHABOT_CHECKPOINT_CONCURRENCY: '2' });
     // Hold every checkpoint turn open too, and count them.
-    let turns = 0, turnPeak = 0;
-    const turnRelease: Array<() => void> = [];
-    const realExec = w.provider.exec.bind(w.provider);
-    vi.spyOn(w.provider, 'exec').mockImplementation(async (ref: string, argv: string[], o?: { timeoutMs?: number }) => {
-      if (argv[0] !== 'agent') return realExec(ref, argv, o);
-      turns++; turnPeak = Math.max(turnPeak, turns);
-      await new Promise<void>((r) => turnRelease.push(() => { turns--; r(); }));
-      return { code: 0, stdout: '', stderr: '' };
-    });
+    const turns = holdCheckpointTurns(w);
     try {
       for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: { checkpoint: true } })).statusCode).toBe(202);
       // Held where they got to: two in their checkpoint turn (each past both
       // gates), four waiting for a checkpoint slot and listed as waiting. A
       // checkpoint gate of three never lists four (HB-1631: was 100 ms of sleep).
-      await until('two checkpoint turns held and four rebuilds listed as waiting', async () => turns === 2 && await w.queued() === 4);
-      expect(turnPeak).toBe(2); // the AI source is the scarce thing here
+      await until('two checkpoint turns held and four rebuilds listed as waiting', async () => turns.turns() === 2 && await w.queued() === 4);
+      expect(turns.peak()).toBe(2); // the AI source is the scarce thing here
       expect(w.peak()).toBe(0);  // nothing past its checkpoint yet
       // Each look lets the turns held so far end, until all six are at the provider.
       await until('all six rebuilding at once once their checkpoints ended', () => {
-        turnRelease.splice(0).forEach((r) => r());
+        turns.release();
         return w.peak() === 6;
       });
-      expect(turnPeak).toBe(2);
+      expect(turns.peak()).toBe(2);
       expect(w.peak()).toBe(6); // all six rebuild at once once their checkpoints are done
     } finally {
       w.releaseAll();
       delete process.env.HATCHABOT_REBUILD_CONCURRENCY;
       delete process.env.HATCHABOT_CHECKPOINT_CONCURRENCY;
+    }
+  });
+
+  // HB-1650: HATCHABOT_CHECKPOINT_CONCURRENCY is read as the queue is made, its own way:
+  // a number rounded down (0, empty or not a number is 2), then 1 up to the rebuild limit.
+  it.each([
+    [undefined, '6', 2], ['', '6', 2], ['0', '6', 2], ['abc', '6', 2],
+    ['1.9', '6', 1], ['-4', '6', 1], [' 3 ', '6', 3], ['9', '4', 4],
+  ] as const)('checkpoint turns at once with HATCHABOT_CHECKPOINT_CONCURRENCY %j (rebuilds at once %s): %i', async (raw, atOnce, expected) => {
+    vi.stubEnv('HATCHABOT_CHECKPOINT_CONCURRENCY', raw);
+    vi.stubEnv('HATCHABOT_REBUILD_CONCURRENCY', atOnce);
+    try {
+      expect(await checkpointTurnsAtOnce(await fleet(5), expected)).toBe(expected);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('the checkpoint limit takes a missing, empty, 0 or malformed value from the catalogue, and a live value over the inherited one (HB-1650)', async () => {
+    const was = envSettings.checkpointConcurrency.default;
+    vi.stubEnv('HATCHABOT_REBUILD_CONCURRENCY', '6');
+    try {
+      envSettings.checkpointConcurrency.default = '3';
+      for (const raw of [undefined, '0', 'abc']) {
+        vi.stubEnv('HATCHABOT_CHECKPOINT_CONCURRENCY', raw);
+        expect(await checkpointTurnsAtOnce(await fleet(5), 3), JSON.stringify(raw)).toBe(3);
+      }
+      envSettings.checkpointConcurrency.default = was;
+      vi.stubEnv('HATCHABOT_CHECKPOINT_CONCURRENCY', '3');
+      setLiveSetting('HATCHABOT_CHECKPOINT_CONCURRENCY', '1');
+      expect(await checkpointTurnsAtOnce(await fleet(5), 1)).toBe(1);
+    } finally {
+      envSettings.checkpointConcurrency.default = was;
+      vi.unstubAllEnvs();
     }
   });
 
@@ -136,7 +192,7 @@ describe('rebuilding the fleet', () => {
       for (const id of w.ids) expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: {} })).statusCode).toBe(202);
       await until('the first rebuild at the provider and the stopped one waiting', async () => w.running() === 1 && await w.queued() === 1);
       // While it waits, a move to another Hatchabot begins and ends held: the copy stays stopped.
-      beginOperation(w.store, 'migrate', held, { to: 'Desktop' })
+      beginOperation(quietOperations(w.store), 'migrate', held, { to: 'Desktop' })
         .hold('The other Hatchabot did not answer.', { actions: [{ action: 'retry', label: 'Ask again' }], recommended: 'retry' });
       const startSpy = vi.spyOn(w.provider, 'start');
       await until('the waiting rebuild judged at its turn', () => { w.releaseAll(); return w.skipped([held]).length > 0; });
@@ -184,7 +240,7 @@ describe('the bodies of Rebuild and of a held operation\'s choice (HB-0814)', ()
   it('a held operation\'s choice: anything but a short action keeps its words', async () => {
     const w = await fleet(1);
     try {
-      const op = beginOperation(w.store, 'migrate', w.ids[0]!, { to: 'Desktop' });
+      const op = beginOperation(quietOperations(w.store), 'migrate', w.ids[0]!, { to: 'Desktop' });
       op.hold('The other Hatchabot did not answer.', { actions: [{ action: 'retry', label: 'Ask again' }], recommended: 'retry' });
       for (const payload of [undefined, {}, { action: '' }, { action: 7 }, ['retry'], { action: 'x'.repeat(33) }]) {
         const r = await w.f.inject({ method: 'POST', url: `/v1/operations/${op.id}/recover`, headers: H, ...(payload === undefined ? {} : { payload: payload as never }) });

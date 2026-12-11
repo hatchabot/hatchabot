@@ -90,7 +90,7 @@ describe('a legacy agent (docker://<uuid>) gets its browser beside its real cont
     store.insertAgent({ id: 'old', ownerId: 'o', name: 'old', slug: 'old', state: 'RUNNING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     store.setAgentRuntimeRef('old', 'docker://12345678-abcd-4321-abcd-123456789012');
     store.setAgentBrowser('old', true);
-    const naming = new LocalDockerProvider({ docker: '/nonexistent/docker', image: 'test-image:latest' });
+    const naming = new LocalDockerProvider({ volumeEvent: () => {}, docker: '/nonexistent/docker', image: 'test-image:latest' });
     const browsers = new Map<string, boolean>();
     const started: string[] = [];
     const p = {
@@ -361,7 +361,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(bin, 0o755);
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
     return { p, argv: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n') : []) };
   }
   const spec = { agentContainer: 'hatchabot-a1', ...browserImage(), memory: '1g' };
@@ -471,7 +471,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(bin, 0o755);
-    const p = new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
     expect(await p.ensureBrowser(spec)).toBe('started');
     const lines = readFileSync(log, 'utf8').split('\n');
     expect(lines).toContain('rmi hatchabot-browser:0123456789ab');
@@ -498,9 +498,9 @@ esac
 exit 0
 `, { mode: 0o755 });
     chmodSync(bin, 0o755);
-    const mine = new LocalDockerProvider({ docker: bin, image: 'test-image:latest' });
+    const mine = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
     expect((await mine.listBrowsers()).map((b) => b.agentContainer)).toEqual(['hatchabot-a1', 'hatchabot-old', 'agentclaw-legacy']);
-    const smoke = new LocalDockerProvider({ docker: bin, image: 'test-image:latest', prefix: 'aclawsmoke' });
+    const smoke = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', prefix: 'aclawsmoke' });
     expect((await smoke.listBrowsers()).map((b) => b.agentContainer)).toEqual(['aclawsmoke-b1', 'aclawsmoke-old']);
   });
   it('kept while it shares the agent\'s current network; replaced once the agent restarted', async () => {

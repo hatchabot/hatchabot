@@ -1,3 +1,5 @@
+import { envSettings } from '../../config/envCatalog.js';
+import { serviceEnvironment } from '../../config/liveSettings.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
@@ -40,7 +42,7 @@ const CONFIG_MARK = '# agentclaw-runner:'; // + host — marks blocks we own
 function sshDir(p: RunnerPaths = {}): string {
   // Env override so tests (and unusual deployments) never touch the real
   // ~/.ssh of whoever runs the process.
-  return p.sshDir ?? process.env.HATCHABOT_SSH_DIR ?? join(homedir(), '.ssh');
+  return p.sshDir ?? envSettings.sshDir.read() ?? join(homedir(), '.ssh');
 }
 
 /**
@@ -85,7 +87,7 @@ async function readPublic(key: string): Promise<string | undefined> {
 async function publicHalf(key: string, onDisk: string | undefined, log: NonNullable<RunnerPaths['log']>): Promise<string> {
   let stdout: string;
   try {
-    ({ stdout } = await execFileP('ssh-keygen', ['-y', '-f', key], { timeout: KEYGEN_TIMEOUT_MS, killSignal: 'SIGKILL' }));
+    ({ stdout } = await execFileP('ssh-keygen', ['-y', '-f', key], { env: serviceEnvironment(), timeout: KEYGEN_TIMEOUT_MS, killSignal: 'SIGKILL' }));
   } catch (err) {
     if (onDisk === undefined) throw keygenRefusal(key, err);
     log('runner_key.public_unchecked', { key: `${key}.pub`, error: String((err as Error)?.message ?? err).slice(0, 200) });
@@ -164,7 +166,7 @@ async function makeRunnerKey(dir: string, key: string): Promise<'made' | 'lost'>
   try {
     await execFileP('ssh-keygen', [
       '-t', 'ed25519', '-N', '', '-f', tmp, '-C', 'agentclaw control-plane -> runner',
-    ], { timeout: KEYGEN_TIMEOUT_MS, killSignal: 'SIGKILL' });
+    ], { env: serviceEnvironment(), timeout: KEYGEN_TIMEOUT_MS, killSignal: 'SIGKILL' });
     await chmod(tmp, 0o600);
     const h = await open(tmp, 'r+');
     try { await h.sync(); } finally { await h.close(); }

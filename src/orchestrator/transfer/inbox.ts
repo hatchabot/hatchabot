@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import type { OpHandle } from '../coordination/operations.js';
 import type { Agent } from '../../domain/types.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
+import type { InboxStore } from '../../store/inboxStore.js';
 import type { Store } from '../../store/store.js';
-import { importTemplate, readTemplate, templateParameters } from './template.js';
+import { readTemplate, templateParameters, type TemplateManifest, type ImportTemplateResult } from './template.js';
 import type { Copies } from './copies.js';
 
 /** Who is asking, as a share needs it: their account, and the address a share to them is sent to. */
@@ -32,6 +33,8 @@ function placeFrom(text: string): { createdAt: string; id: string } | undefined 
   return undefined;
 }
 
+export class ShareNoLongerPending extends Error {}
+
 /**
  * Sharing an agent in the app (HB-0808 step 12): its template sent to
  * another account's inbox (the same bytes as a shared file, with no bot,
@@ -39,7 +42,7 @@ function placeFrom(text: string): { createdAt: string; id: string } | undefined 
  * recipient owns, with their own bot) or turned away.
  *
  * Its state: none. A share is the store's (`shares`); one accepted is
- * claimed before anything is made, and put back when the import fails.
+ * claimed with its draft and import operation, and put back when rollback completes.
  *
  * Nothing here knows about HTTP: a route checks who is asking and what they
  * sent, asks this, and words the answer.
@@ -57,36 +60,32 @@ export interface Inbox {
    */
   list(me: ShareCaller, page?: { limit?: number; after?: string }): Promise<InboxPage | 'bad-place'>;
   /**
-   * Stand a claimed share up as a fresh agent the caller owns, set up in the
+   * Stand a pending share up as a fresh agent the caller owns, set up in the
    * background. On a failure the share is put back for another try and the
    * error thrown (TransferError for the file's refusals).
    */
   accept(shareId: string, share: { blob: Buffer; sourceAgentId?: string | null }, me: ShareCaller, o: { name?: string; aiProfileId?: string; hostId?: string; values?: Record<string, string>; onRow?: () => void }): Promise<{ agent: Agent; needs: unknown }>;
-  /** A share claimed for its Accept, before anything is awaited: false when it was accepted or dismissed already (HB-1621: the route's write). */
-  claim(shareId: string, ownerId: string): boolean;
   /** A share turned away (HB-1621: the route's write). */
-  dismiss(shareId: string, ownerId: string): void;
+  dismiss(shareId: string, me: ShareCaller): boolean;
 }
 
 /** What the inbox needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface InboxDeps {
-  store: Store;
-  /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
-  providerFor: (hostId: string) => RuntimeProvider;
-  /** A line to the log AND to the agent's timeline. */
-  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
-  /** Set up a new agent in the background (the setup and rebuild queue). */
-  kickProvision: (agentId: string, opts?: { webOnlyIfNoBot?: boolean }) => void;
+  store: Pick<InboxStore, 'insertShare' | 'listInbox' | 'countInbox' | 'setShareParameters' | 'setShareStatus'>;
+  support: Pick<Store, 'transact' | 'ownerForEmail' | 'getShareFor' | 'getAgent' | 'setAgentParent' | 'listHosts'>;
+  beginShareImport: (agent: Agent, shareId: string, claim: string) => OpHandle;
+  importTemplate: (manifest: TemplateManifest, opts: {
+    ownerId: string; hostId?: string; aiProfileId?: string; name?: string; values?: Record<string, string>;
+  }) => Pick<ImportTemplateResult, 'agent' | 'needs' | 'envValues' | 'dataSourceValues'>;
   /** The setup answers' credentials and repo bindings (the copies' `materializeImportEffects`), and its template as sent. */
   copies: Pick<Copies, 'materializeImportEffects' | 'template'>;
 }
 
 export function createInbox(deps: InboxDeps): Inbox {
-  const { store, providerFor, trace, kickProvision } = deps;
+  const { store, support } = deps;
   const { materializeImportEffects } = deps.copies;
   return {
-    claim: (shareId, ownerId) => store.setShareStatus(shareId, 'accepted', ownerId),
-    dismiss: (shareId, ownerId) => { store.setShareStatus(shareId, 'dismissed', ownerId); },
+    dismiss: (shareId, me) => store.setShareStatus(shareId, 'dismissed', me.ownerId, me.email),
     send: async (agent, me, toEmail, message) => {
       // The template is exactly what a shared file carries: SOUL/AGENTS,
       // its tasks, declared needs, NO bot/members/secrets — and whatever
@@ -96,21 +95,24 @@ export function createInbox(deps: InboxDeps): Inbox {
       if (data.length > 8 * 1024 * 1024) return 'too-large';
       // Its setup fields, read once here, as the list shows them (HB-0960).
       const parameters = await templateParameters(data);
-      store.insertShare({
-        id: randomUUID(),
-        fromOwner: me.ownerId,
-        fromEmail: me.email,
-        toEmail,
-        // Bind now if the recipient has signed in; else it binds on their
-        // first sign-in (claimSharesForEmail).
-        toOwner: store.ownerForEmail(toEmail),
-        agentName: agent.name,
-        message: message?.slice(0, 500),
-        blob: data,
-        parameters,
-        createdAt: new Date().toISOString(),
-        sourceAgentId: agent.id, // lineage: an accepted copy records its master
-      });
+      // A sign-in on another connection must bind this share or already own its address.
+      support.transact(() => {
+        store.insertShare({
+          id: randomUUID(),
+          fromOwner: me.ownerId,
+          fromEmail: me.email,
+          toEmail,
+          // Bind now if the recipient has signed in; else it binds on their
+          // first sign-in (claimSharesForEmail).
+          toOwner: support.ownerForEmail(toEmail),
+          agentName: agent.name,
+          message: message?.slice(0, 500),
+          blob: data,
+          parameters,
+          createdAt: new Date().toISOString(),
+          sourceAgentId: agent.id, // lineage: an accepted copy records its master
+        });
+      }, 'immediate');
       return 'sent';
     },
 
@@ -118,12 +120,17 @@ export function createInbox(deps: InboxDeps): Inbox {
       const after = page.after === undefined ? undefined : placeFrom(page.after);
       if (page.after !== undefined && !after) return 'bad-place';
       const limit = page.limit ?? INBOX_PAGE;
-      // One more than the page, to know whether another follows; the count read
-      // in the same turn, so the two agree (HB-1167).
-      const rows = store.listInbox(me.ownerId, me.email, { limit: limit + 1, after });
-      const total = store.countInbox(me.ownerId, me.email);
-      const shown = rows.slice(0, limit);
-      const next = rows.length > limit && shown.length ? placeOf(shown[shown.length - 1]!) : undefined;
+      // Capture uncached files for the displayed rows in the page's snapshot. A dismissal
+      // during inflation can change the next page, but cannot erase this page's setup fields.
+      const { shown, total, next } = support.transact(() => {
+        const rows = store.listInbox(me.ownerId, me.email, { limit: limit + 1, after });
+        const shown = rows.slice(0, limit).map(row => ({
+          row, blob: row.parameters ? undefined : support.getShareFor(row.id, me.ownerId, me.email)?.blob,
+        }));
+        const last = shown.at(-1);
+        return { shown, total: store.countInbox(me.ownerId, me.email),
+          next: rows.length > limit && last ? placeOf(last.row) : undefined };
+      });
       // Each share with its template's setup fields, so the Import dialog can
       // render the form before accepting. They are kept beside the share:
       // read from every file on every list, a full inbox inflated them all
@@ -132,9 +139,8 @@ export function createInbox(deps: InboxDeps): Inbox {
       // and its fields kept then. Best-effort: a share whose file won't
       // parse still lists, with none (Accept will surface the real error).
       const out: Array<Record<string, unknown>> = [];
-      for (const { parameters, ...s } of shown) {
+      for (const { row: { parameters, ...s }, blob } of shown) {
         if (parameters) { out.push({ ...s, parameters }); continue; }
-        const blob = store.getShareFor(s.id, me.ownerId, me.email)?.blob;
         if (!blob) { out.push({ ...s, parameters: [] }); continue; }
         const read = await templateParameters(blob);
         store.setShareParameters(s.id, read);
@@ -144,29 +150,26 @@ export function createInbox(deps: InboxDeps): Inbox {
     },
 
     accept: async (shareId, share, me, body) => {
-      const host = body.hostId ? undefined : store.listHosts(me.ownerId).find((h) => h.kind === 'local');
-      try {
-        // Read off the event loop, then made in one turn (HB-1162).
-        const manifest = await readTemplate(share.blob);
-        const { agent, needs, envValues, dataSourceValues } = importTemplate(
-          { store, provider: providerFor((body.hostId ?? host?.id)!), log: trace() },
-          manifest,
-          { ownerId: me.ownerId, name: body.name?.trim(), aiProfileId: body.aiProfileId, hostId: body.hostId ?? host?.id, values: body.values },
-        );
-        body.onRow?.();
-        await materializeImportEffects(agent, envValues, dataSourceValues, { shareId });
-        // Lineage: if the master still lives on this installation, record it —
-        // the fleet view groups children under it and the master's push-
-        // definition flow targets them.
-        if (share.sourceAgentId && store.getAgent(share.sourceAgentId)?.state !== 'DELETED' && store.getAgent(share.sourceAgentId)) {
-          store.setAgentParent(agent.id, share.sourceAgentId);
+      // Bind an unclaimed email delivery to its verified recipient even if the file is refused.
+      // It stays in that inbox while the template is read.
+      if (!store.setShareStatus(shareId, 'pending', me.ownerId, me.email)) throw new ShareNoLongerPending();
+      const manifest = await readTemplate(share.blob);
+      const { agent, needs, envValues, dataSourceValues, op } = support.transact(() => {
+        const claim = randomUUID();
+        if (!store.setShareStatus(shareId, 'accepted', me.ownerId, me.email, claim)) throw new ShareNoLongerPending();
+        const host = body.hostId ?? support.listHosts(me.ownerId).find(h => h.kind === 'local')?.id;
+        const draft = deps.importTemplate(manifest, {
+          ownerId: me.ownerId, name: body.name?.trim(), aiProfileId: body.aiProfileId, hostId: host, values: body.values,
+        });
+        const parent = share.sourceAgentId && support.getAgent(share.sourceAgentId);
+        if (parent && parent.state !== 'DELETED' && parent.state !== 'DELETING') {
+          support.setAgentParent(draft.agent.id, parent.id);
         }
-        kickProvision(agent.id, { webOnlyIfNoBot: true });
-        return { agent, needs };
-      } catch (err) {
-        store.reopenShare(shareId);
-        throw err;
-      }
+        return { ...draft, op: deps.beginShareImport(draft.agent, shareId, claim) };
+      }, 'immediate');
+      body.onRow?.();
+      await materializeImportEffects(agent, envValues, dataSourceValues, { shareImport: op });
+      return { agent: support.getAgent(agent.id)!, needs };
     },
   };
 }

@@ -9,10 +9,11 @@ import { claimFirstContact } from '../members/claim.js';
 import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { generateDeployKey } from '../apps/gitSource.js';
 import { moveIdFrom, receiveMove } from './migrate.js';
-import { beginOperation, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
-import { exportAgent, importAgent, ownersModel, peekFormat, TemplateTaskRefused, TransferError } from './transfer.js';
+import { exportAgent, importAgent, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
+import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
 /**
  * A file's pinned image that this machine lacks is built only on the say-so
@@ -55,18 +56,18 @@ export interface Copies {
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
   isTemplate(data: Buffer): Promise<boolean>;
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
-  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void }): Promise<Agent>;
+  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
   importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
    * Filled env-target setup fields become real agent env vars, and repo
    * fields their bindings, before the agent is set up. On a failure the fresh
    * agent is rolled back whole (TransferError); after a restart part way,
-   * the boot's resume rolls it back (an import operation; `shareId`: the
-   * share accepted for it, put back in the inbox then; `childOf`: the name
+   * the boot's resume rolls it back (an import operation; `shareImport`: the
+   * operation already holding the share and draft; `childOf`: the name
    * of the master it is a child of, named in what the owner is told).
    */
-  materializeImportEffects(agent: Agent, envValues: Array<{ name: string; value: string }>, dataSourceValues: Array<{ key: string; sshUrl: string; repoName: string }>, o?: { shareId?: string; childOf?: string }): Promise<void>;
+  materializeImportEffects(agent: Agent, envValues: Array<{ name: string; value: string }>, dataSourceValues: Array<{ key: string; sshUrl: string; repoName: string }>, o?: { shareImport?: OpHandle; childOf?: string }): Promise<void>;
   /**
    * A faithful copy on this installation, with a fresh identity, set up in
    * the background. `current`: the source as its owner sees it now (judged
@@ -88,6 +89,8 @@ export interface Copies {
 /** What the copies need from the process they run in. Functions only, so a test hands them fakes. */
 export interface CopiesDeps {
   store: Store;
+  /** Who records an import's and a setup's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -100,7 +103,7 @@ export interface CopiesDeps {
   /** Checks an imported file's bot token with Telegram (the app sets it; tests leave it unset). */
   verifyImportedToken?: (token: string) => Promise<string>;
   /** Set up a new agent in the background (the setup and rebuild queue). */
-  kickProvision: (agentId: string, opts?: { webOnlyIfNoBot?: boolean }) => void;
+  kickProvision: (agentId: string, opts?: { webOnlyIfNoBot?: boolean; queuedOperationId?: string }) => void;
   /** The agent settings service forgets a copy rolled back (its class and model records). */
   forgetAgent: (agentId: string) => void;
   /** The journal's error line. */
@@ -110,7 +113,7 @@ export interface CopiesDeps {
 }
 
 export function createCopies(deps: CopiesDeps): Copies {
-  const { store, secrets, providerFor, trace, kickProvision, forgetAgent } = deps;
+  const { store, operations, secrets, providerFor, trace, kickProvision, forgetAgent } = deps;
 
   /**
    * Its template, read in its core-files turn, where a change to its
@@ -120,8 +123,8 @@ export function createCopies(deps: CopiesDeps): Copies {
    * A turn that does not come in time rejects with the turn's AgentBusyError,
    * which the routes answer 409, as every other busy refusal (HB-1166).
    */
-  const exportInTurn = (agent: Agent, d: Parameters<typeof exportTemplate>[0], includeMemory: boolean): ReturnType<typeof exportTemplate> =>
-    deps.withCoreFilesTurn(agent.id, () => exportTemplate(d, agent.id, { includeMemory }));
+  const exportInTurn = (agent: Agent, d: Parameters<typeof exportTemplate>[0], includeMemory: boolean, copyForOwner?: string): ReturnType<typeof exportTemplate> =>
+    deps.withCoreFilesTurn(agent.id, () => exportTemplate(d, agent.id, { includeMemory, copyForOwner }));
 
   /** An imported agent with nobody in the owner's seat on its bot: claim the importer's first message (HB-0076). */
   const watchImportedOwner = (agent: Agent, o: { accountId: string; excludeIds: string[] }): void => {
@@ -143,7 +146,7 @@ export function createCopies(deps: CopiesDeps): Copies {
     agent: Agent,
     envValues: Array<{ name: string; value: string }>,
     dataSourceValues: Array<{ key: string; sshUrl: string; repoName: string }>,
-    o: { shareId?: string; childOf?: string } = {},
+    o: { shareImport?: OpHandle; childOf?: string } = {},
   ): Promise<void> => {
     // ONE rollback list across both kinds: env secrets written before a repo
     // binding fails must be deleted too — scrubAgentResidue removes rows, not
@@ -161,37 +164,69 @@ export function createCopies(deps: CopiesDeps): Copies {
     // it FAILED, and Retry built it without the rest (HB-0927). An import's
     // operation on disk meanwhile: reconcile leaves the draft alone, and the
     // boot's resume (resumeImport) undoes it whole.
-    let op: OpHandle | undefined;
+    let op = o.shareImport;
+    let queued: OpHandle | undefined;
     try {
-      if (envValues.length || dataSourceValues.length) {
-        op = beginOperation(store, 'import', agent.id, {
+      if (!op && (envValues.length || dataSourceValues.length)) {
+        op = beginOperation(operations, 'import', agent.id, {
           slug: agent.slug, hostId: agent.hostId, template: true,
-          ...(o.shareId ? { shareId: o.shareId } : {}), ...(o.childOf !== undefined ? { childOf: o.childOf } : {}),
+          ...(o.childOf !== undefined ? { childOf: o.childOf } : {}),
         },
           { hostId: agent.hostId, requestedBy: agent.ownerId });
       }
-      for (const v of envValues) {
-        const id = randomUUID();
+      const env = envValues.map(value => ({ ...value, id: randomUUID() }));
+      const repos = dataSourceValues.map(value => ({ ...value, id: randomUUID() }));
+      if (o.shareImport) {
+        // A recipient can remove the editable binding while cleanup is held.
+        // The operation owns these references before any secret can be written.
+        const credentialRefs = [...env.map(v => `agent-env/${v.id}`), ...repos.map(d => `data-source/${d.id}`)];
+        store.updateOperation(o.shareImport.id, { params: { ...o.shareImport.get().params, credentialRefs } });
+      }
+      for (const v of env) {
+        const id = v.id;
         const ref = `agent-env/${id}`;
-        await secrets.put(ref, v.value);
-        created.push(ref);
         store.insertAgentEnv({ id, agentId: agent.id, name: v.name, secretRef: ref, createdAt: new Date().toISOString() });
+        created.push(ref);
+        await secrets.put(ref, v.value);
       }
       phase = 'repo binding';
-      for (const d of dataSourceValues) {
-        const id = randomUUID();
+      for (const d of repos) {
+        const id = d.id;
         const key = generateDeployKey(`hatchabot-${agent.slug}-${d.repoName}-deploy`);
         const secretRef = `data-source/${id}`;
-        await secrets.put(secretRef, key.privateKey);
-        created.push(secretRef);
         store.insertDataSource({
           id, agentId: agent.id, kind: 'git', access: 'ro', mountName: d.repoName,
-          repoUrl: d.sshUrl, secretRef, pubKey: key.publicKey, createdAt: new Date().toISOString(),
+          repoUrl: d.sshUrl, setupBinding: true, secretRef, pubKey: key.publicKey, createdAt: new Date().toISOString(),
         });
+        created.push(secretRef);
+        await secrets.put(secretRef, key.privateKey);
       }
-      op?.done('Its setup answers were stored; setting it up.');
+      if (o.shareImport) {
+        const share = o.shareImport;
+        queued = store.transact(() => {
+          store.setAgentWebOnlyIfNoBot(agent.id, true);
+          const setup = beginOperation(operations, 'provision', agent.id, { from: agent.state, hostId: agent.hostId }, { queued: true });
+          const { credentialRefs, ...params } = share.get().params;
+          store.updateOperation(share.id, { params });
+          share.done('Its setup answers were stored; setting it up.');
+          return setup;
+        });
+      } else op?.done('Its setup answers were stored; setting it up.');
     } catch (err) {
       rethrowIfCrash(err);
+      const e = new TransferError(`Couldn't store the ${phase}: ${String((err as Error).message ?? err).slice(0, 200)}`);
+      if (o.shareImport) {
+        try {
+          await undoShareImport(deps, o.shareImport, e.userMessage);
+        } catch (cleanupError) {
+          rethrowIfCrash(cleanupError);
+          o.shareImport.hold('The shared agent could not be cleaned up. Retry cleanup to return it to the inbox.',
+            { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+          throw cleanupError;
+        }
+        forgetAgent(agent.id);
+        throw e;
+      }
       for (const ref of created) await secrets.delete(ref).catch(() => {});
       try {
         store.scrubAgentResidue(agent.id);
@@ -199,12 +234,12 @@ export function createCopies(deps: CopiesDeps): Copies {
         store.setAgentState(agent.id, 'DELETING');
         store.setAgentState(agent.id, 'DELETED');
       } catch { /* rollback is best-effort; the import error below is what the user sees */ }
-      const e = new TransferError(`Couldn't store the ${phase}: ${String((err as Error).message ?? err).slice(0, 200)}`);
       try { op?.rolledBack(e.userMessage); } catch { /* the error below is what the user sees */ }
       throw e;
     } finally {
       release();
     }
+    if (queued) kickProvision(agent.id, { queuedOperationId: queued.id });
   };
 
   /**
@@ -230,7 +265,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       if (kept) store.setAgentHold(agent.id, 'download-stop', kept);
       try {
         return await exportAgent(
-          { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
+          { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, opsDoor: NO_OPS_DOOR,
             log: trace(agent.id) },
           agent.id,
         );
@@ -252,10 +287,11 @@ export function createCopies(deps: CopiesDeps): Copies {
 
     importCopy: (host, body, o) => importAgent(
       // No id yet — trace() picks it up from the orchestrator's log detail.
-      { store, secrets, provider: providerFor(host.id), channel: deps.channel, log: trace(), embedder: deps.embedder() },
+      // An import never makes a management agent (its export is refused): no door.
+      { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(host.id), channel: deps.channel, log: trace(), embedder: deps.embedder() },
       body,
       { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, store.ownsHost(host, o.ownerId)), verifyToken: deps.verifyImportedToken,
-        onOperation: o.onOperation, watchOwner: watchImportedOwner },
+        onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner },
     ),
 
     importTemplateFile: async (host, body, o) => {
@@ -270,7 +306,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       await materializeImportEffects(agent, envValues, dataSourceValues);
       // Web-only, as create's telegram: false: no pool bot taken (HB-1621: the route's write).
       if (o.webOnly) store.setAgentWebOnly(agent.id, true);
-      return { agent, needs };
+      return { agent: store.getAgent(agent.id)!, needs };
     },
 
     materializeImportEffects,
@@ -286,7 +322,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       };
       const release = markBusy(agent.id, 'clone-source');
       try {
-        const { data } = await exportInTurn(agent, deps, true);
+        const { data, originalHashes } = await exportInTurn(agent, deps, true, owner);
         // Read off the event loop, then made in one turn (HB-1162).
         const manifest = await readCopyOf(agent, data);
         assertCloneSourceCurrent();
@@ -302,7 +338,7 @@ export function createCopies(deps: CopiesDeps): Copies {
         const aiProfileId = source && (source.ownerId === owner || source.shared) ? source.id : undefined;
         const hostId = store.listHosts(owner).some((h) => h.id === agent.hostId) ? agent.hostId : undefined;
         const { agent: clone } = importTemplate(deps, manifest, {
-          ownerId: owner, name, values: agent.paramValues ?? {}, lenient: true, aiProfileId, hostId,
+          ownerId: owner, name, originalHashes, values: agent.paramValues ?? {}, lenient: true, aiProfileId, hostId,
         });
         onRow?.();
         // Everything from here to the build is undone together on a failure:
@@ -326,7 +362,7 @@ export function createCopies(deps: CopiesDeps): Copies {
         // was made in: the boot's resume (resumeImport) undoes it whole.
         let op: OpHandle | undefined;
         try {
-          op = beginOperation(store, 'import', clone.id, { slug: clone.slug, hostId: clone.hostId, template: true, cloneOf: agent.name },
+          op = beginOperation(operations, 'import', clone.id, { slug: clone.slug, hostId: clone.hostId, template: true, cloneOf: agent.name },
             { hostId: clone.hostId, requestedBy: owner });
           store.setAgentParent(clone.id, agent.id); // lineage: a clone is a child
           // Its model too, where the copy's source offers it (the rule a full
@@ -386,7 +422,7 @@ export function createCopies(deps: CopiesDeps): Copies {
         }
         if (envNotCopied.length) trace(clone.id)('agent.clone_env_skipped', { sourceAgentId: agent.id, names: envNotCopied.join(', ') });
         kickProvision(clone.id, { webOnlyIfNoBot: true });
-        return { clone, notCopied, envNotCopied, ...(modelNotCopied ? { modelNotCopied } : {}), carried };
+        return { clone: store.getAgent(clone.id)!, notCopied, envNotCopied, ...(modelNotCopied ? { modelNotCopied } : {}), carried };
       } finally {
         release();
       }
@@ -394,10 +430,10 @@ export function createCopies(deps: CopiesDeps): Copies {
 
     derive: async (agent, { ownerId, name, values, onRow }) => {
       const deps2 = { store, provider: providerFor(agent.hostId), log: trace() };
-      const { data } = await exportInTurn(agent, deps2, false);
+      const { data, originalHashes } = await exportInTurn(agent, deps2, false, ownerId);
       // Read off the event loop, then made in one turn (HB-1162).
       const { agent: child, envValues, dataSourceValues } = importTemplate(deps2, await readCopyOf(agent, data), {
-        ownerId, name, values,
+        ownerId, name, values, originalHashes,
       });
       onRow?.();
       await materializeImportEffects(child, envValues, dataSourceValues, { childOf: agent.name });

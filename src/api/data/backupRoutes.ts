@@ -1,9 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { BackupBusyError, pruneBackup, RestoreError } from '../../orchestrator/backups/backupFiles.js';
+import { BackupBusyError, pruneBackup, RestoreError, type RestoreResult } from '../../orchestrator/backups/backupFiles.js';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { DRILL_EVERY, type DrillEvery } from '../../orchestrator/backups/drills.js';
-import { runInBackground } from '../../orchestrator/coordination/operations.js';
 import { SnapshotError, snapshotLabel } from '../../orchestrator/files/snapshots.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
@@ -33,7 +32,7 @@ const RestoreFromBackup = z.object({
  * in routes.ts (moving between machines is its own step).
  */
 export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, ownsLocalHost, busyNow, waitAsked, accepted, backgroundError } = ctx;
+  const { store, runInBackground, ownedAgent, ownsLocalHost, busyNow, waitAsked, accepted, backgroundError } = ctx;
   const { sets, drills, snapshots } = ctx.backups;
 
   // ---- snapshots (core-file history) ---------------------------------------
@@ -85,7 +84,7 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
         if (waitAsked(req)) return await run();
         // In the background once it has begun (phase 3); its refusals
         // (stopped, no such snapshot) come first, as before.
-        const bg = await runInBackground(store, run, { onError: backgroundError });
+        const bg = await runInBackground(run, { onError: backgroundError });
         return bg.started ? accepted(reply, bg.opId) : bg.value;
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
@@ -185,14 +184,26 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
     const agent = store.getAgent(agentId);
     if (!agent || agent.state === 'DELETED') return reply.code(404).send({ error: 'Not found' });
     if (busyNow(agent, reply)) return reply;
-    const run = sets.restore({ agent, date, otherKey: otherKey === true, requestedBy: ownerIdOf(req) });
+    const requestedBy = ownerIdOf(req);
+    const ownsAgent = agent.ownerId === requestedBy;
+    const completed = (result: RestoreResult) => ownsAgent ? result : { date: result.date, running: result.running };
+    const run = sets.restore({ agent, date, otherKey: otherKey === true, requestedBy });
     try {
-      if (waitAsked(req)) return await run();
+      if (waitAsked(req)) return completed(await run());
       // In the background once it has begun (phase 3): minutes on a large
       // agent. Its refusals (no such date, not in that set) come first.
-      const bg = await runInBackground(store, run, { onError: backgroundError });
-      return bg.started ? accepted(reply, bg.opId) : bg.value;
+      const bg = await runInBackground(run, { onError: backgroundError });
+      return bg.started ? accepted(reply, bg.opId) : completed(bg.value);
     } catch (err) {
+      // These preflight refusals describe the backup or agent state without private diagnostics.
+      const safePreflight = err instanceof RestoreError &&
+        (err.code === 'other_key' || err.code === 'agent_missing' || err.code === 'backup_running'
+          || err.code === 'archive_unreadable' || err.code === 'no_runtime' || err.code === 'not_restorable_state');
+      if (!ownsAgent && !safePreflight) {
+        if (err instanceof AgentBusyError) return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
+        if (!(err instanceof RestoreError)) req.log.error({ err }, 'backup restore failed');
+        return reply.code(err instanceof RestoreError ? 400 : 500).send({ error: 'The restore failed. Ask the agent’s owner for details.' });
+      }
       if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
       if (err instanceof RestoreError) return reply.code(400).send({ error: err.userMessage, ...(err.code ? { code: err.code } : {}) });
       throw err;

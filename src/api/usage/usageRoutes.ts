@@ -1,11 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { COST_BANDS, COST_PERIODS, costBadgesOn, costsFor, DEFAULT_COST_PERIOD, isCostPeriod, isSpendRange, spendSeries, SPEND_RANGES, windowPricing } from '../../orchestrator/usage/agentCosts.js';
+import { COST_BANDS, COST_PERIODS, costBadgesOn, costsFor, DEFAULT_COST_PERIOD, isCostPeriod, isSpendRange, modelsWithoutPricesFor, spendSeries, SPEND_RANGES, windowPricing } from '../../orchestrator/usage/agentCosts.js';
 import { MAX_BUDGET, MIN_BUDGET } from '../../domain/budgetRules.js';
 import { MACHINE, budgetView, machineTz, monthKey, monthSpend, monthUnpriced, priceGapNote, prevMonth, stepView, suggestBudget, type BudgetView, type StepView } from '../../orchestrator/usage/budgets.js';
 import { computeUsagePeriod, USAGE_PERIODS, type UsagePeriod } from '../../orchestrator/usage/fleetUsage.js';
 import { rightSizeSavings } from '../../orchestrator/usage/modelLedger.js';
-import { modelOption } from '../../domain/modelOptions.js';
 import { buildScorecard } from '../../orchestrator/usage/modelScorecard.js';
 import { foldPractice, practiceSummary } from '../../orchestrator/usage/practiceUsage.js';
 import { CACHE_READ_DEFAULT, CACHE_WRITE_MULTIPLIER, priceList, PRICES_CHECKED, PRICES_SOURCE } from '../../orchestrator/usage/pricing.js';
@@ -137,25 +136,11 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
    * vendor's) and the local ones (free), so the panel can name them.
    */
   app.get('/v1/model-prices', async (req) => {
-    const me = ownerIdOf(req);
-    const sources = store.listAIProfiles(me);
-    const byId = new Map(sources.map((p) => [p.id, p]));
-    const local = new Set<string>(), unpriced = new Set<string>();
-    const note = (model: string | undefined, vendor: string | undefined) => {
-      if (!model) return;
-      if (vendor === 'local') local.add(model);
-      else if (!modelOption(model)) unpriced.add(model);
-    };
-    for (const p of sources) for (const m of [p.model, ...(p.models ?? [])]) note(m, p.vendor);
-    for (const a of store.listVisibleAgents(me)) {
-      const p = byId.get(a.aiProfileId) ?? store.getAIProfile(a.aiProfileId);
-      note(a.model ?? p?.model, p?.vendor);
-    }
     return {
       checked: PRICES_CHECKED, source: PRICES_SOURCE,
       cacheWrite: CACHE_WRITE_MULTIPLIER, cacheReadDefault: CACHE_READ_DEFAULT,
       models: priceList(),
-      local: [...local].sort(), unpriced: [...unpriced].sort(),
+      ...modelsWithoutPricesFor(store, ownerIdOf(req)),
     };
   });
 
@@ -248,11 +233,11 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!agent || agent.state === 'DELETED') return reply.code(404).send({ error: 'Not found' });
     const parsed = budgetBody.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: `usd: a number from ${MIN_BUDGET} to ${MAX_BUDGET} (US dollars a month), or null to remove it; atLimit: "warn", "pause" or "cheaper".` });
-    const before = store.getBudget(agent.id);
-    const atLimit = parsed.data.atLimit ?? before?.atLimit ?? 'warn';
-    if (agent.ops && atLimit !== 'warn' && parsed.data.usd !== null) return reply.code(400).send({ error: 'Your Hatchabot agent is never paused or moved to another model by a budget (it is how you manage the others): its budget can only warn.' });
     const meta = ledgerMeta(req, 'budget');
-    const { budget: b, view, now } = await ctx.usage.budgets.setAgentBudget(agent, { usd: parsed.data.usd, atLimit, ...(parsed.data.why !== undefined ? { why: parsed.data.why } : {}) }, before, meta);
+    // An action left out is the one stored, read with the write (HB-1709).
+    const set = await ctx.usage.budgets.setAgentBudget(agent, { usd: parsed.data.usd, ...(parsed.data.atLimit ? { atLimit: parsed.data.atLimit } : {}), ...(parsed.data.why !== undefined ? { why: parsed.data.why } : {}) }, meta);
+    if (set.refused) return reply.code(400).send({ error: 'Your Hatchabot agent is never paused or moved to another model by a budget (it is how you manage the others): its budget can only warn.' });
+    const { budget: b, view, now } = set;
     return { budget: view ?? null, message: withNote(budgetMessage(`"${agent.name}"`, b ? { usd: b.usd, atLimit: b.atLimit } : null, view), b ? notesFor(priceNoteOf(agent, now), chatNoteOf(agent.ownerId, agent.id)) : '') };
   });
   /** The whole machine's monthly budget (the machine owner only): every agent's spend, any owner's. */
@@ -260,9 +245,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const parsed = budgetBody.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: `usd: a number from ${MIN_BUDGET} to ${MAX_BUDGET} (US dollars a month), or null to remove it; atLimit: "warn", "pause" or "cheaper".` });
-    const before = store.getBudget(MACHINE);
-    const atLimit = parsed.data.atLimit ?? before?.atLimit ?? 'warn';
-    const v = await ctx.usage.budgets.setMachineBudget(ownerIdOf(req), parsed.data.usd, atLimit, ledgerMeta(req, 'budget').by);
+    const { view: v, atLimit } = await ctx.usage.budgets.setMachineBudget(ownerIdOf(req), parsed.data.usd, parsed.data.atLimit, ledgerMeta(req, 'budget').by);
     return { ...v, message: withNote(budgetMessage('This Hatchabot', parsed.data.usd === null ? null : { usd: parsed.data.usd, atLimit }, v.budget), parsed.data.usd === null ? '' : notesFor(machinePriceNote(), chatNoteOf(ownerIdOf(req)))) };
   });
 

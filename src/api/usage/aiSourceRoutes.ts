@@ -78,7 +78,7 @@ const MigrateAgents = z.object({
  * they read its sampler.
  */
 export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, secrets, trace, ownsLocalHost, holdOnce, recordLedger, ledgered } = ctx;
+  const { store, secrets, trace, ownsLocalHost, holdOnce, ledgered } = ctx;
   const { sourceHeld } = ctx.settings.sourceHolds;
   const { switchAgentToSource, applyDefaultModel, availableModels, changes } = ctx.sources;
 
@@ -303,7 +303,8 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       // menu pushed off the request), shared, the management assistant's
       // source, the household default. `models` sent (an empty list
       // included) replaces the list (HB-0814).
-      const updated = changes.edit(profile, parsed.data, ownerIdOf(req), (source, before) => recordLedger(req, source, before));
+      const updated = changes.edit(profile, parsed.data, ownerIdOf(req), (source, before) =>
+        ctx.modelChanges.recordSinceOrThrow(before, ctx.ledgerMeta(req, source)));
       const { secretRef: _s, ...safe } = updated;
       return safe;
     },
@@ -427,7 +428,8 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
         })
         .safeParse(req.body ?? {});
       if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-      const out = await applyDefaultModel(profile, ownerIdOf(req), parsed.data, (source, before) => recordLedger(req, source, before));
+      const out = await applyDefaultModel(profile, ownerIdOf(req), parsed.data, (source, before) =>
+        ctx.modelChanges.recordSinceOrThrow(before, ctx.ledgerMeta(req, source)));
       // A list longer than a source holds, once the held models are on it: nothing was written (HB-0907).
       // The source deleted while its checks waited: nothing was written either.
       if ('refused' in out) return reply.code(out.refused === 'gone' ? 404 : 400).send({ error: out.error });
@@ -524,10 +526,10 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
     // An agent being switched to it, its checks still under way (HB-0570):
     // after the in-use check, whose answer says more when both are true.
     if (sourceHeld(profile.id)) return reply.code(409).send({ error: 'An agent is switching to it; try again in a moment.' });
-    // Gone in the same tick as the in-use check and the holds, then its key:
-    // an agent switched to it while the key was being deleted kept a source
-    // that no longer existed (HB-0570). A switch from now on finds no such source.
-    await changes.remove(profile);
+    // A switch on another connection can finish after the list above was read.
+    if (!await changes.remove(profile)) {
+      return reply.code(409).send({ error: 'This AI source changed or is now in use. Refresh AI sources before deleting it.' });
+    }
     return { deleted: true };
   });
 }

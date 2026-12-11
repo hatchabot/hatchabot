@@ -1,21 +1,11 @@
 /**
- * Named ports for the real cycles of registerRoutes' wiring (HB-1619).
+ * A route builder fills each deferred operation once and checks all its ports
+ * before returning. For example, building an agent needs embedder credentials,
+ * and moving agents to that embedder can queue a rebuild. The root fills
+ * the memory search port when its key-retirement listener is in place.
  *
- * registerRoutes (src/api/routes.ts) builds each service once, leaves first.
- * Some need each other: the agent lifecycle takes the settings' limits turn,
- * and the settings service is told of the lifecycle's queue. One of each
- * pair is built first, and what it needs of the other is reached through a
- * port: an object whose field is filled once, right where the later service
- * is built, and read only when the earlier service calls it (a request, a
- * timer, a sweep; never while it is being built, which
- * test/wiringOrder.test.ts holds every factory to).
- *
- * A port read before it is filled throws, naming it, rather than the bare
- * "Cannot access 'x' before initialization" of a closure over a const not
- * yet set; one filled twice, or not named, throws too; and registerRoutes
- * asks `unfilled()` before it answers, so a port nothing fills fails at the
- * start, not at its first call. What each port is for is said where its
- * type is (`Later` in src/api/routes.ts).
+ * Reading an empty port reports its name. The wiring-order tests exercise
+ * construction with timers both enabled and disabled.
  */
 export interface LatePorts<T extends object> {
   /** Each port's value, once filled. */
@@ -24,6 +14,7 @@ export interface LatePorts<T extends object> {
   fill<K extends keyof T & string>(name: K, value: T[K]): T[K];
   /** The ports not filled yet. */
   unfilled(): string[];
+  assertFilled(): void;
 }
 
 /** `names` lists every port of `T` (the type refuses a missing or an extra one). */
@@ -41,6 +32,7 @@ export function latePorts<T extends object>(names: { readonly [K in keyof T]-?: 
       },
     });
   }
+  const unfilled = () => all.filter((n) => !has(n));
   return {
     ports,
     fill: (name, value) => {
@@ -49,6 +41,10 @@ export function latePorts<T extends object>(names: { readonly [K in keyof T]-?: 
       filled[name] = value;
       return value;
     },
-    unfilled: () => all.filter((n) => !has(n)),
+    unfilled,
+    assertFilled() {
+      const missing = unfilled();
+      if (missing.length) throw new Error(`registerRoutes left named ports unfilled: ${missing.join(', ')}`);
+    },
   };
 }

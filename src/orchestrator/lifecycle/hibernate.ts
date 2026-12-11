@@ -247,13 +247,20 @@ export const WAKE_GIVE_UP = 3;
  */
 export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Promise<Agent> {
   if (!a.hibernatedAt || a.state !== 'STOPPED') return a;
-  if (a.migratedTo || deps.isBusy(a.id)) return a;
+  if (a.migratedTo || deps.isBusy(a.id) || deps.store.agentHold(a.id, 'budget-pause') !== undefined) return a;
+  // Held while this machine's Docker has none of its agents (HB-1733): its
+  // container is not here to start, and a rebuild owed would make its volume.
+  if (deps.store.agentHold(a.id, 'docker-elsewhere') !== undefined) return a;
+  // Settlement clears the hold and sleep together. After finding no hold,
+  // check that the sleep for which we polled still authorizes a wake.
+  const sleeper = deps.store.getAgent(a.id);
+  if (sleeper?.hibernatedAt !== a.hibernatedAt || sleeper.state !== 'STOPPED' || sleeper.migratedTo) return sleeper ?? a;
   const inFlight = waking.get(a.id);
   if (inFlight) return inFlight;
   // Its old container does not have a change made while it slept (a source, a
   // browser, a bot it gave back): this wake is the rebuild that was owed.
-  if (deps.rebuildOnWake && deps.store.getAgent(a.id)?.rebuildOnStart) {
-    deps.rebuildOnWake(deps.store.getAgent(a.id)!, why);
+  if (deps.rebuildOnWake && sleeper.rebuildOnStart) {
+    deps.rebuildOnWake(sleeper, why);
     return deps.store.getAgent(a.id) ?? a;
   }
   return waking.run(a.id, async () => {
@@ -282,6 +289,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
               const lim = agentMemoryLimits(deps.store, now);
               await provider.resources?.updateMemory(now.runtimeRef, lim.memory, lim.swap).catch(() => {});
             }
+            if (deps.store.agentHold(a.id, 'budget-pause') !== undefined) return undefined;
             await provider.start(now.runtimeRef);
           }
         } catch (err) {

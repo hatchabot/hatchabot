@@ -1,8 +1,12 @@
+import { type AppShutdown } from '../../util/appShutdown.js';
+import { stopEach } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
+import type { Trace } from '../coordination/trace.js';
 import { GOOGLE_CLIENT_REF, parseOAuthClient, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
+import type { AccessOverviewStore, VerifyDeps } from './accessOverview.js';
 import { createAccessChecks, type AccessChecks } from './accessChecks.js';
 import { createClientSecretDelivery, type ClientSecretDelivery } from './clientSecretDelivery.js';
 import { createConnectionVault, type ConnectionVault } from './connectionVault.js';
@@ -43,20 +47,21 @@ export interface ConnectionsAndAccess {
   vault: ConnectionVault;
   access: AccessChecks;
   /** What googleConnections.ts and accessOverview.ts need to reach an agent on a host. */
-  connSyncDeps(hostId: string): ConnectionSyncDeps & { provider: RuntimeProvider };
+  connSyncDeps(hostId: string): ConnectionSyncDeps & VerifyDeps;
   /** End the client-secret pass's timer and the vault's: at shutdown. */
   stop(): void;
 }
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface GoogleDeps {
-  store: Store;
+  shutdown?: AppShutdown;
+  store: Pick<Store, 'connections' | 'listConnectionAttachments'> & AccessOverviewStore & VerifyDeps['store'] & ConnectionSyncDeps['store'];
   /** The installation's OAuth client and each connection's refresh token. */
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline (with no id: `detail.agentId`'s). */
-  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+  trace: Trace;
   /** Google's token, revoke and userinfo calls (`deps.oauthFetch ?? fetch`). */
   oauthFetch: typeof fetch;
   /**
@@ -75,13 +80,6 @@ export interface GoogleDeps {
   tellOwner: (ownerId: string, text: string) => Promise<boolean>;
 }
 
-/** The parts' shared helpers, built once here. */
-export interface GoogleHelpers {
-  getOAuthClient: () => Promise<OAuthClient | null>;
-  connSyncDeps: ConnectionsAndAccess['connSyncDeps'];
-  syncGoogleDocs: (agentId: string) => Promise<void>;
-}
-
 export function createConnectionsAndAccess(deps: GoogleDeps): ConnectionsAndAccess {
   const { store, secrets, providerFor, trace, syncDocsHeld } = deps;
   const getOAuthClient = async (): Promise<OAuthClient | null> => {
@@ -97,15 +95,16 @@ export function createConnectionsAndAccess(deps: GoogleDeps): ConnectionsAndAcce
     const now = store.getAgent(agentId);
     if (now?.state === 'RUNNING' && now.runtimeRef) await syncDocsHeld(now, providerFor(now.hostId));
   };
-  const helpers: GoogleHelpers = { getOAuthClient, connSyncDeps, syncGoogleDocs };
-  const delivery = createClientSecretDelivery(deps, helpers);
-  const vault = createConnectionVault(deps, helpers);
+  const helpers = { getOAuthClient, connSyncDeps, syncGoogleDocs };
+  const connectionDeps = { ...deps, store: store.connections };
+  const delivery = createClientSecretDelivery({ ...connectionDeps, getAgent: id => store.getAgent(id) }, helpers);
+  const vault = createConnectionVault({ ...connectionDeps, reads: store }, helpers);
   return {
-    client: createGoogleClient(deps, helpers, delivery),
+    client: createGoogleClient(connectionDeps, helpers, delivery),
     delivery,
     vault,
     access: createAccessChecks(deps, helpers),
     connSyncDeps,
-    stop: () => { delivery.stop(); vault.stop(); },
+    stop: () => { stopEach(() => delivery.stop(), () => vault.stop()); },
   };
 }

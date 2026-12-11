@@ -8,8 +8,10 @@ import { hashPassword, newRecoveryCode, normalizeRecoveryCode } from '../src/api
 import type { LocalAccount } from '../src/domain/types.js';
 import { createFamilyAccounts, FAMILY_ACCOUNT_EXISTS, FAMILY_SWITCH_WAITING, type FamilyAccountsDeps } from '../src/orchestrator/accounts/familyAccounts.js';
 import { createTelegramRecovery, type TelegramRecoveryDeps } from '../src/orchestrator/accounts/telegramRecovery.js';
+import { createAccounts } from '../src/orchestrator/accounts/accounts.js';
 import { createCliTokens } from '../src/orchestrator/accounts/cliTokens.js';
 import { createPeople } from '../src/orchestrator/accounts/people.js';
+import { createSecurity } from '../src/orchestrator/accounts/security.js';
 import { DISCORD_ID } from './support/fixtures.js';
 import { until } from './helpers/until.js';
 
@@ -27,6 +29,34 @@ const SOMEONE = { ownsMachine: () => false };
 
 afterEach(() => { vi.useRealTimers(); });
 
+it('family switching, recovery and the directory work with account methods only on store.accounts', async () => {
+  const db = new Database(':memory:');
+  onTestFinished(() => { db.close(); });
+  const { accounts } = new Store(db);
+  const security = createSecurity({ store: accounts });
+  const unused = (): never => { throw new Error('unexpected dependency'); };
+  const services = createAccounts({
+    security,
+    store: {
+      accounts, localAccountNeverUsed: unused, transact: unused, adoptLocalOwnerData: unused,
+      knownChannelUserId: unused, identityOfUserAnywhere: unused, machineOwners: unused, isMachineOwner: unused,
+      listAllActiveAgents: unused, listAllowedChannelUserIds: unused, getChannelForAgent: unused, listMemberships: unused,
+      listCliTokens: unused, createCliToken: unused, revokeCliToken: unused,
+    },
+    authMode: () => 'password', envPath: () => '', hashPassword: unused, newRecoveryCode: unused,
+    normalizeRecoveryCode: unused, trace: unused, warn: unused, supervised: unused, restartOn: unused, exit: unused,
+    secrets: { get: unused }, appUrlFor: unused, linkUrlFor: unused, connectorFor: unused, telegramFetch: unused,
+    providerFor: unused,
+  });
+  onTestFinished(() => services.stop());
+  expect(services.security).toBe(security);
+  expect(await services.family.switchOn(OWNER, () => ({ problem: 'username required' })))
+    .toMatchObject({ ok: false, status: 400, error: 'username required' });
+  await services.recovery.ask('unknown', { fromPublic: false, address: unused });
+  accounts.recordAccount('user-member', 'member@example.com');
+  expect(services.people.addressees('owner', () => true).accounts).toEqual([{ ownerId: 'user-member', email: 'member@example.com' }]);
+});
+
 function family(over: Partial<FamilyAccountsDeps> = {}, env = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_PASSWORD=shared\n') {
   const dir = mkdtempSync(join(tmpdir(), 'hb-accounts-'));
   const envPath = join(dir, '.env');
@@ -36,7 +66,7 @@ function family(over: Partial<FamilyAccountsDeps> = {}, env = 'HATCHABOT_SECRET_
   const warned: string[] = [];
   let exits = 0;
   const svc = createFamilyAccounts({
-    store, authMode: () => 'password', envPath: () => envPath,
+    store: store.accounts, support: store, authMode: () => 'password', envPath: () => envPath,
     hashPassword: (pw) => hashPassword(pw), newRecoveryCode, normalizeRecoveryCode,
     trace: () => (event) => { traced.push(event); },
     warn: (_d, msg) => { warned.push(msg); },
@@ -118,8 +148,16 @@ describe('switching to an account per person', () => {
     expect(first.ok).toBe(true);
     // The crash: the .env was never written.
     writeFileSync(w.envPath, 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_PASSWORD=shared\n');
+    const checkedInTransaction: boolean[] = [];
+    const accounts = w.store.accounts;
+    const check = accounts.assertAccountsModeSupported.bind(accounts);
+    vi.spyOn(accounts, 'assertAccountsModeSupported').mockImplementation(() => {
+      checkedInTransaction.push(w.store.rawDb().inTransaction);
+      check();
+    });
     const again = await w.svc.switchOn(OWNER, chosen('second-try'));
     expect(again.ok).toBe(true);
+    expect(checkedInTransaction).toEqual([false, true]);
     expect(w.store.localAccountByUsername('first-try')).toBeUndefined();
     expect(w.store.localAccountByUsername('second-try')?.hostOwner).toBe(true);
     expect(w.warned).toEqual(['family accounts: replaced the account a crash left half made']);
@@ -180,6 +218,12 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
   const warned: Array<[Record<string, unknown>, string]> = [];
   const store = {
     localAccountByUsername: (u: string) => accounts.find((a) => a.username === u.toLowerCase()),
+    setLocalAccountClaim: (id: string, code: string | null, expires: string | null) => {
+      const a = accounts.find((x) => x.id === id)!;
+      a.claimCode = code ?? undefined; a.claimExpires = expires ?? undefined;
+    },
+  };
+  const support = {
     knownChannelUserId: (id: string) => tg[id],
     identityOfUserAnywhere: () => undefined,
     machineOwners: () => accounts.filter((a) => a.hostOwner).map((a) => a.id),
@@ -187,14 +231,10 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
     listAllActiveAgents: () => [{ id: 'a1', ownerId: 'acct-owner', state: 'RUNNING', ops: true }],
     listAllowedChannelUserIds: () => ['424242', '434343'],
     getChannelForAgent: (_id: string, kind: string) => (kind === 'telegram' ? { secretRef: 'tg/a1', accountId: 'bot1' } : undefined),
-    setLocalAccountClaim: (id: string, code: string, expires: string) => {
-      const a = accounts.find((x) => x.id === id)!;
-      a.claimCode = code; a.claimExpires = expires;
-    },
     ...storeOver,
-  } as unknown as TelegramRecoveryDeps['store'];
+  } as unknown as TelegramRecoveryDeps['support'];
   const svc = createTelegramRecovery({
-    store,
+    store, support,
     secrets: { get: async () => BOT },
     appUrlFor: () => 'https://box.example-tailnet.ts.net',
     linkUrlFor: () => 'https://box.example-tailnet.ts.net:8443',
@@ -556,10 +596,10 @@ describe('people', () => {
     const calls: unknown[][] = [];
     const store = {
       listAccounts: (...a: unknown[]) => { calls.push(['all', ...a]); return [{ ownerId: 'x' }]; },
-      machineOwners: () => ['acct-owner'],
       listRelatedAccounts: (...a: unknown[]) => { calls.push(['related', ...a]); return [{ ownerId: 'acct-owner' }]; },
     } as never;
-    const people = createPeople({ store, providerFor: () => { throw new Error('not used'); } });
+    const support = { machineOwners: () => ['acct-owner'] } as never;
+    const people = createPeople({ store, support, providerFor: () => { throw new Error('not used'); } });
     expect(people.addressees('acct-owner', () => true)).toEqual({ accounts: [{ ownerId: 'x' }] });
     expect(people.addressees('acct-member', () => false)).toEqual({ accounts: [{ ownerId: 'acct-owner' }] });
     expect(calls).toEqual([['all', 'acct-owner'], ['related', 'acct-member', ['acct-owner']]]);
@@ -568,12 +608,12 @@ describe('people', () => {
   it('the roster: members by Telegram id, last seen from the sessions, read once a minute per agent', async () => {
     let reads = 0;
     const agents = [{ id: 'a1', ownerId: 'acct-owner', name: 'Kettle', slug: 'kettle', state: 'RUNNING', runtimeRef: 'c1', hostId: 'h1' }];
-    const store = {
+    const support = {
       listAllActiveAgents: () => agents,
       listMemberships: () => [{ userId: 'u1', channelUserId: '434343', displayName: 'Member', role: 'member', status: 'active', joinedAt: 'then' }],
     } as never;
     const provider = { execShell: async () => { reads++; return { code: 0, stdout: JSON.stringify({ 'agent:main:telegram:dm:434343': { lastTo: 'telegram:434343', lastInteractionAt: Date.parse('2026-11-22T09:00:00Z'), chatType: 'direct' } }), stderr: '' }; } };
-    const people = createPeople({ store, providerFor: () => provider as never });
+    const people = createPeople({ store: {} as never, support, providerFor: () => provider as never });
     const one = await people.roster('acct-owner', false);
     expect(one.users).toEqual([{
       channelUserId: '434343', displayName: 'Member',
@@ -592,7 +632,7 @@ describe('people', () => {
       { id: 'a-kept', ownerId: 'acct-owner', name: 'Kettle', slug: 'kettle', state: 'RUNNING', runtimeRef: 'c1', hostId: 'h1' },
       { id: 'a-gone', ownerId: 'acct-owner', name: 'Toaster', slug: 'toaster', state: 'RUNNING', runtimeRef: 'c2', hostId: 'h1' },
     ];
-    const store = { listAllActiveAgents: () => agents, listMemberships: () => [] } as never;
+    const support = { listAllActiveAgents: () => agents, listMemberships: () => [] } as never;
     const provider = { execShell: async () => ({ code: 0, stdout: JSON.stringify({ 'agent:main:telegram:dm:434343': { lastTo: 'telegram:434343', lastInteractionAt: Date.parse('2026-11-22T08:00:00Z') } }), stderr: '' }) };
     // The service's cache, found as it stores its first reading.
     const caches = new Set<Map<unknown, unknown>>();
@@ -602,7 +642,7 @@ describe('people', () => {
       return realSet.call(this, key, value) as never;
     });
     try {
-      const people = createPeople({ store, providerFor: () => provider as never });
+      const people = createPeople({ store: {} as never, support, providerFor: () => provider as never });
       await people.roster('acct-owner', false);
       expect(caches.size).toBe(1);
       const [cache] = [...caches];

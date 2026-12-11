@@ -255,18 +255,18 @@ describe('the units\' PATH holds a folder with a space in its name (audit #044)'
     // Node where a bundle install in such a folder keeps it (made-up names; a quote, a % and a
     // backslash too, the three characters the scripts escape for systemd).
     const nodeDir = join(root, 'node "binaries" 100% back\\slash'); mkdirSync(nodeDir);
-    shim(nodeDir, 'node', 'exit 0');
+    symlinkSync(process.execPath, join(nodeDir, 'node'));
     for (const t of ['systemctl', 'docker']) shim(bin, t, 'exit 0');
     for (const t of ['getent', 'pgrep']) shim(bin, t, 'exit 1');
     shim(bin, 'loginctl', 'echo Linger=yes');
-    const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true }); mkdirSync(join(app, 'deploy')); mkdirSync(join(app, 'node_modules', '.bin'), { recursive: true });
+    const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true }); mkdirSync(join(app, 'deploy'));
     for (const f of ['install-service.sh', 'follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     for (const u of ['hatchabot.service', 'hatchabot-backup.service', 'hatchabot-backup.timer']) writeFileSync(join(app, 'deploy', u), readFileSync(join('deploy', u)));
-    for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh', 'node_modules/.bin/tsx']) shim(app, f, 'exit 0');
+    for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh']) shim(app, f, 'exit 0');
     writeFileSync(join(app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
     const env = scriptEnv(home, `${nodeDir}:${bin}:/usr/bin:/bin`);
     const run = (script: string, ...args: string[]) => spawnSync('bash', [join(app, 'scripts', script), ...args], { encoding: 'utf8', input: '', env });
-    return { home, nodeDir, run, unit: (name: string) => join(home, '.config', 'systemd', 'user', name) };
+    return { home, app, bin, nodeDir, run, unit: (name: string) => join(home, '.config', 'systemd', 'user', name) };
   }
 
   it('is written quoted whole, the quote, the backslash and the % escaped for systemd', () => {
@@ -282,6 +282,23 @@ describe('the units\' PATH holds a folder with a space in its name (audit #044)'
       expect(text, u).toContain(want);
       expect(text, u).toMatch(/^Environment="PATH=.*:\/usr\/bin:\/bin"$/m);
     }
+  });
+
+  it('the exit-143 playbook repair keeps the installed Node and Docker when the shell selects others', () => {
+    const w = units();
+    expect(w.run('install-service.sh').status).toBe(0);
+    const installed = readFileSync(w.unit('hatchabot.service'), 'utf8');
+    const unitPath = installed.match(/^Environment="PATH=(.*)"$/m)![1]!.replace(/%%/g, '%').replace(/\\(["\\])/g, '$1');
+    const shellBin = join(w.home, 'other-bin');
+    mkdirSync(shellBin);
+    for (const name of ['node', 'docker']) shim(shellBin, name, 'exit 0');
+    const playbook = readFileSync('docs/troubleshooting/install-and-upgrade-3.md', 'utf8');
+    const entry = playbook.split('### The service exits 143 on stop or upgrade')[1]!.split('\n### ')[0]!;
+    const repair = entry.match(/`([^`]*\.\/scripts\/install-service\.sh)`/)![1]!;
+    const result = spawnSync('bash', ['-c', repair], { cwd: w.app, encoding: 'utf8',
+      env: scriptEnv(w.home, `${shellBin}:${w.bin}:/usr/bin:/bin`, { unit_path: unitPath }) });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(w.unit('hatchabot.service'), 'utf8')).toBe(installed);
   });
 
   it.skipIf(!existsSync(ANALYZE))('systemd reads it as one assignment (systemd-analyze verify)', () => {
@@ -309,13 +326,14 @@ describe('the units hold an install folder with a % or a $ in its name (audit, 2
   function install() {
     const root = mkdtempSync(join(tmpdir(), 'hb-unit-dir-')); dirs.push(root);
     const home = join(root, 'home'), bin = join(root, 'bin'), app = join(root, 'install-%q a$b ${HOME}');
-    for (const d of [home, bin, join(app, 'scripts'), join(app, 'deploy'), join(app, 'node_modules', '.bin')]) mkdirSync(d, { recursive: true });
-    for (const t of ['systemctl', 'docker', 'node']) shim(bin, t, 'exit 0');
+    for (const d of [home, bin, join(app, 'scripts'), join(app, 'deploy')]) mkdirSync(d, { recursive: true });
+    for (const t of ['systemctl', 'docker']) shim(bin, t, 'exit 0');
+    symlinkSync(process.execPath, join(bin, 'node'));
     for (const t of ['getent', 'pgrep']) shim(bin, t, 'exit 1');
     shim(bin, 'loginctl', 'echo Linger=yes');
     for (const f of ['install-service.sh', 'follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     for (const u of ['hatchabot.service', 'hatchabot-backup.service', 'hatchabot-backup.timer']) writeFileSync(join(app, 'deploy', u), readFileSync(join('deploy', u)));
-    for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh', 'node_modules/.bin/tsx']) shim(app, f, 'exit 0');
+    for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh']) shim(app, f, 'exit 0');
     writeFileSync(join(app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
     const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
     for (const [script, ...args] of [['install-service.sh'], ['follow-channel.sh', '--install', 'stable']]) {
@@ -329,9 +347,11 @@ describe('the units hold an install folder with a % or a $ in its name (audit, 2
     const w = install();
     const pct = w.app.replace(/%/g, '%%'), arg = pct.replace(/\$/g, '$$$$');
     const main = readFileSync(w.unit('hatchabot.service'), 'utf8');
+    expect(main).toContain('\nType=simple\n');
+    expect(main).toContain('\nSuccessExitStatus=143\n');
     expect(main).toContain(`\nWorkingDirectory=${pct}\n`);
     expect(main).toContain(`\nEnvironmentFile=${pct}/.env\n`);
-    expect(main).toContain(`\nExecStart="${pct}/scripts/with-docker.sh" "${arg}/node_modules/.bin/tsx" src/index.ts\n`);
+    expect(main).toContain(`\nExecStart="${pct}/scripts/with-docker.sh" node --import ./node_modules/tsx/dist/loader.mjs src/index.ts\n`);
     expect(readFileSync(w.unit('hatchabot-backup.service'), 'utf8')).toContain(`\nExecStart="${pct}/scripts/with-docker.sh" "${arg}/scripts/backup-volumes.sh"\n`);
     expect(readFileSync(w.unit('hatchabot-follow-channel.service'), 'utf8')).toContain(`\nExecStart=/usr/bin/env bash "${arg}/scripts/follow-channel.sh" stable\n`);
   });

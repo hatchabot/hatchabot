@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { consultLimitsFromEnv, createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
 import { askTimeoutFromEnv } from '../src/orchestrator/memory/agentMemory.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The consult service (HB-0808 step 13), driven as src/api/chat/consultRoutes.ts
@@ -14,17 +14,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * run time (never written here).
  */
 const OWNER = 'user-owner', OTHER = 'user-other';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 interface World {
   db: Database.Database; store: Store; secrets: MemSecrets; c: Consults;
@@ -258,9 +247,13 @@ describe('a consult', () => {
     w.store.setAgentPeers('a', ['b']);
     // The grant is withdrawn while the peer wakes.
     w.wake = (b) => { w.store.setAgentPeers('a', []); return w.store.setAgentState(b.id, 'RUNNING'); };
+    const unreadAsked: string[] = [];
+    w.unread = async (b) => { unreadAsked.push(b.id); return false; };
     expect(await w.c.consult(w.tokenOf('a'), 'b', 'hi')).toMatchObject({ status: 403, error: 'Not allowed to consult that agent.' });
     expect(w.woken).toEqual(['b']);
     expect(w.turns).toEqual([]);
+    // Refused at the check after the wake: the peer's unread state is never read through its gateway.
+    expect(unreadAsked).toEqual([]);
     // A peer that does not come up.
     w.store.setAgentState('b', 'STOPPED');
     w.store.setAgentPeers('a', ['b']);
@@ -423,6 +416,21 @@ describe('a consult', () => {
 });
 
 describe('the limits the environment sets (HB-1619: read by registerRoutes before)', () => {
+  it('reads the current environment on demand and uses a supplied environment in full', () => {
+    try {
+      vi.stubEnv('HATCHABOT_A2A_MAX_CONCURRENT', '2.5');
+      vi.stubEnv('HATCHABOT_A2A_PER_HOUR', '11');
+      vi.stubEnv('HATCHABOT_A2A_TIMEOUT_MS', '45000');
+      vi.stubEnv('HATCHABOT_ASK_TIMEOUT_MS', '12000');
+      expect(consultLimitsFromEnv()).toEqual({ maxConcurrent: 2.5, perHour: 11, timeoutMs: 45_000 });
+      expect(askTimeoutFromEnv()).toBe(12_000);
+      expect(consultLimitsFromEnv({ HATCHABOT_A2A_TIMEOUT_MS: 'Infinity' })).toEqual({ maxConcurrent: 8, perHour: 60, timeoutMs: 120_000 });
+      expect(askTimeoutFromEnv({})).toBe(280_000);
+      vi.stubEnv('HATCHABOT_ASK_TIMEOUT_MS', ' ');
+      expect(askTimeoutFromEnv()).toBe(10_000);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('the guards: their defaults, a value set, and their floors; empty or not a number is the default', () => {
     expect(consultLimitsFromEnv({})).toEqual({ maxConcurrent: 8, perHour: 60, timeoutMs: 120_000 });
     expect(consultLimitsFromEnv({ HATCHABOT_A2A_MAX_CONCURRENT: '3', HATCHABOT_A2A_PER_HOUR: '12', HATCHABOT_A2A_TIMEOUT_MS: '45000' })).toEqual({ maxConcurrent: 3, perHour: 12, timeoutMs: 45_000 });
@@ -510,8 +518,9 @@ describe('the mesh', () => {
     const w = world(), a = w.agent('a'), b = w.agent('b');
     w.agent('outside');
     w.store.setAgentPeers('a', ['outside'], ['outside']);
-    const write = w.store.setAgentPeers.bind(w.store);
-    w.store.setAgentPeers = (id, peers, actions) => {
+    // The mesh writes each member's grants through the grant store (AgentCallStore).
+    const write = w.store.agentCalls.setAgentPeers.bind(w.store.agentCalls);
+    w.store.agentCalls.setAgentPeers = (id, peers, actions) => {
       if (id === 'b') throw new Error('fixture database failure');
       write(id, peers, actions);
     };

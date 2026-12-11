@@ -1,30 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { redeemInvite, createInvite, InviteInvalidError } from '../src/orchestrator/members/invite.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { telegramRefuses } from './support/telegramStandIn.js';
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error('missing');
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 const OWNER = 'user-owner';
 const MEMBER = 'user-member';
 const STRANGER = 'user-stranger';
 
 function world() {
-  const store = new Store(new Database(':memory:'));
+  const fixture = testWorld();
+  const { store } = fixture;
   store.insertHost({
     id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box',
     settings: {}, createdAt: 'now',
@@ -36,15 +21,11 @@ function world() {
   });
   store.insertMembership({ id: 'm1', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active' });
   store.insertMembership({ id: 'm2', agentId: 'a1', userId: MEMBER, role: 'user', status: 'active' });
-  return store;
+  return fixture;
 }
 
-async function app(store: Store) {
-  const f = Fastify();
-  await registerRoutes(f, {
-    store,
-    secrets: new MemSecrets(),
-    providers: new Map([['mock', new MockProvider()]]),
+async function app({ f, register }: ReturnType<typeof testWorld>) {
+  await register({
     channel: { pool: { availableCount: () => 0 } } as any,
     oauthFetch: telegramRefuses, // Telegram, where the routes are handed a fetch for it
   });
@@ -56,14 +37,14 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('accessRole', () => {
   it('grades owner, member, and stranger', () => {
-    const store = world();
+    const { store } = world();
     expect(store.accessRole('a1', OWNER)).toBe('owner');
     expect(store.accessRole('a1', MEMBER)).toBe('user');
     expect(store.accessRole('a1', STRANGER)).toBeUndefined();
   });
 
   it('drops access when a membership is revoked', () => {
-    const store = world();
+    const { store } = world();
     store.revokeMembership('a1', MEMBER);
     expect(store.accessRole('a1', MEMBER)).toBeUndefined();
   });
@@ -71,7 +52,7 @@ describe('accessRole', () => {
 
 describe('listVisibleAgents', () => {
   it('shows members the agents they belong to, and no others', () => {
-    const store = world();
+    const { store } = world();
     store.insertAgent({
       id: 'a2', ownerId: OWNER, name: 'Private', slug: 'private', state: 'RUNNING',
       aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: false,
@@ -120,12 +101,13 @@ describe('route enforcement', () => {
 
 describe('cross-owner isolation (audit regressions)', () => {
   function twoOwners() {
-    const store = world();
+    const fixture = world();
+    const { store } = fixture;
     store.insertAIProfile({
       id: 'p-owner', ownerId: OWNER, name: 'Owner AI', vendor: 'anthropic',
       kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p', createdAt: 'now',
     });
-    return store;
+    return fixture;
   }
 
   it("refuses to create an agent with another owner's AI profile", async () => {
@@ -141,13 +123,14 @@ describe('cross-owner isolation (audit regressions)', () => {
     // The local host is the machine itself — an installation resource. What
     // stays per-account is the AI credential, so a second signed-in account
     // with its own profile must not be stuck at "Setup incomplete".
-    const store = twoOwners();
+    const fixture = twoOwners();
+    const { store } = fixture;
     store.insertAIProfile({
       id: 'p-member', ownerId: MEMBER, name: 'Their AI', vendor: 'anthropic',
       kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/m', createdAt: 'now',
     });
     expect(store.listHosts(MEMBER).map((h) => h.id)).toContain('h1');
-    const f = await app(store);
+    const f = await app(fixture);
     const res = await f.inject({
       method: 'POST', url: '/v1/agents', headers: as(MEMBER),
       payload: { name: 'Their Agent', aiProfileId: 'p-member', hostId: 'h1' },
@@ -160,8 +143,9 @@ describe('cross-owner isolation (audit regressions)', () => {
     // The deliberate Max-sharing path: the owner flips Shared on THEIR
     // profile; other accounts can then run their own agents on it. Spend is
     // shared knowingly, and flipping it back stops new use.
-    const store = twoOwners();
-    const f = await app(store);
+    const fixture = twoOwners();
+    const { store } = fixture;
+    const f = await app(fixture);
 
     const share = await f.inject({
       method: 'PATCH', url: '/v1/ai-profiles/p-owner', headers: as(OWNER),
@@ -204,13 +188,14 @@ describe('cross-owner isolation (audit regressions)', () => {
     // point their own agent at an arbitrary host directory and read it at
     // uid 1000 — the blocklist is owner-blind, so this is gated on host
     // ownership instead.
-    const store = twoOwners();
+    const fixture = twoOwners();
+    const { store } = fixture;
     store.insertAgent({
       id: 'a-member', ownerId: MEMBER, name: 'Theirs', slug: 'theirs', state: 'RUNNING',
       aiProfileId: 'p-owner', hostId: 'h1', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
-    const f = await app(store);
+    const f = await app(fixture);
 
     const inspect = await f.inject({
       method: 'POST', url: '/v1/workspaces/inspect', headers: as(MEMBER),
@@ -234,8 +219,9 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it('lists a curated model set for an anthropic profile, owner-scoped', async () => {
-    const store = twoOwners(); // p-owner is anthropic, owned by OWNER
-    const f = await app(store);
+    const fixture = twoOwners();
+    const { store } = fixture; // p-owner is anthropic, owned by OWNER
+    const f = await app(fixture);
     const res = await f.inject({
       method: 'GET', url: '/v1/ai-profiles/p-owner/available-models', headers: as(OWNER),
     });
@@ -290,8 +276,9 @@ describe('cross-owner isolation (audit regressions)', () => {
     // Copying a subscription token to a second installation is the one
     // legitimate reason to read it back; sharing a source lets another
     // account SPEND it, which must not mean READ it.
-    const store = twoOwners();
-    const f = await app(store);
+    const fixture = twoOwners();
+    const { store } = fixture;
+    const f = await app(fixture);
     const mine = await f.inject({
       method: 'POST', url: '/v1/ai-profiles', headers: as(OWNER),
       payload: { kind: 'api_key', name: 'Mine', vendor: 'anthropic', model: 'claude-opus-4-8', apiKey: 'sk-ant-secret-value' },
@@ -310,8 +297,9 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it('explains itself when a source has nothing stored to copy', async () => {
-    const store = twoOwners();
-    const f = await app(store);
+    const fixture = twoOwners();
+    const { store } = fixture;
+    const f = await app(fixture);
     // A machine-login subscription rides this host's ~/.claude — no secret row.
     store.insertAIProfile({
       id: 'p-machine', ownerId: OWNER, name: 'This Mac', vendor: 'anthropic',
@@ -349,12 +337,13 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it("refuses to point an agent at another owner's AI profile", async () => {
-    const store = twoOwners();
+    const fixture = twoOwners();
+    const { store } = fixture;
     store.insertAIProfile({
       id: 'p-stranger', ownerId: STRANGER, name: 'Theirs', vendor: 'anthropic',
       kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/x', createdAt: 'now',
     });
-    const f = await app(store);
+    const f = await app(fixture);
     const res = await f.inject({
       method: 'PATCH', url: '/v1/agents/a1', headers: as(OWNER),
       payload: { aiProfileId: 'p-stranger' },
@@ -364,8 +353,9 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it('switches to a profile the caller owns', async () => {
-    const store = twoOwners();
-    const f = await app(store);
+    const fixture = twoOwners();
+    const { store } = fixture;
+    const f = await app(fixture);
     const res = await f.inject({
       method: 'PATCH', url: '/v1/agents/a1', headers: as(OWNER),
       payload: { aiProfileId: 'p-owner' },
@@ -375,10 +365,11 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it('scopes CLI tokens per owner across list and revoke', async () => {
-    const store = twoOwners();
+    const fixture = twoOwners();
+    const { store } = fixture;
     const mine = store.createCliToken(OWNER, 'mine');
     store.createCliToken(STRANGER, 'theirs');
-    const f = await app(store);
+    const f = await app(fixture);
 
     const list = await f.inject({ method: 'GET', url: '/v1/cli-tokens', headers: as(OWNER) });
     expect(list.json()).toHaveLength(1);
@@ -395,9 +386,10 @@ describe('cross-owner isolation (audit regressions)', () => {
   });
 
   it('never returns the gateway token from mutation responses', async () => {
-    const store = twoOwners();
+    const fixture = twoOwners();
+    const { store } = fixture;
     store.ensureGatewayAccess('a1');
-    const f = await app(store);
+    const f = await app(fixture);
     const res = await f.inject({
       method: 'PATCH', url: '/v1/agents/a1', headers: as(OWNER), payload: { name: 'Renamed' },
     });
@@ -409,7 +401,7 @@ describe('cross-owner isolation (audit regressions)', () => {
 
 describe('full invite binding', () => {
   it('keys the membership to the account when one is supplied', () => {
-    const store = world();
+    const { store } = world();
     const { code } = createInvite(store, 'a1', OWNER);
     const joined = redeemInvite(store, code, 'Gran', 'user-gran');
     expect(joined.membershipUserId).toBe('user-gran');
@@ -418,7 +410,7 @@ describe('full invite binding', () => {
   });
 
   it('falls back to an opaque member id for a Telegram-only join', () => {
-    const store = world();
+    const { store } = world();
     const { code } = createInvite(store, 'a1', OWNER);
     const joined = redeemInvite(store, code, 'Gran');
     expect(joined.membershipUserId).toMatch(/^member-/);
@@ -427,7 +419,7 @@ describe('full invite binding', () => {
   });
 
   it('refuses to re-add an account that is already a member', () => {
-    const store = world();
+    const { store } = world();
     const { code } = createInvite(store, 'a1', OWNER);
     expect(() => redeemInvite(store, code, 'Dup', MEMBER)).toThrow(InviteInvalidError);
   });

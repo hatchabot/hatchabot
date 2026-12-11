@@ -120,22 +120,58 @@ ci_passed() {
   # The run for the push to main, as promote.sh reads it: a pull request's run
   # on the same commit tested it merged onto whatever its base was then.
   command -v gh >/dev/null 2>&1 || die "Can't check CI: the gh command is not installed."
-  ci() { gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --branch main --limit 1 --json databaseId,status,conclusion -q '.[] | "\(.databaseId) \(.status) \(.conclusion)"'; }
-  RUN="$(ci)" || die "Could not ask GitHub about CI for ${SHA:0:9}."
+  local RUN ID ST CONCLUSION APPEAR_END WAIT_END appear=${HATCHABOT_CI_APPEAR_SECS:-180}
+  APPEAR_END=$(( $(date +%s) + appear ))
+  read_ci() {
+    local deadline="$1" left head rc=0
+    left=$(( deadline - $(date +%s) ))
+    [ "$left" -gt 0 ] || return 1
+    # Node is available on both release hosts. Bound the whole gh command,
+    # including its network requests, even on machines without GNU timeout.
+    RUN="$(node -e '
+      const {spawnSync} = require("node:child_process");
+      const [seconds, ...args] = process.argv.slice(1);
+      const run = spawnSync("gh", args, {stdio: "inherit", timeout: Number(seconds) * 1000, killSignal: "SIGKILL"});
+      process.exit(run.error?.code === "ETIMEDOUT" ? 124 : (run.status ?? 1));
+    ' "$left" run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --branch main --limit 1 \
+      --json databaseId,headSha,status,conclusion --jq 'if length == 0 then "missing" else .[0] | "\(.databaseId) \(.headSha) \(.status) \(.conclusion // "")" end')" || rc=$?
+    [ "$rc" != 124 ] && [ "$(date +%s)" -le "$deadline" ] || return 1
+    [ "$rc" = 0 ] || die "Could not ask GitHub about CI for ${SHA:0:9}."
+    [ "$RUN" != missing ] || return 0
+    read -r ID head ST CONCLUSION <<< "$RUN"
+    # A missing run is an empty list. An empty or unusable answer cannot
+    # vouch for this commit, including when it arrives on a later poll.
+    if [[ ! "$ID" =~ ^[0-9]+$ || "$head" != "$SHA" ]]; then
+      die "Could not verify GitHub's CI answer for ${SHA:0:9}."
+    fi
+    case "$ST" in
+      queued|in_progress|pending|waiting|requested) ;;
+      completed) [ -n "$CONCLUSION" ] || die "GitHub returned no CI conclusion for ${SHA:0:9}." ;;
+      *) die "Could not verify GitHub's CI answer for ${SHA:0:9} (unknown status)." ;;
+    esac
+  }
+  # Both waits have a deadline. The last sleep may be shorter than a
+  # normal poll, and the API request itself can take the answer past it.
+  poll_ci() {
+    local deadline="$1" interval="$2" remaining
+    remaining=$(( deadline - $(date +%s) ))
+    [ "$remaining" -gt 0 ] || return 1
+    sleep "$(awk -v poll="$interval" -v left="$remaining" 'BEGIN { print (poll < left ? poll : left) }')" || die "Could not wait for CI."
+    read_ci "$deadline"
+  }
+  appearance_timeout() { die "No CI run for the push to main of ${SHA:0:9} was confirmed within $appear seconds."; }
+  read_ci "$APPEAR_END" || appearance_timeout
   # Right after a pull request merges, GitHub takes a few seconds to list the
   # push's run (the first v2.159.1 release stopped here, 2026-10-10): with
   # --wait-ci, give it up to HATCHABOT_CI_APPEAR_SECS (180) to appear.
-  if [ -z "$RUN" ] && [ "$WAIT" = 1 ]; then
+  if [ "$RUN" = missing ] && [ "$WAIT" = 1 ]; then
     say "No CI run listed yet for ${SHA:0:9} — waiting for it to appear…"
-    APPEAR_END=$(( $(date +%s) + ${HATCHABOT_CI_APPEAR_SECS:-180} ))
-    while [ -z "$RUN" ] && [ "$(date +%s)" -lt "$APPEAR_END" ]; do
-      sleep "${HATCHABOT_DISPATCH_POLL:-10}"
-      RUN="$(ci)" || die "Could not ask GitHub about CI for ${SHA:0:9}."
+    while [ "$RUN" = missing ]; do
+      poll_ci "$APPEAR_END" "${HATCHABOT_DISPATCH_POLL:-10}" || appearance_timeout
     done
   fi
-  [ -n "$RUN" ] || die "No CI run for the push to main of ${SHA:0:9} — has it landed on main?"
-  ID="${RUN%% *}"; ST="${RUN#* }"
-  if [ "${ST%% *}" != completed ]; then
+  [ "$RUN" != missing ] || die "No CI run for the push to main of ${SHA:0:9} — has it landed on main?"
+  if [ "$ST" != completed ]; then
     [ "$WAIT" = 1 ] || die "CI for ${SHA:0:9} is still running: https://github.com/$REPO/actions/runs/$ID — release once it has passed."
     say "CI for ${SHA:0:9} is still running — waiting for it…"
     # Polled through the same listing, not `gh run watch`: that reads the
@@ -143,15 +179,13 @@ ci_passed() {
     # it exited 1 and every run still going read as "CI failed" (v2.166.0 and
     # v2.166.1, 2026-10-23/24).
     WAIT_END=$(( $(date +%s) + ${HATCHABOT_CI_WAIT_SECS:-2700} ))
-    while [ "${ST%% *}" != completed ]; do
-      [ "$(date +%s)" -lt "$WAIT_END" ] || die "CI for ${SHA:0:9} is still running after $(( ${HATCHABOT_CI_WAIT_SECS:-2700} / 60 )) min: https://github.com/$REPO/actions/runs/$ID — release once it has passed."
-      sleep "${HATCHABOT_DISPATCH_POLL:-20}"
-      RUN="$(ci)" || die "Could not ask GitHub about CI for ${SHA:0:9}."
-      [ -n "$RUN" ] || die "CI run $ID for ${SHA:0:9} is no longer listed: https://github.com/$REPO/actions/runs/$ID"
-      ID="${RUN%% *}"; ST="${RUN#* }"
+    while [ "$ST" != completed ]; do
+      poll_ci "$WAIT_END" "${HATCHABOT_DISPATCH_POLL:-20}" \
+        || die "No CI completion for ${SHA:0:9} was confirmed within ${HATCHABOT_CI_WAIT_SECS:-2700} seconds: https://github.com/$REPO/actions/runs/$ID — release once it has passed."
+      [ "$RUN" != missing ] || die "CI run $ID for ${SHA:0:9} is no longer listed: https://github.com/$REPO/actions/runs/$ID"
     done
   fi
-  [ "$ST" = "completed success" ] || die "CI failed on ${SHA:0:9} (${ST#completed }): https://github.com/$REPO/actions/runs/$ID"
+  [ "$CONCLUSION" = success ] || die "CI failed on ${SHA:0:9} ($CONCLUSION): https://github.com/$REPO/actions/runs/$ID"
 }
 
 if [ "$TAGGED" = 1 ]; then

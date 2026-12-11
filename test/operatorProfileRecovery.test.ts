@@ -1,13 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { busyWaiters, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
-import { as, makeWorld, seedRunningAgent, viaGlobalFetch, type World } from './support/world.js';
+import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { telegramRefuses } from './support/telegramStandIn.js';
 
 /** HB-1408: the real profile route and docs-sync worker, with fake runtime files. */
@@ -75,9 +73,10 @@ async function reopen(w: World): Promise<World> {
   const path = join(folder, 'store.db');
   await w.db!.backup(path);
   w.db!.close();
-  const db = new Database(path), store = new Store(db), f = Fastify();
-  const routes = await registerRoutes(f, { store, secrets: w.secrets, providers: w.providers, channel: w.channel,
-    oauthFetch: w.oauthFetch, pushFetch: telegramRefuses, peerFetch: viaGlobalFetch });
+  const db = new Database(path);
+  const { store, f, register } = testWorld({ db, machine: w });
+  const routes = await register({
+    oauthFetch: w.oauthFetch, pushFetch: telegramRefuses, peerFetch: w.peerFetch });
   const next = { ...w, db, store, f, routes };
   worlds.push(next);
   return next;

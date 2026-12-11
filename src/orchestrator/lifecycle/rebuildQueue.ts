@@ -1,3 +1,6 @@
+import { envSettings } from '../../config/envCatalog.js';
+export { MAX_REBUILD_CONCURRENCY } from '../../config/envCatalog.js';
+import { trackedWork } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -6,11 +9,12 @@ import type { Store } from '../../store/store.js';
 import { coalescer, semaphore, underWay } from '../../util/queues.js';
 import { AgentBusyError, isBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
-import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { rebuildAgent } from '../provisioning/rebuild.js';
 import { renderRefusalOf } from '../coordination/renderRefusals.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import type { OpsDoor } from '../../ops/opsServer.js';
 import { contextStats } from '../memory/transcript.js';
 
 /**
@@ -32,9 +36,17 @@ import { contextStats } from '../memory/transcript.js';
  * through `kickRebuild`'s `resume`), and a change for the next start is on the
  * agent's record (`rebuildOnStart`).
  */
+interface RebuildOptions {
+  checkpoint?: boolean;
+  recoverOn?: string;
+  resume?: { opId: string; was: Agent };
+  /** Start accepts its budget override in the same transaction as the new operation. */
+  acceptStart?: () => boolean;
+}
+
 export interface RebuildQueue {
   /** Start setup in the background, unless one or a rebuild is in flight for the agent. */
-  kickProvision(agentId: string, opts?: { webOnlyIfNoBot?: boolean; queuedSince?: number }): void;
+  kickProvision(agentId: string, opts?: { webOnlyIfNoBot?: boolean; queuedSince?: number; queuedOperationId?: string }): void;
   /** Setup for an answered bot-token step: now, or once what holds the agent lets go. */
   provisionWhenFree(agentId: string, since?: number): void;
   /**
@@ -53,7 +65,7 @@ export interface RebuildQueue {
    * operation, so a rebuild a restart puts back in the queue is followed by
    * it too (operationsResume.ts requeueRebuild, HB-0832).
    */
-  kickRebuild(agentId: string, opts?: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } }): boolean;
+  kickRebuild(agentId: string, opts?: RebuildOptions): boolean;
   /** A rebuild after a bot handover: now, or after the one in flight. */
   rebuildAfterHandover(agentId: string): boolean;
   /** Keep a change for the agent's next start or wake, which is then a rebuild. Returns the stamp. */
@@ -81,6 +93,8 @@ export interface RebuildQueue {
 /** What the queue needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface RebuildQueueDeps {
   store: Store;
+  /** Who records a setup's and a rebuild's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -90,6 +104,8 @@ export interface RebuildQueueDeps {
   channel: ChannelProvisioner;
   /** The memory search service for a build, read at each build. */
   embedder: () => ProvisionDeps['embedder'];
+  /** The management agents' door, for a build of one (the process's listener, src/ops/opsServer.ts). */
+  opsDoor: OpsDoor;
   /** A new agent "from a repo": its app goes in once its setup has it running. */
   runPendingApp: (agentId: string) => Promise<void>;
   /** The chat ids a Telegram bot has already seen, so the owner's claim waits for a new one. */
@@ -102,17 +118,12 @@ export interface RebuildQueueDeps {
   logError: (detail: Record<string, unknown>, msg: string) => void;
 }
 
-/** Rebuilds at once: 1–12; the default 6 fits an ordinary machine. */
-export const MAX_REBUILD_CONCURRENCY = 12;
-export function clampConcurrency(raw: string | undefined): number {
-  const n = Math.floor(Number(raw));
-  return Number.isFinite(n) && n >= 1 ? Math.min(MAX_REBUILD_CONCURRENCY, n) : 6;
-}
 
 export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
-  const { store, secrets, providerFor, trace, runPendingApp, priorChatIdsOf, deleting, browsersNow, logError } = deps;
+  const { store, operations, secrets, providerFor, trace, runPendingApp, priorChatIdsOf, deleting, browsersNow, logError } = deps;
   /** The waits of a setup behind another holder (provisionWhenFree), which `stop()` ends. */
   const setupWaits = new Set<ReturnType<typeof setTimeout>>();
+  let stopped = false;
   const waitAWhile = (ms: number) => new Promise<void>((r) => {
     const t = setTimeout(() => { setupWaits.delete(t); r(); }, ms);
     t.unref();
@@ -132,23 +143,26 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   /** How long setup for an answered step waits for another holder of the agent to let go. */
   const SETUP_WAITS_FOR_BUSY_MS = 30 * 60_000;
   /** `queuedSince`: when setup for an answered step was first asked for (provisionWhenFree). */
-  const kickProvision = (agentId: string, opts: { webOnlyIfNoBot?: boolean; queuedSince?: number } = {}): void => {
-    if (inflight.has(agentId)) return;
+  const kickProvision = (agentId: string, opts: { webOnlyIfNoBot?: boolean; queuedSince?: number; queuedOperationId?: string } = {}): void => {
+    if (stopped || inflight.has(agentId)) return;
     // On the record, not only for this run: a Retry after a failed setup makes
     // the same promise the first attempt did (HB-0415).
     if (opts.webOnlyIfNoBot) store.setAgentWebOnlyIfNoBot(agentId, true);
-    void inflight.run(agentId, (current) => (async () => {
+    void inflight.run(agentId, (current) => trackedWork(async () => {
       const agent = store.getAgent(agentId);
       if (!agent) return;
-      const provider = providerFor(agent.hostId);
       const log = trace(agentId);
       // On disk (operations.ts): a restart in the middle is settled by
       // reconcile's rules on purpose, with the outcome on this record.
-      const op = beginOperation(store, 'provision', agentId, { from: agent.state, hostId: agent.hostId });
+      const op = opts.queuedOperationId ? handleFor(operations, opts.queuedOperationId)
+        : beginOperation(operations, 'provision', agentId, { from: agent.state, hostId: agent.hostId });
+      if (opts.queuedOperationId) op.start();
+      let provider: RuntimeProvider;
       let result: Awaited<ReturnType<typeof runProvisionSteps>>;
       try {
+        provider = providerFor(agent.hostId);
         result = await runProvisionSteps(
-          { store, secrets, provider, channel: deps.channel, log, embedder: deps.embedder(), webOnlyIfNoBot: store.getAgent(agentId)?.webOnlyIfNoBot },
+          { store, operations, secrets, provider, channel: deps.channel, log, embedder: deps.embedder(), opsDoor: deps.opsDoor, webOnlyIfNoBot: store.getAgent(agentId)?.webOnlyIfNoBot },
           agentId,
         );
       } catch (err) {
@@ -181,7 +195,9 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       // from an earlier agent (createAgentRecord): they're in allowFrom
       // already, so there is no pairing request to watch for.
       // A new agent "from a repo": its app goes in now that it runs.
-      if (result.agent.state === 'RUNNING') void runPendingApp(agentId);
+      if (result.agent.state === 'RUNNING') {
+        void trackedWork(() => runPendingApp(agentId)).catch((err) => logError({ err, agentId }, 'app install failed'));
+      }
       const channelRow = store.getChannelForAgent(agentId);
       const ownerBound = store
         .listMemberships(agentId)
@@ -201,7 +217,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
           },
         ).catch((err) => logError({ err, agentId }, 'owner claim failed'));
       }
-    })()
+    })
       .catch((err) => logError({ err, agentId }, 'provision task failed'))
       // Let go in the same step as its end, before those waiting on it wake.
       .finally(() => { if (current()) inflight.forget(agentId); }));
@@ -213,6 +229,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
    * step stays answered (`received`) until setup takes the answer up.
    */
   const provisionWhenFree = (agentId: string, since = Date.now()): void => {
+    if (stopped) return;
     // A delete under way (it marks itself before it waits for a setup), the
     // agent gone, or the answer taken up already: nothing is started.
     const a = store.getAgent(agentId);
@@ -248,10 +265,10 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   // minute, so the cap decides how long "Rebuild all" takes. A rebuild that
   // CHECKPOINTS first makes an AI call on the agent's source, and running many
   // at once rate-limits that source (13 of 15 failed once) — so those stay few.
-  const REBUILD_CONCURRENCY = clampConcurrency(process.env.HATCHABOT_REBUILD_CONCURRENCY);
+  const REBUILD_CONCURRENCY = envSettings.rebuildConcurrency.read();
   const CHECKPOINT_CONCURRENCY = Math.max(1, Math.min(
     REBUILD_CONCURRENCY,
-    Math.floor(Number(process.env.HATCHABOT_CHECKPOINT_CONCURRENCY) || 2),
+    envSettings.checkpointConcurrency.read(),
   ));
   // Resizable: the owner sets "rebuild at once" in Settings while rebuilds
   // may be queued (the owner, 2026-09-24 — six agents moving to 2026.9 at once
@@ -285,8 +302,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
    * boot (resumeOperations); `was` is the agent as it was when it was asked
    * for, so staleRebuild judges it as before.
    */
-  const kickRebuild = (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } } = {}): boolean => {
-    if (inflight.has(agentId)) return false;
+  const kickRebuild = (agentId: string, opts: RebuildOptions = {}): boolean => {
+    if (stopped || inflight.has(agentId)) return false;
     const now0 = store.getAgent(agentId);
     const agent = opts.resume ? { ...now0!, ...opts.resume.was } as Agent : now0;
     if (!now0 || !agent?.runtimeRef) return false;
@@ -302,20 +319,26 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     // at boot, judged by staleRebuild then as now. Its own steps are never
     // refused by it: a rebuild in this process is guarded in memory, as before.
     let op: OpHandle;
+    let previousBoot: string | undefined;
     if (opts.resume) {
-      op = handleFor(store, opts.resume.opId);
+      op = handleFor(operations, opts.resume.opId);
+      previousBoot = op.get().bootId;
       store.updateOperation(op.id, { status: 'queued', bootId: currentBootId() });
     } else {
-      op = beginOperation(store, 'rebuild', agentId, {
+      const enqueue = () => beginOperation(operations, 'rebuild', agentId, {
         checkpoint: !!opts.checkpoint,
         was: { state: agent.state, hostId: agent.hostId, runtimeRef: agent.runtimeRef, migratedTo: agent.migratedTo ?? null },
         ...(opts.recoverOn ? { recoverOn: opts.recoverOn } : {}),
       }, { queued: true });
+      const accept = opts.acceptStart;
+      const queuedOp = accept ? store.transact(() => accept() ? enqueue() : undefined, 'immediate') : enqueue();
+      if (!queuedOp) return false;
+      op = queuedOp;
     }
     // Its own place in the queue, let go of at its turn, or however it ends before.
     const queued = rebuildQueued.enter(agentId);
     const run = { calledOff: false };
-    const task = (async () => {
+    const task = async () => {
       // The checkpoint slot first, then the rebuild slot, and the checkpoint
       // slot goes back as soon as the checkpoint turn ends: holding both for
       // the whole rebuild left rebuild slots idle behind two checkpoints
@@ -327,12 +350,19 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       queued();
       try {
         const now = store.getAgent(agentId);
-        const stale = staleRebuild(agent, now, op.id, run);
+        if (previousBoot !== undefined && store.agentHold(agentId, 'budget-pause') !== undefined) {
+          // No rebuild step ran. Leave it queued for retry and let reconcile
+          // observe the stop that budget recovery is waiting for.
+          store.updateOperation(op.id, { bootId: previousBoot });
+          return;
+        }
+        const budgetStopped = opts.resume && now?.state === 'STOPPED' && store.openBudgetPauses(agentId).some(p => p.kind === 'pause');
+        const stale = staleRebuild(agent, now, op.id, run) ?? (budgetStopped ? 'paused by its budget' : undefined);
         if (stale) {
           trace(agentId)('rebuild.skipped', { why: stale });
           // Stopped or put to sleep while it waited: what it was to carry is
           // not lost, its next start does it (HB-0411).
-          if (stoppedWhileQueued(agent, now)) oweRebuild(agentId);
+          if (budgetStopped || stoppedWhileQueued(agent, now)) oweRebuild(agentId);
           op.rolledBack(`Not rebuilt: ${stale}.`);
           return;
         }
@@ -341,8 +371,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         try {
           rebuilt = await rebuildAgent(
             {
-              store, secrets, provider: providerFor(now!.hostId), channel: deps.channel,
-              log: trace(agentId), checkpointMemory: opts.checkpoint, afterCheckpoint: releaseCheckpoint, embedder: deps.embedder(),
+              store, operations, secrets, provider: providerFor(now!.hostId), channel: deps.channel,
+              log: trace(agentId), checkpointMemory: opts.checkpoint, afterCheckpoint: releaseCheckpoint, embedder: deps.embedder(), opsDoor: deps.opsDoor,
             },
             agentId,
           );
@@ -358,8 +388,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         releaseCheckpoint();
         rebuildGate.release();
       }
-    })();
-    void inflight.run(agentId, (current) => task
+    };
+    void inflight.run(agentId, (current) => trackedWork(() => task()
       .then(() => checkContextAfterRebuild(agentId, startedAt))
       // A rebuilt agent has a new network namespace: its browser follows it.
       .then(() => { if (store.getAgent(agentId)?.browser) void browsersNow(agentId); })
@@ -370,7 +400,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         // However it ended (a throw before its turn), the record is not left queued.
         const row = store.getOperation(op.id);
         if (row && (row.status === 'queued' || row.status === 'running') && row.bootId === currentBootId()) op.fail('The rebuild did not run.');
-      }), run);
+      })), run);
     return true;
   };
 
@@ -398,7 +428,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     const before = Date.parse(store.getAgent(agentId)?.rebuildOnStart ?? '') || 0;
     const at = new Date(Math.max(Date.now(), before + 1)).toISOString();
     store.setRebuildOnStart(agentId, at);
-    log('rebuild.owed', {});
+    store.afterCommit(() => log('rebuild.owed', {}));
     return at;
   };
   /**
@@ -445,6 +475,13 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   };
 
   const resumeAnsweredSteps = async (): Promise<void> => {
+    // An accepted share whose setup had not started yet. Reuse the request
+    // so its first run gets the same completion hooks as a live Accept.
+    for (const op of store.operationsWithStatus(['queued'])) {
+      if (op.kind !== 'provision' || op.bootId === currentBootId() || !op.agentId) continue;
+      if (store.getAgent(op.agentId)?.state === 'PROVISIONING') kickProvision(op.agentId, { queuedOperationId: op.id });
+      else handleFor(operations, op.id).rolledBack('The agent no longer needs its queued setup.');
+    }
     for (const a of store.listAllActiveAgents()) {
       if (a.state !== 'PROVISIONING' || !a.pendingAction?.received) continue;
       // A token answer whose token was never held (the restart came in the
@@ -464,6 +501,6 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     atOnce: () => rebuildGate.limit,
     counts: () => ({ queued: rebuildQueued.size, running: inflight.size }),
     setAtOnce: (n) => { rebuildGate.setLimit(n); },
-    stop: () => { for (const t of setupWaits) clearTimeout(t); setupWaits.clear(); },
+    stop: () => { stopped = true; for (const t of setupWaits) clearTimeout(t); setupWaits.clear(); },
   };
 }

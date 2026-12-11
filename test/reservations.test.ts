@@ -5,7 +5,7 @@ import { AgentBusyError, forgetReservation, freeWithin, heldFor, isReserved, PUR
 import { isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { workspacePath } from '../src/orchestrator/files/snapshots.js';
-import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { as, crashWorld, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 import { until } from './helpers/until.js';
 
 /**
@@ -243,7 +243,7 @@ describe('a reservation held when the process ends', () => {
     w.f.inject({ method, url, headers: as(), ...(payload !== undefined ? { payload: payload as object } : {}) });
   /** The world after a restart: the old app's request never answers, so it is left as it is rather than closed. */
   const restart = async (w: World, id: string): Promise<World> => {
-    const next = await restartWorld({ ...w, f: { close: async () => undefined } as never });
+    const next = await crashWorld(w);
     closers.push(() => next.f.close());
     expect(heldFor(id)).toBeDefined(); // the old process's, until it is gone with it
     forgetReservation(id);

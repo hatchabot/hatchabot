@@ -1,8 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { _resetLoginThrottle, authIsEnabled, authModeFromEnv, bindHostFor, noSignInRefusal, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle, authIsEnabled, authModeFromEnv, bindHostFor, noSignInRefusal } from '../src/api/signIn/auth.js';
 import { hashPassword, verifyPassword } from '../src/api/signIn/accountsAuth.js';
+import { loopbackTrust, type LoopbackTrust } from '../src/api/signIn/signInGuards.js';
+import type { LoopbackPeers } from '../src/providers/provider.js';
+import { AppShutdown } from '../src/util/appShutdown.js';
 import { principalOf } from '../src/api/principal.js';
 import { Store } from '../src/store/store.js';
 
@@ -10,7 +14,7 @@ const SECRET = Buffer.alloc(32, 9);
 
 async function app(store = new Store(new Database(':memory:'))) {
   const f = Fastify();
-  await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
   f.get('/v1/whoami', async (req) => principalOf(req));
   return { f, store };
 }
@@ -53,7 +57,7 @@ describe('HATCHABOT_AUTH=accounts', () => {
     const seen: unknown[] = [];
     const f = Fastify();
     try {
-      await registerAuth(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: (principal) => seen.push(principal) });
+      await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: (principal) => seen.push(principal) });
       expect((await signIn(f, 'recipient@example.com', 'made-up-password')).statusCode).toBe(200);
       expect(seen).toContainEqual({ ownerId: 'acct-example', via: 'password' });
       expect(seen.some((p: any) => p.email)).toBe(false);
@@ -321,21 +325,11 @@ describe('the whole server boots in accounts mode', () => {
   // unit tests above register auth ALONE, so nothing caught it until a real
   // install died on boot. This boots both halves together, as index.ts does.
   it('registers auth and every route together without a collision', async () => {
-    const { registerRoutes } = await import('../src/api/routes.js');
-    const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const store = new Store(new Database(':memory:'));
-    const f = Fastify();
-    const secrets = {
-      map: new Map<string, string>(),
-      async put(ref: string, v: string) { this.map.set(ref, v); },
-      async get(ref: string) { const v = this.map.get(ref); if (v === undefined) throw new Error(ref); return v; },
-      async delete(ref: string) { this.map.delete(ref); },
-    };
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
-    await registerRoutes(f, {
-      store,
-      secrets: secrets as never,
-      providers: new Map([['mock', new MockProvider()]]),
+    const { testWorld } = await import('./helpers/testWorld.js');
+    const { store, f, register } = testWorld();
+    const signIn = await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
+    await register({
+      ...signIn,
       channel: { pool: { availableCount: () => 0 } } as never,
       authMode: 'accounts',
     });
@@ -400,7 +394,7 @@ describe('first-run bootstrap is not open to the network', () => {
   it('refuses a remote bootstrap without the setup code', async () => {
     const f = Fastify({ trustProxy: true });
     const store = new Store(new Database(':memory:'));
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     const res = await f.inject({
       method: 'POST', url: '/v1/local-accounts/bootstrap', headers: remote,
       payload: { username: 'stranger', password: 'password123' },
@@ -414,7 +408,7 @@ describe('first-run bootstrap is not open to the network', () => {
     const { setupCode } = await import('../src/api/signIn/accountsAuth.js');
     const f = Fastify({ trustProxy: true });
     const store = new Store(new Database(':memory:'));
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     const withCode = await f.inject({
       method: 'POST', url: '/v1/local-accounts/bootstrap', headers: remote,
       payload: { username: 'robin', password: 'correct-horse', setupCode: setupCode() },
@@ -443,7 +437,7 @@ describe('first-run bootstrap is not open to the network', () => {
   it('stops answering setup-code guesses after a few wrong ones', async () => {
     const f = Fastify({ trustProxy: true });
     const store = new Store(new Database(':memory:'));
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     const guess = (setupCode: string) => f.inject({
       method: 'POST', url: '/v1/local-accounts/bootstrap', headers: remote,
       payload: { username: 'stranger', password: 'password123', setupCode },
@@ -471,6 +465,32 @@ describe('removing an account revokes it everywhere', () => {
     expect((await f.inject({ method: 'DELETE', url: `/v1/local-accounts/${partner.id}`, headers: { cookie } })).statusCode).toBe(200);
     // The row is gone AND the token no longer resolves to an owner.
     expect(store.ownerForCliToken(token.token)).toBeUndefined();
+  });
+
+  it("takes the person's drafts, preferences, dismissals and proposals with it, and leaves the host owner's (HB-1742)", async () => {
+    const { f, store } = await app();
+    const first = await bootstrap(f);
+    const cookie = cookieOf(first);
+    await f.inject({ method: 'POST', url: '/v1/local-accounts', headers: { cookie }, payload: { username: 'partner', password: 'their-password' } });
+    const roster = (await f.inject({ method: 'GET', url: '/v1/local-accounts', headers: { cookie } })).json() as Array<{ id: string; hostOwner: boolean }>;
+    const host = roster.find((a) => a.hostOwner)!;
+    const partner = roster.find((a) => !a.hostOwner)!;
+    for (const { id } of [host, partner]) {
+      store.addProblemReport({ id: `draft-${id}`, ownerId: id, by: 'person', title: 'Made-up report', body: 'Made up for a test.', createdAt: '2026-12-01T08:00:00.000Z' });
+      store.setOwnerPref(id, 'ownBotsOnly', '1');
+      store.dismissRecommendation(id, 'right-size:meals', 'made-up-fingerprint', '2026-12-01T08:00:00.000Z');
+      store.putMgmtProposal({ id: `card-${id}`, ownerId: id, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
+    }
+
+    expect((await f.inject({ method: 'DELETE', url: `/v1/local-accounts/${partner.id}`, headers: { cookie } })).statusCode).toBe(200);
+    expect(store.listProblemReports(partner.id)).toEqual([]);
+    expect(store.getOwnerPref(partner.id, 'ownBotsOnly')).toBeUndefined();
+    expect(store.recommendationDismissals(partner.id).size).toBe(0);
+    expect(store.getMgmtProposal(`card-${partner.id}`)).toBeUndefined();
+    expect(store.listProblemReports(host.id)).toHaveLength(1);
+    expect(store.getOwnerPref(host.id, 'ownBotsOnly')).toBe('1');
+    expect(store.recommendationDismissals(host.id).size).toBe(1);
+    expect(store.getMgmtProposal<{ ownerId: string }>(`card-${host.id}`)?.ownerId).toBe(host.id);
   });
 
   it('refuses while the account still owns an AI source', async () => {
@@ -601,7 +621,7 @@ describe('local accounts alongside Google sign-in', () => {
       const store = new Store(new Database(':memory:'));
       const f = Fastify();
       // A verifier that rejects everything: this test is about the LOCAL half.
-      await registerAuth(f, {
+      await registerInstallSignIn(f, {
         secret: SECRET, mode: 'identity', store,
         verifier: { verify: async () => { throw new Error('no google here'); } } as never,
       });
@@ -819,6 +839,156 @@ describe('sign-in off where agents arrive on loopback (HB-0238)', () => {
   });
 });
 
+/**
+ * The boot's loopbackIsRemote (index.ts) while Docker has not answered:
+ * Docker Desktop on Linux started after Hatchabot, or a daemon still
+ * starting. Asked once, it used to be read as neither for the whole run, and
+ * a container's request on loopback could create the first account without
+ * the setup code (HB-1720).
+ */
+describe('a loopback peer before Docker answers (HB-1720)', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  /** This machine's Docker as its runtime's `loopbackPeers` reads it: not answering until `up`. */
+  function docker(peers: LoopbackPeers) {
+    const d = {
+      up: false, asks: 0,
+      ask: async () => { d.asks++; if (!d.up) throw new Error('docker did not answer whether it is rootless or Docker Desktop: Cannot connect to the Docker daemon'); return peers; },
+    };
+    return d;
+  }
+  async function signInOn(trust: LoopbackTrust) {
+    const f = Fastify();
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store: new Store(new Database(':memory:')), loopbackIsRemote: trust.remote });
+    return f;
+  }
+
+  it('is not this machine until Docker has said, and is once it says neither (root Docker)', async () => {
+    const d = docker({ rootless: false, desktop: false });
+    const logged: unknown[] = [];
+    // One setting does not answer for the other: HATCHABOT_DOCKER_DESKTOP=0 alone still asks whether it is rootless.
+    const trust = loopbackTrust({ HATCHABOT_DOCKER_DESKTOP: '0' }, d.ask, (m, detail) => logged.push([m, detail]));
+    const f = await signInOn(trust);
+    expect(trust.remote()).toBe(true); // before the boot has asked
+    expect(await trust.read()).toBe(false);
+    expect(trust.lastError()).toMatch(/did not answer/);
+    expect(trust.known()).toBe(false);
+    expect(trust.remote()).toBe(true);
+    const refused = await bootstrap(f);
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().error).toMatch(/setup code/);
+    d.up = true;
+    expect(await trust.read()).toBe(true);
+    expect(trust.remote()).toBe(false);
+    expect((await bootstrap(f)).statusCode).toBe(201);
+    expect(logged).toEqual([['signin.loopback_known', { rootless: false, desktop: false, remote: false }]]);
+    // Known: not asked again.
+    expect(await trust.read()).toBe(true);
+    expect(d.asks).toBe(2);
+  });
+
+  it.each([
+    ['Docker Desktop', { rootless: false, desktop: true }, { HATCHABOT_DOCKER_DESKTOP: '1' }],
+    ['rootless Docker', { rootless: true, desktop: false }, { HATCHABOT_CONTAINERS_ON_LOOPBACK: '1' }],
+  ] as const)('is not this machine before %s answers, nor after, which is written into the settings', async (_kind, peers, written) => {
+    const d = docker(peers);
+    const env: NodeJS.ProcessEnv = {};
+    const trust = loopbackTrust(env, d.ask, () => {});
+    const f = await signInOn(trust);
+    expect(await trust.read()).toBe(false);
+    expect((await bootstrap(f)).statusCode).toBe(403);
+    d.up = true;
+    expect(await trust.read()).toBe(true);
+    // The ops door reads its loopback allowance from the same settings (opsServer.ts loopbackDoorman).
+    expect(env).toEqual(written);
+    expect(trust.remote()).toBe(true);
+    const refused = await bootstrap(f);
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().error).toMatch(/setup code/);
+  });
+
+  it('asks nothing when the settings say both or there is no Docker to ask, and is known only once read', async () => {
+    const d = docker({ rootless: true, desktop: true });
+    d.up = true;
+    const said = loopbackTrust({ HATCHABOT_CONTAINERS_ON_LOOPBACK: '0', HATCHABOT_DOCKER_DESKTOP: '0' }, d.ask, () => {});
+    expect(said.remote()).toBe(true);
+    expect(await said.read()).toBe(true);
+    expect(said.remote()).toBe(false);
+    const none = loopbackTrust({ HATCHABOT_DOCKER_DESKTOP: '0' }, undefined, () => {});
+    expect(none.remote()).toBe(true);
+    expect(await none.read()).toBe(true);
+    expect(none.remote()).toBe(false);
+    expect(d.asks).toBe(0);
+  });
+
+  it('waits for nothing when a setting already makes loopback remote, which nothing Docker says can change', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    for (const env of [{ HATCHABOT_CONTAINERS_ON_LOOPBACK: '1' }, { HATCHABOT_DOCKER_DESKTOP: '1' }]) {
+      const d = docker({ rootless: false, desktop: false });
+      const logged: unknown[] = [];
+      const trust = loopbackTrust({ ...env }, d.ask, (m) => logged.push(m));
+      expect(await trust.read()).toBe(false); // the boot's, asked for the other setting
+      expect(trust.known()).toBe(false);
+      expect(trust.settled()).toBe(true);
+      expect(trust.remote()).toBe(true);
+      const owner = new AppShutdown(() => {});
+      const sleep = vi.spyOn(owner, 'sleep');
+      const waiting = trust.readUntilKnown(owner, { holding: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(await waiting).toBe(true);
+      expect(d.asks).toBe(1);
+      expect(logged).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it('is asked again after 1 s, then twice as long each time up to 10 s apart, until it answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const d = docker({ rootless: false, desktop: false });
+    const logged: unknown[] = [];
+    const trust = loopbackTrust({ HATCHABOT_DOCKER_DESKTOP: '0' }, d.ask, (m, detail) => logged.push([m, detail]));
+    expect(await trust.read()).toBe(false); // the boot's
+    const waiting = trust.readUntilKnown(new AppShutdown(() => {}));
+    // One line when it starts waiting, one when Docker answers.
+    expect(logged).toEqual([['signin.loopback_waiting', { error: expect.stringContaining('Cannot connect to the Docker daemon'), holding: false }]]);
+    const asksAfter = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); return d.asks; };
+    expect(await asksAfter(999)).toBe(1);
+    expect(await asksAfter(1)).toBe(2);
+    expect(await asksAfter(2000)).toBe(3);
+    expect(await asksAfter(4000)).toBe(4);
+    expect(await asksAfter(8000)).toBe(5);
+    expect(await asksAfter(9999)).toBe(5);
+    expect(await asksAfter(1)).toBe(6);
+    // However long Docker takes: no giving up, and not this machine meanwhile.
+    expect(await asksAfter(30 * 60_000)).toBe(6 + 180);
+    expect(trust.remote()).toBe(true);
+    d.up = true;
+    expect(await asksAfter(10_000)).toBe(187);
+    expect(await waiting).toBe(true);
+    expect(trust.remote()).toBe(false);
+    expect(logged).toHaveLength(2);
+    expect(logged[1]).toEqual(['signin.loopback_known', { rootless: false, desktop: false, remote: false }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops asking when Hatchabot stops, with no timer left, and stays not this machine', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const d = docker({ rootless: false, desktop: false });
+    const trust = loopbackTrust({ HATCHABOT_DOCKER_DESKTOP: '0' }, d.ask, () => {});
+    const owner = new AppShutdown(() => {});
+    const waiting = trust.readUntilKnown(owner);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(d.asks).toBe(2);
+    await owner.stop();
+    expect(await waiting).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    d.up = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(d.asks).toBe(2);
+    expect(trust.remote()).toBe(true);
+  });
+});
+
 describe('the claim link lookup (HB-0054)', () => {
   it('counts misses and refuses a guesser, without locking anyone out of the password form', async () => {
     const { f } = await app();
@@ -833,22 +1003,17 @@ describe('the claim link lookup (HB-0054)', () => {
 
 describe('GET /v1/accounts', () => {
   it('lists everyone to the machine owner, and only related accounts to a member', async () => {
-    const { registerRoutes } = await import('../src/api/routes.js');
-    const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const store = new Store(new Database(':memory:'));
+    const { testWorld } = await import('./helpers/testWorld.js');
+    const { store, f, register } = testWorld({ secrets: { async put() {}, async get() { return ''; }, async delete() {} } });
     store.insertHost({ id: 'h1', ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.recordAccount('user-owner', 'owner@example.com');
     store.recordAccount('user-member', 'member@example.com');
     store.recordAccount('user-friend', 'friend@example.com');
     store.recordAccount('user-stranger', 'stranger@example.com');
     store.insertShare({ id: 's1', fromOwner: 'user-friend', fromEmail: 'friend@example.com', toEmail: 'member@example.com', toOwner: 'user-member', agentName: 'Cook', blob: Buffer.from('{}'), createdAt: 'now' });
-    const f = Fastify();
-    await registerRoutes(f, {
-      store,
-      secrets: { async put() {}, async get() { return ''; }, async delete() {} } as never,
-      providers: new Map([['mock', new MockProvider()]]),
+    await register({
       channel: { pool: { availableCount: () => 0 } } as never,
-    } as never);
+    });
     const list = async (owner: string) =>
       ((await f.inject({ method: 'GET', url: '/v1/accounts', headers: { 'x-hatchabot-owner': owner } })).json().accounts as Array<{ email: string }>)
         .map((a) => a.email).sort();

@@ -1,3 +1,6 @@
+import { containerUp, type UpWait } from '../coordination/afterRestart.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import { quoteOutput } from '../../ops/notify.js';
 import { PendingStore, type PendingConfirm } from '../../mgmt/pendingStore.js';
 import type { Store } from '../../store/store.js';
 
@@ -69,3 +72,36 @@ export function markInterruptedConfirms(store: Store): InterruptedConfirm[] {
     `⚠ Interrupted — ${rec.summary ?? rec.tool ?? 'a change'}: Hatchabot restarted while it was carrying this out, so it may not have happened, or only in part. Check, and if it is not done, File it again.`);
 }
 export type InterruptedConfirm = ReturnType<Store['markInterruptedMgmtProposals']>[number];
+
+/**
+ * What the owner's management agent is told at start about their cards a
+ * restart cut off (HB-1053; routes.ts `tellInterruptedConfirms`): each one's
+ * first line, quoted, since a card's words can come from what the agent read.
+ */
+export function interruptedConfirmsNote(cards: InterruptedConfirm[]): string {
+  const one = cards.length === 1;
+  const shown = cards.slice(0, 5).map((c) => `"${quoteOutput(c.summary.split('\n')[0] ?? c.tool, 200)}"`);
+  const more = cards.length > shown.length ? ` and ${cards.length - shown.length} more` : '';
+  return `Hatchabot restarted while it was carrying out ${one ? 'a change' : `${cards.length} changes`} your owner had confirmed, so ${one ? 'it' : 'they'} may not have happened, or only in part: ${shown.join('; ')}${more}. `
+    + `${one ? 'Its card' : 'Their cards'} on the Hatchabot home screen, under Alerts, ${one ? 'says' : 'say'} Interrupted, with a File it again button that files the same change again for them to confirm. Nothing is tried again by itself.`;
+}
+
+/** Send one note per owner once their management agent can receive it. */
+export async function tellInterruptedConfirms(cards: InterruptedConfirm[], deps: {
+  store: Pick<Store, 'listAllActiveAgents'>;
+  providerFor(hostId: string): RuntimeProvider;
+  bootUpWait: UpWait;
+  notify(ownerId: string, body: string): Promise<unknown>;
+  warn(detail: object, message: string): void;
+}): Promise<void> {
+  const { store, providerFor, bootUpWait, notify, warn } = deps;
+  const owners = cards.map((c) => c.ownerId).filter((o, i, all) => all.indexOf(o) === i);
+  await Promise.all(owners.map(async (ownerId) => {
+    try {
+      const ops = store.listAllActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
+      if (!ops || ops.state !== 'RUNNING' || !ops.runtimeRef) return;
+      if (!(await containerUp(providerFor(ops.hostId), ops.runtimeRef, bootUpWait))) return;
+      await notify(ownerId, interruptedConfirmsNote(cards.filter((c) => c.ownerId === ownerId)));
+    } catch (err) { warn({ ownerId, err: String(err) }, 'mgmt.interrupted_note_failed'); }
+  }));
+}

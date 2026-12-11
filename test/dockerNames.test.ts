@@ -22,7 +22,7 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -55,7 +55,7 @@ describe('dockerNames', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-dnames-')); dirs.push(root);
     const docker = join(root, 'docker');
     writeFileSync(docker, `#!/usr/bin/env bash\necho "$*" >> '${root}/docker.log'\ncase "$1 $2" in 'volume inspect') echo "\${@: -1}";; 'run --rm') printf 'x' | gzip;; esac\nexit 0\n`, { mode: 0o755 });
-    await new LocalDockerProvider({ docker }).exportState(LEGACY).catch(() => undefined);
+    await new LocalDockerProvider({ volumeEvent: () => {}, docker }).exportState(LEGACY).catch(() => undefined);
     expect(readFileSync(join(root, 'docker.log'), 'utf8')).toContain(dockerNames(LEGACY).volume);
   });
 });
@@ -144,13 +144,6 @@ describe('scripts/uninstall.sh names containers and volumes by the same rule (HB
     });
   }
 });
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 describe('the container hostname fits Linux\'s 64 bytes (runtime #3)', () => {
   it('a long agent name on a long host name is cut, the agent\'s part first', async () => {

@@ -10,8 +10,9 @@ import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
 import { PUBLIC_REPO_READ_ONLY } from '../src/orchestrator/apps/gitSource.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { Agent } from '../src/domain/types.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The apps and data sources service (HB-0808): an agent's app and its git
@@ -45,20 +46,11 @@ function gate() {
   return { shut, open: () => open() };
 }
 
-class HeldSecrets implements SecretStore {
-  map = new Map<string, string>();
-  /** A put waits for this, when set. */
-  putGate?: Promise<void>;
-  /** A get waits for this, when set. */
-  getGate?: Promise<void>;
-  async put(r: string, v: string) { await this.putGate; this.map.set(r, v); }
-  async get(r: string) { await this.getGate; const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 interface World {
   store: Store;
-  secrets: HeldSecrets;
+  secrets: MemSecrets;
+  /** A put of the secret store waits for `put`, and a get for `get`, when set. */
+  gates: { put?: Promise<void>; get?: Promise<void> };
   svc: AppsAndSources;
   /** The repo the fake git serves (a real folder, so a folder source exists). */
   repo: string;
@@ -78,12 +70,13 @@ interface World {
 function world(): World {
   const db = new Database(':memory:');
   const store = new Store(db);
-  const secrets = new HeldSecrets();
+  const gates: World['gates'] = {};
+  const secrets = new MemSecrets({ before: ({ op }) => (op === 'put' ? gates.put : op === 'get' ? gates.get : undefined) });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'remote', provider: 'mock', name: 'Laptop runner', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const w = {
-    store, secrets, repo: tmp('hb-appsvc-repo-'), manifest: { ...MANIFEST }, sha: SHA,
+    store, secrets, gates, repo: tmp('hb-appsvc-repo-'), manifest: { ...MANIFEST }, sha: SHA,
     gitCalls: [], gitFails: false, gone: new Set(), traced: [], warned: [], synced: [], owns: true,
   } as unknown as World;
   const ok = (out: string) => ({ code: 0, stdout: Buffer.from(out), stderr: '' });
@@ -99,7 +92,7 @@ function world(): World {
   };
   const provider = { execShell: async () => { throw new Error('no agent here'); } };
   w.svc = createAppsAndSources({
-    store, secrets,
+    store, operations: quietOperations(store), secrets,
     providerFor: (hostId) => { if (hostId !== 'h1' && hostId !== 'h2') throw new Error(`no host ${hostId}`); return provider as never; },
     trace: () => (event) => { w.traced.push(event); },
     agentGone: (id) => w.gone.has(id),
@@ -140,7 +133,7 @@ describe('the apps', () => {
     w.store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'demo@example.org', services: [], secretRef: 'conn/c1' });
     w.store.attachConnection('a2', 'c1', false);
     w.store.setAgentApp({ agentId: 'a2', app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: MANIFEST, installedAt: 'now' });
-    const err = await w.svc.installed.installFromSource(a, w.repo, 'HEAD', { mailbox: 'Demo@Example.org' }).catch((e: unknown) => e);
+    const err = await w.svc.installed.installNow(a, w.repo, 'HEAD', { mailbox: 'Demo@Example.org' }, false, OWNER).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AppError);
     expect((err as { conflict?: string[] }).conflict).toEqual(['Garden']);
     expect((err as Error).message).toMatch(/Garden already runs Demo App on the same account/);
@@ -210,10 +203,33 @@ describe('the apps', () => {
   it('a waiting install never rejects, even when the store fails, and can run again after', async () => {
     const w = world();
     agent(w, 'a1');
-    (w.store as unknown as Record<string, unknown>).getAppPending = () => { throw new Error('SQLITE_FULL: made-up'); };
+    (w.store.appPending as unknown as Record<string, unknown>).getAppPending = () => { throw new Error('SQLITE_FULL: made-up'); };
     await expect(w.svc.installed.runPendingApp('a1')).resolves.toBeUndefined();
     await expect(w.svc.installed.runPendingApp('a1')).resolves.toBeUndefined();
     expect(w.warned).toEqual(['app.pending_run_failed', 'app.pending_run_failed']);
+  });
+
+  it("a direct install's look for a request saved meanwhile never takes its answer: a read that fails after it is logged, and its refusal comes back whole", async () => {
+    const w = world();
+    const a = agent(w, 'a1', { name: 'Kitchen' });
+    agent(w, 'a2', { name: 'Garden', state: 'STOPPED' });
+    w.store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'demo@example.org', services: [], secretRef: 'conn/c1' });
+    w.store.attachConnection('a2', 'c1', false);
+    w.store.setAgentApp({ agentId: 'a2', app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: MANIFEST, installedAt: 'now' });
+    // The read before the install answers; the one after it fails (a full disk, another writer).
+    const waiting = w.store.appPending;
+    const read = waiting.getAppPending.bind(waiting);
+    let reads = 0;
+    (waiting as unknown as Record<string, unknown>).getAppPending = (id: string) => {
+      if (++reads > 1) throw new Error('SQLITE_FULL: made-up');
+      return read(id);
+    };
+    const err = await w.svc.installed.installNow(a, w.repo, 'HEAD', { mailbox: 'Demo@Example.org' }, false, OWNER).catch((e: unknown) => e);
+    expect(reads).toBe(2);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as { conflict?: string[] }).conflict).toEqual(['Garden']);
+    expect((err as Error).message).toMatch(/Garden already runs Demo App on the same account/);
+    expect(w.warned).toEqual(['app.pending_run_failed']);
   });
 
   it('an update with nothing new says so; a source that now holds another app is not installed as an update', async () => {
@@ -285,7 +301,7 @@ describe('the data sources', () => {
     const w = world();
     const a = agent(w, 'a1', { state: 'STOPPED' });
     const g = gate();
-    w.secrets.putGate = g.shut;
+    w.gates.put = g.shut;
     const first = w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false);
     await new Promise((r) => setTimeout(r, 20));
     expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'https://git.example.org/o/notes' }, () => false))
@@ -297,7 +313,7 @@ describe('the data sources', () => {
     expect(w.secrets.map.has(row!.secretRef!)).toBe(true);
     // The hold went with the row: once the row is gone, the name is free again.
     w.store.deleteDataSource('a1', row!.id);
-    w.secrets.putGate = undefined;
+    w.gates.put = undefined;
     expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false)).toBeUndefined();
   });
 
@@ -308,14 +324,14 @@ describe('the data sources', () => {
       w.store.insertDataSource({ id: `d${i}`, agentId: 'a1', kind: 'git', access: 'ro', mountName: `repo${i}`, repoUrl: `https://git.example.org/o/repo${i}`, createdAt: 'now' });
     }
     const g = gate();
-    w.secrets.putGate = g.shut;
+    w.gates.put = g.shut;
     const first = w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false);
     expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/recipes.git' }, () => false))
       .toEqual({ refused: 'conflict', error: `"${a.name}" already has ${MAX_DATA_SOURCES} data sources, the most one agent can hold. Remove one first.` });
     g.open();
     expect(await first).toBeUndefined();
     w.store.deleteDataSource('a1', 'd0');
-    w.secrets.putGate = undefined;
+    w.gates.put = undefined;
     expect(await w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/recipes.git' }, () => false)).toBeUndefined();
   });
 
@@ -323,7 +339,7 @@ describe('the data sources', () => {
     const w = world();
     const a = agent(w, 'a1', { state: 'STOPPED' });
     const g = gate();
-    w.secrets.putGate = g.shut;
+    w.gates.put = g.shut;
     const add = w.svc.dataSources.add(a, { kind: 'git', access: 'ro', repoUrl: 'git@git.example.org:o/notes.git' }, () => false);
     await new Promise((r) => setTimeout(r, 20));
     w.gone.add('a1');
@@ -350,7 +366,7 @@ describe('the data sources', () => {
     w.store.insertDataSource({ id: 'd1', agentId: 'a1', kind: 'git', access: 'ro', mountName: 'notes', repoUrl: 'git@git.example.org:o/notes.git', secretRef: dsRef('d1'), createdAt: 'now' });
     const src = w.store.getDataSource('a1', 'd1')!;
     const g = gate();
-    w.secrets.getGate = g.shut;
+    w.gates.get = g.shut;
     const first = w.svc.dataSources.check(a, src);
     await new Promise((r) => setTimeout(r, 20));
     expect(await w.svc.dataSources.check(a, src)).toEqual({ refused: 'conflict', error: 'This repo is being checked already.' });
@@ -359,7 +375,7 @@ describe('the data sources', () => {
     expect(await first).toMatchObject({ ok: false, message: 'This repo has no deploy key stored. Remove it and add it again.' });
     expect(w.traced).toContain('data_source.checked');
     // The check let go: another runs.
-    w.secrets.getGate = undefined;
+    w.gates.get = undefined;
     expect(await w.svc.dataSources.check(a, src)).toMatchObject({ ok: false });
     w.store.insertDataSource({ id: 'd2', agentId: 'a1', kind: 'folder', access: 'ro', mountName: 'gone', hostPath: join(tmp('hb-appsvc-gone-'), 'nothing'), createdAt: 'now' });
     expect(await w.svc.dataSources.check(a, w.store.getDataSource('a1', 'd2')!)).toMatchObject({ ok: false, reason: 'missing' });
@@ -371,7 +387,7 @@ describe('the data sources', () => {
     w.store.insertDataSource({ id: 'd1', agentId: 'a1', kind: 'folder', access: 'ro', mountName: 'recipes', hostPath: folder('recipes'), createdAt: 'now' });
     w.store.insertDataSource({ id: 'd2', agentId: 'a1', kind: 'git', access: 'ro', mountName: 'notes', repoUrl: 'git@git.example.org:o/notes.git', secretRef: dsRef('d2'), createdAt: 'now' });
     await w.secrets.put(dsRef('d2'), ['made', 'up'].join('-'));
-    const op = beginOperation(w.store, 'move-host', 'a1', { toHostId: 'h2' });
+    const op = beginOperation(quietOperations(w.store), 'move-host', 'a1', { toHostId: 'h2' });
     expect(await w.svc.dataSources.remove(a, w.store.getDataSource('a1', 'd1')!))
       .toEqual({ refused: 'conflict', error: 'Its move to another machine is not over. Remove folders once that finishes.' });
     expect(w.store.getDataSource('a1', 'd1')).toBeDefined();

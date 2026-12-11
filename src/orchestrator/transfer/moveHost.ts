@@ -37,6 +37,7 @@ import { dropMoveCopy, newMoveCopy } from '../backups/backupFiles.js';
  *    instance) or the move refused up front (two host rows, one endpoint).
  */
 export interface MoveDeps extends Omit<ProvisionDeps, 'provider'> {
+  dbPath?: string;
   source: RuntimeProvider;
   target: RuntimeProvider;
   /** The host `source` was made for. The caller builds it before its own
@@ -150,7 +151,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   };
   // On disk from here: a restart in the middle is finished or undone on
   // purpose (resumeMoveHost), never left for reconcile to guess at.
-  const op = beginOperation(store, 'move-host', agentId, { ...p }, { hostId: targetHost.id, requestedBy: deps.requestedBy });
+  const op = beginOperation(deps.operations, 'move-host', agentId, { ...p }, { hostId: targetHost.id, requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
   op.step('checked');
   // The pin goes with the move, on its record: undone — by a restart too —
@@ -182,7 +183,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   //    (sweepMoveCopies) one this process did not live to.
   let stateFile: string | undefined;
   try {
-    stateFile = newMoveCopy();
+    stateFile = newMoveCopy(deps.dbPath);
     await source.exportStateToFile(oldRef, stateFile);
   } catch (err) {
     dropMoveCopy(stateFile);
@@ -546,7 +547,7 @@ const moveHoldChoices = (p: MoveParams) => ({
  */
 export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promise<void> {
   const { store } = deps;
-  const op = handleFor(store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as MoveParams;
   const agent = row.agentId ? store.getAgent(row.agentId) : undefined;
@@ -613,7 +614,7 @@ export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promis
 /** The owner's choice on a held move: try again, or put it back on the source. */
 export async function recoverMoveHost(deps: MoveResumeDeps, opId: string, action: string): Promise<void> {
   const { store } = deps;
-  const op = handleFor(store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as unknown as MoveParams;
   if (action === 'retry') return resumeMoveHost(deps, opId);

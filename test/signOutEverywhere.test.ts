@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createHmac } from 'node:crypto';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { mintSession } from '../src/api/signIn/accountsAuth.js';
 import { principalOf } from '../src/api/principal.js';
 import { Store } from '../src/store/store.js';
@@ -28,9 +29,9 @@ describe('Google sign-in (identity mode)', () => {
   async function identityApp(store = new Store(new Database(':memory:'))) {
     const verifier = { verify: async () => ({ sub: 'g-person-1', email: 'person@example.com', emailVerified: true, expMs: Date.now() + 3_600_000 }) };
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
-    return { f, store };
+    return { f, store, sessions };
   }
   const signIn = async (f: any) => cookieOf(await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } }));
   /** A cookie as v2.98.0–v2.103.0 minted it: sub:exp:email, no epoch. */
@@ -41,7 +42,7 @@ describe('Google sign-in (identity mode)', () => {
   };
 
   it('a cookie minted before "sign out everywhere" is refused after it; a fresh sign-in works', async () => {
-    const { f, store } = await identityApp();
+    const { f, store, sessions } = await identityApp();
     const phone = await signIn(f);
     const laptop = await signIn(f);
     expect((await whoami(f, phone)).statusCode).toBe(200);
@@ -51,7 +52,7 @@ describe('Google sign-in (identity mode)', () => {
     expect(store.sessionEpoch('user-g-person-1')).toBe(1);
     expect((await whoami(f, phone)).statusCode).toBe(401);
     expect((await whoami(f, laptop)).statusCode).toBe(401);
-    expect((f as any).principalFromCookieHeader(phone)).toBeUndefined(); // the console WebSocket too
+    expect(sessions.principalFromCookieHeader(phone, false)).toBeUndefined(); // the console WebSocket too
     const fresh = await signIn(f);
     expect((await whoami(f, fresh)).json()).toMatchObject({ ownerId: 'user-g-person-1', email: 'person@example.com' });
   });
@@ -106,10 +107,10 @@ describe('local accounts (accounts mode)', () => {
   async function accountsApp() {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'accounts', store });
+    const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const boot = await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'owner', password: OWNER_PW } });
-    return { f, store, ownerCookie: cookieOf(boot), ownerId: boot.json().id as string };
+    return { f, store, sessions, ownerCookie: cookieOf(boot), ownerId: boot.json().id as string };
   }
   const login = async (f: any, username: string, password: string) =>
     cookieOf(await f.inject({ method: 'POST', url: '/v1/login', payload: { username, password } }));
@@ -142,7 +143,7 @@ describe('local accounts (accounts mode)', () => {
   });
 
   it('removing a person ends their sessions', async () => {
-    const { f, store, ownerCookie } = await accountsApp();
+    const { f, store, sessions, ownerCookie } = await accountsApp();
     const guestId = await addPerson(f, ownerCookie, 'guest', GUEST_PW);
     const guest = await login(f, 'guest', GUEST_PW);
     expect((await whoami(f, guest)).statusCode).toBe(200);
@@ -150,7 +151,7 @@ describe('local accounts (accounts mode)', () => {
     expect(del.statusCode).toBe(200);
     expect(store.sessionEpoch(guestId)).toBe(1);
     expect((await whoami(f, guest)).statusCode).toBe(401);
-    expect((f as any).principalFromCookieHeader(guest)).toBeUndefined();
+    expect(sessions.principalFromCookieHeader(guest, false)).toBeUndefined();
   });
 
   it('disabling a person ends their sessions; re-enabling does not revive them', async () => {
@@ -175,7 +176,7 @@ describe('local accounts (accounts mode)', () => {
 describe('shared password (password mode)', () => {
   async function passwordApp(password: string | undefined, store = new Store(new Database(':memory:'))) {
     const f = Fastify();
-    await registerAuth(f, { password, secret: SECRET, mode: 'password', store });
+    await registerInstallSignIn(f, { password, secret: SECRET, mode: 'password', store });
     f.get('/v1/whoami', async (req) => principalOf(req));
     return { f, store };
   }

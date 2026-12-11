@@ -1,14 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import Fastify, { type FastifyInstance } from 'fastify';
-import { createServer, type Server } from 'node:http';
-import { connect } from 'node:net';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import type { FastifyInstance } from 'fastify';
+import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
+import { createHash } from 'node:crypto';
+import { encodeFrame, FrameReader } from '../src/api/console/consoleProxy.js';
+import { testWorld } from './helpers/testWorld.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { WS_SAMPLE_KEY } from './support/fixtures.js';
+import { installImageFixture } from './helpers/controlUiImage.js';
 import { routesWorld } from './helpers/routesWorld.js';
 
 /**
@@ -17,13 +16,6 @@ import { routesWorld } from './helpers/routesWorld.js';
  * only forwarded for an authenticated OWNER, and when it is, bytes actually
  * flow both ways (a handshake that 101s but never pipes is still a dead UI).
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'user-owner';
 let toClose: Array<FastifyInstance | Server> = [];
@@ -57,7 +49,16 @@ const CONTROL_UI_2026_9 = `<!doctype html>
 let lastGatewayHeaders: Record<string, string | string[] | undefined> = {};
 async function fakeGateway(): Promise<{ port: number; server: Server }> {
   const server = createServer((req, res) => {
+    if (req.url === '/control-ui-config.json') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"terminalEnabled":false}');
+      return;
+    }
     lastGatewayHeaders = req.headers;
+    if (req.method === 'POST' && req.url === '/api/chat/media/outgoing') {
+      res.setHeader('content-type', 'application/octet-stream');
+      req.pipe(res);
+      return;
+    }
     // What OpenClaw actually sends: framing forbidden outright.
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; script-src 'self'");
@@ -66,71 +67,95 @@ async function fakeGateway(): Promise<{ port: number; server: Server }> {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(CONTROL_UI_2026_9);
   });
-  server.on('upgrade', (_req, socket) => {
-    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
-    socket.on('data', (d) => socket.write(Buffer.concat([Buffer.from('echo:'), d])));
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
+      'Sec-WebSocket-Accept: ' + accept, 'Sec-WebSocket-Protocol: fixture', 'Set-Cookie: fixture=ignored', '', '',
+    ].join('\r\n'));
+    const reader = new FrameReader(1024);
+    socket.on('data', chunk => {
+      for (const frame of reader.push(chunk)) {
+        if (frame.masked && frame.opcode === 1) socket.write(encodeFrame(1, Buffer.concat([Buffer.from('echo:'), frame.payload]), false));
+      }
+    });
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r, reject) => server.once('error', reject).listen(0, '127.0.0.1', r));
   toClose.push(server);
   return { port: (server.address() as any).port, server };
 }
 
 async function world(principal: unknown) {
   const { port } = await fakeGateway();
-  const db = new Database(':memory:');
-  const store = new Store(db);
-  const provider = new MockProvider();
+  lastGatewayHeaders = {};
+  const { db, store, provider, f: app, register } = testWorld();
+  const image = await installImageFixture(provider, {
+    'index.html': CONTROL_UI_2026_9, 'assets/index-DsEuFQRE.js': '/* image bundle */',
+    'assets/sw-refresh.runtime-x.js': '/* image worker helper */',
+  });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'mock://a1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   // ensureGatewayAccess allocates its own port; this test needs the fake
   // gateway's, so set the columns directly.
   db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(port, 'gw-token', 'a1');
-  const app = Fastify();
   // Stand in for auth.ts's resolver — the ONLY thing the upgrade path trusts.
-  app.decorate('principalFromCookieHeader', () => principal as any);
-  await registerRoutes(app, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+  const principalFromCookieHeader = () => principal as any;
+  await register({ sessions: { principalFromCookieHeader }, consoleImageCacheRoot: image.cache, channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push(app);
-  return { app, port: (app.server.address() as any).port };
+  return { app, port: (app.server.address() as any).port, assets: '/v1/agents/a1/console-ui/assets/__hatchabot_image__/' + image.imageId.slice(7) };
 }
 
-/** Raw WebSocket-ish handshake; resolves with the status line and first echo. */
-function upgrade(port: number, path: string): Promise<{ status: string; echoed?: string }> {
-  return new Promise((resolve) => {
-    const sock = connect(port, '127.0.0.1', () => {
-      sock.write(
-        `GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
-          `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_SAMPLE_KEY}\r\n\r\n`,
-      );
+/** Inspect the raw handshake and exchange a masked client frame and a server frame. */
+function upgrade(port: number, path: string): Promise<{ status: string; echoed?: string; headers?: IncomingHttpHeaders }> {
+  return new Promise(resolve => {
+    const req = request({ host: '127.0.0.1', port, path, headers: {
+      connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13',
+      'sec-websocket-key': WS_SAMPLE_KEY, 'sec-websocket-protocol': 'fixture',
+    } });
+    req.on('error', () => resolve({ status: 'DESTROYED' }));
+    req.on('response', res => { res.resume(); resolve({ status: String(res.statusCode) }); });
+    req.on('upgrade', (res, socket, head) => {
+      const reader = new FrameReader(1024);
+      const read = (bytes: Buffer) => {
+        for (const frame of reader.push(bytes)) {
+          if (!frame.masked && frame.opcode === 1) {
+            resolve({ status: String(res.statusCode), headers: res.headers, echoed: frame.payload.toString() });
+            socket.destroy();
+          }
+        }
+      };
+      socket.on('data', read);
+      socket.once('close', () => resolve({ status: 'DESTROYED' }));
+      socket.setTimeout(3000, () => socket.destroy());
+      read(head);
+      socket.write(encodeFrame(1, Buffer.from('ping'), true));
     });
-    let buf = '';
-    sock.on('data', (d) => {
-      buf += d.toString();
-      if (buf.includes('101') && !buf.includes('echo:')) sock.write('ping');
-      if (buf.includes('echo:')) { sock.destroy(); resolve({ status: buf.split('\r\n')[0]!, echoed: 'yes' }); }
-    });
-    sock.on('error', () => resolve({ status: 'DESTROYED' }));
-    sock.on('close', () => resolve({ status: buf.split('\r\n')[0] || 'DESTROYED' }));
-    setTimeout(() => { sock.destroy(); resolve({ status: buf.split('\r\n')[0] || 'TIMEOUT' }); }, 3000);
+    req.setTimeout(3000, () => req.destroy());
+    req.end();
   });
 }
 
 describe('Control UI websocket proxy', () => {
   it('forwards an owner\'s upgrade and pipes bytes both ways', async () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
-    const res = await upgrade(port, '/v1/agents/a1/ui/');
+    const res = await upgrade(port, '/v1/agents/a1/console-ui/');
     expect(res.status).toContain('101');
-    expect(res.echoed).toBe('yes'); // a handshake that never pipes is a dead UI
+    expect(res.headers?.upgrade).toBe('websocket');
+    expect(res.headers?.['sec-websocket-protocol']).toBe('fixture');
+    expect(res.headers?.['sec-websocket-accept']).toBe(createHash('sha1').update(WS_SAMPLE_KEY + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64'));
+    expect(res.headers?.['set-cookie']).toBeUndefined();
+    expect(res.echoed).toBe('echo:ping'); // a handshake that never pipes is a dead UI
   });
 
   it('the 2026.9 form of the address (base path, no trailing slash) is the same socket', async () => {
     // The 2026.9 app dials `ws://host` + its base path, which the proxy hands
-    // it without a trailing slash: /v1/agents/<id>/ui.
+    // it without a trailing slash: /v1/agents/<id>/console-ui.
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
-    const res = await upgrade(port, '/v1/agents/a1/ui');
+    const res = await upgrade(port, '/v1/agents/a1/console-ui');
     expect(res.status).toContain('101');
-    expect(res.echoed).toBe('yes');
+    expect(res.echoed).toBe('echo:ping');
   });
 
   it('closes an upgrade to any other path at once, rather than leaving it open (HB-0056)', async () => {
@@ -142,12 +167,12 @@ describe('Control UI websocket proxy', () => {
     // This is the hole that kept the websocket out of 0.63.0: a hand-rolled
     // principal would fall back to LOCAL_OWNER and forward anonymously.
     const { port } = await world(undefined);
-    expect((await upgrade(port, '/v1/agents/a1/ui/')).status).toMatch(/DESTROYED|TIMEOUT/);
+    expect((await upgrade(port, '/v1/agents/a1/console-ui/')).status).toMatch(/DESTROYED|TIMEOUT/);
   });
 
   it('destroys an upgrade for an agent the caller does not own', async () => {
     const { port } = await world({ ownerId: 'someone-else', via: 'identity' });
-    expect((await upgrade(port, '/v1/agents/a1/ui/')).status).toMatch(/DESTROYED|TIMEOUT/);
+    expect((await upgrade(port, '/v1/agents/a1/console-ui/')).status).toMatch(/DESTROYED|TIMEOUT/);
   });
 });
 
@@ -156,24 +181,24 @@ describe('the console can be embedded by Hatchabot, and only by Hatchabot', () =
   // OpenClaw forbids framing (X-Frame-Options: DENY, frame-ancestors 'none'),
   // which forced the console into a separate tab. Served through the proxy it
   // is same-origin, so it may be framed by this app — and by no other site.
-  it('relaxes framing to same-origin, and keeps the rest of the policy', async () => {
+  it('sets its own console policy and permits same-origin framing', async () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
     process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
-    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/index.html`, { headers: { 'x-hatchabot-owner': OWNER } })
+    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/index.html`, { headers: { 'x-hatchabot-owner': OWNER } })
       .finally(() => { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; });
     expect(res.status).toBe(200);
     expect(res.headers.get('x-frame-options')).toBe('SAMEORIGIN');
     const csp = res.headers.get('content-security-policy') ?? '';
     expect(csp).toContain("frame-ancestors 'self'");
     expect(csp).not.toContain("frame-ancestors 'none'");
-    expect(csp).toContain("script-src 'self'"); // everything else untouched
+    expect(csp).toContain("script-src 'self'");
   });
 });
 
 describe('the 2026.9 Control UI page works from under the proxy prefix', () => {
   // OpenClaw 2026.9 writes root-absolute asset links and an empty base path
-  // into its page. Reached through /v1/agents/<id>/ui/ those pointed at
+  // into its page. Reached through /v1/agents/<id>/console-ui/ those pointed at
   // Hatchabot's own root, the bundle never loaded, and the page reported
   // "Control UI did not start" (one agent, 2026-09-24).
   const owner = { 'x-hatchabot-owner': OWNER };
@@ -183,29 +208,28 @@ describe('the 2026.9 Control UI page works from under the proxy prefix', () => {
     try { return await fn(); } finally { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; }
   };
   it('moves the document onto the prefix: base path, asset links, nothing else', async () => {
-    const { port } = await world({ ownerId: OWNER, via: 'identity' });
-    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/chat?session=agent:a:main`, { headers: { ...owner, 'accept-encoding': 'gzip, br' } }));
+    const { port, assets } = await world({ ownerId: OWNER, via: 'identity' });
+    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/chat?session=agent:a:main`, { headers: { ...owner, 'accept-encoding': 'gzip, br' } }));
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain('data-openclaw-control-ui-base-path="/v1/agents/a1/ui"');
-    expect(html).toContain('src="/v1/agents/a1/ui/assets/index-DsEuFQRE.js"');
-    expect(html).toContain('href="/v1/agents/a1/ui/assets/gateway-runtime-hTh6B_FS.js"');
-    expect(html).toContain('href="/v1/agents/a1/ui/favicon.svg?v=2026.9.6-release"');
-    expect(html).toContain('href="/v1/agents/a1/ui/manifest.webmanifest?v=2026.9.6-release"');
+    expect(html).toContain('data-openclaw-control-ui-base-path="/v1/agents/a1/console-ui"');
+    expect(html).toContain(`src="${assets}/assets/index-DsEuFQRE.js"`);
+    expect(html).toContain(`href="${assets}/assets/gateway-runtime-hTh6B_FS.js"`);
+    expect(html).toContain(`href="${assets}/favicon.svg?v=2026.9.6-release"`);
+    expect(html).toContain(`href="/v1/agents/a1/console-ui/manifest.webmanifest?image=${assets.split('/').pop()}"`);
     // Off-origin and protocol-relative links are not ours to move.
     expect(html).toContain('href="https://fonts.googleapis.com/css2?family=Inter"');
     expect(html).toContain('href="//fonts.gstatic.com"');
-    // Inline scripts untouched, so the gateway's CSP hashes still match.
+    // Hatchabot hashes the trusted inline script as delivered.
     expect(html).toContain('<script>var inline = "untouched";</script>');
-    // A rewritten document is asked for uncompressed.
-    expect(lastGatewayHeaders['accept-encoding']).toBeUndefined();
+    expect(lastGatewayHeaders).toEqual({});
   });
-  it('passes assets through untouched, compression negotiation included', async () => {
+  it('serves the image asset when the browser asks for compression', async () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
-    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/assets/index-DsEuFQRE.js`, { headers: { ...owner, 'accept-encoding': 'gzip, br' } }));
+    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/assets/index-DsEuFQRE.js`, { headers: { ...owner, 'accept-encoding': 'gzip, br' } }));
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('const href="/assets/x";');
-    expect(lastGatewayHeaders['accept-encoding']).toBe('gzip, br');
+    expect(await res.text()).toBe('/* image bundle */');
+    expect(lastGatewayHeaders).toEqual({});
   });
 });
 
@@ -214,7 +238,7 @@ describe('what the gateway is told about the caller', () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
     process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
-    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/index.html`, { headers: {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/api/users/self/avatar`, { headers: {
       'x-hatchabot-owner': OWNER, 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https', 'forwarded': 'for=203.0.113.9', 'x-real-ip': '203.0.113.9', 'via': '1.1 tailscale', 'tailscale-user-login': 'someone@example.com', 'tailscale-funnel-request': '?1', 'x-custom': 'kept',
     } }).finally(() => { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; });
     expect(res.status).toBe(200);
@@ -227,7 +251,7 @@ describe('what the gateway is told about the caller', () => {
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
     process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
     // Ten bytes on the wire from the client; seven once re-serialised.
-    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/api`, { method: 'POST', headers: { 'x-hatchabot-owner': OWNER, 'content-type': 'application/json' }, body: '{"a": 1  }' })
+    const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/api`, { method: 'POST', headers: { 'x-hatchabot-owner': OWNER, 'content-type': 'application/json' }, body: '{"a": 1  }' })
       .finally(() => { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; });
     expect(res.status).toBe(200);
     expect(lastGatewayHeaders['content-length']).toBe('7');
@@ -239,9 +263,7 @@ describe('approving the console for a new browser', () => {
   // host" — means a shell inside the agent's container. Hatchabot approves on
   // the owner's behalf instead, and only a request made in the last minutes.
   const setup = async () => {
-    const db = new Database(':memory:');
-    const store = new Store(db);
-    const provider = new MockProvider();
+    const { store, provider, f: app, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a', workspace: { files: {}, configPatch: { agentId: 'a', authMode: 'api-key' } as never }, env: {} } as never);
@@ -259,8 +281,7 @@ describe('approving the console for a new browser', () => {
       }),
     });
     provider.execResponses.set('devices approve', { code: 0, stdout: '', stderr: '' });
-    const app = Fastify();
-    await registerRoutes(app, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     return { app, provider, store };
   };
 
@@ -436,7 +457,7 @@ describe("the console's service worker is Hatchabot's stand-in", () => {
   it('answers sw.js (any build) with the stand-in, without asking the gateway', async () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
     lastGatewayHeaders = {};
-    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/sw.js?v=2026.9.8-release-fc23bc864e45`, { headers: owner }));
+    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/sw.js?v=2026.9.8-release-fc23bc864e45`, { headers: owner }));
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/javascript');
     expect(res.headers.get('cache-control')).toBe('no-store');
@@ -448,14 +469,14 @@ describe("the console's service worker is Hatchabot's stand-in", () => {
     expect(js).not.toMatch(/addEventListener\('(fetch|message)'/);
     expect(lastGatewayHeaders).toEqual({});
   });
-  it('the real worker still comes from the gateway for everything else under the prefix', async () => {
+  it("loads the worker's helper from the image", async () => {
     const { port } = await world({ ownerId: OWNER, via: 'identity' });
-    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/assets/sw-refresh.runtime-x.js`, { headers: owner }));
-    expect(await res.text()).toBe('const href="/assets/x";');
+    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/assets/sw-refresh.runtime-x.js`, { headers: owner }));
+    expect(await res.text()).toBe('/* image worker helper */');
   });
   it('is only for the agent\'s own people', async () => {
     const { port } = await world({ ownerId: 'someone-else', via: 'identity' });
-    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/ui/sw.js`, { headers: { 'x-hatchabot-owner': 'someone-else' } }));
+    const res = await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/sw.js`, { headers: { 'x-hatchabot-owner': 'someone-else' } }));
     expect(res.status).toBe(404);
   });
 });
@@ -463,11 +484,25 @@ describe("the console's service worker is Hatchabot's stand-in", () => {
 const H = { 'x-hatchabot-owner': OWNER };
 
 describe('the console proxy takes any body type; other routes keep their 415 (access #1)', () => {
-  it('a multipart POST to the proxy is not refused by the body parser', async () => {
+  it('forwards the multipart boundary and upload bytes to the agent gateway', async () => {
     const w = await routesWorld();
     w.agent('con');
-    const r = await w.f.inject({ method: 'POST', url: '/v1/agents/con/ui/api/chat/media/outgoing', headers: { ...H, 'content-type': 'multipart/form-data; boundary=xyz' }, payload: '--xyz\r\nContent-Disposition: form-data; name="f"\r\n\r\nhi\r\n--xyz--\r\n' });
-    expect(r.statusCode).not.toBe(415);
+    const { port } = await fakeGateway();
+    w.store.rawDb().prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(port, 'fixture-token', 'con');
+    const contentType = 'multipart/form-data; boundary=xyz';
+    const payload = Buffer.concat([
+      Buffer.from('--xyz\r\nContent-Disposition: form-data; name="f"; filename="sample.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'),
+      Buffer.from([0x00, 0xff, 0x80]),
+      Buffer.from('\r\n--xyz--\r\n'),
+    ]);
+    const r = await w.f.inject({ method: 'POST', url: '/v1/agents/con/console-ui/api/chat/media/outgoing', headers: { ...H, 'content-type': contentType }, payload });
+    expect(r.statusCode).toBe(200);
+    expect(lastGatewayHeaders['content-type']).toBe(contentType);
+    expect(r.rawPayload).toEqual(payload);
+  });
+
+  it('ordinary routes still reject multipart uploads', async () => {
+    const w = await routesWorld();
     const other = await w.f.inject({ method: 'POST', url: '/v1/agents', headers: { ...H, 'content-type': 'multipart/form-data; boundary=xyz' }, payload: '--xyz--\r\n' });
     expect(other.statusCode).toBe(415);
   });

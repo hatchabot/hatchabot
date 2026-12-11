@@ -1,3 +1,4 @@
+import { trackedWork } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import type { OperationRow, Store } from '../../store/store.js';
 
@@ -209,31 +210,36 @@ export function newBootForTests(): string {
   return bootId;
 }
 
-/** Where step lines go besides the agent's timeline (the journal). index.ts sets it. */
-let journal: (event: string, detail: Record<string, unknown>) => void = () => {};
-export function setOperationJournal(fn: (event: string, detail: Record<string, unknown>) => void): void {
-  journal = fn;
-}
+/** Where an operation's lines go besides its agent's timeline: the process's log. */
+export type OperationJournal = (event: string, detail: Record<string, unknown>) => void;
+
+/** What of the store the recorder reads and writes: the operations' rows, and the agent's timeline line. */
+export type OperationStore = Pick<Store, 'insertOperation' | 'getOperation' | 'updateOperation' | 'operationsWithStatus' | 'recordEvent' | 'afterCommit'>;
+
 /**
- * A note the runtime provider makes about one agent's volume, which it knows
- * by its runtime ref only (localDockerProvider.ts setVolumeEventSink): to the
- * journal (`warn`), and onto that agent's timeline, so its Activity shows it.
- * index.ts wires it. Never throws: it must not break the write it is about.
+ * Who records the long operations (HB-1654): the store their rows are kept
+ * in and the journal their lines go to. The boot makes one over its store
+ * and the app's log to mark the last process's interrupted (index.ts), and
+ * the routes one over the same store and the journal the boot hands them
+ * (routes.ts), for everything that begins an operation or settles one
+ * (operationsResume.ts), so each instance's lines go to its own journal.
+ * Until HB-1654 the journal was set once on this module, and an operation
+ * begun where nothing had set it wrote its lines nowhere.
  */
-export function runtimeEventLog(
-  store: Pick<Store, 'listAllActiveAgents' | 'recordEvent'>,
-  warn: (event: string, detail: Record<string, unknown>) => void,
-): (event: string, detail: { runtimeRef: string } & Record<string, unknown>) => void {
-  return (event, detail) => {
-    let agentId: string | undefined;
-    try { agentId = store.listAllActiveAgents().find((a) => a.runtimeRef === detail.runtimeRef)?.id; } catch { /* the journal line all the same */ }
-    try { warn(event, { ...(agentId ? { agentId } : {}), ...detail }); } catch { /* as below */ }
-    if (agentId) {
-      try { store.recordEvent(agentId, event, detail); } catch { /* a timeline write never breaks the write */ }
-    }
-  };
+export interface OperationRecorder {
+  readonly store: OperationStore;
+  readonly journal: OperationJournal;
 }
 
+export function createOperationRecorder(store: OperationStore, journal: OperationJournal): OperationRecorder {
+  return Object.freeze({ store, journal });
+}
+
+/** `runInBackground` with its recorder bound: what a route is handed (RouteContext.runInBackground). */
+export type BackgroundRunner = <T>(
+  run: (onOperation: (id: string) => void) => Promise<T>,
+  opts?: { readyAt?: string; onError?: (err: unknown, opId: string) => void },
+) => Promise<Background<T>>;
 /**
  * Tests only: called before each step is recorded. Throwing `SimulatedCrash`
  * there stops the operation as a killed process would — the orchestrators
@@ -274,7 +280,7 @@ export interface OpHandle {
   get(): Operation;
 }
 
-function event(store: Store, op: Operation, name: string, detail: Record<string, unknown>): void {
+function event({ store, journal }: OperationRecorder, op: Operation, name: string, detail: Record<string, unknown>): void {
   const d = { op: op.id, kind: op.kind, ...detail };
   journal(name, { agentId: op.agentId, ...(op.hostId ? { hostId: op.hostId } : {}), ...d });
   // A machine's operation (an image copy, a backup run) has no agent: the
@@ -304,7 +310,8 @@ export function stepReached(kind: string, a: string | null | undefined, b: strin
   return ia >= 0 && ib >= 0 && ia >= ib;
 }
 
-export function handleFor(store: Store, id: string): OpHandle {
+export function handleFor(operations: OperationRecorder, id: string): OpHandle {
+  const { store } = operations;
   const get = (): Operation => {
     const op = store.getOperation(id);
     if (!op) throw new Error(`operation ${id} is gone`);
@@ -321,14 +328,14 @@ export function handleFor(store: Store, id: string): OpHandle {
     // Held again with the same words (the 10-minute question to another
     // server): one line in the timeline, not one every ten minutes.
     if (was?.status === status && was.outcome === op.outcome) return;
-    event(store, op, name, { outcome: op.outcome, ...(recovery ? { recovery: recovery.actions.map((a) => a.action) } : {}) });
+    event(operations, op, name, { outcome: op.outcome, ...(recovery ? { recovery: recovery.actions.map((a) => a.action) } : {}) });
   };
   return {
     id,
     start() {
       const op = store.updateOperation(id, { status: 'running', bootId: currentBootId() });
       if (op?.agentId && countsAsItsRowBegins(op.kind)) noteFilesReplacing(op.agentId);
-      if (op) event(store, op, 'op.started', { label: KIND_LABEL[op.kind] ?? op.kind });
+      if (op) event(operations, op, 'op.started', { label: KIND_LABEL[op.kind] ?? op.kind });
     },
     step(key, detail) {
       const op = get();
@@ -336,7 +343,7 @@ export function handleFor(store: Store, id: string): OpHandle {
       const info = stepInfo(op.kind, key);
       const params = detail ? { ...op.params, ...detail } : op.params;
       store.updateOperation(id, { step: key, stepAt: new Date().toISOString(), ...(detail ? { params } : {}) });
-      event(store, op, 'op.step', { step: key, label: info?.label ?? key, ...(info ? { n: info.n, of: info.of } : {}) });
+      event(operations, op, 'op.step', { step: key, label: info?.label ?? key, ...(info ? { n: info.n, of: info.of } : {}) });
       notify(id);
     },
     done(outcome) { finish('succeeded', outcome, null, 'op.done'); },
@@ -355,25 +362,26 @@ export function handleFor(store: Store, id: string): OpHandle {
  * ids, peer id, wasRunning, the memory-search key row's HASHES, refs.
  */
 export function beginOperation(
-  store: Store,
+  operations: OperationRecorder,
   kind: OpKind,
   agentId: string | null,
   params: Record<string, unknown>,
   opts: { hostId?: string; requestedBy?: string; queued?: boolean } = {},
 ): OpHandle {
+  const { store } = operations;
   const now = new Date().toISOString();
   const id = `op_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
-  // Counted when it starts running: a queued one counts at start().
-  if (!opts.queued && agentId && countsAsItsRowBegins(kind)) noteFilesReplacing(agentId);
   store.insertOperation({
     id, agentId, hostId: opts.hostId ?? null, kind, requestedBy: opts.requestedBy ?? null,
     requestedAt: now, params, step: null, stepAt: null, status: opts.queued ? 'queued' : 'running', outcome: null,
     recovery: null, bootId: currentBootId(), updatedAt: now, finishedAt: null,
   });
+  // An aborted draft never started replacing files. Queued work counts at start().
+  if (!opts.queued && agentId && countsAsItsRowBegins(kind)) store.afterCommit(() => noteFilesReplacing(agentId));
   const op = store.getOperation(id)!;
   // A queued one says "started" when it does (start()).
-  if (!opts.queued) event(store, op, 'op.started', { label: KIND_LABEL[kind] ?? kind });
-  return handleFor(store, id);
+  if (!opts.queued) event(operations, op, 'op.started', { label: KIND_LABEL[kind] ?? kind });
+  return handleFor(operations, id);
 }
 
 // ---- what the page and the CLI show (phase 3) -------------------------------
@@ -555,10 +563,11 @@ export type Background<T> =
  * (tests) records nothing, as a dead process would not.
  */
 export function runInBackground<T>(
-  store: Store,
+  operations: OperationRecorder,
   run: (onOperation: (id: string) => void) => Promise<T>,
   opts: { readyAt?: string; onError?: (err: unknown, opId: string) => void } = {},
 ): Promise<Background<T>> {
+  const { store } = operations;
   return new Promise((resolve, reject) => {
     let opId: string | undefined;
     let answered = false;
@@ -584,7 +593,7 @@ export function runInBackground<T>(
       if (ready()) answerStarted();
       else unwatch = watch(id, () => { if (ready()) answerStarted(); });
     };
-    const work = run(onOperation);
+    const work = trackedWork(() => run(onOperation));
     work.then(
       (value) => {
         settle(value);
@@ -603,7 +612,7 @@ export function runInBackground<T>(
         }
         if (err instanceof SimulatedCrash) return;
         const row = opId ? store.getOperation(opId) : undefined;
-        if (row && (row.status === 'running' || row.status === 'queued') && row.bootId === currentBootId()) handleFor(store, row.id).fail(err);
+        if (row && (row.status === 'running' || row.status === 'queued') && row.bootId === currentBootId()) handleFor(operations, row.id).fail(err);
         opts.onError?.(err, opId!);
       },
     );
@@ -655,7 +664,7 @@ export function startOwedIn(op: Operation): string | undefined {
 export const isFinished = (op: Operation): boolean => !ACTIVE.includes(op.status);
 
 /** The start it owed has run, or is no longer its to run: `words` after its outcome, and nothing owed. */
-export function settleOwedStart(store: Store, opId: string, words?: string): void {
+export function settleOwedStart(store: Pick<Store, 'getOperation' | 'updateOperation'>, opId: string, words?: string): void {
   const op = store.getOperation(opId);
   if (!op || startOwedIn(op) === undefined) return;
   const { startOwed: _paid, ...params } = op.params as Record<string, unknown>;
@@ -677,7 +686,7 @@ const TAKEN_OVER = {
  * more (a boot's pass runs in the background and may reach one minutes after
  * the owner stopped it on purpose), and each record says why.
  */
-export function settleStartsOwedOn(store: Store, agentId: string, by: keyof typeof TAKEN_OVER): void {
+export function settleStartsOwedOn(store: Pick<Store, 'getOperation' | 'updateOperation' | 'operationsOwingStart' | 'clearAgentHold'>, agentId: string, by: keyof typeof TAKEN_OVER): void {
   for (const op of store.operationsOwingStart()) if (op.agentId === agentId) settleOwedStart(store, op.id, TAKEN_OVER[by]);
   // And a download a restart cut off (transfer.ts startCutOffDownloads, HB-1479).
   store.clearAgentHold(agentId, 'download-stop');
@@ -747,12 +756,13 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
  * process was cut off. They become `interrupted` (still busy on disk) for
  * resumeOperations() to settle.
  */
-export function markInterrupted(store: Store): Operation[] {
+export function markInterrupted(operations: OperationRecorder): Operation[] {
+  const { store } = operations;
   const out: Operation[] = [];
   for (const op of store.operationsWithStatus(['running'])) {
     if (op.bootId === currentBootId()) continue;
     const row = store.updateOperation(op.id, { status: 'interrupted' })!;
-    event(store, row, 'op.interrupted', { step: op.step });
+    event(operations, row, 'op.interrupted', { step: op.step });
     out.push(row);
   }
   return out;

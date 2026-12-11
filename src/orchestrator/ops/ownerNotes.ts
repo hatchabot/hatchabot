@@ -1,4 +1,4 @@
-import { tellOwner, type OwnerChatDeps } from '../../channels/notify.js';
+import { ownerChatRoutes, tellOwner, type OwnerChatDeps } from '../../channels/notify.js';
 import type { Agent } from '../../domain/types.js';
 import { createOpsPush, type OpsPush, type OpsPushDeps } from '../../ops/push.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -16,6 +16,8 @@ import { TASK_NOTES_PER_HOUR } from '../schedules/taskNotes.js';
 export interface OwnerNotes {
   /** The owner's own chat, on any app: from their Hatchabot agent's bot, else from the busy agent's own (channels/notify.ts). */
   ownerChat: OwnerChatDeps;
+  chatReaches(ownerId: string, agentId?: string): boolean;
+  notifyMachineOwner(headline: string, detail: string): void;
   /** A budget's, a spike's or a loop's message to its owner. */
   tellUsageSpike(ownerId: string, agent: Agent, text: string): ReturnType<typeof tellOwner>;
   /**
@@ -92,5 +94,12 @@ export function createOwnerNotes(deps: OwnerNotesDeps): OwnerNotes {
     if (store.getChannelForAgent(ops.id, 'telegram') && opsPushDeps.chatId(ownerId)) return true;
     return opsPushDeps.discordLinked?.(ownerId) === true;
   };
-  return { ownerChat, tellUsageSpike, opsPush, taskNotePush, ownerNoteReach };
+  return {
+    ownerChat, tellUsageSpike, opsPush, taskNotePush, ownerNoteReach,
+    chatReaches: (ownerId, agentId) => ownerChatRoutes(ownerChat, ownerId, agentId).length > 0,
+    notifyMachineOwner(headline, detail) {
+      const owner = store.machineOwners()[0];
+      if (owner) void opsPush.waiting(owner, headline, detail, { note: true });
+    },
+  };
 }

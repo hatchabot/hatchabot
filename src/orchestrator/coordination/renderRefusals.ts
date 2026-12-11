@@ -10,11 +10,16 @@
  * the older ones, and starves the rest of the queue — regression review).
  * An owner's own Rebuild tries again, and clears it on success.
  */
-const renderRefused = new Map<string, { at: number; reason: string }>();
+const renderRefused = new Map<string, { at: number; reason: string; transient?: true }>();
 
-/** A rebuild of this agent was refused at render, for this reason. */
-export function noteRenderRefused(agentId: string, reason: string): void {
-  renderRefused.set(agentId, { at: Date.now(), reason });
+/**
+ * A rebuild of this agent was refused at render, for this reason. `transient`:
+ * refused for something that may pass at once (a Docker that did not answer,
+ * HB-1739 review 1 #6): its operation fails with the reason, but the sweeps
+ * and a start do not wait on it (`renderRefusedRecently`).
+ */
+export function noteRenderRefused(agentId: string, reason: string, opts: { transient?: boolean } = {}): void {
+  renderRefused.set(agentId, { at: Date.now(), reason, ...(opts.transient ? { transient: true as const } : {}) });
 }
 
 /** A rebuild of this agent is being tried again: an earlier refusal no longer holds. */
@@ -24,7 +29,7 @@ export function clearRenderRefused(agentId: string): void {
 
 export function renderRefusedRecently(agentId: string, withinMs = 6 * 3_600_000): boolean {
   const r = renderRefused.get(agentId);
-  return !!r && Date.now() - r.at < withinMs;
+  return !!r && !r.transient && Date.now() - r.at < withinMs;
 }
 
 /**
@@ -32,6 +37,8 @@ export function renderRefusedRecently(agentId: string, withinMs = 6 * 3_600_000)
  * rebuild clears it first). That rebuild leaves the agent running or stopped as it was:
  * its operation is a failure all the same, not "Rebuilt" (audit #092).
  */
-export function renderRefusalOf(agentId: string): string | undefined {
-  return renderRefused.get(agentId)?.reason;
+export function renderRefusalOf(agentId: string, opts: { lasting?: boolean } = {}): string | undefined {
+  const r = renderRefused.get(agentId);
+  // `lasting`: not one that may pass at once (a Docker that did not answer), which a wake does not give up on (review 2 #3).
+  return r && !(opts.lasting && r.transient) ? r.reason : undefined;
 }

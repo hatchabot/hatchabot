@@ -46,14 +46,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** 2026.8+ keeps pairing requests in its state database; the old credentials files Hatchabot read are absent there.
 - **Fix:** upgrade: requests, approvals and removals now use the database when the files are gone.
 - **Fixed in:** `v2.69.0`
-- **Code:** `src/orchestrator/members/claim.ts` — `pairingListShell`, `PAIRING_DB`
+- **Code:** `src/orchestrator/members/pairingRequests.ts` — `pairingListShell`, `PAIRING_DB`
 
 ### An agent upgraded from OpenClaw 2026.7 shows no knock card, or someone let in is still not admitted
 - **Check:** the agent runs 2026.9; `credentials/telegram-pairing.json` (or a `-allowFrom.json`) is still on its volume next to `state/openclaw.sqlite` (Files, or `docker run --rm -v <volume>:/v alpine ls /v/.openclaw/credentials`).
 - **Cause:** OpenClaw's 2026.9 migration moves those files into its database and removes them, but leaves one it cannot read or place. Hatchabot read and wrote that file in preference to the database, so the database's requests were hidden and an approval went where 2026.9 does not look.
 - **Fix:** upgrade: requests are read from both stores (the database first), and a deny or a grant writes both. The left-over file can be deleted by hand once it is empty.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/orchestrator/members/claim.ts` — `pairingListShell`; `src/orchestrator/members/members.ts` — `denyPairing`, `grantChannelAccess`
+- **Code:** `src/orchestrator/members/pairingRequests.ts` — `pairingListShell`; `src/orchestrator/members/members.ts` — `denyPairing`, `grantChannelAccess`
 
 ### `hatchabot pairing` stops with "Not found" and lists no requests, although someone is waiting
 - **Check:** `hatchabot pairing <agent>` for the agent with the knock lists it; the fleet has a running agent with no chat app (web chat only) or one shared with you as a member.
@@ -244,6 +244,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.166.0`
 - **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `superseded`, `claim.window_superseded`
 
+### “Add someone you know” offers a chat app after the person was removed
+
+- **Check:** the person still has web chat on one agent, but their only seat linked to the offered Discord or Slack identity was removed on another agent.
+- **Cause:** the known-person list combined an active seat with a chat identity retained on a removed seat.
+- **Fix:** use a fresh invite for the intended chat app. If the person was already added to another agent in error, remove them there. After upgrading, the list uses each identity only while its own seat is active.
+- **Fixed in:** — (unreleased, HB-1660).
+- **Code:** `src/store/memberStore.ts` — `knownPeopleFor`; `src/orchestrator/members/roster.ts` — `addKnown`
+
 ### "Add someone you know" fails with "UNIQUE constraint failed: memberships.agent_id, memberships.user_id" for a person removed from this agent before
 - **Check:** the person was removed from this agent earlier and is a member of another of your agents; pressing Add again fails the same way. Their messages may already be let in, although Members does not list them.
 - **Cause:** adding a known person always made a new seat, after writing them into the agent's allowlist; the seat they had before was still there (removed), so the new one was refused.
@@ -254,9 +262,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Someone joined with an invite but has no way in: the join page said they were in, with no link, and the invite now says "already used"
 - **Check:** the person chose Discord or Slack (or Telegram) on the invite page, and that app was removed from the agent between their opening the page and pressing Join; Members lists them, not linked on any app.
 - **Cause:** the join spent the single-use invite and made the seat before it looked for the app they chose; with the app gone there was nothing to link them on.
-- **Fix:** upgrade: such a join is refused ("… is no longer on Discord") and the invite stays good for an app the agent is on, after a reload. For someone already stranded: remove them and send a new invite.
-- **Fixed in:** `v2.168.0`
-- **Code:** `src/api/chat/memberRoutes.ts` — `'/v1/join'`; `src/orchestrator/members/invitations.ts` — `joinOnApp`; `src/orchestrator/members/invite.ts` — `redeemInvite`
+- **Fix:** upgrade: such a join is refused ("… is no longer on Discord") and the invite stays good for an app the agent is on, after a reload. For someone already stranded: remove them and send a new invite. Until HB-1708 the app was looked for just before the redemption's write, not in it, so an app removed at that very moment still stranded them; and the app they chose was written after it, so a join that then failed (the page showed an error) left them in Members with the invite used. Now the app is checked again, the invite redeemed and the app recorded in one write: a failed join keeps nothing, and the same invite works again.
+- **Fixed in:** `v2.168.0`; the same-moment and failed-write cases — (unreleased, HB-1708).
+- **Code:** `src/api/chat/memberRoutes.ts` — `'/v1/join'`; `src/orchestrator/members/invitations.ts` — `joinOnApp`; `src/orchestrator/members/invite.ts` — `redeemInvite`, `refuseOnRead`; `test/memberRaces.test.ts`
 
 ### A web-chat invite keeps asking for the password: the right one brings the same form back, with no message
 - **Check:** the link is at the public address and the account has no second factor, owns an agent, or has a factor not yet given in this browser. In the browser's network tab `/v1/login` answers 200 and `/v1/join` answers 401.
@@ -354,7 +362,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the server cleared the "waiting for a bot token" step when the token came in, outside setup. With a setup still running, the new setup was not started; after a restart, the token was gone, as it was held only in memory. Either way the agent was left setting up, with no step and nothing running, and the health sweep failed it.
 - **Fix:** upgrade: the token is held on disk with the agent until setup takes it, and the step stays, marked answered, until then. A token that comes in while a setup or rebuild runs is taken by a setup right after it; so is "go on without one", which then ends web-only. Two answers at once: the first is taken and the other is refused. When another change holds the agent (an import, a move), setup waits for it, up to 30 minutes, rather than failing. After a restart, setup runs again with the held token; an answer whose token never got stored asks again, and the restart's note in Activity says which happened (or that setup goes on without a bot). Deleting the agent, or going on without a bot, drops a held token; a delete that is refused leaves it to setup, and a token posted while the agent is being deleted is told "It is being deleted." Held tokens are kept in memory and read from the store once, at start, all at once; one let go or taken while that read runs is not brought back by it. Adding a bot whose token cannot be stored, or whose setup then fails, lets the pasted token go, from memory and disk, before it answers. A held token also goes once the agent gets a bot another way (attached from the pool, or setup ends with another bot), so it never wins over the pool later. Adding a bot to an agent checks a pasted token (with Telegram, against other agents' bots and the pool's spares) before it is held, so a refused one is never stored. A step asked again after it was answered shows in Alerts again, even if it was cleared before; one put back because the token could not be stored is not asked again, so a Clear stands. On an older release, tap Retry and paste the token again.
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/api/routes.ts` — `resumeOperations`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `resumeAnsweredSteps`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `sameTokenAgain`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/channel-token'`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/channels/telegramManual.ts` — `pendingRef`, `loadHeld`, `waitingFor`, `heldBot`, `sameToken`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`, `tokenKept`; `src/store/store.ts` — `setAgentPendingAction`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `provisionWhenFree`
+- **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `resumeAnsweredSteps`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `sameTokenAgain`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/channel-token'`; `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/telegram'`; `src/channels/telegramManual.ts` — `pendingRef`, `loadHeld`, `waitingFor`, `heldBot`, `sameToken`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`, `tokenKept`; `src/store/store.ts` — `setAgentPendingAction`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `provisionWhenFree`
 
 ### Adding a bot, pasting a bot token or importing an agent with a bot waits for minutes, or never answers
 - **Check:** Telegram, or a proxy in the way, was slow or down at the time (`curl -m 10 https://api.telegram.org` from the machine).
@@ -459,7 +467,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a read of the pairing requests that threw (a `docker exec` that failed) ended the watcher, and the window it was watching stayed stored.
 - **Fix:** let them in from Alerts, or send a new invite. Since the fix, a failed read (or approve) is tried again on the next round, and said once.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `listPairingRequests`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`; `src/orchestrator/members/pairingRequests.ts` — `listPairingRequests`
 
 ### Telegram attached to a stopped agent: the owner's first message was not claimed, and a "That's me" card came instead
 - **Check:** Telegram was attached (or a guest invited) while the agent was stopped, rebuilding or starting; its activity shows "the first-contact window closed" about 30 minutes later, before or soon after it started.
@@ -480,14 +488,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the watcher checked for replacement only before asynchronous work, and identified windows by their deadlines, which could be equal.
 - **Fix:** use a build with this fix. Each window has its own generation, checked after reads and approvals. An obsolete approval is removed unless a current member legitimately owns that identity; the replacement window is preserved.
 - **Fixed in:** `v2.185.1` (HB-0692).
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`; `src/store/store.ts` — `openPairingWindow`, `pairingWindows`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`; `src/store/memberStore.ts` — `openPairingWindow`, `src/store/store.ts` — `pairingWindows`
 
 ### A channel identity changes owner while its admission is pending
 - **Check:** Approve a pending Telegram identity as yourself while another account claims it, or while your owner seat becomes bound to another identity.
 - **Cause:** Admission checked identity ownership only before waiting and could persist an account link after seat binding failed.
-- **Fix:** Recheck identity and agent context after approval, commit account linking and seat binding together, and remove the just-granted channel access when admission fails.
-- **Fixed in:** `v2.186.0` (HB-0718); live voice/browser acceptance remains required where applicable.
-- **Code:** `src/orchestrator/members/members.ts`
+- **Fix:** Recheck identity and agent context after approval, commit account linking and seat binding together, and remove the just-granted channel access when admission fails. Until HB-1708 that recheck ran just before the linking transaction, not in it, so another account linking the same Telegram at that moment left two accounts with one recovery destination; it now runs under the database's write lock with the link.
+- **Fixed in:** `v2.186.0` (HB-0718); the same-moment case — (unreleased, HB-1708). Live voice/browser acceptance remains required where applicable.
+- **Code:** `src/orchestrator/members/members.ts` — `admitMember`; `test/memberRaces.test.ts`
 
 ### Member admission races a stop, revoke or lifecycle operation
 - **Check:** Approve a pairing, add a known member or accept a known-identity invite while a lifecycle action or revocation is pending.
@@ -684,7 +692,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a failed read was taken as an empty list, so the knock already told was forgotten.
 - **Fix:** upgrade.
 - **Fixed in:** `v2.191.0` (HB-1050).
-- **Code:** `src/orchestrator/members/claim.ts` — `listPairingRequests`; `src/orchestrator/channels/knocks.ts` — `pairingRequestsFor`, `pairingRequestsOn`, `sweepPendingPairings`
+- **Code:** `src/orchestrator/members/pairingRequests.ts` — `listPairingRequests`; `src/orchestrator/channels/knocks.ts` — `pairingRequestsFor`, `pairingRequestsOn`, `sweepPendingPairings`
 
 ### Letting someone in says their request is no longer pending, though they just messaged
 - **Symptom:** pressing Let in (or That's me) on a request says "That request is no longer pending. Ask them to message again." while their message is waiting; on an agent with two apps, approving from the manager or `hbt` without `--kind` said a Discord request was no longer pending. After upgrading it says "Couldn't read the requests waiting at the agent's door just now — try again in a moment."
@@ -692,7 +700,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the requests were read loosely: a docker exec that failed, or a pairing store OpenClaw was writing or that could not be read, was taken as no requests at all, and the app a code belongs to was found by a loose read too.
 - **Fix:** before upgrading, press again in a moment. After upgrading the message says the read failed; press again, and if it keeps failing run `hatchabot doctor` and check the agent's state.
 - **Fixed in:** `v2.191.0` (HB-1050).
-- **Code:** `src/orchestrator/members/members.ts` — `admitMember`, `pendingRequests`; `src/orchestrator/members/claim.ts` — `pairingListShell`, `listPairingRequests`, `pairingListAnswer`, `PAIRING_DB_JS`; `src/orchestrator/channels/knocks.ts` — `kindForCode`
+- **Code:** `src/orchestrator/members/members.ts` — `admitMember`, `pendingRequests`; `src/orchestrator/members/pairingRequests.ts` — `pairingListShell`, `listPairingRequests`, `pairingListAnswer`, `PAIRING_DB_JS`; `src/orchestrator/channels/knocks.ts` — `kindForCode`
 
 ### A copied Telegram invite said the door was open, but the first message never knocked
 - **Symptom:** an invite was copied and said the door was open, but the person's first message never showed as a knock; or, after two quick presses, the window the second press reported open was gone. After upgrading: "Couldn't open the agent's door for their message just now — copy the invite again in a moment."
@@ -732,7 +740,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the newest invite they redeemed was taken as the one they joined by, and a web-chat invite opens no chat app; the page took anyone with web chat and no app id for web chat only.
 - **Fix:** before upgrading, give their @handle when asked. After upgrading nothing is needed; someone removed and let back in for web chat alone is asked for their @handle: give it.
 - **Fixed in:** `v2.191.0` (HB-1136).
-- **Code:** `src/store/store.ts` — `inviteJoinFor`; `src/orchestrator/members/invite.ts` — `redeemInvite`; `src/orchestrator/members/roster.ts` — `list`, `reopen`; `web/app/panels.js` — `renderEditMembers`
+- **Code:** `src/store/memberStore.ts` — `inviteJoinFor`; `src/orchestrator/members/invite.ts` — `redeemInvite`; `src/orchestrator/members/roster.ts` — `list`, `reopen`; `web/app/panels.js` — `renderEditMembers`
 
 ### My first message to a new agent's bot showed as a stranger's request
 - **Symptom:** your own first message to a new agent's bot, or an invited person's, shows as a request to approve ("🔑 … wants to talk to …", with "That's me" or "Let them in" under Alerts).
@@ -740,7 +748,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the watch for that first message ran only in memory.
 - **Fix:** before upgrading, press "That's me" (the owner) or "Let them in". After upgrading the watch goes on after a restart for the time it had left; when an invite's time ran out while Hatchabot was down, it is not opened again and you are told: let them in under Alerts if their message waits there, or press **Let them in again** and ask them to write again.
 - **Fixed in:** `v2.191.0` (HB-0838).
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `resumeFirstContacts`; `src/orchestrator/members/invitations.ts` — `joinOnApp`, `resumePendingJoins`; `src/api/routes.ts` — `resumeOperations`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `resumeFirstContacts`; `src/orchestrator/members/invitations.ts` — `joinOnApp`, `resumePendingJoins`; `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`
 
 ### A good Slack token is refused, then token checks are refused for a while
 - **Symptom:** adding a Slack bot says `Slack refused the bot token (503)` or `(ratelimited)` though the token is right, and later checks are refused for a while.
@@ -852,7 +860,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a migration that commits its schema in steps leaves a moment with no pairing table; a sweep in that moment found no store at all, read it as nobody knocking, and forgot the knock it had told you of.
 - **Fix:** nothing to do: let them in, or turn them away, under Alerts as usual. After upgrading a read that finds no store keeps what you were told.
 - **Fixed in:** `v2.193.0` (HB-1369).
-- **Code:** `src/orchestrator/members/claim.ts` — `pairingListShell`, `listPairingRequests`; `src/orchestrator/channels/knocks.ts` — `sweepPendingPairings`
+- **Code:** `src/orchestrator/members/pairingRequests.ts` — `pairingListShell`, `listPairingRequests`; `src/orchestrator/channels/knocks.ts` — `sweepPendingPairings`
 
 ### The join page says the agent isn't running when it has no Telegram bot
 - **Symptom:** someone who joins with Telegram sees `You're in 🎉` with the step `Open … in Telegram below.`, no button below it, and `The agent isn't running right now — ask the owner to start it, then message the bot.`, though the agent is running. With Discord or Slack, a join whose app gave no link still says `Open … in Discord below` with no button there.
@@ -964,4 +972,4 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the handle was kept and compared as it was typed, link and all, so it matched nobody's name.
 - **Fix:** before upgrading, open the agent → Sharing → Members, press **Let them in again** and give their @handle (the name after `t.me/`), or invite them again by their @handle. After upgrading, a `t.me/` or `telegram.me/` link is read as the name after it, in an invite and in **Let them in again**, and an invite made earlier for such a link is read the same way. A handle that cannot be one (nothing after the @ or the link, or a name over 64 characters) is asked for again, in both, and refused if sent. Before, `@` alone made it anyone's, while the invite said it was for that handle alone; a bare link matched nobody. An invite made earlier for a bare link, with no name in it, can no longer be used: its page says it names nobody and to ask for a new one. For someone who joined by one, **Let them in again** asks for their @handle. The invite dialog now says whom the invite was kept for.
 - **Fixed in:** `v2.193.0` (HB-1439 review).
-- **Code:** `src/store/store.ts` — `handleText`, `normalizeHandle`, `expectedHandle`, `NAMES_NOBODY`; `src/api/chat/memberRoutes.ts` — `typedHandle`, `NOT_A_HANDLE`; `src/orchestrator/members/invite.ts` — `checkInvite`, `NAMES_NOBODY_INVITE`; `src/orchestrator/members/roster.ts` — `reopen`; `web/app/panels.js` — `askHandle`, `invite`, `reopenDoor`
+- **Code:** `src/store/memberStore.ts` — `handleText`, `normalizeHandle`, `expectedHandle`, `NAMES_NOBODY`; `src/api/chat/memberRoutes.ts` — `typedHandle`, `NOT_A_HANDLE`; `src/orchestrator/members/invite.ts` — `checkInvite`, `NAMES_NOBODY_INVITE`; `src/orchestrator/members/roster.ts` — `reopen`; `web/app/panels.js` — `askHandle`, `invite`, `reopenDoor`

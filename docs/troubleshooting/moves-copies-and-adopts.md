@@ -291,7 +291,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the setup answers travelled in the request's address, and Node refuses a request whose address and headers together pass 16 KB. The page showed the empty answer as a bare "Import failed"; v2.166.0 only refused before sending, saying how many characters were over.
 - **Fix:** upgrade: the page sends the answers in the request body, ahead of the file (`application/vnd.hatchabot.import`), so every answer a template allows goes through. On an older version, shorten some answers and finish the rest in the agent's Overview after the import (Setup values). A script that still sends `?values=` keeps working within the address's limit.
 - **Fixed in:** `v2.170.0` (`v2.166.0` refused in words)
-- **Code:** `web/app/templates.js` — `IMPORT_WITH_VALUES`, `importAgentFile`; `src/api/routes.ts` — `IMPORT_WITH_VALUES` (the body parser); `src/api/routeContext.ts` — `IMPORT_HEAD_MAX_BYTES`, `takesAFile` (how much of a body the import route reads); `src/api/data/transferRoutes.ts` — `'/v1/agents/import'`; `scripts/ui/pages-chat-skills-console.js` — `importAnswersInBody`
+- **Code:** `web/app/templates.js` — `IMPORT_WITH_VALUES`, `importAgentFile`; `src/api/httpPolicy.ts` — `IMPORT_WITH_VALUES`, `registerHttpPolicy` (the body parser); `src/api/routeContext.ts` — `IMPORT_HEAD_MAX_BYTES`, `takesAFile` (how much of a body the import route reads); `src/api/data/transferRoutes.ts` — `'/v1/agents/import'`; `scripts/ui/pages-chat-skills-console.js` — `importAnswersInBody`
 
 ### An agent made from a template cannot be edited or snapshotted: "SOUL.md is over 256KB", though the template was small
 - **Check:** the template imported fine, but editing the agent's SOUL.md or AGENTS.md in the app says it is over 256KB, snapshots and Download copy refuse it, and the template file itself is a few KB. Its files use a setup field many times, and the answer given was long.
@@ -736,3 +736,60 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** press Start if the source is still stopped and address the reported storage or runtime problem before retrying. The fix attempts to restart a previously running source after these failures and persists a recovery instruction if it cannot. An agent that was already stopped or asleep stays down; a successful export also leaves its source stopped.
 - **Fixed in:** `v2.196.0` (HB-1502).
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`, `packExport`, `TransferError`; `src/store/store.ts` — `markNotStarted`; `test/packExport.test.ts`
+
+### A template imported from a file, accepted from the inbox or cloned initially shows the wrong setup
+- **Check:** compare the creation reply with the agent's settings after reopening its page. A web-only copy can initially omit the web-only flag, and a template with setup fields can initially report that it has no saved template files.
+- **Cause:** the import, inbox and clone replies used the draft from before the copy service saved the setup fields, parent and Telegram choice. An accepted inbox share could report no template files and omit its parent until the next read.
+- **Fix:** reopen the agent to read its saved settings. After upgrading, its first reply includes the committed setup.
+- **Fixed in:** — (HB-1696, pending release)
+- **Code:** `src/orchestrator/transfer/copies.ts` — `importTemplateFile`, `clone`; `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/api/data/transferRoutes.ts` — `registerTransferRoutes`
+
+### A shared template includes a setup answer, or part of its training is missing
+
+- **Check:** the description, SOUL.md and AGENTS.md in the shared copy. Check whether the sender applied answers, edited the training or removed the last setup field before sharing it.
+- **Cause:** Earlier exports could use the live, filled-in text or an edited layer. A host-path mount could include parent directory names, and the list of data sources could include a repository URL entered during setup.
+- **Fix:** Export a fresh template after upgrading. It carries verified original training with its placeholders. If the original cannot be verified, the description travels empty and the affected files are omitted. The recipient can supply replacement training in their own copy. Host-path mounts show a basename or a generic folder label. The recipient supplies their repository in the setup question. For an older configured agent, a repository whose origin is unknown is omitted.
+- **Fixed in:** — (HB-1696, pending release)
+- **Code:** `src/orchestrator/transfer/template.ts` — `exportTemplate`, `importTemplate`
+
+### A failed template import leaves a partial agent in the roster
+
+- **Check:** whether the import reported a storage error and the agent already appears with the filled-in description.
+- **Cause:** Earlier imports saved the agent before its seed and setup privacy state. A later write could fail and leave the draft visible.
+- **Fix:** Resolve the storage error and retry after upgrading. The agent, seed, declarations and shared description now commit together. A failed write rolls back that import.
+- **Fixed in:** — (HB-1696, pending release)
+- **Code:** `src/orchestrator/transfer/template.ts` — `importTemplate`
+
+### A share sent during sign-in still waits for its recipient to be bound
+
+- **Check:** The share appears when the recipient opens the inbox with their verified email. A later verified sign-in binds the pending share to their account.
+- **Cause:** A send could read the recipient before a simultaneous sign-in recorded the account, then insert the share after sign-in had finished binding deliveries.
+- **Fix:** Open the inbox using the same verified address. After upgrading, the sender holds the database write lock from the recipient lookup through insertion of the share.
+- **Fixed in:** — (HB-1660, pending release)
+- **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/store/inboxStore.ts` — `insertShare`; `src/store/store.ts` — `claimSharesForEmail`
+
+### An inbox page shows a share while its badge says zero
+
+- **Check:** Another session accepted or dismissed a share while the page loaded. Refreshing the inbox makes the rows and badge agree.
+- **Cause:** A second database connection could settle a share between the reads for the page and its total.
+- **Fix:** Refresh the inbox. After upgrading, each page reads its rows and total from one database snapshot.
+- **Fixed in:** — (HB-1660, pending release)
+- **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/store/inboxStore.ts` — `listInbox`, `countInbox`
+
+### An inbox action uses a share that changed after the page opened
+
+- **Symptom:** Dismiss reports success even though another session accepted the share. An older release could also accept or dismiss an email delivery that sign-in had just bound to a different account.
+- **Check:** Refresh the inbox for the bound recipient. If another session accepted the share, check that recipient's agents for the copy.
+- **Cause:** The route checked the recipient before the write. The write checked only the pending status, and Dismiss ignored whether the write succeeded.
+- **Fix:** Refresh the inbox before retrying. After upgrading, Accept and Dismiss check the bound account or the unbound delivery's verified address in the update. For an unbound delivery, lookup and settlement both lowercase the addresses before comparing them, including accented letters. A request that loses the pending share reports a conflict.
+- **Fixed in:** — (HB-1660, pending release)
+- **Code:** `src/store/inboxStore.ts` — `setShareStatus`; `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/api/data/transferRoutes.ts` — `registerTransferRoutes`
+
+### A shared agent disappeared from the inbox after Accept, but no agent appeared
+
+- **Symptom:** Accept failed or the server restarted, and the recipient can find neither the delivery nor the new agent.
+- **Check:** Sign in as the recipient, refresh the inbox and look for the name chosen during Accept in the agent list. Check Activity for an interrupted import or a cleanup waiting for a retry.
+- **Cause:** Earlier releases marked the delivery accepted before reading its file. A restart could leave the claim without a draft or an operation to recover. A later failure could also leave the draft and its credentials while returning the delivery to the inbox. Older imports lack the claim identifier that proves which acceptance to undo.
+- **Fix:** If cleanup is waiting, resolve the reported storage problem and use **Try again** on the import operation. It works even if the machine chosen at Accept has since been removed. Accept the returned share once. For an interrupted import from an earlier release, check **Activity** for the resend instruction. If the delivery and copy are both missing, ask the sender to share it again. With claim tracking, restart returns the delivery after cleanup or resumes the saved setup. An empty bot pool still allows web-only setup.
+- **Fixed in:** — (HB-1712, pending release)
+- **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`. `src/orchestrator/transfer/copies.ts` — `materializeImportEffects`. `src/orchestrator/transfer/transfer.ts` — `resumeImport`, `resumeShareImport`, `undoShareImport`. `src/store/inboxStore.ts` — `reopenShare`, `legacyImportOutcomes`.

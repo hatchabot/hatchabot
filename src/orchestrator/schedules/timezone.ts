@@ -8,6 +8,8 @@
  * HATCHABOT_TIMEZONE (an IANA name) sets it; otherwise it is this machine's own.
  */
 
+import { envSettings } from '../../config/envCatalog.js';
+
 /** True for a zone name this runtime knows (IANA, e.g. "America/Toronto"). */
 export function validTimeZone(tz: string): boolean {
   // A name only (no offsets, no paths), then the runtime's own list decides:
@@ -49,7 +51,7 @@ export function machineTimeZone(): string {
 }
 
 /** The zone every agent is given: HATCHABOT_TIMEZONE when valid, else the machine's. */
-export function agentTimeZone(env: NodeJS.ProcessEnv = process.env): string {
-  const set = (env.HATCHABOT_TIMEZONE ?? '').trim();
+export function agentTimeZone(env?: NodeJS.ProcessEnv): string {
+  const set = envSettings.timeZone.read(env);
   return set && validTimeZone(set) ? set : machineTimeZone();
 }

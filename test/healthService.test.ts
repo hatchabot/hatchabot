@@ -244,7 +244,7 @@ exit 0
       const store = new Store(new Database(':memory:'));
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'docker', name: 'box', settings: {}, createdAt: 'now' });
       for (const id of ['s1', 's2']) store.insertAgent({ id, ownerId: OWNER, name: `Agent ${id}`, slug: id, state: 'STOPPED', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', runtimeRef: `docker://hatchabot-${id}-4141abcd` } as never);
-      const prov = new LocalDockerProvider({ docker: join(d, 'docker'), image: 'test-image:latest' });
+      const prov = new LocalDockerProvider({ volumeEvent: () => {}, docker: join(d, 'docker'), image: 'test-image:latest' });
       const svc = createHealthChecks({ store, providerFor: () => prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
       // Pruned: docker names each one it has not got.
       writeFileSync(mode, 'gone');

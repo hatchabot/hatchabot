@@ -1,22 +1,5 @@
-// Hatchabot was released under the name AgentClaw; installs from before the
-// rename still carry AGENTCLAW_* keys in their env files. Alias them to the
-// HATCHABOT_* names the code reads, without overriding a value that is
-// already set under the new name. Called first thing in every entry point.
-export const LEGACY_ENV_PREFIX = 'AGENTCLAW_';
-export const ENV_PREFIX = 'HATCHABOT_';
-
-export function applyLegacyEnv(env: NodeJS.ProcessEnv = process.env): string[] {
-  const aliased: string[] = [];
-  for (const [key, value] of Object.entries(env)) {
-    if (!key.startsWith(LEGACY_ENV_PREFIX) || value === undefined) continue;
-    const modern = ENV_PREFIX + key.slice(LEGACY_ENV_PREFIX.length);
-    if (env[modern] === undefined) {
-      env[modern] = value;
-      aliased.push(modern);
-    }
-  }
-  return aliased;
-}
+import { applyLegacyEnv } from './config/legacyEnv.js';
+export { applyLegacyEnv, LEGACY_ENV_PREFIX, ENV_PREFIX } from './config/legacyEnv.js';
 
 // Runs on import so every module evaluated after this one sees the aliases —
 // entry points import this file FIRST (ESM hoists imports above any call).
@@ -36,13 +19,17 @@ export function defaultDbPath(dataDir = 'data'): string {
   return !existsSync(modern) && existsSync(legacy) ? legacy : modern;
 }
 
+export function databasePath(env: NodeJS.ProcessEnv = process.env): string {
+  return resolve(env.HATCHABOT_DB ?? defaultDbPath());
+}
+
 /**
  * The folder the database is in, absolute (HATCHABOT_DB, else the default):
  * build logs live beside it, not in the checkout (prod checkouts have no
  * data/).
  */
 export function databaseDir(env: NodeJS.ProcessEnv = process.env): string {
-  return dirname(resolve(env.HATCHABOT_DB ?? defaultDbPath()));
+  return dirname(databasePath(env));
 }
 
 /** Default backups dir, same rule: prefer the old dir when only it exists. */

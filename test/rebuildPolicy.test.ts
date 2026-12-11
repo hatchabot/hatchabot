@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
 import { seedRunningAgent, as } from './support/world.js';
 import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
@@ -14,6 +10,8 @@ import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
 import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * Releases can now say "every agent needs a rebuild", and the machine acts on
@@ -141,20 +139,21 @@ describe('over the API', () => {
   afterEach(() => { delete process.env.HATCHABOT_REBUILD_POLICY; delete process.env.HATCHABOT_ENV_FILE; });
 
   async function box() {
-    const store = new Store(new Database(':memory:'));
+    const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-    const provider = new MockProvider();
     const provision = vi.spyOn(provider, 'provision');
-    const f = Fastify();
-    const routes = await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-      providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } },
-    } as never);
-    const agent = (id: string, state = 'RUNNING', extra: Record<string, unknown> = {}) => store.insertAgent({
-      id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
-      persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra,
-    } as never);
+    const routes = await register({
+      channel: { kind: 'telegram', pool: { owns: () => false } } as never,
+    });
+    // Each with its volume on this Docker, where a rebuild's first look asks for it (HB-1739).
+    const agent = (id: string, state = 'RUNNING', extra: Record<string, unknown> = {}) => {
+      store.insertAgent({
+        id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${id}`,
+        persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...extra,
+      } as never);
+      provider.seedVolume(`docker://${id}`);
+    };
     /**
      * Until each agent the sweep kicked has had its rebuild end, and no rebuild of these
      * agents is queued or running: one kicked that it did not say would be at the provider by then.
@@ -395,7 +394,7 @@ describe('rebuilds (audit #092, #094, #095)', () => {
     const w = await world();
     const id = await seedRunningAgent(w);
     const ref = w.store.getAgent(id)!.runtimeRef!;
-    const deps = { store: w.store, secrets: w.secrets, channel: w.channel, provider: w.provider, sleep: async () => {} };
+    const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, provider: w.provider, sleep: async () => {} };
     await w.provider.provision(await buildRuntimeSpec(deps, id));
     recordApplied(w.store, id);
     const provision = w.provider.provision.bind(w.provider);

@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import { agentCost, COST_BANDS, COST_PERIODS, costsFor, priceParts, SPEND_RANGES, spendSeries, tierOf, TtlCache, windowPricing } from '../src/orchestrator/usage/agentCosts.js';
@@ -395,18 +392,16 @@ describe('TtlCache', () => {
 // ---------------------------------------------------------------------------
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'API key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/key', createdAt: 'now' });
   store.insertAIProfile({ id: 'plan', ownerId: OWNER, name: 'Max', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/plan', createdAt: 'now' });
   store.insertAIProfile({ id: 'gem', ownerId: OWNER, name: 'Gemini', vendor: 'google', kind: 'api_key', model: 'gemini-9-pro', secretRef: 'ai/gem', createdAt: 'now' });
   store.insertAIProfile({ id: 'oll', ownerId: OWNER, name: 'Ollama', vendor: 'local', kind: 'api_key', model: 'qwen3:8b', createdAt: 'now' } as never);
-  const provider = new MockProvider();
   const execShell = vi.spyOn(provider, 'execShell');
   const exec = vi.spyOn(provider, 'exec');
   const start = vi.spyOn(provider, 'start');
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} }, providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } } as never } as never);
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never });
   const agent = (id: string, name: string, src: string, state = 'RUNNING') => store.insertAgent({
     id, ownerId: OWNER, name, slug: id, state, aiProfileId: src, hostId: 'h1', runtimeRef: `mock://${id}`,
     persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now',
@@ -517,6 +512,25 @@ describe('GET /v1/costs', () => {
 });
 
 describe('GET /v1/model-prices', () => {
+  it('prices a shared agent using only its applied source and model', async () => {
+    const w = await world();
+    const prices = async (viewer: string) => {
+      const res = await w.f.inject({ url: '/v1/model-prices', headers: as(viewer) });
+      expect(res.statusCode).toBe(200);
+      return res.json();
+    };
+    w.store.setAgentAIProfile('c-big', 'oll');
+    w.store.setAgentModel('c-big', 'unapplied-model');
+    expect(await prices(MEMBER)).toMatchObject({ local: [], unpriced: [] });
+    w.store.setAgentApplied('c-big', 'gem', 'applied-garden-model');
+    w.store.setAgentAIProfile('c-big', 'oll');
+    w.store.setAgentModel('c-big', 'pending-garden-model');
+    expect(await prices(MEMBER)).toMatchObject({ local: [], unpriced: ['applied-garden-model'] });
+    expect((await prices(OWNER)).local).toContain('pending-garden-model');
+    w.store.setAgentApplied('c-big', 'oll', 'applied-local-model');
+    expect((await prices(MEMBER)).local).toEqual(['applied-local-model']);
+  });
+
   it('the server\'s list, its date and source, and the models here it cannot price', async () => {
     const w = await world();
     const r = await w.f.inject({ method: 'GET', url: '/v1/model-prices', headers: as(OWNER) });

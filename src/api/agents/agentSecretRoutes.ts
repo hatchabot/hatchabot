@@ -1,6 +1,5 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { noteFailure, throttled } from '../signIn/auth.js';
 import { ownerIdOf } from '../principal.js';
 import { AGENT_GONE, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -54,7 +53,7 @@ export function registerAgentSecretRoutes(app: FastifyInstance, ctx: RouteContex
       const { name, value } = parsed.data;
       const r = await env.add(agent, name, value);
       if (!r.ok) return reply.code(r.status).send({ error: r.error });
-      return publicAgent(store.getAgent(agent.id)!);
+      return publicAgent(store.getAgent(agent.id)!, ownerIdOf(req));
     },
   );
 
@@ -65,7 +64,7 @@ export function registerAgentSecretRoutes(app: FastifyInstance, ctx: RouteContex
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       const r = await env.remove(agent, req.params.envId);
       if (!r.ok) return reply.code(r.status).send({ error: r.error });
-      return publicAgent(store.getAgent(agent.id)!);
+      return publicAgent(store.getAgent(agent.id)!, ownerIdOf(req));
     },
   );
 
@@ -80,8 +79,8 @@ export function registerAgentSecretRoutes(app: FastifyInstance, ctx: RouteContex
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const r = await botToken.answer(agent, body.data, {
         ownsLocalHost: () => ownsLocalHost(req),
-        throttled: () => throttled(req, ownerIdOf(req)),
-        noteFailure: () => noteFailure(req, ownerIdOf(req)),
+        throttled: () => ctx.botTokenThrottle.throttled(req, ownerIdOf(req)),
+        noteFailure: () => ctx.botTokenThrottle.noteFailure(req, ownerIdOf(req)),
       });
       if (!r.ok) return reply.code(r.status).send({ error: r.error });
       return reply.code(202).send(r.body);

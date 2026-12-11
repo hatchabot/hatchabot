@@ -17,6 +17,7 @@ import { newBootForTests, beginOperation } from '../src/orchestrator/coordinatio
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 const dirs: string[] = [];
 const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
@@ -440,15 +441,29 @@ echo "made-up drill passed"
       expect(startDrill(Date.now(), 'app', (s) => { done = s; }, 200, 500).status).toBe('running');
       await until('the drill to reach its long step', () => existsSync(began));
       await vi.advanceTimersByTimeAsync(200); // the time limit: the TERM
-      await until("the clean-up's docker call to begin", () => existsSync(pids));
+      // A whole line: `>>` makes the file before the echo writes the pid, and a
+      // KILL between the two left it empty, read as pid 0, the test's own group.
+      await until("the clean-up's docker call to begin", () => existsSync(pids) && /^\d+\n/.test(readFileSync(pids, 'utf8')));
       expect(done).toBeUndefined(); // the clean-up's call holds it
       await vi.advanceTimersByTimeAsync(500); // the KILL
     } finally { vi.useRealTimers(); }
     expect(done).toMatchObject({ status: 'error' });
     expect(done!.summary).toMatch(/was stopped[\s\S]*clean-up did not finish either/);
     const left = readFileSync(pids, 'utf8').trim().split('\n').map(Number);
-    const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
-    await until("the clean-up's stuck call to be killed", () => left.every(gone));
+    // Killed is gone or a zombie: once the group is killed, the call is
+    // reparented, and only its new parent's wait removes it (HB-1676). A kill
+    // that missed it leaves it running (state S), which still fails here.
+    const stat = (pid: number) => { try { return readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return undefined; } };
+    const state = (pid: number) => stat(pid)?.replace(/^.*\) /s, '').split(' ').slice(0, 2).join(' '); // "<state> <ppid>"
+    const gone = (pid: number) => {
+      try { process.kill(pid, 0); } catch { return true; }
+      return process.platform === 'linux' && state(pid)?.startsWith('Z ') === true;
+    };
+    try {
+      await until("the clean-up's stuck call to be killed", () => left.every(gone));
+    } catch (err) {
+      throw new Error(`${(err as Error).message}; left: ${left.map(pid => `${pid} ${state(pid) ?? '?'}`).join(', ')}`);
+    }
   }, 40_000);
 
   const realTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' }).stdout.trim();
@@ -498,7 +513,7 @@ echo "made-up drill passed"
 
   it('a drill cut off by a restart is recorded as failed, with what to do', async () => {
     const w = await world();
-    const op = beginOperation(w.store, 'restore-drill', null, { trigger: 'scheduled' }, { hostId: 'h1' });
+    const op = beginOperation(quietOperations(w.store), 'restore-drill', null, { trigger: 'scheduled' }, { hostId: 'h1' });
     newBootForTests();
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'failed' });

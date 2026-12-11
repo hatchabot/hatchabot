@@ -45,6 +45,12 @@ const profiles = [
   { id: 'p2', name: 'Default source', mine: true, kind: 'api_key', defaultSource: true },
 ];
 
+it('prints a Hatchabot launch link for the console worker check', () => {
+  const result = cli([{ path: '/v1/agents', reply: agents }], ['console', 'a1']);
+  expect(result.status).toBe(0);
+  expect(result.stdout.split('\n')).toContain('http://fixture.invalid/#console=a1');
+});
+
 describe('app inspect, install and create keep a git address as typed (audit #057)', () => {
   it('helper: addresses pass through; folders resolve from where the command was typed', () => {
     for (const url of ['https://example.org/fixture/app.git', 'ssh://git@example.org/fixture/app.git', 'git@example.org:fixture/app.git']) {
@@ -172,4 +178,19 @@ describe('adopt puts the new agent on the default AI source (audit #060)', () =>
     const named = cli(routes, ['adopt', '/srv/fixture-workspace', 'Fixture Agent', '--no-telegram', '--profile', 'First source']);
     expect(named.requests.find((x) => x.path === '/v1/agents' && x.method === 'POST')?.body.aiProfileId).toBe('p1');
   }, 60_000);
+});
+
+it('reach shows the closed listener and the cleanup advice after an interrupted switch', () => {
+  const path = '/v1/public-access';
+  const warning = 'Public cleanup is incomplete. Verify public settings (EIO). Run hatchabot reach off.';
+  const status = cli([{ path, reply: { on: true, serving: false, listening: false, recovered: { warning } } }], ['reach', 'status']);
+  expect(status.status).toBe(0);
+  expect(status.stdout).toContain('The public listener is closed.');
+  expect(status.stdout).toContain(warning);
+  const on = cli([
+    { path, reply: { on: false } },
+    { path: path + '/on', method: 'POST', status: 409, reply: { error: 'Save public settings (EIO)', warning } },
+  ], ['reach', 'on', '--yes']);
+  expect(on.status).toBe(1);
+  expect(on.stderr).toContain(warning);
 });

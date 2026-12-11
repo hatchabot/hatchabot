@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
+import { slackConnector } from '../src/channels/slack.js';
+import { discordConnector } from '../src/channels/discord.js';
 import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { AGENT_GONE, OPS_ALONE, TOKEN_CHECK_THROTTLED } from '../src/api/routeContext.js';
@@ -55,14 +55,6 @@ const BUSY = 'It is busy with another change — try again in a moment.';
 /** What the agent's reservation answers when another change holds it (reservations.ts). */
 const TAKEN = 'Another operation is already running on this agent.';
 
-class MemSecrets {
-  map = new Map<string, string>();
-  constructor(private log: string[]) {}
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.log.push(`secrets.delete ${r}`); this.map.delete(r); }
-}
-
 const held: string[] = [];
 afterEach(() => { for (const id of held.splice(0)) clearBusy(id); meanwhile.clear(); });
 
@@ -85,10 +77,10 @@ async function archiveHeld(w: { provider: MockProvider; inject: (m: string, u: s
 let n = 0;
 /** One agent of the owner's, its timeline and the steps its changes took, in order. */
 function base(o: { running?: boolean; name?: string } = {}) {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
   const log: string[] = [];
-  const secrets = new MemSecrets(log);
+  // A secret's deletion is a step in the log, before it happens.
+  const deletions = new MemSecrets({ before: ({ op, ref }) => { if (op === 'delete') log.push(`secrets.delete ${ref}`); } });
+  const { store, provider, secrets, f, register } = testWorld({ secrets: deletions });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   const origStop = provider.stop.bind(provider);
@@ -99,11 +91,11 @@ function base(o: { running?: boolean; name?: string } = {}) {
     return origExec(ref, argv, opts);
   }) as never;
   const add = async (over: Record<string, unknown> = {}) => {
-    const id = `cc-${++n}`;
+    // Zero-padded, so ids sort as they were made: one test more or less before another no longer reorders an answer that lists agents by id.
+    const id = `cc-${String(++n).padStart(4, '0')}`;
     const running = over.state === undefined ? !!o.running : over.state === 'RUNNING';
-    const runtimeRef = running
-      ? (await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} } as never)).runtimeRef
-      : `mock://${id}`;
+    const { runtimeRef } = await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: id, authMode: 'api-key' } }, env: {} });
+    if (running) await provider.start(runtimeRef);
     store.insertAgent({
       id, ownerId: OWNER, name: o.name ?? 'Garden Helper', slug: id, state: running ? 'RUNNING' : 'STOPPED', aiProfileId: 'p1', hostId: 'h1',
       runtimeRef, persona: '', sharedMemory: false, webOnly: true, createdAt: 'now', updatedAt: 'now', ...over,
@@ -120,7 +112,7 @@ function base(o: { running?: boolean; name?: string } = {}) {
     return { error: 'The move stopped half-way. Choose what to do on its page first (Alerts).', operation: `op-${id}` };
   };
   const busy = (id: string) => { held.push(id); return markBusy(id, 'channel-attach'); };
-  return { store, provider, log, secrets, add, events, holdOperation, busy };
+  return { store, provider, log, secrets, add, events, holdOperation, busy, f, register };
 }
 
 // ---- Telegram -----------------------------------------------------------------
@@ -159,8 +151,8 @@ async function telegram(o: { running?: boolean } = {}) {
     const a = hooks.getMe(token);
     return new Response(JSON.stringify(a.body), { status: a.status });
   };
-  const f = Fastify();
-  await registerRoutes(f, { store: w.store, secrets: w.secrets as never, providers: new Map([['mock', w.provider]]), channel: channel as never, oauthFetch: oauthFetch as never } as never);
+  const { f, register } = w;
+  await register({ channel: channel as never, oauthFetch: oauthFetch as never });
   const inject = (method: string, url: string, payload?: unknown, headers: Record<string, string> = H) =>
     f.inject({ method: method as never, url, headers, payload: payload as never });
   /** A Telegram bot on the agent: a pool bot (`poolold`) unless named otherwise. */
@@ -208,6 +200,13 @@ describe('POST /v1/agents/:id/telegram: adding a bot', () => {
     w.hooks.getMe = () => ({ status: 200, body: { ok: true, result: { username: 'otherbot' } } });
     const r2 = await w.inject('POST', `/v1/agents/${id}/telegram`, { token: '42:made-up-token' });
     expect([r2.statusCode, r2.json()]).toEqual([400, { error: 'That bot is already connected to "Recipe Box". Each agent needs its own bot — create another with @BotFather.' }]);
+    // Another account's agent wears it: named to the machine owner, who is shown every name, and to nobody else (HB-1744 review).
+    const theirs = await w.add({ ownerId: 'user-stranger' });
+    const r2s = await w.inject('POST', `/v1/agents/${theirs}/telegram`, { token: '42:made-up-token' }, { 'x-hatchabot-owner': 'user-stranger' });
+    expect([r2s.statusCode, r2s.json()]).toEqual([400, { error: 'That bot is already connected to another agent on this machine. Each agent needs its own bot — create another with @BotFather.' }]);
+    w.store['db'].prepare(`UPDATE agents SET owner_id = 'user-other' WHERE id = ?`).run(other);
+    const r2o = await w.inject('POST', `/v1/agents/${id}/telegram`, { token: '42:made-up-token' });
+    expect([r2o.statusCode, r2o.json()]).toEqual([r2.statusCode, r2.json()]);
     w.hooks.getMe = () => ({ status: 200, body: { ok: true, result: { username: 'poolspare' } } });
     const r3 = await w.inject('POST', `/v1/agents/${id}/telegram`, { token: '42:made-up-token' });
     expect([r3.statusCode, r3.json()]).toEqual([400, { error: '@poolspare is a spare bot in the pool. Leave the token box empty and the agent takes a spare — or remove it from the pool first.' }]);
@@ -239,6 +238,18 @@ describe('POST /v1/agents/:id/telegram: adding a bot', () => {
     expect(w.log).toEqual(['discardPending', 'provision', 'returnUnused poolbot1 agent']);
   });
 
+  it('a bot another account\'s agent wears: named to the machine owner only, else "another agent on this machine" (HB-1744 review)', async () => {
+    const w = await telegram();
+    const other = await w.add({ name: 'Recipe Box', ownerId: 'user-other' });
+    await w.withBot(other, 'poolbot1');
+    const theirs = await w.add({ ownerId: 'user-stranger' });
+    const r = await w.inject('POST', `/v1/agents/${theirs}/telegram`, {}, { 'x-hatchabot-owner': 'user-stranger' });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: '@poolbot1 already belongs to another agent on this machine.' }]);
+    const mine = await w.add();
+    const r2 = await w.inject('POST', `/v1/agents/${mine}/telegram`, {});
+    expect([r2.statusCode, r2.json()]).toEqual([409, { error: '@poolbot1 already belongs to "Recipe Box".' }]);
+  });
+
   it('connects a pool bot to a stopped agent: the row, web-only off, the name, the owner seated from elsewhere; 202 with atNextStart', async () => {
     const w = await telegram();
     const elsewhere = await w.add({ name: 'Recipe Box' });
@@ -262,9 +273,11 @@ describe('POST /v1/agents/:id/telegram: adding a bot', () => {
     const r = await w.inject('POST', `/v1/agents/${id}/telegram`, { token: ' 42:made-up-token ' });
     expect([r.statusCode, r.json()]).toEqual([202, { username: 'pastedbot', deepLink: 'https://t.me/pastedbot', ownerKnown: false, atNextStart: true }]);
     expect(w.log).toEqual(['submitToken pastedbot', 'provision skipPool', 'syncDisplayName pastedbot Garden Helper']);
-    expect(w.events(id)).toEqual([['channel.attached', { accountId: 'pastedbot', ownerKnown: false }]]);
-    // Nobody to seat: the owner's first message is watched for, as a new agent's is (claimFirstContact).
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The first-contact watcher opens the door after the attach.
+    await vi.waitFor(() => expect(w.events(id)).toEqual([
+      ['channel.attached', { accountId: 'pastedbot', ownerKnown: false }],
+      ['channel.dm_policy', { agentId: id, policy: 'pairing', result: '' }],
+    ]));
     expect(w.store.agentHolds('first-contact').map((h) => h.agentId)).toContain(id);
   });
 
@@ -396,7 +409,10 @@ describe('DELETE /v1/agents/:id/telegram: taking the bot away', () => {
     const r = await w.inject('DELETE', `/v1/agents/${id}/telegram`);
     expect([r.statusCode, r.json()]).toEqual([202, { released: 'poolold', atNextStart: true }]);
     expect(w.log).toEqual(['stop', 'release poolold detached']);
-    expect(w.events(id)).toEqual([['channel.detached', { accountId: 'poolold' }]]);
+    expect(w.events(id)).toEqual([
+      ['channel.detached', { accountId: 'poolold' }],
+      ['channel.allowlist_scrubbed', { agentId: id, kind: 'telegram', removed: 0 }],
+    ]);
   });
 });
 
@@ -423,6 +439,17 @@ describe('POST /v1/agents/:id/channel/swap: another Telegram bot, the same agent
     const r5 = await w.inject('POST', `/v1/agents/${id}/channel/swap`, {});
     expect([r5.statusCode, r5.json()]).toEqual([409, { error: 'No spare bot to move to. Add one under ⚙ Settings → Messaging → Telegram → Add a bot, then try again.' }]);
     expect(w.log).toEqual([]);
+  });
+
+  it('a bot another account\'s agent wears is not named: the swap is the agent owner\'s, and that agent is not theirs (HB-1744 review)', async () => {
+    const w = await telegram({ running: true });
+    const id = await w.add();
+    await w.withBot(id);
+    const other = await w.add({ name: 'Recipe Box', ownerId: 'user-other' });
+    await w.withBot(other, 'poolbot1');
+    w.hooks.provision = async () => ({ accountId: 'poolbot1', secretRef: 'pool/poolbot1', deepLink: 'x' });
+    const r = await w.inject('POST', `/v1/agents/${id}/channel/swap`, {});
+    expect([r.statusCode, r.json()]).toEqual([409, { error: '@poolbot1 already belongs to another agent on this machine.' }]);
   });
 
   it('under the lock: no spare after all, its own bot back, a bot another agent wears, an agent that will not stop', async () => {
@@ -555,12 +582,13 @@ async function apps(o: { running?: boolean } = {}) {
       };
     },
   });
-  const f = Fastify();
-  await registerRoutes(f, {
-    store: w.store, secrets: w.secrets as never, providers: new Map([['mock', w.provider]]),
+  const { f, register } = w;
+  /** The fakes as the channels service holds them: a test may take Slack's `rename` away, as Slack's own connector has none. */
+  const connectors = { slack: connector('slack'), discord: connector('discord') };
+  await register({
     channel: { kind: 'telegram', pool: { owns: () => false } } as never,
-    connectors: { slack: connector('slack'), discord: connector('discord') },
-  } as never);
+    connectors,
+  });
   const inject = (method: string, url: string, payload?: unknown, headers: Record<string, string> = H) =>
     f.inject({ method: method as never, url, headers, payload: payload as never });
   /** An app on the agent, pasted (its token under the agent's key). */
@@ -579,7 +607,7 @@ async function apps(o: { running?: boolean } = {}) {
     warnings: [], rooms: { mode: 'off' }, servers: [{ id: '100', name: 'Home' }], botName: 'Bot', team: 'Home',
     createdAt: expect.any(String), filesMb: expect.any(Number), ...over,
   });
-  return { ...w, f, inject, hooks, withApp, park, channelView };
+  return { ...w, f, inject, hooks, withApp, park, channelView, connectors };
 }
 
 describe('POST /v1/agents/:id/channels/:kind: connecting an app', () => {
@@ -667,6 +695,128 @@ describe('POST /v1/agents/:id/channels/:kind: connecting an app', () => {
     expect(w.store.getDiscordBot(APP.discord)).toBeUndefined();
     expect(w.store.memberIdentities(id, OWNER).discord).toBe('3000000000000000001');
     expect(w.events(id)).toEqual([['channel.attached', { kind: 'discord', accountId: APP.discord, fromPool: false, ownerKnown: true }]]);
+  });
+
+  it('a pasted bot someone else parked, the house\'s or another person\'s, is refused unless the machine owner asks: 409, nothing written; the parker and the machine owner connect it (HB-1747)', async () => {
+    const w = await apps();
+    const PASTER = 'user-paster', AS_PASTER = { 'x-hatchabot-owner': PASTER };
+    const theirs = await w.add({ ownerId: PASTER });
+    // Parked by the house, by a third person, by the machine owner: none is the paster's, who owns no machine here.
+    for (const kind of ['discord', 'slack'] as const) {
+      for (const ownerId of [null, 'user-third', OWNER]) {
+        await w.park(kind, { ownerId });
+        const before = w.store.getDiscordBot(SPARE[kind]);
+        const r = await w.inject('POST', `/v1/agents/${theirs}/channels/${kind}`, { token: 'ok-spare' }, AS_PASTER);
+        expect([r.statusCode, r.json()], `${kind} parked by ${ownerId}`).toEqual([409, { error: 'That bot is already parked.' }]);
+        expect(w.store.getDiscordBot(SPARE[kind]), `${kind} parked by ${ownerId}`).toEqual(before);
+        expect(w.secrets.map.get(`${kind}-pool/${SPARE[kind]}`)).toBe('ok-spare');
+        expect(w.store.getChannelForAgent(theirs, kind)).toBeUndefined();
+        expect(w.secrets.map.has(`channel/${theirs}/${kind}`)).toBe(false);
+      }
+    }
+    expect(w.log).toEqual([]);
+    expect(w.events(theirs)).toEqual([]);
+    // The parker pastes their own spare: connected, and its pool row goes (it parks itself again, theirs, when removed).
+    await w.park('discord', { ownerId: PASTER });
+    const own = await w.inject('POST', `/v1/agents/${theirs}/channels/discord`, { token: 'ok-spare' }, AS_PASTER);
+    expect(own.statusCode).toBe(202);
+    expect(w.store.getChannelForAgent(theirs, 'discord')?.accountId).toBe(SPARE.discord);
+    expect(w.store.getDiscordBot(SPARE.discord)).toBeUndefined();
+    // The machine owner gives and takes house bots, and may take anyone's.
+    for (const ownerId of [null, 'user-third']) {
+      const mine = await w.add();
+      await w.park('slack', { ownerId });
+      const r = await w.inject('POST', `/v1/agents/${mine}/channels/slack`, { token: 'ok-spare' });
+      expect(r.statusCode, String(ownerId)).toBe(202);
+      expect(w.store.getChannelForAgent(mine, 'slack')?.accountId).toBe(SPARE.slack);
+      expect(w.store.getDiscordBot(SPARE.slack)).toBeUndefined();
+      w.store.deleteChannelForAgent(mine, 'slack');
+    }
+  });
+
+  describe('a park and a paste of the same bot at once (HB-1751)', () => {
+    const PASTER = 'user-paster', AS_PASTER = { 'x-hatchabot-owner': PASTER }, AS_THIRD = { 'x-hatchabot-owner': 'user-third' };
+    const poolUrl = (kind: 'slack' | 'discord') => (kind === 'slack' ? '/v1/slack-apps' : '/v1/discord-bots');
+    /** Holds the first write of `ref` until let go, as a slow secret store would: what the other request does meanwhile is the race. */
+    const holdPut = (w: { secrets: { put(r: string, v: string): Promise<void> } }, ref: string) => {
+      const entered = deferred(), gate = deferred();
+      const put = w.secrets.put.bind(w.secrets);
+      let first = true;
+      w.secrets.put = async (r: string, v: string) => {
+        if (r === ref && first) { first = false; entered.resolve(); await gate.promise; }
+        return put(r, v);
+      };
+      return { entered: entered.promise, release: () => gate.resolve() };
+    };
+
+    it('a paste whose token was being stored when someone else parked the bot: 409, nothing connected, their spare whole', async () => {
+      const w = await apps();
+      const theirs = await w.add({ ownerId: PASTER });
+      for (const kind of ['discord', 'slack'] as const) {
+        const held = holdPut(w, `channel/${theirs}/${kind}`);
+        const paste = Promise.resolve(w.inject('POST', `/v1/agents/${theirs}/channels/${kind}`, { token: 'ok-spare' }, AS_PASTER));
+        await held.entered;
+        expect((await w.inject('POST', poolUrl(kind), { token: 'ok-spare' }, AS_THIRD)).statusCode, kind).toBe(200);
+        held.release();
+        const r = await paste;
+        expect([r.statusCode, r.json()], kind).toEqual([409, { error: 'That bot is already parked.' }]);
+        expect(w.store.getChannelForAgent(theirs, kind), kind).toBeUndefined();
+        expect(w.secrets.map.has(`channel/${theirs}/${kind}`), kind).toBe(false);
+        expect(w.store.getDiscordBot(SPARE[kind]), kind).toMatchObject({ ownerId: 'user-third', secretRef: `${kind}-pool/${SPARE[kind]}` });
+        expect(w.secrets.map.get(`${kind}-pool/${SPARE[kind]}`), kind).toBe('ok-spare');
+      }
+      expect(w.events(theirs)).toEqual([]);
+    });
+
+    it('a park whose token was being stored when an agent connected the bot: 409 in the park\'s words, no spare, and the pool key left alone (a detach parks the bot under it)', async () => {
+      const w = await apps();
+      const theirs = await w.add({ ownerId: PASTER });
+      for (const kind of ['discord', 'slack'] as const) {
+        const held = holdPut(w, `${kind}-pool/${SPARE[kind]}`);
+        const park = Promise.resolve(w.inject('POST', poolUrl(kind), { token: 'ok-spare' }, AS_THIRD));
+        await held.entered;
+        expect((await w.inject('POST', `/v1/agents/${theirs}/channels/${kind}`, { token: 'ok-spare' }, AS_PASTER)).statusCode, kind).toBe(202);
+        held.release();
+        const r = await park;
+        expect([r.statusCode, r.json()], kind).toEqual([409, { error: 'That bot is connected to another agent. Remove it there first — it parks itself here.' }]);
+        expect(w.store.getDiscordBot(SPARE[kind]), kind).toBeUndefined();
+        // The key is left alone: the agent's detach parks the bot under it, and may have put it there already.
+        expect(w.secrets.map.has(`${kind}-pool/${SPARE[kind]}`), kind).toBe(true);
+        expect(w.store.getChannelForAgent(theirs, kind)?.accountId, kind).toBe(SPARE[kind]);
+        expect(w.secrets.map.get(`channel/${theirs}/${kind}`), kind).toBe('ok-spare');
+      }
+    });
+
+    it('two parks of one bot: the later writer is refused and leaves the first\'s row and token', async () => {
+      const w = await apps();
+      const held = holdPut(w, `discord-pool/${SPARE.discord}`);
+      const first = Promise.resolve(w.inject('POST', '/v1/discord-bots', { token: 'ok-spare' }, AS_PASTER));
+      await held.entered;
+      expect((await w.inject('POST', '/v1/discord-bots', { token: 'ok-spare' }, AS_THIRD)).statusCode).toBe(200);
+      held.release();
+      const r = await first;
+      expect([r.statusCode, r.json()]).toEqual([409, { error: 'That bot is already parked.' }]);
+      expect(w.store.getDiscordBot(SPARE.discord)).toMatchObject({ ownerId: 'user-third', secretRef: `discord-pool/${SPARE.discord}` });
+      expect(w.secrets.map.get(`discord-pool/${SPARE.discord}`)).toBe('ok-spare');
+      expect(w.log).not.toContain(`secrets.delete discord-pool/${SPARE.discord}`);
+    });
+
+    it('a connect\'s clean-up takes out only a spare the caller may: one of someone else\'s found there anyway is left, and said on the timeline', async () => {
+      const w = await apps();
+      const theirs = await w.add({ ownerId: PASTER });
+      // Parked as the row is written, past every check: not a path the app has now, so the store is made to do it.
+      const insert = w.store.insertChannel.bind(w.store);
+      w.store.insertChannel = ((row: Parameters<typeof insert>[0]) => {
+        insert(row);
+        w.store.upsertDiscordBot({ applicationId: SPARE.discord, botName: 'Spare', secretRef: `discord-pool/${SPARE.discord}`, ownerId: 'user-third', servers: [], warnings: [], addedAt: 'now', kind: 'discord' });
+      }) as typeof insert;
+      await w.secrets.put(`discord-pool/${SPARE.discord}`, 'ok-spare');
+      const r = await w.inject('POST', `/v1/agents/${theirs}/channels/discord`, { token: 'ok-spare' }, AS_PASTER);
+      expect(r.statusCode).toBe(202);
+      expect(w.store.getDiscordBot(SPARE.discord)).toMatchObject({ ownerId: 'user-third' });
+      expect(w.secrets.map.get(`discord-pool/${SPARE.discord}`)).toBe('ok-spare');
+      expect(w.events(theirs)).toContainEqual(['channel.spare_left', { kind: 'discord', accountId: SPARE.discord }]);
+    });
   });
 
   it('a parked bot: taken from the pool, renamed for the agent, its old people told of the seam; a sleeper comes up', async () => {
@@ -816,13 +966,13 @@ describe('POST /v1/agents/:id/channels/:kind/swap: another app, the same agent',
     ]);
     expect(w.store.getChannelForAgent(id, 'discord')).toMatchObject({ accountId: SPARE.discord, secretRef: `channel/${id}/discord/${SPARE.discord}` });
     expect(w.store.getDiscordBot(APP.discord)).toMatchObject({ ownerId: OWNER, secretRef: `discord-pool/${APP.discord}` });
-    // The rename's note to the members is sent in the background (renameChannelBot): said, at some point.
+    // The rename tries to send through the stopped container before the queued rebuild can start it.
     expect(w.events(id).filter(([e]) => e !== 'members.announced')).toEqual([
       ['channel.swapped', { kind: 'discord', from: APP.discord, to: SPARE.discord, told: 1, parked: true }],
       ['channel.renamed', { kind: 'discord', name: 'Garden Helper', ok: true }],
       ['channel.reassigned_marked', { kind: 'discord', told: 1 }],
     ]);
-    expect(w.events(id)).toContainEqual(['members.announced', { agentId: id, kind: 'discord', sent: 1, of: 1 }]);
+    expect(w.events(id)).toContainEqual(['members.announced', { agentId: id, kind: 'discord', sent: 0, of: 1 }]);
   });
 });
 
@@ -943,8 +1093,9 @@ describe('DELETE /v1/agents/:id/channels/:kind: taking an app away', () => {
     expect([r.statusCode, r.json()]).toEqual([202, { removed: 'slack', parked: false, atNextStart: true }]);
     expect(w.log).toEqual(['stop', `secrets.delete channel/${id}/slack`]);
     expect(w.events(id)).toEqual([
-      ['channel.park_failed', { kind: 'slack', error: expect.stringContaining('no secret') }],
+      ['channel.park_failed', { kind: 'slack', error: expect.stringContaining('No secret stored under ref') }],
       ['channel.detached', { kind: 'slack', accountId: APP.slack, parked: false, told: 0 }],
+      ['channel.allowlist_scrubbed', { agentId: id, kind: 'slack', removed: 0 }],
     ]);
   });
 });
@@ -1047,6 +1198,14 @@ describe('Telegram\'s spare bots: POST /v1/pool, DELETE /v1/pool/:username, POST
     w.hooks.getMe = () => ({ status: 200, body: { ok: true, result: { username: 'otherbot' } } });
     const r3 = await w.inject('POST', '/v1/pool', { token: '42:made-up-token' });
     expect([r3.statusCode, r3.json()]).toEqual([409, { error: '@otherbot is the live identity of agent "Recipe Box" — it can\'t also sit in the pool.' }]);
+    // Named to its owner and to the machine owner, who is shown every name; to anyone else, not (HB-1744 review).
+    const r3s = await w.inject('POST', '/v1/pool', { token: '42:made-up-token' }, STRANGER);
+    expect([r3s.statusCode, r3s.json()]).toEqual([409, { error: '@otherbot is the live identity of another agent on this machine — it can\'t also sit in the pool.' }]);
+    w.store['db'].prepare(`UPDATE agents SET owner_id = 'user-other' WHERE id = ?`).run(other);
+    for (const who of [H, { 'x-hatchabot-owner': 'user-other' }]) {
+      const r = await w.inject('POST', '/v1/pool', { token: '42:made-up-token' }, who);
+      expect([r.statusCode, r.json()], JSON.stringify(who)).toEqual([r3.statusCode, r3.json()]);
+    }
     // Telegram not answering is not the token's fault: the request fails, nothing is parked.
     w.hooks.getMe = () => { throw new Error('offline'); };
     expect((await w.inject('POST', '/v1/pool', { token: '42:made-up-token' })).statusCode).toBe(503);
@@ -1055,6 +1214,7 @@ describe('Telegram\'s spare bots: POST /v1/pool, DELETE /v1/pool/:username, POST
 
   it('parks a checked token as the caller\'s own, or the house\'s when the machine owner shares it; 201 with the spares the caller may take', async () => {
     const w = await telegram();
+    roster(w, []);
     const r1 = await w.inject('POST', '/v1/pool', { token: ' 42:made-up-token ' });
     expect([r1.statusCode, r1.json()]).toEqual([201, { username: 'pastedbot', availableBots: 2 }]);
     const r2 = await w.inject('POST', '/v1/pool', { token: '42:made-up-token', shared: true });
@@ -1064,15 +1224,15 @@ describe('Telegram\'s spare bots: POST /v1/pool, DELETE /v1/pool/:username, POST
     expect(w.log).toEqual([`addToPool pastedbot 42:made-up-token ${OWNER}`, 'addToPool pastedbot 42:made-up-token null', 'addToPool pastedbot 42:made-up-token user-stranger']);
   });
 
-  it('removing one: unknown (404), someone else\'s or the house\'s for anyone but the machine owner (403), the pool refusing (409), else 200 with the spares left', async () => {
+  it('removing one: unknown or someone else\'s (404, the same words: HB-1744), the house\'s for anyone but the machine owner (403), the pool refusing (409), else 200 with the spares left', async () => {
     const w = await telegram();
     roster(w, [{ username: 'poolmine', ownerId: OWNER }, { username: 'poolhouse' }, { username: 'poolleased', ownerId: OWNER, leasedTo: 'x' }]);
     const r1 = await w.inject('DELETE', '/v1/pool/poolnone');
     expect([r1.statusCode, r1.json()]).toEqual([404, { error: 'No such bot in the pool.' }]);
-    for (const u of ['poolmine', 'poolhouse']) {
-      const r = await w.inject('DELETE', `/v1/pool/${u}`, undefined, STRANGER);
-      expect([r.statusCode, r.json()], u).toEqual([403, { error: `@${u} was parked by someone else — only they or the account that set up this machine can remove it.` }]);
-    }
+    const r0 = await w.inject('DELETE', '/v1/pool/poolmine', undefined, STRANGER);
+    expect([r0.statusCode, r0.json()]).toEqual([404, { error: 'No such bot in the pool.' }]);
+    const rh = await w.inject('DELETE', '/v1/pool/poolhouse', undefined, STRANGER);
+    expect([rh.statusCode, rh.json()]).toEqual([403, { error: '@poolhouse is a house bot, shared with everyone here: only the account that set up this machine can remove it.' }]);
     const r2 = await w.inject('DELETE', '/v1/pool/poolleased');
     expect([r2.statusCode, r2.json()]).toEqual([409, { error: '@poolleased is leased to an agent; it cannot be removed.' }]);
     const r3 = await w.inject('DELETE', '/v1/pool/poolhouse');
@@ -1220,6 +1380,57 @@ describe('the Slack and Discord spare pools: park, re-check and remove', () => {
     const r = await w.inject('POST', `/v1/slack-apps/${SPARE.slack}/recheck`);
     expect([r.statusCode, r.json()]).toEqual([200, { bot: parkedView('slack', { servers: [{ id: '100', name: 'Home' }], checkedAt: expect.any(String) }) }]);
     expect(w.store.getDiscordBot(SPARE.slack)).toMatchObject({ botName: 'Spare', warnings: [], priorChatIds: ['U0X'], secretRef: `slack-pool/${SPARE.slack}` });
+  });
+
+  it('a house bot tells who wore it only to whom that agent may be named, its owner, its members and the machine owner: the agent it is kept for, a name a lease gave it, the servers its wearers put it in (HB-1749; HB-1747 review 1)', async () => {
+    const w = await apps();
+    // Slack's own connector renames no app, so an app's name is its own; Discord's renames a bot for the agent that takes it.
+    expect([typeof slackConnector().rename, typeof discordConnector().rename]).toEqual(['undefined', 'function']);
+    delete (w.connectors.slack as Partial<ChannelConnector>).rename;
+    const ARCHIVER = 'user-archiver', AS_ARCHIVER = { 'x-hatchabot-owner': ARCHIVER };
+    const AS_MEMBER = { 'x-hatchabot-owner': 'user-member' };
+    const theirs = await w.add({ ownerId: ARCHIVER, name: 'Recipe Box', state: 'ARCHIVED' });
+    // One of its people: a member is shown the agent itself, so its name too, as GET /v1/pool names it (mayNameWearer).
+    w.store.insertMembership({ id: 'm-member', agentId: theirs, userId: 'user-member', role: 'user', status: 'active' } as never);
+    // Kept for the archiver's agent, as its archive left them: the Discord bot named for it by its lease, both in a server its wearer chose.
+    await w.park('discord', { ownerId: null, botName: 'Recipe Box', archivedFor: theirs });
+    await w.park('slack', { ownerId: null, archivedFor: theirs });
+    const house = (kind: 'slack' | 'discord', over: Record<string, unknown> = {}) => ({
+      applicationId: SPARE[kind], servers: [{ id: '300', name: 'Old' }], warnings: [], addedAt: 'now', shared: true, mine: false, kind, ...over,
+    });
+    const byId = (a: { applicationId: string }, b: { applicationId: string }) => a.applicationId.localeCompare(b.applicationId);
+    const listed = async (kind: 'slack' | 'discord', who: Record<string, string>) =>
+      (await w.inject('GET', kind === 'slack' ? '/v1/slack-apps' : '/v1/discord-bots', undefined, who)).json().bots.sort(byId);
+    // Anyone else: kept for an agent, and no more; the Discord bot by its id, the Slack app by its own name; its servers (Slack: channels) by their ids.
+    expect(await listed('discord', STRANGER)).toEqual([house('discord', { servers: [{ id: '300' }], archivedFor: true })]);
+    expect(await listed('slack', STRANGER)).toEqual([house('slack', { botName: 'Spare', servers: [{ id: '300' }], archivedFor: true })]);
+    for (const who of [AS_ARCHIVER, H]) {
+      expect(await listed('discord', who), who['x-hatchabot-owner']).toEqual([house('discord', { botName: 'Recipe Box', archivedFor: theirs })]);
+      expect(await listed('slack', who), who['x-hatchabot-owner']).toEqual([house('slack', { botName: 'Spare', archivedFor: theirs })]);
+    }
+    // A member sees the agent and the bot's name (a lease made it the agent's, which they know), but not the servers' names (HB-1696).
+    expect(await listed('discord', AS_MEMBER)).toEqual([house('discord', { botName: 'Recipe Box', servers: [{ id: '300' }], archivedFor: theirs })]);
+    expect(await listed('slack', AS_MEMBER)).toEqual([house('slack', { botName: 'Spare', servers: [{ id: '300' }], archivedFor: theirs })]);
+    // Let go, not archived: the row keeps no last wearer, so the Discord bot's name and both servers' names are the machine owner's alone.
+    for (const kind of ['discord', 'slack'] as const) w.store.upsertDiscordBot({ ...w.store.getDiscordBot(SPARE[kind])!, archivedFor: undefined });
+    for (const who of [STRANGER, AS_ARCHIVER, AS_MEMBER]) {
+      expect(await listed('discord', who), who['x-hatchabot-owner']).toEqual([house('discord', { servers: [{ id: '300' }] })]);
+      expect(await listed('slack', who), who['x-hatchabot-owner']).toEqual([house('slack', { botName: 'Spare', servers: [{ id: '300' }] })]);
+    }
+    expect(await listed('discord', H)).toEqual([house('discord', { botName: 'Recipe Box' })]);
+    expect(await listed('slack', H)).toEqual([house('slack', { botName: 'Spare' })]);
+    // A person's own Discord spares, one free and one kept for their archived agent: theirs whole; another account is not shown them.
+    for (const [id, archivedFor] of [['archiver-free', undefined], ['archiver-kept', theirs]] as const) {
+      w.store.upsertDiscordBot({ applicationId: id, botName: 'Recipe Box', secretRef: `discord-pool/${id}`, ownerId: ARCHIVER, servers: [{ id: '300', name: 'Old' }], warnings: [], addedAt: 'now', kind: 'discord', archivedFor });
+    }
+    const own = (id: string, over: Record<string, unknown> = {}) => ({ ...house('discord', { applicationId: id, botName: 'Recipe Box', shared: false, mine: true }), ...over });
+    expect(await listed('discord', AS_ARCHIVER)).toEqual([house('discord', { servers: [{ id: '300' }] }), own('archiver-free'), own('archiver-kept', { archivedFor: theirs })]);
+    expect((await listed('discord', STRANGER)).map((b: { applicationId: string }) => b.applicationId)).toEqual([SPARE.discord]);
+    // A re-check asks the platform, whose name for it may be the last wearer's: answered to another account without it, its servers by their ids.
+    const r = await w.inject('POST', `/v1/discord-bots/${SPARE.discord}/recheck`, undefined, STRANGER);
+    expect([r.statusCode, r.json()]).toEqual([200, { bot: house('discord', {
+      servers: [{ id: '100' }], addToServerUrl: 'https://discord.com/oauth2/authorize?client_id=1', checkedAt: expect.any(String),
+    }) }]);
   });
 
   it('removing a parked bot: unknown (404), the house\'s by anyone but the machine owner (403); else its token goes and 200 with the spares left', async () => {

@@ -161,14 +161,4 @@ console.log('MARK ' + JSON.stringify(markFolder(${JSON.stringify(p)})));`;
     const listed = /^\s*BESIDE_DB="([^"]+)"$/m.exec(sh)?.[1]?.split(' ');
     expect([...BESIDE_DATABASE].sort()).toEqual(listed?.sort());
   });
-
-  it('src/index.ts marks the folder at start once its log is there, inside a guard, and says both findings', () => {
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    const at = src.indexOf('markFolder(DB_PATH)');
-    expect(at).toBeGreaterThan(src.indexOf('const app = Fastify('));
-    expect(at).toBeGreaterThan(src.indexOf('const db = new Database(DB_PATH)'));
-    expect(src.lastIndexOf('try {', at)).toBeGreaterThan(src.indexOf('const app = Fastify('));
-    expect(src).toContain('data.folder_shared: ${sharedFolderWords(folder, marked.others)}. ${sharedFolderFix(DB_PATH)}');
-    expect(src).toContain('data.folder_mark_unwritten: ');
-  });
 });

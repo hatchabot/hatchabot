@@ -47,7 +47,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-  return new LocalDockerProvider({ docker: stub, image: 'test-image:latest' });
+  return new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
 };
 /** Whether the one-shot had been removed when the call settled. */
 const removedWhenSettled = (p: Promise<unknown>) =>
@@ -108,7 +108,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-    return new LocalDockerProvider({ docker: stub, image: 'test-image:latest', reapRetryMs: 10 });
+    return new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', reapRetryMs: 10 });
   };
   const noSuch = 'echo "Error: No such container: ${@: -1}" >&2; exit 1';
 

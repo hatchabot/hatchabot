@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
+import { envSettings } from '../../config/envCatalog.js';
+import { DEFAULT_PREFIX } from '../../domain/dockerNames.js';
 import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import type { Host } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -342,7 +344,8 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
       deps.forgetEmbedder(host.id);
       deps.forgetProviders(host.id);
       store.deleteHost(host.id);
-      const prefix = process.env.HATCHABOT_PREFIX || 'hatchabot';
+      // Empty names Hatchabot's own, as it always has here (a runner's provider takes it as written).
+      const prefix = envSettings.prefix.read() || DEFAULT_PREFIX;
       // Nothing there was removed, rightly if the two rows are one machine. Told
       // apart only by a daemon's ID, though, and cloned machines share one (POST
       // /v1/hosts): a clone keeps what ran on it, so that is said. The same address

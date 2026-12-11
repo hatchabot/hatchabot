@@ -1,9 +1,16 @@
-import { describe, expect, it } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { areaBuilders, routeModule, routesPath, runtimeNode, walkRuntime } from './helpers/routeBuilders.js';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { parseAst } from 'vite';
+import type { Node } from '@oxc-project/types';
 import { transformSync } from 'esbuild';
 import { readPage } from '../scripts/page-source.mjs';
-import { countRawContext, countStoreWrites } from './helpers/routeReach.js';
+import { countWholeStoreDeps } from './helpers/wholeStoreDeps.js';
+import { countRawContext, countStoreWrites, projectStoreWrites, tokensOf } from './helpers/routeReach.js';
+import { sourceFiles } from './helpers/importCycles.js';
+import { countTestWorldCopies } from './helpers/testWorldCopies.js';
 
 /**
  * Ceilings that keep the restructuring from losing ground (HB-0804). Each
@@ -12,6 +19,14 @@ import { countRawContext, countStoreWrites } from './helpers/routeReach.js';
  * nothing can creep back.
  */
 const CEILING = {
+  /** HB-1667. Command method replacements, spies and answer edits, including named answers. 1060 since the schedules service test answers through its world's helpers (`answer`, `taskStore`). */
+  mockCommandAnswers: 1060,
+  /** Of those sites, the ones outside the named shell operation table. 1006 since the HB-1086 restart test cuts its pass off through the service's runtime lookup, not a replaced `exec`. */
+  unnamedCommandAnswers: 1006,
+  /** HB-1660: move one feature's SQL at a time, keeping Store as the facade for existing callers. 7219 since HB-0007 (2026-12-07): its digests have their own store; Store keeps the four lines AGENTS.md asks of a new table (its CREATE TABLE, the field, its construction, the import). 6392 since HB-1709: the model revision is a column, not a Map, and the `owner-start` hold has its line. 6359 since a child's proposals to its master have a store of their own. 6363 since HB-1707: an Off the settings folder could not keep has its own store, and Store the four lines of a new table. 6293 since which agents may consult which, and their call tokens, have a store of their own. 6295 since the start sweeps a deleted agent's grants and call token with its other rows (HB-1661). 6278 since an app install waiting for its agent has a store of its own (Store keeps one-line delegators and the boot sweep's list). 6224 since six methods nothing called went: the management bot's heartbeat (its table stays), CLI tokens by label, a month's budget marks and a channel identity unbound everywhere. 6212 since "Report a problem" drafts have a store of their own (Store keeps one-line delegators). 6235 since deleting an account takes what is only theirs (HB-1742): Store holds the steps of OWNER_CLEANUP for the eleven tables it still holds, ten of one line. 6256 since its review (HB-1742): the usage pass leaves a removed account out (deletedAgentOwners, its comment and query), a class step that keeps an agent's limits, and the token actions' step, whose table Store still holds. 6242 since a schedule's quiet marks and phone notes have a store of their own (Store keeps one-line delegators). */
+  storeLines: 6242,
+  /** Dependencies whose annotated type resolves to the whole Store in orchestrator functions and service interfaces. 162 since the apps service and its waiting-install helpers take AppPendingStore. 161 since the Report a problem service takes ReportsServiceStore. 153 since the schedules' passes, tasks, permission and template tasks, where a task's results go and the model review take what they use (SweepsStore, TasksStore, TriggersStore, TemplateTasksStore, CronTargetStore, ModelReviewStore). */
+  wholeStoreDeps: 153,
   /**
    * Wall-clock budgets in test/ (HB-1631): `expect(…).toBeLessThan(…)` on a
    * difference of Date.now() or performance.now(), written there or through a
@@ -19,11 +34,9 @@ const CEILING = {
    * at load 40 to 80, where a test waits its turn for a core: wait for the
    * event itself, measure a speed in CPU time (cpuMs, test/helpers/cpuTime.ts),
    * or work a date out on a fixed clock (midMonthClock, test/helpers/clock.ts).
-   * 57 → 1. The one left is not a time: test/mgmtProposals.test.ts's `at` is a
-   * place in the source text, counted because `at` holds a time elsewhere in
-   * that file.
+   * 57 → 0. The last match compared positions in the boot source.
    */
-  wallBudgetsInTests: 1,
+  wallBudgetsInTests: 0,
   /**
    * Fixed sleeps in test/ (HB-1631): an awaited timer of 50 ms or more
    * (`await new Promise((r) => setTimeout(r, 900))`, `await sleep(100)`), or
@@ -49,6 +62,21 @@ const CEILING = {
    * faked timers (vi.advanceTimersByTimeAsync) does not count.
    */
   silentWaitsInTests: 0,
+  /** Direct calls to registerRoutes in test/ outside the test world's builder, all in the files ROUTE_CALLERS names (HB-1675). */
+  directRouteRegistrations: 1,
+  /**
+   * Secret stores a test made for itself, in test/ outside the test world's (test/helpers/memSecrets.ts):
+   * every class or object literal with put, get and delete, whatever backs it (a Map, or a constant
+   * answer that never refuses a missing ref). Use MemSecrets with the refs the test needs; a store that
+   * must count, hold or fail its calls sets its hooks (HB-1675).
+   */
+  secretStoreStandIns: 64,
+  /**
+   * Of those, copies of MemSecrets: a store whose get reads a Map of its own, however the map is given it.
+   * None: a store that must keep what is put is MemSecrets, which refuses a missing ref as the real ones
+   * do. Held apart from the total, which a stub that becomes a copy, or a copy that replaces a stub, keeps.
+   */
+  mapBackedSecretStores: 0,
   /** Routes registered in src/api/routes.ts. A new route goes in a feature file, like src/api/agents/inspectRoutes.ts. */
   routesInRoutesTs: 0,
   /** `req.body as` casts in src/api/. Parse the body with a zod schema instead (HB-0814). */
@@ -65,10 +93,10 @@ const CEILING = {
    * agent's reservation when it has more than one step. It was 31 once the
    * count followed a name that holds the store (the sign-in throttle's
    * `throttleStore?.setRateCount(` in src/api/signIn/auth.ts was always
-   * there); HB-1619 moved routes.ts's six to the services whose state they
-   * change, and registerRoutes makes none.
+   * there); feature-store receivers and their aliases also count. HB-1619 moved routes.ts's six to the services whose state they
+   * change, and registerRoutes makes none. 22 since Try again on a waiting app install is the apps service's (retryPending).
    */
-  storeWritesInApi: 25,
+  storeWritesInApi: 22,
   /**
    * Reaches past the services through the RouteContext (HB-1621): in each file
    * of src/api/ but routes.ts (which builds the context), every read of its
@@ -79,8 +107,12 @@ const CEILING = {
    * store and deps on the context are how a route goes around one. 268, not
    * 277, since the count reads tokens: 12 words in strings (`'no-store'`, the
    * store's import path) no longer count, and 3 spreads (`...store.x()`) do.
+   * 266 since the price list gets the viewer’s models from the usage service.
+   * 251 since the master's proposals and Dismiss are the memory service's.
+   * 245 since a waiting app install's view, its supersession by an install
+   * and Try again are the apps service's.
    */
-  rawContextInRoutes: 268,
+  rawContextInRoutes: 245,
   /**
    * Maps of promises in src/ outside src/util/: a `Map<…, Promise<…>>` type written anywhere (a `new Map<…>`, a
    * declaration's or a field's type, a return type), once per declaration. A run under way per key, shared, is a
@@ -135,34 +167,6 @@ const CEILING = {
    */
   inFlightByHandInSrc: 8,
   /**
-   * Lines of `registerRoutes`'s body in src/api/routes.ts, its comments
-   * included (HB-1619). It builds the services and registers the route
-   * files; a rule, a cache or a timer of a feature is the feature's service
-   * in src/orchestrator/, or a small new one there.
-   */
-  registerRoutesLines: 1233,
-  /**
-   * Declarations at the top of `registerRoutes`'s body (esbuild's printing,
-   * so its comments aside) that are not wiring (HB-1619): every `const`,
-   * `let` or `function` except a service built (`const x = createX(…)`, or
-   * `const x = late.fill('x', createX(…))` when it fills its named port), its
-   * parts named (`const { a, b } = x.part;`) and the context (`const ctx`).
-   * A helper, a Map, a constant or a deps object counts: it belongs to a
-   * service, which the root only builds. 36 before HB-1619 moved them; the
-   * six left are the root's own:
-   *  - `localAccountsOn`: how this process was started (ApiDeps.authMode,
-   *    with HATCHABOT_LOCAL_ACCOUNTS), asked by the sign-in, the accounts
-   *    service and the context alike;
-   *  - `late`, `later`: the named ports themselves (src/api/latePorts.ts);
-   *  - `routesStop`: the signal `stop()` aborts, which ends the waits the
-   *    root hands its services (the docs sync's, the lifecycle's);
-   *  - `bootUpWait`: the boot's wait for a container to come up, shared by
-   *    the handle's boot steps and ended with `routesStop`;
-   *  - `offInTests`: the one switch of the production timers the root hands
-   *    every service (off under VITEST or NODE_ENV=test).
-   */
-  rootDeclarations: 6,
-  /**
    * Names `registerRoutes` uses above their own declaration (inside a
    * closure, which runs later), comments and strings aside (HB-1619). Each is
    * a service handed a function that reads a const not yet set: one called
@@ -172,13 +176,19 @@ const CEILING = {
    */
   rootForwardRefs: 0,
   /**
-   * Named ports of registerRoutes (`latePorts<Later>({ … })` in
-   * src/api/routes.ts, HB-1619): each a real cycle of its wiring, a service
+   * Named ports declared in routes.ts and the area builders it calls
+   * (HB-1619, HB-1649): each a cycle of their wiring, a service
    * that needs one built after it. A rule moved into the service that owns
    * it rides that service's port, not a port of its own; a new port is a new
    * cycle (build the leaf first, or pass the rule to its owner).
+   * 7 since HB-1654's last part: `opsDoor`. The door's handlers ask the
+   * fleet search (machine settings, which waits on the memory limits, which
+   * wait on the rebuild queue) and the Hatchabot agent's peer check (whose
+   * loopback rule reads where the door is bound), and the rebuild queue,
+   * the backups and the Hatchabot agent open the door. The module setter
+   * (setOpsHandlers) hid this cycle; it is now named.
    */
-  rootLatePorts: 17,
+  rootLatePorts: 7,
   /**
    * `app as unknown as` casts in src/api/ (HB-1619): a value stashed on, or
    * read from, Fastify's instance. Pass it to the code that needs it (a
@@ -288,7 +298,7 @@ function shellCopies(files: Record<string, string>): { extra: number; copied: st
  * these (`setAgentState`, `insertChannel`, `deleteDiscordBot`, `markInviteRedeemed`,
  * `settleConnectionCleanup`, `transact`…), or when its own code writes rows
  * (WRITE_SQL: `connectionCleanupFailed`, a token lookup that stamps its last
- * use). The names and the code are read from src/store/store.ts itself, so a
+ * use). The names and the code are read from Store and its feature stores, so a
  * new method is counted with nothing to add here.
  */
 const STORE_WRITE_VERBS = new Set([
@@ -311,6 +321,54 @@ function testFiles(dir = 'test'): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? testFiles(join(dir, e.name)) : e.name.endsWith('.test.ts') && e.name !== 'sizeRatchets.test.ts' ? [join(dir, e.name)] : []);
 }
+
+// Count command substitutions across test files and shared fixtures. Named shell
+// answers remain visible in the total. The second ceiling tracks how many sites
+// still replace an exec method or use one of the older, untyped answer maps.
+function mockCommandAnswers(code: string) {
+  let total = 0, named = 0;
+  if (!/\b(exec|execShell|execShellOnVolume|execResponses|shellAnswers|usage|webChatSessions|webChatReply)\b/.test(code)) return { total, named };
+  const words = tokensOf(code).map((token) => token.v);
+  const methods = ['exec', 'execShell', 'execShellOnVolume'];
+  const answers = ['execResponses', 'shellAnswers', 'usage', 'webChatSessions'];
+  // Parse object expressions so type signatures, destructuring, and ordinary
+  // calls of a provider method never count as replacements.
+  function countProperties(node: Node) {
+    if (node.type === 'ObjectExpression') {
+      for (const prop of node.properties) {
+        if (prop.type !== 'Property') continue;
+        const key = prop.key;
+        const name = key.type === 'Literal' ? key.value : !prop.computed && key.type === 'Identifier' ? key.name : undefined;
+        if (typeof name === 'string' && methods.includes(name)) total++;
+      }
+    }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child && typeof child === 'object' && 'type' in child) countProperties(child);
+      }
+    }
+  }
+  countProperties(parseAst(code, { lang: 'ts' }));
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!;
+    if (words[i - 1] === '.' && answers.includes(word) && words[i + 1] === '.' && ['set', 'delete', 'clear'].includes(words[i + 2]!) && words[i + 3] === '(') {
+      total++;
+      if (word === 'shellAnswers') named++;
+    } else if (words[i - 1] === '.' && (methods.includes(word) || word === 'webChatReply') && words[i + 1] === '=') {
+      total++;
+    } else if (methods.includes(word) && (words[i - 1] === 'override' || (words[i - 1] === 'async' && words[i - 2] === 'override'))) {
+      total++;
+    } else if (methods.includes(word) && words[i - 1] === '.' && words[i + 1] === '.' && words[i + 2]?.startsWith('mock') && words[i + 3] === '(') {
+      total++;
+    } else if (word === 'spyOn' && words[i + 1] === '(') {
+      let j = i + 2;
+      while (j < words.length && ![',', ')', ';'].includes(words[j]!)) j++;
+      if (words[j] === ',' && methods.some((method) => [`'${method}'`, `"${method}"`].includes(words[j + 1]!))) total++;
+    }
+  }
+  return { total, named };
+}
+
 /** The first argument of a call's argument text: up to its first comma outside brackets. */
 function firstArgument(args: string): string {
   let depth = 0;
@@ -707,14 +765,33 @@ function codeOf(source: string): string {
 }
 
 /**
- * The Store's methods that change something: each method of the Store class
- * in src/store/store.ts named for a write verb, or whose own code runs
+ * Methods that change something in the store classes: each one named for a write verb, or whose own code runs
  * WRITE_SQL. A method is cut from esbuild's printing of the class (a member
  * two spaces in, from its line to the next member's), then read as code alone.
  */
-function storeWriteMethods(storeSource: string): string[] {
-  const printed = transformSync(storeSource, { loader: 'ts', legalComments: 'none' }).code;
-  const start = printed.indexOf('class Store {');
+function storeWriteMethods(): string[] {
+  return [
+    ...writesOf('Store', read('src/store/store.ts')),
+    ...writesOf('InboxStore', read('src/store/inboxStore.ts')),
+    ...writesOf('ModelLedgerStore', read('src/store/modelLedgerStore.ts')),
+    ...writesOf('MemoryProposalStore', read('src/store/memoryProposalStore.ts')),
+    ...writesOf('AgentCallStore', read('src/store/agentCallStore.ts')),
+    ...writesOf('AppPendingStore', read('src/store/appPendingStore.ts')),
+    ...writesOf('ProblemReportStore', read('src/store/problemReportStore.ts')),
+    ...writesOf('CronMarkStore', read('src/store/cronMarkStore.ts')),
+    ...writesOf('AiSourceStore', read('src/store/aiSourceStore.ts')),
+    ...writesOf('MemberStore', read('src/store/memberStore.ts')),
+    ...writesOf('BudgetStore', read('src/store/budgetStore.ts')),
+    ...writesOf('UsageStore', read('src/store/usageStore.ts')),
+    ...writesOf('AccountStore', read('src/store/accountStore.ts')),
+    ...writesOf('ConnectionStore', read('src/store/connectionStore.ts')),
+    ...writesOf('PublicCleanupStore', read('src/store/publicCleanupStore.ts')),
+  ];
+}
+function writesOf(className: string, source: string): string[] {
+  const printed = transformSync(source, { loader: 'ts', legalComments: 'none' }).code;
+  const start = printed.indexOf(`class ${className} {`);
+  if (start < 0) throw new Error('Could not find store class ' + className);
   const cls = printed.slice(start, printed.indexOf('\n}\n', start));
   const heads = [...cls.matchAll(/^ {2}(?:async |static |get |set )*\*?([a-zA-Z_]\w*)\(/gm)];
   const writes = new Set<string>();
@@ -728,24 +805,12 @@ function storeWriteMethods(storeSource: string): string[] {
   });
   return [...writes];
 }
-/**
- * `registerRoutes` in src/api/routes.ts: its body's lines as written, and
- * its body as esbuild prints it (comments gone, two spaces per level, one
- * statement per line), cut from its first line to the `}` that ends it.
- */
-function registerRoutesOf(source: string): { lines: number; printed: string[] } {
-  const lines = source.split('\n');
-  const start = lines.findIndex((l) => /^export async function registerRoutes\(/.test(l));
-  const end = lines.findIndex((l, i) => i > start && l === '}');
+/** Declarations in the synchronous service builder, as printed without comments. */
+function serviceBuilderLines(source: string, name = 'buildRouteServices'): string[] {
   const printed = transformSync(source, { loader: 'ts', legalComments: 'none' }).code;
-  const at = printed.indexOf('async function registerRoutes(');
-  return { lines: start < 0 || end < 0 ? 0 : end - start - 1, printed: printed.slice(at, printed.indexOf('\n}\n', at)).split('\n') };
-}
-/** A declaration at the top of the body (two spaces in), and which of them are wiring (see rootDeclarations). */
-const TOP_DECLARATION = /^ {2}(?:const|let|var|function|async function|class) /;
-const WIRING = [/^ {2}const \w+ = (?:late\.fill\("\w+", )?create[A-Z]\w*\(/, /^ {2}const \{[^}]*\} = [\w.]+;$/, /^ {2}const ctx = /];
-function rootDeclarations(printed: string[]): string[] {
-  return printed.filter((l) => TOP_DECLARATION.test(l) && !WIRING.some((re) => re.test(l))).map((l) => l.trim().slice(0, 80));
+  const at = printed.indexOf('function ' + name + '(');
+  if (at < 0) throw new Error('Missing ' + name);
+  return printed.slice(at, printed.indexOf('\n}\n', at)).split('\n');
 }
 /**
  * The names declared at the top of the body that a line above their
@@ -768,10 +833,22 @@ function rootForwardRefs(printed: string[]): string[] {
   }
   return out;
 }
-/** The ports registerRoutes names in its `latePorts<Later>({ name: true, … })` call. */
-function latePortNames(source: string): string[] {
-  const m = /latePorts<Later>\(\{([^}]*)\}\)/.exec(source);
-  return m ? [...m[1]!.matchAll(/(\w+): true/g)].map((x) => x[1]!) : [];
+/** Every port declared in a builder's typed latePorts calls. */
+function latePortNames(source: string, file = routesPath): string[] {
+  const { body, imports } = routeModule(file, source);
+  const names: string[] = [];
+  for (const stmt of body) walkRuntime(stmt, n => {
+    if (n.type !== 'CallExpression') return;
+    const callee = runtimeNode(n.callee);
+    if (callee.type !== 'Identifier' || (imports.get(callee.name)?.name ?? callee.name) !== 'latePorts') return;
+    const arg = n.arguments[0] && runtimeNode(n.arguments[0]);
+    if (arg?.type !== 'ObjectExpression') throw Error('Expected declared late port names in ' + file);
+    for (const p of arg.properties) {
+      if (p.type !== 'Property' || p.computed || p.key.type !== 'Identifier') throw Error('Unknown late port name in ' + file);
+      names.push(p.key.name);
+    }
+  });
+  return names;
 }
 function countAppCasts(text: string): number {
   return text.match(/\bapp\s+as\s+unknown\s+as\b/g)?.length ?? 0;
@@ -823,12 +900,36 @@ function filesOutsideProviders(dir = 'src'): string[] {
 
 const HOW = 'A ceiling in test/sizeRatchets.test.ts.';
 
+/**
+ * The files of test/ that call registerRoutes themselves rather than through
+ * the test world's builder (test/helpers/testWorld.ts), and why each must
+ * (HB-1675). At most five; any other suite builds its app with testWorld.
+ */
+const ROUTE_CALLERS: Record<string, string> = {
+  'test/start.test.ts': "its subject is start(), not a route: it spies on registerRoutes and passes each call through to the registration start() makes, to see start()'s own arguments and handle",
+};
+
+/** The files of a count that call registerRoutes themselves, in the order ROUTE_CALLERS' sorted names are (not the order the folders are walked). */
+const routeCallers = (counts: ReturnType<typeof countTestWorldCopies>, root = '.') =>
+  counts.filter((item) => item.directRouteRegistrations > 0).map((item) => relative(root, item.file)).sort();
+
 describe('size ratchets', () => {
+  it('holds the size of Store and the number of whole-store dependencies in the orchestrator (HB-1660)', () => {
+    const lines = read('src/store/store.ts').split(/\r?\n(?!$)/).length;
+    const wholeStoreDeps = countWholeStoreDeps(srcFiles('src/orchestrator'));
+    expect(lines, `${HOW} Move feature SQL out of Store. When the file shrinks, lower storeLines to ${lines}.`).toBe(CEILING.storeLines);
+    expect(wholeStoreDeps, `${HOW} Give services their feature store. When the count falls, lower wholeStoreDeps to ${wholeStoreDeps}.`).toBe(CEILING.wholeStoreDeps);
+  });
+
+  it('counts whole-store annotations through imports and indexed access and excludes narrower stores', () => {
+    expect(countWholeStoreDeps(['test/fixtures/whole-store-deps.ts'])).toBe(2);
+  });
+
   it('counts each form it is meant to', () => {
     expect(countRoutes(`app.get('/a', h); app.post<{ Body: X }>('/b', h); app.delete('/c', h); this.app.getX`)).toBe(3);
     expect(countBodyCasts(`const b = req.body as { a: string }; const c = (req.body as X).y; req.bodyAs`)).toBe(2);
     expect(countInlineHandlers(`<button onclick="go()">x</button> '<i onchange=\\"f()\\">' el.onclick = f; json="x"`)).toBe(2);
-    const writes = storeWriteMethods(read('src/store/store.ts'));
+    const writes = storeWriteMethods();
     for (const w of ['setAgentState', 'insertChannel', 'replaceChannelRow', 'deleteDiscordBot', 'upsertDiscordBot', 'transact', 'bindMemberIdentity', 'expireInvitesFor',
       'settleConnectionCleanup', 'settleDataSourceRemoval', 'connectionCleanupFailed', 'agentForCallToken']) expect(writes).toContain(w);
     for (const r of ['getChannelForAgent', 'listChannelsForAgent', 'findAgentUsingAccount', 'ownerPrefs', 'openBudgetPauses', 'spendAlertState', 'memberIdentities', 'rateCounts', 'rawDb', 'constructor']) expect(writes).not.toContain(r);
@@ -1018,7 +1119,7 @@ describe('size ratchets', () => {
   });
 
   it('follows the store and deps however a route takes them (HB-1621)', () => {
-    const writes = storeWriteMethods(read('src/store/store.ts'));
+    const writes = storeWriteMethods();
     // Each form a route could take them by, and what it counts: every use of a name that holds one.
     const forms: Array<[string, number]> = [
       ['const { settings: { models }, store } = ctx; store.setA(); store.setB();', 2],
@@ -1045,6 +1146,74 @@ describe('size ratchets', () => {
     const writing: Array<[string, number]> = [
       ['const { store } = ctx; const s = store; s.setAgentState(a, x); s.getAgent(a); s.insertChannel({}); s.transact(() => 1);', 3],
       ['const { store: db } = deps; db.setAgentState(a, x); const d2 = ok ? ctx.store : other; d2?.insertChannel({}); x.db.setAgentState(a);', 2],
+      ['store.usage.dismissUsageAlerts(o, at); ctx.store?.usage.usageAlertsSince(at);', 1],
+      ['const db = ctx.store; const u = db.usage; const alerts = u; alerts.dismissUsageAlerts(o, at);', 1],
+      ['const { usage: u } = ctx.store; u?.dismissUsageAlerts(o, at);', 1],
+      ['const { store: { usage } } = ctx; usage.dismissUsageAlerts(o, at);', 1],
+      ['store.connections.connectionCleanupFailed(ref, msg); ctx.store.connections.getConnection(id);', 1],
+      ['const { connections: c } = ctx.store; c?.retireConnection(id);', 1],
+      ['function retire({ connections }: Store, id: string) { connections.retireConnection(id); }', 1],
+      ['const { budgets: b } = ctx.store; b.dropCheaperPause(id, month, scope); b.budgetMark(scope, month, level, usd);', 1],
+      ['function save(b: BudgetStore) { b.markBudgetTold(scope, month, level, usd, at); }', 1],
+      ["function save(s: BudgetStorage<'markBudgetTold'>) { s.budgets.markBudgetTold(scope, month, level, usd, at); }", 1],
+      ["function save({ budgets: b }: BudgetStorage<'markBudgetTold'>) { b.markBudgetTold(scope, month, level, usd, at); }", 1],
+      ['ctx.store.inbox.setShareParameters(id, []);', 1],
+      ['const { inbox: shares } = ctx.store; shares.reopenShare(id);', 1],
+      ["function settle(shares: Pick<InboxStore, 'setShareStatus'>) { shares.setShareStatus(id, status, owner); }", 1],
+      ['other.inbox.reopenShare(id);', 0],
+      ['ctx.store.modelLedger.claimModelChangeGuard(id, card); ctx.store.modelLedger.listModelChanges({});', 1],
+      ['const { modelLedger: ledger } = ctx.store; ledger.addModelChange(row);', 1],
+      ["function claim(l: Pick<ModelLedgerStore, 'claimModelChangeGuard'>) { l.claimModelChangeGuard(id, card); }", 1],
+      ["function save(s: LedgerStorage<'addModelChange'>) { s.modelLedger.addModelChange(row); }", 1],
+      ["function save({ modelLedger: l }: LedgerStorage<'pruneModelChanges'>) { l.pruneModelChanges(at); }", 1],
+      ['other.modelLedger.setModelChangeOutcome(id, o, a, r, at);', 0],
+      ['ctx.store.memoryProposals.resolveProposal(m, id, s); ctx.store.memoryProposals.listProposals(m);', 1],
+      ['const { memoryProposals: waiting } = ctx.store; waiting.reopenProposal(m, id);', 1],
+      ["function finish(w: Pick<MemoryProposalStore, 'finishProposalMerge'>) { w.finishProposalMerge(m, id); }", 1],
+      ['function save(s: ProposalsStore) { s.memoryProposals.insertProposal(p); }', 1],
+      ['function reopen({ memoryProposals: w }: ProposalsStore) { w.reopenInterruptedMerges(); }', 1],
+      ['ctx.memory.proposals.dismiss(m, id); other.memoryProposals.resolveProposal(m, id, s);', 0],
+      ['ctx.store.agentCalls.setAgentPeerLink(a, b, true, false); ctx.store.agentCalls.agentMayCall(a, b);', 1],
+      ['const { agentCalls: grants } = ctx.store; grants.removeAgentPeerLink(a, b);', 1],
+      ["function grant(g: Pick<AgentCallStore, 'setAgentPeers'>) { g.setAgentPeers(a, [b]); }", 1],
+      ['function mint(s: PeersStore) { s.agentCalls.createAgentCallToken(a, owner, t); }', 1],
+      ['function use({ agentCalls: c }: ConsultsStore) { c.agentForCallToken(t); c.peerMayRequestActions(a, b); }', 1],
+      ['ctx.consults.consult(t, id, text); other.agentCalls.setAgentPeers(a, [b]);', 0],
+      ['ctx.store.appPending.setAppPendingError(a, null); ctx.store.appPending.getAppPending(a);', 1],
+      ['const { appPending: waiting } = ctx.store; waiting.deleteAppPending(a, gen);', 1],
+      ["function save(w: Pick<AppPendingStore, 'setAppPending'>) { w.setAppPending(a, p); }", 1],
+      ['function fail(s: AgentAppsStore) { s.appPending.setAppPendingError(a, e, gen); }', 1],
+      ['function drop({ appPending: w }: PendingDropStore) { w.deleteAppPending(a, gen); }', 1],
+      ['function move({ appPending: w }: OldPendingStore) { w.replaceAppPendingValues(a, was, v); }', 1],
+      ['ctx.apps.installed.retryPending(a); other.appPending.setAppPendingError(a, null);', 0],
+      ['ctx.store.problemReports.updateProblemReport(o, id, p); ctx.store.problemReports.getProblemReport(o, id);', 1],
+      ['const { problemReports: drafts } = ctx.store; drafts.deleteProblemReport(o, id);', 1],
+      ["function save(d: Pick<ProblemReportStore, 'addProblemReport'>) { d.addProblemReport(r); }", 1],
+      ['function mark(s: ReportsServiceStore) { s.problemReports.updateProblemReport(o, id, p); }', 1],
+      ['function drop({ problemReports: d }: ReportsServiceStore) { d.deleteProblemReport(o, id); }', 1],
+      ['ctx.problemReports.markSent(o, id); other.problemReports.updateProblemReport(o, id, p);', 0],
+      ['ctx.store.cronMarks.setCronNote(a, j, true, 0); ctx.store.cronMarks.cronNotes(a);', 1],
+      ['const { cronMarks: marks } = ctx.store; marks.setQuietedCrons(a, held, at, from);', 1],
+      ["function mark(m: Pick<CronMarkStore, 'markCronNoted'>) { m.markCronNoted(a, j, at); }", 1],
+      ['function settle(s: SweepsStore) { s.cronMarks.setQuietedCrons(a, held, at, from); s.cronMarks.quietedCrons(a); }', 1],
+      ['function note({ cronMarks: m }: TasksStore) { m.setCronNote(a, j, false, 0); }', 1],
+      ['function quiet(s: TemplateTasksStore, r: ModelReviewStore) { s.cronMarks.addQuietedCron(a, j, at); r.cronMarks.addQuietedCron(a, j, at); }', 2],
+      ['function owe(s: TriggersStore) { s.setRebuildOnStart(a, null); }', 1],
+      ['ctx.schedules.tasks.setNote(agent, j, true); other.cronMarks.setCronNote(a, j, true, 0);', 0],
+      ['const { aiSources: sources } = ctx.store; sources.moveAIProfile(owner, id, dir);', 1],
+      ["function save(s: Pick<AiSourceStore, 'setAIProfileShared'>) { s.setAIProfileShared(id, true); }", 1],
+      ['ctx.sources.changes.move(owner, id, dir); other.aiSources.moveAIProfile(owner, id, dir);', 0],
+      ['const { members } = ctx.store; members.markInviteRedeemed(code, id); members.getInviteByCode(code);', 1],
+      ["function save({ members }: MemberData<'openPairingWindow', 'transact'>) { members.openPairingWindow(a, until); }", 1],
+      ["function save(m: Pick<MemberStore, 'revokeMembership'>) { m.revokeMembership(a, u); }", 1],
+      ['store.accounts.spendSigninNonce(n, sub, at); ctx.store.accounts.countLocalAccounts();', 1],
+      ['const { accounts: a } = ctx.store; a?.advanceTotpStep(id, step);', 1],
+      ['function save(a: AccountStore) { a.forgetDevices(id); }', 1],
+      ['ctx.accounts.security.endSessions(id); other.accounts.forgetDevices(id);', 0],
+      ['function save(c: ConnectionStore) { c.noteConnectionRemoved(id, email); }', 1],
+      ['other.connections.retireConnection(id);', 0],
+      ['function save(u: UsageStore) { u.dismissUsageAlerts(o, at); }', 1],
+      ['other.usage.dismissUsageAlerts(o, at); const { usage: u } = other; u.dismissUsageAlerts(o, at);', 0],
       ['function f({ store: s }: D) { s.setAgentState(a, x); } const m = "store.setAgentState(a)";', 1],
       ['const { store: { db }, deps: { store: inner } } = ctx; db.setAgentState(a); inner.setAgentState(a);', 1],
       ["const { 'store': s } = deps; s.setAgentState(a); const { ['store']: t } = deps; t.insertChannel({});", 2],
@@ -1110,6 +1279,147 @@ describe('size ratchets', () => {
     ].join('\n'))).toBe(3);
   });
 
+  it('counts route aliases and secret store stand-ins in TypeScript and JavaScript, whatever backs them (HB-1675)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'test-world-copies-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const support = join(root, 'test', 'support');
+    mkdirSync(support, { recursive: true });
+    const classMembers = `
+      map = new Map();
+      async put(ref, value) { this.map.set(ref, value); }
+      async get(ref) { return this.map.get(ref); }
+      async delete(ref) { this.map.delete(ref); }
+    `;
+    writeFileSync(join(support, 'typescript.ts'), `
+      import { registerRoutes, registerRoutes as startRoutes } from '../../src/api/routes.js';
+      import * as routes from '../../src/api/routes.js';
+      registerRoutes(app, deps);
+      startRoutes(app, deps);
+      routes.registerRoutes?.(app, deps);
+      async function useDynamicImport() {
+        const { registerRoutes } = await import('../../src/api/routes.js');
+        await registerRoutes(app, deps);
+        const { registerRoutes: attachRoutes } = await import('../../src/api/routes.js');
+        await attachRoutes(app, deps);
+        const [, { registerRoutes: parallelRoutes }] = await Promise.all([
+          import('./other.js'), import('../../src/api/routes.js'),
+        ]);
+        await parallelRoutes(app, deps);
+      }
+      function shadowed(registerRoutes) { registerRoutes(app, deps); }
+      const words = 'registerRoutes(app, deps);';
+      // registerRoutes(app, deps);
+      class MemSecrets { ${classMembers} }
+      const OtherStore = class { ${classMembers} };
+      class Derived extends MemSecrets {}
+      function memorySecrets() {
+        const map = new Map();
+        return {
+          put: async (ref, value) => { map.set(ref, value); },
+          get: async (ref) => map.get(ref),
+          delete: async (ref) => { map.delete(ref); },
+        };
+      }
+      const placeholder = { async put() {}, async get() { return 'fake'; }, async delete() {} };
+      // MemSecrets' own shape: its map comes from the constructor.
+      class CopiedMemSecrets {
+        readonly map: Map<string, string>;
+        constructor(options: { map?: Map<string, string> } = {}) { this.map = options.map ?? new Map(); }
+        async put(ref: string, value: string) { this.map.set(ref, value); }
+        async get(ref: string) { return this.map.get(ref)!; }
+        async delete(ref: string) { this.map.delete(ref); }
+      }
+      class ParameterStore {
+        constructor(readonly map = new Map<string, string>()) {}
+        async put(ref: string, value: string) { this.map.set(ref, value); }
+        async get(ref: string) { return this.map.get(ref)!; }
+        async delete(ref: string) { this.map.delete(ref); }
+      }
+      const overMap = (m: Map<string, string>) => ({
+        put: async (r: string, v: string) => { m.set(r, v); }, get: async (r: string) => m.get(r)!, delete: async (r: string) => { m.delete(r); },
+      });
+      const kept = new Map<string, string>();
+      const put = async (r: string, v: string) => { kept.set(r, v); };
+      const get = async (r: string) => kept.get(r)!;
+      const del = async (r: string) => { kept.delete(r); };
+      const shorthand = { put, get, delete: del };
+      class Refuses { async put() {} async get(ref: string): Promise<string> { throw new Error(ref); } async delete() {} }
+      class FieldStore { put = async () => {}; get = async () => 'x'; delete = async () => {}; }
+      const notAStore = { put, get };
+    `);
+    for (const extension of ['js', 'mjs', 'cjs']) {
+      const importRoutes = extension === 'cjs'
+        ? "const { registerRoutes: startRoutes } = require('../../src/api/routes.js');"
+        : "import { registerRoutes as startRoutes } from '../../src/api/routes.js';";
+      writeFileSync(join(support, `fixture.${extension}`), `
+        ${importRoutes}
+        startRoutes(app, deps);
+        class FixtureSecrets { ${classMembers} }
+      `);
+    }
+    const counts = countTestWorldCopies(root).map(({ file, ...counts }) => [relative(support, file), counts]);
+    expect(Object.fromEntries(counts)).toEqual({
+      // Stand-ins: MemSecrets, OtherStore, memorySecrets(), placeholder, CopiedMemSecrets, ParameterStore, overMap, shorthand, Refuses, FieldStore.
+      // Map-backed: all but placeholder, Refuses and FieldStore, which keep nothing.
+      'typescript.ts': { directRouteRegistrations: 6, secretStoreStandIns: 10, mapBackedSecretStores: 7 },
+      'fixture.js': { directRouteRegistrations: 1, secretStoreStandIns: 1, mapBackedSecretStores: 1 },
+      'fixture.mjs': { directRouteRegistrations: 1, secretStoreStandIns: 1, mapBackedSecretStores: 1 },
+      'fixture.cjs': { directRouteRegistrations: 1, secretStoreStandIns: 1, mapBackedSecretStores: 1 },
+    });
+  });
+
+  it('names the files that call registerRoutes in sorted order, whatever order the folders are walked in (HB-1675)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'test-world-callers-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, 'test', 'support'), { recursive: true });
+    const calls = (up: string) => `import { registerRoutes } from '${up}src/api/routes.js';\nregisterRoutes(app, deps);\n`;
+    // The walk takes the folder test/support before test/support-y.test.ts; sorted whole paths put it after.
+    writeFileSync(join(root, 'test', 'support', 'x.ts'), calls('../../'));
+    writeFileSync(join(root, 'test', 'support-y.test.ts'), calls('../'));
+    expect(routeCallers(countTestWorldCopies(root), root)).toEqual(['test/support-y.test.ts', 'test/support/x.ts']);
+  });
+
+  it('counts object-literal provider methods and property initializers in fixtures', () => {
+    const code = `
+      const provider = {
+        execShell: async () => reply,
+        async execShellOnVolume() { return reply; },
+        exec() { return reply; },
+      };
+      Object.assign(provider, { execShell: async () => reply });
+      const { execShell: original } = provider;
+      type Reader = { execShell: Handler };
+      provider.execShell(ref, script);
+    `;
+    expect(mockCommandAnswers(code)).toEqual({ total: 4, named: 0 });
+  });
+
+  it('mock command replacements and answer edits ratchet down (HB-1667)', () => {
+    let total = 0, named = 0;
+    for (const file of sourceFiles('test')) {
+      if (file === 'test/sizeRatchets.test.ts') continue;
+      const counts = mockCommandAnswers(read(file));
+      total += counts.total;
+      named += counts.named;
+    }
+    expect(total).toBe(CEILING.mockCommandAnswers);
+    expect(total - named).toBe(CEILING.unnamedCommandAnswers);
+  });
+
+  it('route registrations, caller files and secret store stand-ins ratchet down toward one test world (HB-1675)', () => {
+    const counts = countTestWorldCopies();
+    const callers = routeCallers(counts);
+    expect.soft(callers, `${HOW} Build the app with test/helpers/testWorld.ts (an option of its own for what it cannot give), or name the file in ROUTE_CALLERS with why it must call registerRoutes itself; take out a file that no longer does.`)
+      .toEqual(Object.keys(ROUTE_CALLERS).sort());
+    expect(Object.keys(ROUTE_CALLERS).length, 'At most five files may call registerRoutes themselves (HB-1675).').toBeLessThanOrEqual(5);
+    for (const name of ['directRouteRegistrations', 'secretStoreStandIns', 'mapBackedSecretStores'] as const) {
+      const n = counts.reduce((sum, item) => sum + item[name], 0);
+      const where = counts.filter((item) => item[name] > 0).map((item) => `${relative('.', item.file)} (${item[name]})`).join(', ');
+      expect.soft(n, `${HOW} Use test/helpers/testWorld.ts if ${name} grew. Lower its ceiling to ${n} if copies moved. In: ${where}`)
+        .toBe(CEILING[name]);
+    }
+  });
+
   it('test/ has no more waits that end quietly at their limit than its ceiling (HB-1631)', () => {
     const where = testFiles().map((f) => [f, countSilentWaits(read(f))] as const).filter(([, k]) => k > 0);
     const n = where.reduce((sum, [, k]) => sum + k, 0);
@@ -1135,9 +1445,9 @@ describe('size ratchets', () => {
     expect(s, `${HOW} Fixed sleeps replaced: lower fixedSleepsInTests to ${s}.`).toBe(CEILING.fixedSleepsInTests);
   });
 
-  it('reads registerRoutes as its rules mean (HB-1619)', () => {
+  it('reads the service builder as its rules mean (HB-1619)', () => {
     const src = [
-      'export async function registerRoutes(app: A, deps: D): Promise<H> {',
+      'function buildRouteServices(app: A, deps: D) {',
       '  // a comment, and a string naming later',
       '  const early = createEarly({ later: () => later.go(), note: "later" });',
       '  const { go } = early.part;',
@@ -1148,9 +1458,7 @@ describe('size ratchets', () => {
       '  return { stop: () => cache.clear() };',
       '}',
     ].join('\n');
-    const { lines, printed } = registerRoutesOf(src);
-    expect(lines).toBe(8);
-    expect(rootDeclarations(printed)).toEqual(['const cache = /* @__PURE__ */ new Map();', 'const helper = (x) => x + 1;']);
+    const printed = serviceBuilderLines(src);
     expect(rootForwardRefs(printed)).toEqual(['later']);
     expect(countAppCasts('(app as unknown as { x?: 1 }).x = 1; const h = app as unknown as {}; (b as unknown as C)')).toBe(2);
     expect(latePortNames('  const late = latePorts<Later>({\n    lifecycle: true, settings: true,\n    opsCtx: true,\n  });')).toEqual(['lifecycle', 'settings', 'opsCtx']);
@@ -1177,9 +1485,30 @@ describe('size ratchets', () => {
     expect(n, `${HOW} Casts replaced: lower bodyCastsInApi to ${n}.`).toBe(CEILING.bodyCastsInApi);
   });
 
+  it('counts writes through indexed and aliased source store types', () => {
+    const file = 'test/fixtures/source-store-writes.ts';
+    expect(projectStoreWrites([file], storeWriteMethods())).toEqual([[file, 2]]);
+  });
+
+  it('counts a bracketed inbox write through its dependency type and ignores an unrelated method', () => {
+    const inbox = 'test/fixtures/inbox-store-write.ts';
+    const unrelated = 'test/fixtures/unrelated-inbox-write.ts';
+    expect(projectStoreWrites([inbox, unrelated], storeWriteMethods())).toEqual([[inbox, 2], [unrelated, 0]]);
+  });
+
+  it('counts ledger writes bracketed by a quoted or a backtick key through its dependency type, and no read or unrelated method', () => {
+    const file = 'test/fixtures/ledger-store-writes.ts';
+    expect(projectStoreWrites([file], storeWriteMethods())).toEqual([[file, 2]]);
+  });
+
+  it('counts proposal writes bracketed by a quoted or a backtick key through its dependency type, and no read or unrelated method', () => {
+    const file = 'test/fixtures/proposal-store-writes.ts';
+    expect(projectStoreWrites([file], storeWriteMethods())).toEqual([[file, 2]]);
+  });
+
   it('src/api/ makes no more store writes than its ceiling (HB-1621)', () => {
-    const writes = storeWriteMethods(read('src/store/store.ts'));
-    const perFile = apiFiles().map((f) => [f, countStoreWrites(read(f), writes)] as const).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+    const writes = storeWriteMethods();
+    const perFile = projectStoreWrites(apiFiles(), writes).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     const n = perFile.reduce((sum, [, k]) => sum + k, 0);
     const where = perFile.map(([f, k]) => `${k} ${f}`).join(', ');
     expect(n, `${HOW} A change of state belongs to the feature's service in src/orchestrator/ (an operation the route asks, under the agent's reservation when it has more than one step), not to a route handler. Now: ${where}`)
@@ -1222,27 +1551,29 @@ describe('size ratchets', () => {
     expect(found.length, `${HOW} In-flight state moved onto the helpers: lower inFlightByHandInSrc to ${found.length}. Left: ${found.join(', ')}`).toBe(CEILING.inFlightByHandInSrc);
   });
 
-  it('registerRoutes is no longer than its ceiling, and declares no more than its ceiling besides wiring (HB-1619)', () => {
-    const { lines, printed } = registerRoutesOf(read('src/api/routes.ts'));
-    expect(lines, `${HOW} registerRoutes builds the services and registers the route files: a feature's rules, caches and timers are its service's, in src/orchestrator/.`)
-      .toBeLessThanOrEqual(CEILING.registerRoutesLines);
-    expect(lines, `${HOW} registerRoutes is shorter: lower registerRoutesLines to ${lines}.`).toBe(CEILING.registerRoutesLines);
-    const decls = rootDeclarations(printed);
-    expect(decls.length, `${HOW} A helper, a Map, a constant or a deps object at the top of registerRoutes belongs to a service (src/orchestrator/), which the root only builds. Now: ${decls.join(' | ')}`)
-      .toBeLessThanOrEqual(CEILING.rootDeclarations);
-    expect(decls.length, `${HOW} Declarations moved out of registerRoutes: lower rootDeclarations to ${decls.length}.`).toBe(CEILING.rootDeclarations);
-  });
-
   it('registerRoutes has no more named ports than its ceiling (HB-1619)', () => {
-    const names = latePortNames(read('src/api/routes.ts'));
+    const files = new Set([routesPath, ...areaBuilders().map(b => b.file)]);
+    const names = [...files].flatMap(file => latePortNames(read(file), file));
     expect(names.length).toBeGreaterThan(0);
     expect(names.length, `${HOW} A new named port is a new cycle of the wiring: build the service it reaches first, or give the rule to the service that owns it. Now: ${names.join(', ')}`)
       .toBeLessThanOrEqual(CEILING.rootLatePorts);
     expect(names.length, `${HOW} Fewer named ports: lower rootLatePorts to ${names.length}. Now: ${names.join(', ')}`).toBe(CEILING.rootLatePorts);
   });
 
+  it('counts port declarations in an oddly named builder, including an aliased call with wrapped inputs', () => {
+    const root = `import { createChatServices } from './chat/example.js';
+      function buildRouteServices() { return createChatServices(); }`;
+    const helper = `import { latePorts as deferred } from '../latePorts.js';
+      export function createChatServices() { const late = deferred(({ first: true, last: true } as const)); }`;
+    const readFixture = (file: string) => file === routesPath ? root : helper;
+    const files = areaBuilders(routesPath, readFixture, ['buildRouteServices']).map(b => b.file);
+    expect(files.flatMap(file => latePortNames(readFixture(file), file))).toEqual(['first', 'last']);
+  });
+
   it('registerRoutes names no more consts above their declaration than its ceiling (HB-1619)', () => {
-    const names = rootForwardRefs(registerRoutesOf(read('src/api/routes.ts')).printed);
+    const source = read('src/api/routes.ts');
+    const names = ['buildRouteServices', 'buildSignInServices', 'registerInstallSignIn'].flatMap(name => rootForwardRefs(serviceBuilderLines(source, name)))
+      .concat(areaBuilders().flatMap(({ file, name }) => rootForwardRefs(serviceBuilderLines(read(file), name))));
     expect(names.length, `${HOW} A service built with a function that reads a const declared further down throws at boot if it calls it while it is built. Build the leaf services first; pass a real cycle as a named port (latePorts in src/api/routes.ts). Now: ${names.join(', ')}`)
       .toBeLessThanOrEqual(CEILING.rootForwardRefs);
     expect(names.length, `${HOW} Fewer names used above their declaration: lower rootForwardRefs to ${names.length}. Now: ${names.join(', ')}`).toBe(CEILING.rootForwardRefs);

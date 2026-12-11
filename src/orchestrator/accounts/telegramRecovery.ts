@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { ChannelConnector } from '../../channels/connector.js';
 import type { Agent } from '../../domain/types.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import type { AccountStore } from '../../store/accountStore.js';
 import type { Store } from '../../store/store.js';
 
 /**
@@ -48,7 +49,8 @@ export interface RecoveryAsker {
 }
 
 export interface TelegramRecoveryDeps {
-  store: Pick<Store, 'localAccountByUsername' | 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent' | 'setLocalAccountClaim'>;
+  store: Pick<AccountStore, 'localAccountByUsername' | 'setLocalAccountClaim'>;
+  support: Pick<Store, 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent'>;
   secrets: Pick<SecretStore, 'get'>;
   /** The app's addresses (reach/appAddress.ts): the private one, and the one links are made for. */
   appUrlFor: () => string | undefined;
@@ -77,7 +79,7 @@ const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREA
 const SEND_WITHIN_MS = 8000;
 
 export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramRecovery {
-  const { store, secrets, appUrlFor, linkUrlFor, connectorFor } = deps;
+  const { store, support, secrets, appUrlFor, linkUrlFor, connectorFor } = deps;
   const recoverySentAt = new Map<string, number>();
   const RECOVERY_EVERY_MS = 5 * 60_000;
   const RECOVERY_TTL_MS = 15 * 60_000;
@@ -174,27 +176,27 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     // Asked from the internet: a link that is still good stays as it is.
     if (fromPublic && account.claimCode && account.claimExpires && Date.parse(account.claimExpires) > Date.now()) return;
     // Owner rights are recovered at the private address only (accountsAuth.ts): no link is made from here.
-    const ownerFromPublic = fromPublic && store.isMachineOwner(account.id);
-    const tgId = store.knownChannelUserId(account.id);
-    const dcId = store.identityOfUserAnywhere(account.id, 'discord');
+    const ownerFromPublic = fromPublic && support.isMachineOwner(account.id);
+    const tgId = support.knownChannelUserId(account.id);
+    const dcId = support.identityOfUserAnywhere(account.id, 'discord');
     if (!tgId && !dcId) return;
 
     // Only a bot whose token the account's own side holds: its own agents',
     // or the machine owner's (who can read every stored token here anyway).
     // Another member's pasted bot or Discord app would let THAT member read
     // the link back and take the account (night review, 2026-09-28).
-    const hostOwners = new Set(store.machineOwners());
+    const hostOwners = new Set(support.machineOwners());
     const mayCarry = (a: Agent) => a.ownerId === account.id || hostOwners.has(a.ownerId);
     // A bot that has already talked to this person — the manager first.
-    const candidates = tgId ? store.listAllActiveAgents()
-      .filter((a) => a.state === 'RUNNING' && mayCarry(a) && store.listAllowedChannelUserIds(a.id).includes(tgId))
+    const candidates = tgId ? support.listAllActiveAgents()
+      .filter((a) => a.state === 'RUNNING' && mayCarry(a) && support.listAllowedChannelUserIds(a.id).includes(tgId))
       .sort((x, y) => Number(!!y.ops && y.ownerId === account.id) - Number(!!x.ops && x.ownerId === account.id)) : [];
     // The ways it can go, in order, at most MAX_ROUTES: one that does not
     // take it hands the same message to the next (HB-0950).
     const routes: Array<{ via: string; send: (text: string, deadline: AbortSignal) => Promise<Sent> }> = [];
     for (const a of candidates) {
       if (routes.length >= MAX_ROUTES) break;
-      const ch = store.getChannelForAgent(a.id, 'telegram');
+      const ch = support.getChannelForAgent(a.id, 'telegram');
       if (!ch) continue;
       const token = await secrets.get(ch.secretRef).catch(() => undefined);
       if (token) routes.push({ via: ch.accountId, send: (text, deadline) => sendTelegram(token, tgId!, text, deadline) });
@@ -203,11 +205,11 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     // only a shared server, not a running agent).
     const conn = dcId && routes.length < MAX_ROUTES ? connectorFor('discord') : undefined;
     if (dcId && conn?.dm) {
-      const a = store.listAllActiveAgents()
+      const a = support.listAllActiveAgents()
         .filter(mayCarry)
         .sort((x, y) => Number(y.ownerId === account.id) - Number(x.ownerId === account.id))
-        .find((x) => store.listAllowedChannelUserIds(x.id, 'discord').includes(dcId) && store.getChannelForAgent(x.id, 'discord'));
-      const ch = a && store.getChannelForAgent(a.id, 'discord');
+        .find((x) => support.listAllowedChannelUserIds(x.id, 'discord').includes(dcId) && support.getChannelForAgent(x.id, 'discord'));
+      const ch = a && support.getChannelForAgent(a.id, 'discord');
       if (ch) {
         routes.push({
           via: `discord:${ch.accountId}`,
@@ -229,7 +231,7 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     }
     if (!routes.length) return;
 
-    const ownerRights = store.isMachineOwner(account.id);
+    const ownerRights = support.isMachineOwner(account.id);
     const code = ownerFromPublic ? undefined : randomBytes(16).toString('base64url');
     // The link they have now, if any: kept when this one reaches nobody.
     const before = { code: account.claimCode ?? null, expires: account.claimExpires ?? null };

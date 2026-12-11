@@ -1,6 +1,7 @@
 import { InvalidBotTokenError, sameToken, verifyBotToken } from '../../channels/telegramManual.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { Agent } from '../../domain/types.js';
+import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { botPollState, findExistingBot } from '../transfer/adopt.js';
@@ -200,7 +201,8 @@ export function createBotTokenStep(deps: BotTokenStepDeps): BotTokenStep {
       // Not taken: a later Retry would provision the agent onto the other
       // agent's bot, and both would poll the same token.
       return refused(400,
-        `That bot is already connected to "${inUseBy.name}". Each agent needs its own bot — create another with @BotFather.`,
+        // Named to whom may see that agent: its owner, its members, the machine owner (wearerWords).
+        `That bot is already connected to ${wearerWords(inUseBy, wearerViewer(store, agent.ownerId, caller.ownsLocalHost()))}. Each agent needs its own bot — create another with @BotFather.`,
       );
     }
     // After every wait above: checked and claimed together.

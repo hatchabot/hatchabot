@@ -234,6 +234,7 @@ fi
 
 say "6. systemd units (from deploy/ templates)"
 mkdir -p "$UNITS"
+# The release unit loads tsx relative to its rendered WorkingDirectory.
 SVC_PATH="$NEW/node_modules/.bin:$PATH"
 for u in hatchabot.service hatchabot-backup.service hatchabot-mgmt-bot.service hatchabot-backup.timer; do
   [ -f "$NEW/deploy/$u" ] || continue

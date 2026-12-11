@@ -1,3 +1,4 @@
+import { setLiveSetting } from '../../config/liveSettings.js';
 import { join } from 'node:path';
 import type { Agent } from '../../domain/types.js';
 import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
@@ -65,10 +66,12 @@ export function createDefaults(deps: DefaultsDeps): Defaults {
       const checked = spec.check(value);
       if (!checked.ok) return { ok: false, why: 'invalid', error: checked.error };
       const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
-      const wrote = await writeEnvVar(envFile, spec.env, checked.value, () => true, `Written by Hatchabot: ${spec.label} (Settings → Hosts → Defaults for this machine).`)
+      // The validated budget may include a second word (e.g. 12 pause).
+      const saved = checked.value.includes(' ') ? `'${checked.value}'` : checked.value;
+      const wrote = await writeEnvVar(envFile, spec.env, saved, () => true, `Written by Hatchabot: ${spec.label} (Settings → Hosts → Defaults for this machine).`)
         .catch((err: unknown) => ({ ok: false, error: String(err) }));
       if (!wrote.ok) return { ok: false, why: 'not-written', error: wrote.error ?? 'Could not write .env' };
-      process.env[spec.env] = checked.value;
+      setLiveSetting(spec.env, checked.value);
       let applied = 0;
       // Every agent this control plane runs, runners included: their next build
       // takes these values from this .env anyway, and the live paths (docker

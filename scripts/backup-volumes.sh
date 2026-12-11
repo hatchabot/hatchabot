@@ -316,6 +316,15 @@ if [ ! -f "$DB_PATH" ]; then
   echo "✗ No database at $DB_PATH — a backup without the registry is not a backup." >&2
   exit 1
 fi
+# This machine's docker calls go to the Docker the service runs its agents
+# on: the context its start pinned (service_docker_context, from
+# scripts/service-env.sh, read above), unless DOCKER_HOST or DOCKER_CONTEXT
+# is set. The timer, and a run by hand, followed the docker CLI's current
+# context: after Docker Desktop opened on Linux the set said every agent's
+# volume was missing (HB-1728). The app's own run has the pin already. A
+# record it cannot use is said, and the run goes on with the current
+# context: an incomplete set prunes nothing.
+service_docker_context "$DB_PATH" || true
 # Whose set this is. Two installs sharing a base (another prefix, or another
 # machine on a NAS) wrote the same day's set in turn, and the later one's
 # registry and key replaced the earlier one's beside its archives: that set
@@ -490,7 +499,14 @@ fi
 #   failed <vol>          one on this machine that never came up (FAILED): its
 #                         volume is taken when there, but a first start that
 #                         failed purged it, and that must not hold every set
-#                         incomplete (and unpruned) until someone deletes it
+#                         incomplete (and unpruned) until someone deletes it;
+#                         not one held because the Docker had none of this
+#                         machine's agents (agent_holds `docker-elsewhere`,
+#                         HB-1733): its volume is expected (local), so a set
+#                         taken on that Docker is incomplete and prunes none;
+#                         and one whose own first setup purged its volume
+#                         (agent_holds `setup-purged`), whatever its state
+#                         since: its Retry waiting on its bot (review 1)
 #   remote <vol> <host> <state>
 #                         an agent on a runner, read over `docker -H <host>`
 #   id     <vol> <agent>  whose volume it is (replacing, below)
@@ -515,13 +531,16 @@ registry="$(node -e '
     ? "SELECT a.id id, a.runtime_ref ref, a.state st, h.kind kind, h.settings s FROM agents a LEFT JOIN hosts h ON h.id = a.host_id" +
       " WHERE a.state != ? AND a.runtime_ref IS NOT NULL"
     : "SELECT id, runtime_ref ref, state st, NULL kind, NULL s FROM agents WHERE state != ? AND runtime_ref IS NOT NULL";
+  const holds = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "agent_holds");
+  const kind = (k) => new Set(holds ? db.prepare("SELECT agent_id FROM agent_holds WHERE kind = ?").all(k).map((h) => h.agent_id) : []);
+  const held = kind("docker-elsewhere"), purged = kind("setup-purged");
   for (const r of db.prepare(q).all("DELETED")) {
     const v = vol(r.ref);
     console.log("known\t" + v);
     console.log("id\t" + v + "\t" + r.id);
     // No host row (or kind local): this machine — the safe side, since an
     // expected volume can only hold a set back from pruning.
-    if (r.kind == null || r.kind === "local") { console.log((r.st === "FAILED" ? "failed" : "local") + "\t" + v); continue; }
+    if (r.kind == null || r.kind === "local") { console.log(((r.st === "FAILED" || purged.has(r.id)) && !held.has(r.id) ? "failed" : "local") + "\t" + v); continue; }
     let host; try { host = JSON.parse(r.s || "{}").dockerHost; } catch {}
     if (host) console.log("remote\t" + v + "\t" + host + "\t" + r.st);
   }

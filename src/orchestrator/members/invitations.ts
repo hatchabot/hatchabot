@@ -1,11 +1,31 @@
 import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
-import { NAMES_NOBODY, normalizeHandle, Store } from '../../store/store.js';
+import type { SecretStore } from '../../secrets/secretStore.js';
+import { NAMES_NOBODY, normalizeHandle, pairingSeat } from '../../store/memberStore.js';
 import { ID_SHAPE } from '../../domain/channelIds.js';
-import { claimFirstContact, holdDoorForKnocks, KnockWindowError, watchTimeLeft, windowRanOut, type WatchTime } from './claim.js';
+import { claimFirstContact, holdDoorForKnocks, KnockWindowError, watchTimeLeft, windowRanOut, type ClaimDeps, type WatchTime } from './claim.js';
 import { AdmitError, grantChannelAccess, PRESS_WAIT_MS, removeUnboundChannelAccess } from './members.js';
-import { checkInvite, createInvite, InviteInvalidError, redeemInvite, type InviteCheck } from './invite.js';
-import type { MemberRefusal, MembersDeps } from './membersAndInvites.js';
+import { checkInvite, createInvite, InviteInvalidError, redeemInvite, refuseOnRead, type InviteCheck, type JoinResult } from './invite.js';
+import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServiceTypes.js';
+
+export interface InvitationsDeps extends MemberServiceDeps {
+  store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia',
+    'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'replaceAgentHold'>;
+  /** The bots' tokens for looking up Telegram handles and messages waiting in the queue. */
+  secrets: Pick<SecretStore, 'get'>;
+  /** Forget the channels service's knock cache. */
+  forgetKnocks: (agentId: string) => void;
+  /** Tell the owner on their phone that an invite was redeemed and no message was let in. */
+  opsPush: { waiting: (ownerId: string, headline: string, detail?: string) => Promise<boolean> };
+  /** Wake a sleeping agent after someone joins it (HB-0992). */
+  wake: (agent: Agent, why: string) => Promise<unknown>;
+  /** The first-message window's waits between looks. Tests hand in their own clock. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Call Telegram for a handle or queued updates. Tests hand in a fake. */
+  telegramFetch: (url: string, init: { signal: AbortSignal }) => Promise<Response>;
+  /** Tests can set a shorter limit than the 10 seconds a join takes for a handle lookup. */
+  handleLookMs?: number;
+}
 
 /**
  * Invites and joining (HB-0808; §12.3):
@@ -146,7 +166,7 @@ export interface JoinedOnApp {
   notRunning?: true;
 }
 
-export function createInvitations(deps: MembersDeps): Invitations {
+export function createInvitations(deps: InvitationsDeps): Invitations {
   const { store, secrets, providerFor, trace, consoleAccess, restDoor, forgetKnocks, opsPush, logError } = deps;
   const invalid = (error: string): MemberRefusal => ({ refused: 'invalid', error });
   const notFound = (error: string): MemberRefusal => ({ refused: 'not-found', error });
@@ -161,10 +181,10 @@ export function createInvitations(deps: MembersDeps): Invitations {
     // Your Hatchabot agent runs your whole machine: nobody else is ever let in,
     // by any door (2026-09-30 — only web-chat invites refused it before).
     if (agent.ops) return { refused: 'ops-alone' };
-    const { code, expiresAt } = createInvite(store, agent.id, ownerId, opts.forHandle, { webChat: opts.webChat });
+    const { code, expiresAt } = createInvite(store.members, agent.id, ownerId, opts.forHandle, { webChat: opts.webChat });
     if (opts.webChat) trace(agent.id)('invite.web_chat', {});
     // The handle it was kept for, as it is matched: what the dialog says it is for (HB-1439 review).
-    const kept = store.getInviteByCode(code)?.expectHandle;
+    const kept = store.members.getInviteByCode(code)?.expectHandle;
     return { code, expiresAt, ...(kept && kept !== NAMES_NOBODY ? { for: kept } : {}) };
   };
 
@@ -179,7 +199,7 @@ export function createInvitations(deps: MembersDeps): Invitations {
    */
   const holdKnockWindow: Invitations['holdKnockWindow'] = async (agent, code) => {
     if (agent.ops) return { refused: 'ops-alone' };
-    const inv = store.getInviteByCode(code.trim().toUpperCase());
+    const inv = store.members.getInviteByCode(code.trim().toUpperCase());
     if (!inv || inv.agentId !== agent.id || inv.webChat) return notFound('Not found');
     if (Date.parse(inv.expiresAt) < Date.now()) return { refused: 'expired', error: 'That invite has expired — make a new one.' };
     const channel = store.getChannelForAgent(agent.id, 'telegram');
@@ -239,37 +259,55 @@ export function createInvitations(deps: MembersDeps): Invitations {
   // Redeem + start watching for the invitee's first Telegram contact,
   // exactly like the owner's claim.
   const joinOnApp: Invitations['joinOnApp'] = async ({ code, name, accountId, joinKind, pre }) => {
-    // The app they chose must still be one this agent is on: one removed
-    // since their invite page loaded burned the single-use code for a seat
-    // with no way in (audit #072). Telegram stands for "no app yet", as on
-    // the invite page. Checked here, after the last wait, so nothing can
-    // remove it between this and the redemption.
-    if (pre.valid) {
+    /** Why this join cannot use the invite for that app now, or nothing. */
+    const appRefusal = (): MemberRefusal | undefined => {
+      if (!pre.valid) return undefined;
+      // The app they chose must still be one this agent is on: one removed
+      // since their invite page loaded burned the single-use code for a seat
+      // with no way in (audit #072). Telegram stands for "no app yet", as on
+      // the invite page.
       const on = store.listChannelsForAgent(pre.agentId);
       if (!on.some((c) => c.kind === joinKind) && (joinKind !== 'telegram' || on.length)) {
         const app = { telegram: 'Telegram', slack: 'Slack', discord: 'Discord' }[joinKind];
         return conflict(`${store.getAgent(pre.agentId)?.name ?? 'This agent'} is no longer on ${app}. Your invite is still good: reload this page to see the apps it is on now.`);
       }
-    }
-    // An invite that names nobody lets in the first person to write once the
-    // window is open, and an hour from the join at most, time down included.
-    // Kept for an agent that waits for its owner to start it, the first DM
-    // Telegram handed over at the start, anyone's, days later, would take the
-    // seat (HB-0992 review). Refused instead, with the invite left as it is.
-    // So too with no bot on that app yet (parked at its bot step): the join
-    // used the invite and made a member nothing would ever let in, since a
-    // bot attached later opens a window for its owner only. Someone known
-    // on that app is not anyone: their window is for them.
-    if (pre.valid) {
+      // An invite that names nobody lets in the first person to write once the
+      // window is open, and an hour from the join at most, time down included.
+      // Kept for an agent that waits for its owner to start it, the first DM
+      // Telegram handed over at the start, anyone's, days later, would take the
+      // seat (HB-0992 review). Refused instead, with the invite left as it is.
+      // So too with no bot on that app yet (parked at its bot step): the join
+      // used the invite and made a member nothing would ever let in, since a
+      // bot attached later opens a window for its owner only. Someone known
+      // on that app is not anyone: their window is for them.
       const target = store.getAgent(pre.agentId);
       if (target && waitsForItsOwner(target)
-          && !store.getInviteByCode(code.trim().toUpperCase())?.expectHandle && !knownOn(accountId, joinKind)) {
+          && !store.members.getInviteByCode(code.trim().toUpperCase())?.expectHandle && !knownOn(accountId, joinKind)) {
         return conflict(`${target.name} isn't running right now. Ask its owner to start it, then open this invite again: it is still good.`);
       }
-    }
-    const joined = redeemInvite(store, code, name, accountId);
-    // Which app they chose: "Let them in again" reopens that one only (2026-09-30).
-    store.setInviteRedeemedVia(code, joinKind);
+      return undefined;
+    };
+    // Refused on a read first, as a dead link or someone already on the agent
+    // is (refuseOnRead): another connection holding the writer lock does not
+    // turn a refusal into an error.
+    const refused = appRefusal();
+    if (refused) return refused;
+    refuseOnRead(store, code, accountId);
+    // Then the same checks, the redemption, and the app it was used for, in
+    // one write transaction (HB-1708). Checked only before it, an app removed
+    // in between spent the code for a way in the agent no longer had; and the
+    // app written after it, a write that failed left a seat and a spent code
+    // behind a join that said it failed.
+    const redeemed = store.transact((): MemberRefusal | JoinResult => {
+      const late = appRefusal();
+      if (late) return late;
+      const joined = redeemInvite(store, code, name, accountId);
+      // Which app they chose: "Let them in again" reopens that one only (2026-09-30).
+      store.members.setInviteRedeemedVia(code, joinKind);
+      return joined;
+    }, 'immediate');
+    if ('refused' in redeemed) return redeemed;
+    const joined = redeemed;
     const agent = store.getAgent(joined.agentId)!;
     const channelRow = store.getChannelForAgent(agent.id, joinKind);
     const admissionProvider = providerFor(agent.hostId);
@@ -604,7 +642,7 @@ export function createInvitations(deps: MembersDeps): Invitations {
       if (!joins.length) store.clearAgentHold(agentId, 'pending-joins');
       for (const join of joins) {
         const channelRow = agent ? store.getChannelForAgent(agent.id, join.kind) : undefined;
-        const seat = Store.pairingSeat(join.kind, join.userId);
+        const seat = pairingSeat(join.kind, join.userId);
         const row = store.pairingWindows(agentId, new Date(0)).find((w) => w.seat === seat);
         const passedOver = !!join.excludeIds?.length;
         if (!agent || !channelRow || !stillWaits(agent, join)) {

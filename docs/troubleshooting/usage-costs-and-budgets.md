@@ -80,7 +80,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before v2.160.0 a mark counted as told when the message was attempted, so one that failed (or had no Hatchabot agent to go through) was never sent again.
 - **Fix:** upgrade. A mark is told only once the message got through; until then each budget pass tries again, including after the Hatchabot agent is made. Link your chat (message the Hatchabot agent once) so there is somewhere to send it.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/usage/budgets.ts` — `budgetMark`; `src/store/store.ts` — `budgetMark`
+- **Code:** `src/orchestrator/usage/budgets.ts` — `budgetMark`; `src/store/budgetStore.ts` — `budgetMark`
 
 ### The 1st came, or the budget was raised, and an agent paused by its budget is still stopped
 - **Check:** the agent's card says "A change is waiting", and its Activity list has a failed rebuild, "Not rebuilt: …", from about that time. The budget still shows it paused.
@@ -108,7 +108,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a pause on an agent that owed a rebuild stays open until a budget check finds the agent up. Stopped before that check, it read as stopped by the budget, so the end of the pause started it. Draining its machine did the same, and putting it to sleep woke it.
 - **Fix:** stop it again after upgrading. A Stop, a drain or a sleep now takes the pause over: it closes with no start, and Start still works as usual.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/store/store.ts` — `disownBudgetPause`; `src/orchestrator/usage/monthlyBudgets.ts` — `disownPauseOnStop`; `src/orchestrator/usage/budgets.ts` — `runBudgets`
+- **Code:** `src/store/budgetStore.ts` — `disownBudgetPause`; `src/orchestrator/usage/monthlyBudgets.ts` — `disownPauseOnStop`; `src/orchestrator/usage/budgets.ts` — `runBudgets`
 
 ### Someone who wrote to an agent paused by its budget got no reply
 - **Check:** the agent is paused by its budget; Telegram was unreachable for a moment around their message.
@@ -178,7 +178,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before v2.160.0 a window started from the last reading above zero before it, and a new agent had none, so its first rise had no starting point and was dropped.
 - **Fix:** upgrade: with no earlier reading above zero, a new agent's first zero is the starting point.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/store/store.ts` — `BASELINE_AT`
+- **Code:** `src/store/usageStore.ts` — `BASELINE_AT`
 
 ### Telegram: "used N tokens in the last 24 hours — after a quiet week" for an agent that is always this busy
 - **Check:** the agent is older than its first token reading (it was added from another install, or measuring started late); Usage shows no readings for it before today.
@@ -199,7 +199,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** refusals were keyed by agent and millisecond, so the second of two in one millisecond was dropped; a marker anywhere in a line counted as a call; and the log's stdout and stderr shared one line buffer, so a half line of each could be joined and the call lost.
 - **Fix:** upgrade; nothing to do by hand. Each refusal is kept by its log line's own stamp, only OpenClaw's own lines count, and each stream is read on its own.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `parseModelCalls`; `src/store/store.ts` — `addLimitHit`; `src/providers/localDockerProvider.ts` — `modelCallLog`
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `parseModelCalls`; `src/store/usageStore.ts` — `addLimitHit`; `src/providers/localDockerProvider.ts` — `modelCallLog`
 
 ### After a rebuild that switched an agent's AI source, its last hour of calls shows under both sources
 - **Check:** Usage for the old and the new source both show the same calls in the hour before the rebuild (the agent's requests are about doubled across the two).
@@ -255,7 +255,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** v2.165.0 began recording a pause for an agent that was already stopped (so Start could be the owner's take-over it promised), but recorded it like any pause, and the pass that ends pauses started every open one. A machine budget's pool is every agent, so each hand-stopped agent started on the 1st and began spending.
 - **Fix:** upgrade, and stop the agents again. The record now remembers that the budget stopped nothing: it closes on the 1st or a raise with no start (`budget.pause_closed`), and the 100% message says "it was already stopped, so it stays stopped" (or how many "already stopped stay so").
 - **Fixed in:** `v2.166.0`; `v2.169.0` for a pause v2.165.0 had already recorded before the upgrade (still read as the budget's own; it is now marked from its `budget.paused` event)
-- **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`, `alreadyStopped`, `budgetMessage`; `src/store/store.ts` — `addBudgetPause`, `already_stopped`, `2026-10-26-budget-pause-already-stopped`
+- **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`, `alreadyStopped`, `budgetMessage`; `src/store/budgetStore.ts` — `addBudgetPause`, `already_stopped`; `src/store/store.ts` — `2026-10-26-budget-pause-already-stopped`
 ### Usage → Spend over time: the day you deleted your last agent shows less than it spent
 - **Check:** every agent of yours was deleted (or the last one was) after it had been working that day; the day's bar in Spend over time is lower than the Usage tab showed before the delete, and it stays so the next day, while a day on which some agent of yours survived is right.
 - **Cause:** the daily point was made for the owners of active agents only. Once your last agent was gone, your days were never finished, so the readings its last hours had added were never counted, though deleted agents' use is meant to stay (v2.164.2).
@@ -275,7 +275,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** when the runtime refused the cheaper model, the budget put back the model it had read before, over the one chosen while it waited. That choice was then applied as the old model.
 - **Fix:** upgrade to `v2.185.1` or later for the reapply fix: recovery tracks the restoration generation and source across the stop, checks them before reapplying, and rolls back only its own later write. For the original downgrade, upgrade: the budget puts back only its own change, so a model chosen meanwhile stands and goes on, even the same cheaper model, as does a source switched meanwhile. A source's new default that held the agent on the cheaper model meanwhile is not a choice: the budget's change goes back then too, and an agent that followed the old default is held on it. A class's model written while the switch applied (the switch's pause is open from the start) is the one put back. Until then, choose the model again.
 - **Fixed in:** `v2.178.0` for the original downgrade; failed-stop/reapply residuals are fixed in `v2.185.1` (HB-0581).
-- **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `runBudgetPass`, `reapplyCheaper`; `src/orchestrator/lifecycle/classChanges.ts` — `driftedFrom`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelToRuntime`; `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/store/store.ts` — `modelGeneration`, `setAgentModel`, `openCheaperPause`, `dropCheaperPause`
+- **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `runBudgetPass`, `reapplyCheaper`; `src/orchestrator/lifecycle/classChanges.ts` — `driftedFrom`; `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelToRuntime`; `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/store/store.ts` — `modelGeneration`, `setAgentModel`, `openCheaperPause`; `src/store/budgetStore.ts` — `dropCheaperPause`
 
 ### Brave searches this month leaves out the first days, on a plan that resets on the 29th, 30th or 31st
 - **Check:** Settings → AI → Fleet search key → Brave searches this month says the month runs from the 1st to the 3rd (say "3 March to 31 March") when Brave's plan resets on the 31st, and the days before it are missing from the bars.
@@ -394,7 +394,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the guard marked the change as having its card before writing the card. When the write failed, the mark stayed, and no later pass filed it.
 - **Fix:** free some disk space. Since the fix, a card that can't be written gives its mark back (`model.guard_failed` in the log), and the next pass files it. Since `v2.191.0` the mark and its card are one write (a transaction in `fileGuardProposals`): a card that can't be written undoes the mark with it, and so does a process that ends between the two.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`; `src/store/store.ts` — `transact`, `claimModelChangeGuard`
+- **Code:** `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`; `src/store/modelLedgerStore.ts` — `claimModelChangeGuard`; `src/store/store.ts` — `transact`
 
 ### The weekly review still runs after `HATCHABOT_MODEL_REVIEW=off` (under its old name)
 - **Check:** the Hatchabot agent's tasks list both "Weekly token review" and "Weekly model review", or one of them after the review was turned off; the agent was imported or restored.
@@ -415,7 +415,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a warning that failed to send was recorded all the same, and that record counted as "already told" for 24 hours.
 - **Fix:** upgrade. Since the fix, a warning that did not reach its owner is tried again every hour until it does.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/usage/usageAlerts.ts` — `runUsageAlerts`; `src/store/store.ts` — `markUsageAlertTold`
+- **Code:** `src/orchestrator/usage/usageAlerts.ts` — `runUsageAlerts`; `src/store/usageStore.ts` — `markUsageAlertTold`
 
 ### On a busy machine, some agents' token use and rate limits are never counted
 - **Check:** the service log shows `usage.sample_incomplete` most passes, and the same agents show no recent use under Usage while they are clearly busy.
@@ -450,7 +450,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the pass after midnight finished yesterday's row only if one was already there, and made only today's.
 - **Fix:** upgrade. Since the fix, a missing row for yesterday is made from the readings as they stood at midnight.
 - **Fixed in:** `v2.164.2`
-- **Code:** `src/orchestrator/usage/fleetUsage.ts` — `snapshotDailyUsage`; `src/store/store.ts` — `addUsageSnapshotIfMissing`, `latestTokenTotalBefore`
+- **Code:** `src/orchestrator/usage/fleetUsage.ts` — `snapshotDailyUsage`; `src/store/usageStore.ts` — `addUsageSnapshotIfMissing`, `latestTokenTotalBefore`
 
 ### Raising an agent's "cheaper model" budget switched it back, then the next pass switched it down again
 - **Check:** the agent's own budget and the machine's are both set to "cheaper model". You raised the agent's own while the machine's was still over 100%, and its model ledger shows the budget's switch back to its own model and, minutes later, to the cheap one again.
@@ -486,7 +486,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** usage looked the deleted source up by id and found nothing, so it counted as API.
 - **Fix:** upgrade; a source deleted before the upgrade still shows as API.
 - **Fixed in:** `v2.191.0` (HB-0931).
-- **Code:** `src/store/store.ts` — `deleteAIProfile`, `formerAIProfile`; `src/orchestrator/usage/fleetUsage.ts` — `billingOfProfile`
+- **Code:** `src/store/aiSourceStore.ts` — `deleteAIProfile`. `src/store/store.ts` — `formerAIProfile`. `src/orchestrator/usage/fleetUsage.ts` — `billingOfProfile`
 
 ### The cost chart drops an agent's past cost after it moves to a local model
 - **Symptom:** the Usage chart no longer shows an agent's earlier cost once it moves to a local model (Ollama), while its badge and budget still count it.
@@ -510,7 +510,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Practice runs in a temporary state folder that is removed when it returns, and the usage pass reads only the agent's own transcripts.
 - **Fix:** upgrade; practice before the upgrade can't be counted. For the refusal, raise the budget or wait for the 1st.
 - **Fixed in:** `v2.191.0` (HB-0933).
-- **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `spentOf`, `runSkillTrial`; `src/orchestrator/usage/practiceUsage.ts` — `recordPracticeUsage`, `practiceSummary`, `foldPractice`, `practicePausedLine`; `src/orchestrator/usage/budgets.ts` — `pauseDue`; `src/store/store.ts` — `addPracticeUsage`, `costBetween`, `tokenDeltas`; `src/api/usage/usageRoutes.ts` — `'/v1/agents/:id/usage'`; `web/app/spend.js` — `usageHTML`
+- **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `spentOf`, `runSkillTrial`; `src/orchestrator/usage/practiceUsage.ts` — `recordPracticeUsage`, `practiceSummary`, `foldPractice`, `practicePausedLine`; `src/orchestrator/usage/budgets.ts` — `pauseDue`; `src/store/usageStore.ts` — `addPracticeUsage`, `costBetween`, `tokenDeltas`; `src/api/usage/usageRoutes.ts` — `'/v1/agents/:id/usage'`; `web/app/spend.js` — `usageHTML`
 
 ### Alerts stops opening or clearing token loops
 - **Symptom:** Alerts no longer opens or clears loops, and the log has `token.watch_failed` with `UNIQUE constraint failed: token_incidents.id`.
@@ -518,7 +518,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a loop came back on an agent after more than 50 newer incidents, and the watcher tried to make its incident again.
 - **Fix:** before upgrading, nothing reliable short of waiting for the old incidents to be pruned (14 days). After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-1004).
-- **Code:** `src/orchestrator/usage/tokenWatch.ts` — `runTokenWatch`; `src/store/store.ts` — `getTokenIncident`
+- **Code:** `src/orchestrator/usage/tokenWatch.ts` — `runTokenWatch`; `src/store/usageStore.ts` — `getTokenIncident`
 
 ### A cost card counts as waiting but can't be found
 - **Symptom:** a cost suggestion is counted as waiting, but it is neither in the cards list nor under Recommended.
@@ -584,6 +584,87 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-0835).
 - **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`, `recordCutOffPauses`; `src/orchestrator/usage/monthlyBudgets.ts` — `disownPauseOnStop`
 
+### An operation starts an over-budget agent after pause recovery was interrupted
+
+- **Symptom:** After Hatchabot restarts, an agent is running again even though its monthly budget stopped it.
+- **Check:** In Usage, confirm that the same month's budget is still over its limit and set to pause. In Activity, look for an adopt, restore or interrupted download that owed the agent a start. The server may have logged “cut-off budget pauses could not be recorded”. A rebuild followed by a second budget stop can leave an earlier pause visible.
+- **Cause:** Boot could run an owed start after recovery failed to cancel it. Recovery also skipped cancellation when the pause was already recorded. An agent already asleep could also lose its hold at boot. If a mail check was still waiting when recovery recorded the pause, the reply could trigger an owed rebuild and start the agent. On earlier builds, a failed Activity insert could roll back the cancellation.
+- **Fix:** Use Stop if the agent is running and you want it stopped now. On a release containing the fix, automatic starts wait while pause recovery is pending. For a sleeping agent, recovery waits for the runtime to confirm the stop, then clears the sleep marker and records the pause together. A mail wake checks that the same sleep is still in effect and that no budget stop is pending before it requests a rebuild. Recovery cancels the outstanding starts even when the pause already exists. A failed Activity insert is logged as `budget.pause_activity_failed` and recovery still records the stop.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/usage/budgets.ts` — `recordCutOffPauses`; `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/coordination/operations.ts` — `settleStartsOwedOn`; `src/orchestrator/lifecycle/hibernate.ts` — `wakeAgent`
+
+### Start reports a failure but its rebuild starts the budget-paused agent
+
+- **Symptom:** You press Start on a paused agent with a rebuild due. Start reports an error, then the agent starts and its pause still shows as open.
+- **Check:** Look for a rebuild in Activity and check whether Start recorded that you ended the pause. The server log may show a failure settling an outstanding start.
+- **Cause:** Start scheduled the rebuild worker before SQLite finished saving the operation and the owner's budget override. A failed write could leave the worker running.
+- **Fix:** Stop the agent if you want it paused. After upgrading, Start dispatches the worker only once SQLite has committed both records.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`.
+
+### A rebuild queued before restart still shows as waiting after a budget stop settles
+
+- **Symptom:** An agent had a rebuild queued when Hatchabot restarted. Its host is reachable again, but the rebuild still shows as queued or interrupted. Raising the budget may leave the agent stopped.
+- **Check:** In Activity, look for a rebuild requested before the restart. In Usage, check whether the agent still has an open pause.
+- **Cause:** Boot deferred the rebuild while the budget stop was unresolved. Later operation retries skipped queued work from the previous boot. A recovered rebuild that met another pending budget stop at its queue slot could be marked interrupted before doing any work. Reconciliation then skipped the agent, so the stop stayed unconfirmed.
+- **Fix:** On a release containing the fix, keep the host reachable for reconciliation and the next budget and operation passes. A rebuild deferred at its slot stays queued. Once Hatchabot confirms the pause, it saves the rebuild for the next Start, including a start after you raise the budget.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `retryHeldOperations`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`.
+
+### A provisioning agent shows a cheaper-model switch before it has a runtime
+
+- **Symptom:** Usage shows that the machine budget moved a new agent to its cheaper model while setup was still creating the runtime.
+- **Check:** Compare the recorded budget switch time with the agent's setup history. The switch was recorded before the agent had a runtime to receive the model.
+- **Cause:** A budget pass could save the cheaper pin and switch even though there was no runtime to apply them. The open switch then prevented another attempt.
+- **Fix:** A release containing the fix waits for a runtime before opening the switch. Once setup finishes, the next budget pass can apply the cheaper model if the limit still holds.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/orchestrator/usage/monthlyBudgets.ts` — `createMonthlyBudgets`.
+
+### An agent keeps its expensive model after its machine failed to confirm a budget stop
+
+- **Symptom:** The agent runs on its own model even though its cheaper-model limit still applies.
+- **Check:** The machine also reached a pause limit. Its host stopped answering during the stop, then reported the agent running after the machine limit was raised.
+- **Cause:** The pause had put the agent's original model back. A later budget pass mistook that restoration for an owner edit.
+- **Fix:** On a release containing the fix, leave the host reachable for the next budget pass. Hatchabot checks the outstanding stop and reapplies the cheaper model if its limit still applies.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/usage/budgets.ts` — `recordCutOffPauses`, `runBudgets`; `src/orchestrator/usage/monthlyBudgets.ts` — `createMonthlyBudgets`.
+
+### An agent you started by hand over its budget pause is stopped again by its budget
+
+- **Symptom:** You press Start on an agent its budget paused. It starts, and within about ten minutes its budget stops it again, though a Start after a budget pause should leave it running until the 1st.
+- **Check:** Either Hatchabot restarted (or crashed) while that Start was under way, or the agent was on a cheaper model another budget had chosen when a pause budget stopped it (its Usage shows both a cheaper-model limit and a pause limit reached). In Activity, no "started by hand" record follows your Start.
+- **Cause:** The Start was recorded only after the container started, so a restart in between left a running agent whose pause the next pass enforced. And while a pause budget's stop of an agent on a cheaper model was still being settled, the month's record was the cheaper-model switch, so your Start's takeover was not recorded.
+- **Fix:** Start it again once the budget pass has stopped it. On a release containing the fix, Start is kept before the container starts and the next budget pass settles it against the runtime (`budget.started_by_hand` with `afterRestart`); a takeover over a cheaper-model switch is recorded as the month's pause ended by you. While such a Start is unsettled (the machine not answering), no budget stops the agent. A Start that failed, of an agent rebuilt or moved since, is let go without ending the pause.
+- **Fixed in:** — pending release (HB-1709).
+- **Code:** `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/usage/budgets.ts` — `recordOwnerStart`, `settleOwnerStarts`, `startedOverCutOffPause`, `runBudgets`
+
+### An agent its budget paused starts after the budget was lowered again
+
+- **Symptom:** You raise a budget that had paused an agent, then lower it (or another budget pauses it) a moment later. The agent starts anyway and runs over its budget until the next pass stops it.
+- **Check:** In Activity, the budget's resume follows your second change; the start took a while (limits put on its container, an image check, or a rebuild it owed).
+- **Cause:** The budget's resume asked Start, and Start checked only for a budget stop under way, not whether the pause it was ending was still the one in force.
+- **Fix:** Stop the agent if it should stay stopped; the next budget pass pauses it again anyway. On a release containing the fix, Start checks the resume against the pause and the budgets as they are, under the write lock, right before it starts the runtime or queues its rebuild.
+- **Fixed in:** — pending release (HB-1709).
+- **Code:** `src/orchestrator/usage/budgets.ts` — `resumeStillAuthorized`, `runBudgets`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
+
+### A model you chose goes back to the budget's cheaper model, or the budget's switch puts back an older model over your choice
+
+- **Symptom:** You choose a model for an agent whose budget had it on a cheaper model, and the budget later switches it again, or a raise or the 1st puts back the model the budget had replaced instead of the one you chose. It happens most when the model you chose is the same as the one it already had (the budget's cheaper model, or its own model the budget had just put back for a pause).
+- **Check:** In Activity, your model change comes between a budget's model change and a budget pass; on the Usage tab, the cheaper-model switch is still open after your choice.
+- **Cause:** Hatchabot counted model choices in memory, per process, and compared model names: a choice of the same model, or one saved through another connection, looked like no choice at all. Choosing the switch's own cheaper model by hand left the switch open with its old original.
+- **Fix:** Choose the model again after the budget pass. On a release containing the fix, a model chosen by hand (on its page, or through the model route) closes the budget's open switch as yours in the same write, the same model included, and every model write carries a revision kept in the database (`agents.model_revision`), which the budget's reapply checks first. A model written while the budget's stop was under way that is not yours (a class's model, even the same one, or a pin dropped by a source change) is judged again by the next pass, as before.
+- **Fixed in:** — pending release (HB-1709).
+- **Code:** `src/store/store.ts` — `modelGeneration`, `setAgentModel`; `src/orchestrator/usage/budgets.ts` — `ownCheaperSwitches`, `recordCutOffPauses`; `src/orchestrator/usage/monthlyBudgets.ts` — `reapplyCheaper`; `src/api/agents/modelRoutes.ts`; `src/orchestrator/lifecycle/agentEdits.ts`
+
+### Saving a budget's amount puts its action back to an older one
+
+- **Symptom:** You change only the amount of an agent's (or this Hatchabot's) monthly budget, and its action (Warn, Pause, Cheaper model) goes back to what it was a moment before, though you or someone else had just changed it.
+- **Check:** Two saves of the same budget landed within a moment of each other (two tabs, the app and the manager, or a proposal accepted).
+- **Cause:** The amount-only save read the stored action before it wrote, outside the write, so an action saved in between was written over.
+- **Fix:** Set the action again. On a release containing the fix, the save reads the stored action, checks it and writes the budget with its record among the token actions (`tokenActions`) under one write lock.
+- **Fixed in:** — pending release (HB-1709).
+- **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `setAgentBudget`, `setMachineBudget`; `src/api/usage/usageRoutes.ts`
+
 ### A running agent shows as paused by this Hatchabot's budget
 - **Symptom:** a running agent's Alerts say it is "paused by this Hatchabot's monthly budget — it starts again on the 1st".
 - **Check:** the machine budget's at-limit action is "move to a cheaper model", and the agent is running.
@@ -622,7 +703,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before v2.191.0 the quality guard marked the change as handled and then wrote its card in a second write; Hatchabot stopping between the two left it marked with no card, and no later pass filed one.
 - **Fix:** upgrade: at its next start Hatchabot lets go of such a mark where the card cannot have been cleared away (a verdict under a week old), and the next usage pass files the card. An older one can't be told from a card answered and cleared after its week: switch the model back by hand if you want it.
 - **Fixed in:** `v2.193.0` (HB-1178).
-- **Code:** `src/store/store.ts` — `claimModelChangeGuard`; `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`
+- **Code:** `src/store/modelLedgerStore.ts` — `claimModelChangeGuard`; `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`
 
 ### The usage trend's total tokens jump on the days Usage was opened
 - **Symptom:** the usage trend's day points (GET `/v1/usage/history`, `totalTokens`) are higher on the days someone opened Usage than on the days between, by about what the agents' skill Practice runs ever spent; each day's own use (`delta`) is right.
@@ -654,7 +735,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the window's billing and the chart's plan share took each agent's spend as its current source's, whatever source it ran on at the time.
 - **Fix:** nothing to do: the dollar figures were right, only plan against API was not. From v2.193.0 each hour is billed by the source it ran on, and the changes of source are kept 31 days, as long as a month's chart covers.
 - **Fixed in:** `v2.193.0` (HB-1180).
-- **Code:** `src/orchestrator/usage/agentCosts.ts` — `sourceTimeline`, `windowPricing`, `spendSeries`; `src/store/store.ts` — `pruneSourceUsage`
+- **Code:** `src/orchestrator/usage/agentCosts.ts` — `sourceTimeline`, `windowPricing`, `spendSeries`; `src/store/usageStore.ts` — `pruneSourceUsage`
 
 ### Settings → AI counts fewer requests than Usage for an agent that practises
 - **Symptom:** an agent that runs skill Practice: its source's request counts in Settings → AI (the hour, 5 hours, day and week, and its top agents) are lower than its Usage periods' request counts, while the tokens beside them agree; the model scorecard's calls and month leave its practice out.
@@ -678,7 +759,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the restart came between the budget's stop and its record of the pause; your Start found no pause to take over, so the next pass made one.
 - **Fix:** start it again: the pause is recorded then, and a Start over it holds until the 1st. From v2.193.0 a Start over such a stop is recorded as taking over its pause.
 - **Fixed in:** `v2.193.0` (HB-1406).
-- **Code:** `src/orchestrator/usage/budgets.ts` — `startedOverCutOffPause`; `src/api/agents/lifecycleRoutes.ts`
+- **Code:** `src/orchestrator/usage/budgets.ts` — `startedOverCutOffPause`, `recordOwnerStart` (in `src/orchestrator/lifecycle/power.ts` until HB-1709)
 
 ### A budget pause cut off by a restart reads as a stop by hand when the agent's machine was not answering
 - **Symptom:** an agent its budget stopped just before Hatchabot restarted, on a machine that did not answer for a while after: it stays stopped on the 1st, or after the budget is raised, as if stopped by hand.
@@ -694,7 +775,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the next start undoes a budget's switch its runtime refused, but not the cheaper model put back after a pause that did not happen, nor one answered "rebuild" on the source the budget's switch was made on; it read whether a model had been chosen since only when that agent's turn came, so a choice made before that was undone; and the undoing could drop a switch another budget had made that month.
 - **Fix:** before upgrading, choose the agent's model on its page (or raise the budget, then lower it again). After upgrading, these are undone as a budget pass undoes them, a model chosen after Hatchabot started is kept, and only the budget's own switch is dropped.
 - **Fixed in:** `v2.193.0` (HB-1444).
-- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyOwed`, `serveOwed`; `src/orchestrator/usage/monthlyBudgets.ts` — `cheaperRefused`, `reapplyCheaper`, `downgrade`; `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/store/store.ts` — `dropCheaperPause`
+- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyOwed`, `serveOwed`; `src/orchestrator/usage/monthlyBudgets.ts` — `cheaperRefused`, `reapplyCheaper`, `downgrade`; `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/store/budgetStore.ts` — `dropCheaperPause`
+
+### A refused cheaper-model switch overwrites a newer model during recovery
+
+- **Symptom:** A model you chose just after a restart goes back to its old value. This can happen even when you chose the same cheaper model as the budget.
+- **Check:** Look for a refused model change in Activity around the restart. Compare its time with the model change you saved and check which model the agent now shows. An open switch from another budget can also show a different model from the one on the agent.
+- **Cause:** Recovery could act on the old switch after a newer request finished applying. Once both requests had been cleared, the model name alone could not identify whose choice had been refused.
+- **Fix:** If the model has already reverted, select the intended model again. A release containing the fix keeps the budget request until it settles the refusal. Recovery checks its identity before restoring a model or removing the switch.
+- **Fixed in:** — pending release (HB-1705).
+- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `serveOwed`; `src/orchestrator/usage/monthlyBudgets.ts` — `settleRefused`, `cheaperRefused`; `src/store/budgetStore.ts` — `dropCheaperPause`
 
 ### An agent's budget limit box goes back to its old value after a save
 - **Symptom:** on an agent's Usage tab, saving its alert step and then its monthly limit quickly, the limit box shows the old limit again, though the save said it worked.

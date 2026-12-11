@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Moving an agent to a different bot. The agent survives whole; the Telegram
@@ -17,8 +13,7 @@ const H = { 'x-hatchabot-owner': OWNER };
 let n = 0;
 async function world(opts: { spare?: boolean; ownedBot?: boolean; poolOwner?: string | null } = {}) {
   const id = `a${++n}`;
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'tok', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   const { runtimeRef } = await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
@@ -35,10 +30,7 @@ async function world(opts: { spare?: boolean; ownedBot?: boolean; poolOwner?: st
   const told: string[] = [];
   const released: string[] = [];
   const parked: Array<[string, string, string | null]> = [];
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'tok', delete: async () => {} } as never,
-    providers: new Map([['mock', provider]]),
+  await register({
     channel: {
       kind: 'telegram',
       pool: {
@@ -50,7 +42,7 @@ async function world(opts: { spare?: boolean; ownedBot?: boolean; poolOwner?: st
       provision: async () => ({ accountId: 'newbot', secretRef: 'pool/newbot', deepLink: 'https://t.me/newbot' }),
       release: async (id: string) => { released.push(id); },
     } as never,
-  } as never);
+  });
   const origExec = provider.exec.bind(provider);
   provider.exec = (async (ref: string, argv: string[]) => {
     if (argv[0] === 'message') told.push(argv.join(' '));

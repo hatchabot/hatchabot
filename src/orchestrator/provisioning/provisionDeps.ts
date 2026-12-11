@@ -9,12 +9,26 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import { type RuntimeProvider, ProviderError } from '../../providers/provider.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import { briefCause } from '../../domain/redact.js';
+import type { OperationRecorder } from '../coordination/operations.js';
+import type { OpsDoor } from '../../ops/opsServer.js';
 
 export interface ProvisionDeps {
   store: Store;
+  /** Who records the long operations a build is part of (a move, an import): their rows, and the journal their lines go to. */
+  operations: OperationRecorder;
   secrets: SecretStore;
   provider: RuntimeProvider;
   channel: ChannelProvisioner;
+  /**
+   * The management agents' door (src/ops/opsServer.ts), for a build of one:
+   * the process's listener, built with the handlers it answers with (HB-1654).
+   * A move, a copy, an import begun by a route or an adopt, which a
+   * management agent never takes, passes NO_OPS_DOOR: a manager's build that
+   * reached it is refused before anything of the manager is made. A resumed
+   * import shares the restore's deps (operationsResume.ts depsFor) and gets
+   * the process's door, which it never opens.
+   */
+  opsDoor: OpsDoor;
   /** Injected so tests don't sleep. */
   sleep?: (ms: number) => Promise<void>;
   log?: (event: string, detail: Record<string, unknown>) => void;

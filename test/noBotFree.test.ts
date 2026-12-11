@@ -1,14 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { createAgentRecord, runProvisionSteps, SKIP_POOL } from '../src/orchestrator/provisioning/setup.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /**
  * An unarchived agent with no pool bot free used to sit in PROVISIONING on
@@ -17,13 +15,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * now carry on web-only, as `hbt skip-telegram` would, and the owner is told
  * in Alerts. Create still parks: its form and the CLI ask, so a token is coming.
  */
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error(`no secret ${r}`); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 const OWNER = 'owner-example';
 const H = { 'x-hatchabot-owner': OWNER };
@@ -43,13 +34,12 @@ function channel(opts: { spare?: boolean } = {}) {
 }
 
 function base() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
+  const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   void secrets.put('ai/p1', 'sk-example');
   void secrets.put('chan/spare', '1:example');
-  return { store, secrets };
+  return { store, secrets, provider, f, register };
 }
 
 describe('no pool bot free, in a flow that never asked', () => {
@@ -58,7 +48,7 @@ describe('no pool bot free, in a flow that never asked', () => {
     const agent = createAgentRecord(store, { ownerId: OWNER, name: 'Reading List', aiProfileId: 'p1', hostId: 'h1' });
     // The Setup log, as the routes' trace() writes it.
     const log = (e: string, d: Record<string, unknown>) => store.recordEvent(agent.id, e, d);
-    const deps = { store, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {}, log, webOnlyIfNoBot: true };
+    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {}, log, webOnlyIfNoBot: true };
     const res = await runProvisionSteps(deps, agent.id);
     expect(res.agent.state).toBe('RUNNING');
     expect(res.setupRequired).toBeUndefined();
@@ -74,7 +64,7 @@ describe('no pool bot free, in a flow that never asked', () => {
 
   it('takes a spare bot when there is one', async () => {
     const { store, secrets } = base();
-    const deps = { store, secrets, provider: new MockProvider(), channel: channel({ spare: true }) as unknown as ChannelProvisioner, sleep: async () => {}, webOnlyIfNoBot: true };
+    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: channel({ spare: true }) as unknown as ChannelProvisioner, sleep: async () => {}, webOnlyIfNoBot: true };
     const agent = createAgentRecord(store, { ownerId: OWNER, name: 'Reading List', aiProfileId: 'p1', hostId: 'h1' });
     await runProvisionSteps(deps, agent.id);
     expect(store.getAgent(agent.id)!.webOnly).toBeFalsy();
@@ -84,7 +74,7 @@ describe('no pool bot free, in a flow that never asked', () => {
 
   it('still parks without the option (create), and when the owner skipped the pool on purpose', async () => {
     const { store, secrets } = base();
-    const plain = { store, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {} };
+    const plain = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: channel() as unknown as ChannelProvisioner, sleep: async () => {} };
     const a = createAgentRecord(store, { ownerId: OWNER, name: 'Meal Plans', aiProfileId: 'p1', hostId: 'h1' });
     expect((await runProvisionSteps(plain, a.id)).setupRequired).toBeDefined();
     expect(store.getAgent(a.id)!.pendingAction?.type).toBe('bot_token');
@@ -112,8 +102,7 @@ describe('no pool bot free, in a flow that never asked', () => {
 
 describe('unarchive with an empty pool (the route)', () => {
   async function app() {
-    const { store, secrets } = base();
-    const provider = new MockProvider();
+    const { store, provider, f, register } = base();
     const { runtimeRef } = await provider.provision({
       agentId: 'a1', slug: 'book-club',
       workspace: { files: {}, configPatch: { agentId: 'book-club', authMode: 'api-key' } },
@@ -124,8 +113,7 @@ describe('unarchive with an empty pool (the route)', () => {
     store.setAgentState('a1', 'RUNNING');
     store.setAgentState('a1', 'STOPPED');
     store.setAgentState('a1', 'ARCHIVED');
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: channel() as any });
+    await register({ channel: channel() as never });
     return { f, store };
   }
 

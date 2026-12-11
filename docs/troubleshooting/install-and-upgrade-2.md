@@ -628,7 +628,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/config/envFile.ts` — `refs`, `withoutSingleQuoted`
 
 ### Public access says the channel timer upgrades another install
-- **Symptom:** public access refuses to turn on: `The channel timer upgrades the install in <dir>, not this one in <dir>: this install upgrades only when someone runs `hatchabot upgrade` in it.` (or `The channel timer's service does not say which install it upgrades, so it may not be this one.`)
+- **Symptom:** Public access refuses On with `The channel timer upgrades another install.` Older releases included both install paths in this message.
 - **Check:** `systemctl --user cat hatchabot-follow-channel.service`, and compare ExecStart's folder with this install's.
 - **Cause:** the timer belongs to another install of the same user, which before this fix was counted for this one.
 - **Fix:** set up the channel timer for this install (run the channel follow in this install).
@@ -762,6 +762,32 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** put the release back whole (`hatchabot upgrade` to the release, or `hbt deploy vX.Y.Z` again). Before 2.192.0 such a copy started and answered each old page's scripts with an error.
 - **Fixed in:** `v2.192.0` (HB-0894).
 - **Code:** `src/api/machine/pageRoutes.ts` — `pageScripts`
+
+### Background service timers survive a failed embedded start
+- **Symptom:** a host application catches a Hatchabot startup error, then sees background jobs from that failed start fire during a later run.
+- **Check:** in an isolated embedding test, enable service timers and give `start` a web folder missing `upgraded.js`. After the rejection, check for the 15-minute backup drill interval.
+- **Cause:** an error during construction could leave the backup drill scheduled or leave memory search subscribed to the store. A stop during the last route hook could also let startup schedule fresh work.
+- **Fix:** restart the embedding process to clear outstanding timers and correct the original startup error before retrying. Upgrade to a release containing HB-1651's cleanup fix.
+- **Fixed in:** — unreleased (HB-1651).
+- **Code:** `src/api/routes.ts` — `buildRouteServices`, `startRoutes`; `src/orchestrator/backups/backups.ts` — `createBackups`; `src/orchestrator/memorySearch/memorySearch.ts` — `onEmbedKeyRetired`; `test/start.test.ts`
+
+### A Fastify plugin times out while registering Hatchabot after a startup error
+
+- **Symptom:** the host reports that its plugin did not start in time. Its own routes can stop answering.
+- **Check:** in an isolated host, await route registration inside a plugin with a web folder missing `upgraded.js`. The plugin should receive the missing-file error promptly, and a sibling host route should still answer.
+- **Cause:** failed registration waited for the host to close while Fastify was waiting for the plugin to finish.
+- **Fix:** restore the missing web asset and restart the host. Upgrade to the release containing HB-1651's standalone cleanup fix so a failed registration drains its own services.
+- **Fixed in:** — unreleased (HB-1651).
+- **Code:** `src/api/appShutdown.ts` — `withRouteShutdown`; `test/start.test.ts`
+
+### An embedded host loses runner consoles after a failed mount
+
+- **Symptom:** an existing runner console disconnects when a second route registration reports a startup error.
+- **Check:** in a fixture, give the registration a populated runner-provider cache and a web directory missing `upgraded.js`. After the error, the original cache entry should still be present and its provider should have received zero disposal calls.
+- **Cause:** the failed registration cleared the host's shared provider cache and disposed providers that belonged to the host.
+- **Fix:** correct the startup error and reopen the console. Upgrade to a build that takes ownership of supplied providers only after registration succeeds.
+- **Fixed in:** — unreleased (HB-1651).
+- **Code:** `src/orchestrator/machines/hostProviders.ts` — `createRouteHostProviders`; `src/api/routes.ts` — `startRoutes`; `test/start.test.ts`.
 
 ### The installed app opened offline after an upgrade does nothing
 - **Symptom:** the installed app, opened offline or on a flaky connection after an upgrade, shows a page where nothing works.

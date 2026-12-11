@@ -1,3 +1,4 @@
+import type { SessionAccess } from '../apiDeps.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
@@ -96,7 +97,7 @@ function refuse(reply: FastifyReply, r: MemberRefusal): FastifyReply {
  * is the page's, served in routes.ts with the page's scripts. The web chat
  * turn is src/api/chat/webChat.ts.
  */
-export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext): void {
+export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, sessions: SessionAccess): void {
   const { deps, store, trace, ownedAgent, ownsLocalHost, busyNow, linkUrlFor, localAccountsOn } = ctx;
   const { invites, roster } = ctx.members;
 
@@ -113,17 +114,16 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext): v
       const token = await deps.verifier.verify(idToken); // throws on a bad token
       return { accountId: admittedPrincipal(token).ownerId };
     }
-    const decorated = app.principalFromCookieHeader;
-    let fromCookie = decorated?.(req.headers.cookie, requestIsHttps(req))?.ownerId;
+    let fromCookie = sessions.principalFromCookieHeader?.(req.headers.cookie, requestIsHttps(req))?.ownerId;
     // This open route reads the session itself: at the public address it
     // counts only with what the gate asks of every signed-in request (the
     // public pass, and the second factor when the person has one).
     let factorRefusal: { error: string; secondFactor: string } | undefined;
     if (fromCookie && isPublic(req)) {
-      const refused = app.publicAccess ? app.publicAccess.refuseSession(req.raw, fromCookie, opts) : 'no public gate';
+      const refused = sessions.publicAccess ? sessions.publicAccess.refuseSession(req.raw, fromCookie, opts) : 'no public gate';
       if (refused) {
         // A good sign-in that only lacks a factor is told so; anything else looks like no sign-in (HB-0400).
-        if (app.publicAccess && fromCookie !== LOCAL_OWNER) factorRefusal = app.publicAccess.factorRefusal(req.raw, fromCookie, refused);
+        if (sessions.publicAccess && fromCookie !== LOCAL_OWNER) factorRefusal = sessions.publicAccess.factorRefusal(req.raw, fromCookie, refused);
         fromCookie = undefined;
       }
     }
@@ -244,7 +244,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext): v
   // A miss counts like a bad sign-in link (its own count, never the password
   // form's): the route answered any number of guesses at a code.
   app.get<{ Params: { code: string } }>('/v1/invites/:code', async (req, reply) => {
-    const guard = app.publicAccess?.throttle;
+    const guard = sessions.publicAccess?.throttle;
     if (guard?.throttled(req, undefined, 'link')) return reply.code(429).send({ valid: false, reason: 'Too many attempts — try again later.' });
     const check = checkInvite(store, req.params.code);
     if (!check.valid) {
@@ -291,7 +291,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext): v
     if (!body.code) return reply.code(400).send({ error: 'code required' });
     // Guesses are counted here as on GET /v1/invites/:code: this route answered any number of them, and
     // on the private listener nothing else limits it (CodeQL js/missing-rate-limiting #79, 2026-10-24).
-    const guard = app.publicAccess?.throttle;
+    const guard = sessions.publicAccess?.throttle;
     if (guard?.throttled(req, undefined, 'link')) return reply.code(429).send({ error: 'Too many attempts — try again later.' });
     const pre = checkInvite(store, body.code);
     if (!pre.valid && pre.reason === 'unknown') guard?.noteFailure(req, undefined, 'link');

@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import { slackManifest } from '../../channels/slack.js';
+import { mayNameWearer, wearerViewer } from '../../domain/botWearer.js';
 import { setTelegramDisplayName } from '../../channels/telegramName.js';
 import { auditBots, type HostBots } from '../../orchestrator/channels/bots.js';
 import { telegramRefusedToken, type ChangeCaller } from '../../orchestrator/channels/botChanges.js';
@@ -11,7 +12,6 @@ import { AdmitError, announceToMembers, denyPairing, waitingInvitee } from '../.
 import { SecretNotFoundError } from '../../secrets/secretStore.js';
 import { pinnedPeerFetch } from '../../util/peerAddress.js';
 import { sixAtATime } from '../../util/queues.js';
-import { noteFailure, throttled } from '../signIn/auth.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -71,16 +71,18 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   /** Who asks for a bot change: their account, the sign-in throttle a pasted token is checked under, and whether they set this machine up. */
   const caller = (req: FastifyRequest): ChangeCaller => ({
     me: ownerIdOf(req),
-    throttled: () => throttled(req, ownerIdOf(req)),
-    refused: () => { noteFailure(req, ownerIdOf(req)); },
+    throttled: () => ctx.botTokenThrottle.throttled(req, ownerIdOf(req)),
+    refused: () => { ctx.botTokenThrottle.noteFailure(req, ownerIdOf(req)); },
     ownsMachine: () => ownsLocalHost(req),
   });
 
   // ---- Telegram's spare bots (telegramPool.ts) -------------------------------
   app.get('/v1/pool', async (req) => {
-    // Names only of agents this caller may see: a shared house bot held by
-    // another account's agent is "in use", not that agent's name (HB-0036).
-    const seen = ownsLocalHost(req) ? undefined : new Set(store.listVisibleAgents(ownerIdOf(req)).map((a) => a.id));
+    // Names only of agents this caller may see (its own, one it is a member
+    // of; the machine owner every one): a shared house bot held by another
+    // account's agent is "in use", not that agent's name (HB-0036). The one
+    // rule the Slack and Discord pools and the refusals name it by (mayNameWearer).
+    const viewer = wearerViewer(store, ownerIdOf(req), ownsLocalHost(req));
     return {
       // Per-user: YOUR bots plus shared house bots — what a create by this
       // user could actually lease. Tokens are personally owned (their minter
@@ -94,15 +96,19 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
               .list()
               .filter((b) => ownsLocalHost(req) || !b.ownerId || b.ownerId === ownerIdOf(req))
               .map((b) => ({ ...b, wornBy: b.leasedTo ?? store.findAgentUsingAccount(b.username)?.id }))
+              .map((b) => ({ ...b, named: mayNameWearer(b.wornBy, viewer) }))
               .map((b) => ({
                 username: b.username,
                 // Leased, or free in the pool while a live agent's channel row
                 // still names it (a detach or a delete a restart cut off): in
                 // use either way, not a spare to Delete (telegramPool.ts #connectedTo).
-                leasedTo: b.wornBy,
+                // The agent's id only where its name is shown: to anyone else,
+                // `true`, in use and no more (HB-1744 review; the page and the
+                // scripts ask it only whether it is set).
+                leasedTo: b.wornBy && b.named ? b.wornBy : b.wornBy ? true : undefined,
                 // Which agent wears this bot right now — names beat ids in
                 // a roster meant for humans.
-                leasedToName: b.wornBy && (!seen || seen.has(b.wornBy)) ? store.getAgent(b.wornBy)?.name : undefined,
+                leasedToName: b.wornBy && b.named ? store.getAgent(b.wornBy)?.name : undefined,
                 ownerId: ownsLocalHost(req) ? b.ownerId : undefined, // undefined = shared house bot
                 shared: !b.ownerId,
                 mine: b.ownerId === ownerIdOf(req),

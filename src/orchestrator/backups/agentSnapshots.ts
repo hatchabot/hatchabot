@@ -2,7 +2,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { whileBusy } from '../coordination/busy.js';
-import { FILES_REPLACED_BY, filesReplacingCount, operationRefusal } from '../coordination/operations.js';
+import { FILES_REPLACED_BY, filesReplacingCount, operationRefusal, type OperationRecorder } from '../coordination/operations.js';
 import { captureSnapshot, restoreSnapshot, SnapshotError, snapshotsInUse, type SnapshotSummary } from '../files/snapshots.js';
 
 /**
@@ -40,6 +40,8 @@ export interface AgentSnapshots {
 /** What the snapshots need from the process they run in. Functions only, so a test hands them fakes. */
 export interface AgentSnapshotsDeps {
   store: Store;
+  /** Who records a restore's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -109,7 +111,7 @@ export function createAgentSnapshots(deps: AgentSnapshotsDeps): AgentSnapshots {
       const fresh = store.getAgent(agent.id);
       if (!fresh || agentGone(agent.id)) throw new SnapshotError(AGENT_GONE);
       if (fresh.hostId !== agent.hostId || fresh.runtimeRef !== agent.runtimeRef) throw new SnapshotError('It moved while this waited; restore again.');
-      return restoreSnapshot({ ...snapshotDeps(fresh), requestedBy, onOperation }, agent.id, snapshotId);
+      return restoreSnapshot({ ...snapshotDeps(fresh), operations: deps.operations, requestedBy, onOperation }, agent.id, snapshotId);
     }));
 
   const remove = (agentId: string, snapshotId: string): 'in-use' | 'not-found' | 'deleted' => {

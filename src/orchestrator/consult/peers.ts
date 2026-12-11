@@ -1,6 +1,7 @@
 import type { Agent } from '../../domain/types.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
-import { Store } from '../../store/store.js';
+import { mintAgentCallToken, type AgentCallStore } from '../../store/agentCallStore.js';
+import type { Store } from '../../store/store.js';
 import { refused, said, type Answer } from './answers.js';
 import { keyedLock } from '../../util/queues.js';
 
@@ -83,8 +84,21 @@ export interface Peers {
   ensureCallToken(agentId: string, ownerId: string): Promise<void>;
 }
 
+/**
+ * What the peers service reads and writes: the grants and call tokens it
+ * changes and checks (AgentCallStore, on the Store's connection), and of the
+ * shared Store the agents as they are now, the grants as every feature reads
+ * them (an agent's peers, those it may ask to act, its callers, who needs a
+ * rebuild) and one transaction for a mesh's grants. Nothing else of the Store
+ * is within its reach.
+ */
+export type PeersStore = {
+  agentCalls: Pick<AgentCallStore,
+    'setAgentPeers' | 'setAgentPeerLink' | 'removeAgentPeerLink' | 'agentMayCall' | 'createAgentCallToken' | 'agentCallTokenIs' | 'hasAgentCallToken'>;
+} & Pick<Store, 'getAgent' | 'listAgents' | 'listAgentPeers' | 'listAgentActionPeers' | 'listAgentCallers' | 'agentsWithPeersPending' | 'transact'>;
+
 export interface PeersDeps {
-  store: Store;
+  store: PeersStore;
   secrets: SecretStore;
   /** Deleted or being deleted. */
   agentGone: (id: string) => boolean;
@@ -94,6 +108,7 @@ export interface PeersDeps {
 
 export function createPeers(deps: PeersDeps): Peers {
   const { store, secrets, agentGone } = deps;
+  const calls = store.agentCalls;
 
   /**
    * Make sure the agent holds a call token whose secret and hash agree. The
@@ -111,16 +126,16 @@ export function createPeers(deps: PeersDeps): Peers {
     const ref = `agent-call-token/${agentId}`;
     const run = async () => {
       if (!stillTheirs(agentId, ownerId)) return;
-      if (store.hasAgentCallToken(agentId)) {
+      if (calls.hasAgentCallToken(agentId)) {
         const held = await secrets.get(ref).catch(() => undefined);
-        if (held && store.agentCallTokenIs(agentId, held)) return;
+        if (held && calls.agentCallTokenIs(agentId, held)) return;
       }
-      const token = Store.mintAgentCallToken();
+      const token = mintAgentCallToken();
       await secrets.put(ref, token);
       // Deleted (or handed on) while the secret was written: its delete had
       // scrubbed the token already, and this one must not go live after it.
       if (!stillTheirs(agentId, ownerId)) { await secrets.delete(ref).catch(() => {}); return; }
-      store.createAgentCallToken(agentId, ownerId, token);
+      calls.createAgentCallToken(agentId, ownerId, token);
     };
     return callTokenMints.run(agentId, run);
   };
@@ -190,7 +205,7 @@ export function createPeers(deps: PeersDeps): Peers {
     const why = notLinkable(me) ?? notLinkable(them);
     if (why) return refused(400, why);
     if (asksBack && me.ops) return refused(400, 'The Hatchabot agent cannot be consulted by other agents, so nothing can ask it back.');
-    store.setAgentPeerLink(me.id, them.id, allowActions, asksBack);
+    calls.setAgentPeerLink(me.id, them.id, allowActions, asksBack);
     if (allowActions) {
       deps.warn(
         { agentId: me.id, peers: [them.id], ownerId },
@@ -202,7 +217,7 @@ export function createPeers(deps: PeersDeps): Peers {
     // delete scrubbed its grants and token) gets none, and no grant is
     // written after a wait, so nothing is put back for it (HB-0965).
     for (const [caller, callee] of [[me.id, them.id], [them.id, me.id]] as const) {
-      if (stillTheirs(caller, ownerId) && store.agentMayCall(caller, callee)) await ensureAgentCallToken(caller, ownerId);
+      if (stillTheirs(caller, ownerId) && calls.agentMayCall(caller, callee)) await ensureAgentCallToken(caller, ownerId);
     }
     return said(linkResult(me, ownerId, them.id));
   };
@@ -212,7 +227,7 @@ export function createPeers(deps: PeersDeps): Peers {
     if (agent.id === peer.id) return refused(400, 'An agent is not linked to itself.');
     // Taking a grant away never gives one: any of the owner's agents, as a
     // disconnect takes the grants of one archived or moved (HB-0965).
-    store.removeAgentPeerLink(agent.id, peer.id);
+    calls.removeAgentPeerLink(agent.id, peer.id);
     return said(linkResult(agent, ownerId, peer.id));
   };
 
@@ -226,7 +241,7 @@ export function createPeers(deps: PeersDeps): Peers {
     // between two agents the SAME person owns (already enforced above).
     const wantAct = wantedActions ?? [];
     const allowActions = wantAct.filter((pid) => valid.includes(pid));
-    store.setAgentPeers(agent.id, valid, allowActions);
+    calls.setAgentPeers(agent.id, valid, allowActions);
     if (allowActions.length) {
       deps.warn(
         { agentId: agent.id, peers: allowActions, ownerId },
@@ -280,7 +295,7 @@ export function createPeers(deps: PeersDeps): Peers {
           : current.filter((p) => !inSet.has(p));
         if (!(next.length === current.length && next.every((p) => current.includes(p)))) {
           // Keep the "may ask it to act" grants to peers that stay (they were wiped).
-          store.setAgentPeers(a.id, next, store.listAgentActionPeers(a.id).filter((p) => next.includes(p)));
+          calls.setAgentPeers(a.id, next, store.listAgentActionPeers(a.id).filter((p) => next.includes(p)));
           changed++;
         }
       }

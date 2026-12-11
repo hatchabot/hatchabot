@@ -23,9 +23,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### `hatchabot doctor`: "Docker is installed but not reachable" or "Docker is not installed"
 - **Check:** the doctor line itself; `docker info` in a terminal.
 - **Cause:** the Docker daemon is not running (Docker Desktop closed on a Mac), or on Linux your user is not in the docker group.
-- **Fix:** start Docker. On Linux: `sudo usermod -aG docker $USER`, then log out and in (and see the entry above).
-- **Fixed in:** —
-- **Code:** `src/doctor.ts` — `doctorReport`
+- **Fix:** start Docker. On Linux: `sudo usermod -aG docker $USER`, then log out and in (and see the entry above). Since HB-1728 the doctor asks the Docker the service is on (the docker context its start wrote down), and since HB-1732 it names it: "Docker does not answer on the docker context "…", the one Hatchabot's service runs its agents on", with both ways on: start that Docker, or `DOCKER_CONTEXT=<its context>` in `.env`, then restart Hatchabot. When the doctor is fine and Hatchabot says Docker did not answer, see "Hatchabot says Docker did not answer, or its agents are missing, while `docker info` in a terminal works" in [docker-disk-and-memory.md](docker-disk-and-memory.md).
+- **Fixed in:** — (the context named, HB-1732, pending release)
+- **Code:** `src/doctor.ts` — `doctorReport`, `dockerUnreachedLine`
 
 ### `hatchabot doctor`: "Control plane not answering at http://localhost:8080" (or at an old port), while the app works on another port or address
 - **Check:** `.env` sets `PORT`, or `HATCHABOT_BIND` to one address, and the app answers there. Doctor was run with no `--url`, and either no `HATCHABOT_URL` was set, or the one in `~/.config/hatchabot/env` is this machine's (`http://127.0.0.1:<port>`, which `scripts/setup-host.sh` saves) with the port from before a change.
@@ -267,11 +267,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `scripts/upgrade.sh` — `HATCHABOT_UPGRADE_IMAGE`
 
 ### `hatchabot doctor`: "Runtime image hatchabot-runtime:latest is missing — agents cannot start"
-- **Check:** `docker image ls hatchabot-runtime`.
+- **Check:** `docker image ls hatchabot-runtime`, on the Docker the service runs on: since HB-1728 the doctor looks there (the docker context its start pinned, which its line `docker context "…", the service's` names), so add `--context <that name>` when the docker CLI's current context is another.
 - **Cause:** the image was removed (a `docker system prune -a`, say) or never downloaded.
-- **Fix:** `./scripts/build-runtime-image.sh` in the install directory: it pulls the published image and builds only if that fails.
-- **Fixed in:** —
-- **Code:** `src/doctor.ts` — `runtimeImage`; `scripts/build-runtime-image.sh`
+- **Fix:** `hatchabot upgrade-image`: it builds on the Docker the service runs on, and pulls the published image, building only if that fails. `./scripts/build-runtime-image.sh` in the install directory does the same, but on the docker CLI's current context, which after Docker Desktop opened on Linux is another one, and the doctor goes on saying the image is missing.
+- **Fixed in:** — (the doctor's fix line names `hatchabot upgrade-image` from HB-1728, pending release)
+- **Code:** `src/doctor.ts` — `runtimeImage`, `doctorReport`; `src/cli.ts` — `upgrade-image`; `scripts/build-runtime-image.sh`
 
 ### After re-running setup, new agents still run an old OpenClaw, and setup said "Runtime image already present"
 - **Check:** `docker image inspect hatchabot-runtime:latest --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}'` prints nothing (or `<no value>`): an old or hand-built image with no version label.
@@ -306,7 +306,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before v2.168.0 uninstall read only the `HATCHABOT_*` names and the new default database, so it found no agents, removed none, and deleted the `.env` that named the real database.
 - **Fix:** upgrade, then run uninstall again. If the `.env` is already gone, put back `AGENTCLAW_DB=<the database>` in it first.
 - **Fixed in:** `v2.168.0`
-- **Code:** `scripts/uninstall.sh` — `AGENTCLAW_`; `src/envCompat.ts` — `applyLegacyEnv`
+- **Code:** `scripts/uninstall.sh` — `AGENTCLAW_`; `src/config/legacyEnv.ts` — `applyLegacyEnv`
 
 ### `uninstall.sh --purge` says "Docker is not answering … Refusing to --purge", or "Docker stopped answering part-way"
 - **Check:** `docker info` fails (the daemon is stopped, or this session is not in the `docker` group yet).
@@ -314,6 +314,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** start Docker (or log in again for the group) and run uninstall again; nothing was removed. If Docker and its volumes are gone from the machine for good, delete the database and `.env` by hand.
 - **Fixed in:** `v2.168.0`
 - **Code:** `scripts/uninstall.sh` — `DOCKER_OK`, `DOCKER_LOST`
+
+### `uninstall.sh --purge` says "Docker answered on …, and N of this install's M agents on this machine have neither a container nor a volume there", or that the docker client here cannot use the docker context Hatchabot's service pinned
+- **Symptom:** `./scripts/uninstall.sh --purge` stops with exit 2 and "Refusing.", and nothing is removed. Either Docker answered but lacks some of the agents the database names on this machine (each missing one is listed by its container name; deleted agents and agents on a runner are not looked for), or a line before it says "The docker context "…" Hatchabot's service runs its agents on (…) is not in the docker client now (…)" (or that the record names no docker context name, or "cannot be read").
+- **Check:** `docker context ls`, as the user Hatchabot runs as, lists the context the record names (`head -1 data/hatchabot.sqlite.docker-context`), and `docker --context <it> volume ls | grep hatchabot-` lists the agents' volumes there. The refusal names the Docker it asked: `DOCKER_HOST=…`, or a context.
+- **Cause:** the agents are on a Docker this run did not ask. Docker Engine and Docker Desktop each keep their own containers and volumes, and each user has their own docker config: a purge run with `sudo`, or as another user, or after the context was removed, asks another Docker. Before HB-1728's review a purge read that as "no agents", deleted the database and `.env` (the only record of the agents, and the key to their data), and left their containers and volumes behind. A `DOCKER_CONTEXT` or `DOCKER_HOST` exported in the shell is not used: only `.env`'s, or the context the service's start pinned, as the service does.
+- **Fix:** run it as the user Hatchabot runs as. If the agents are on another Docker than the record names, name it in `.env` (`DOCKER_CONTEXT=<a context of this client>`, or `DOCKER_HOST=…`) and run it again. If the agents are gone from this machine for good (or never started), `--purge-anyway` goes on with whatever Docker answers. A Docker that does not answer at all is still refused, even then (the entry above).
+- **Fixed in:** — (HB-1728, pending release)
+A purge that lost Docker part-way after removing every volume it listed says to run the next one with `--purge-anyway`, as that one finds none of them.
+- **Code:** `scripts/uninstall.sh` — `--purge-anyway`, `agent_names` (`local`), `LOCAL_REFS`, `asked_docker`, `CONTEXT_STOPS`; `scripts/service-env.sh` — `service_docker_context`
 
 ### `uninstall.sh --purge` deleted other files in the folder that held a moved database
 - **Check:** `.env` sets `HATCHABOT_DB` to a database in a shared folder whose path has `hatchabot-data` in it somewhere above (for example `…/hatchabot-data-old/shared/registry.sqlite`).

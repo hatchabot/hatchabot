@@ -16,6 +16,8 @@ import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { createCopies } from '../src/orchestrator/transfer/copies.js';
 import type { ProvisionDeps } from '../src/orchestrator/provisioning/provisionDeps.js';
 import { until } from './helpers/until.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /** When set, the gzip the export makes fails at its nth piece. */
 const failing = vi.hoisted(() => ({ atPiece: 0, error: undefined as Error | undefined, made: [] as Transform[] }));
@@ -82,7 +84,7 @@ async function exportWorld() {
   store.setAgentState('a1', 'RUNNING');
   provider.stateStore.set(runtimeRef, Buffer.from('made-up saved state'));
   const events: Array<{ event: string; detail: Record<string, unknown> }> = [];
-  const deps: ProvisionDeps = { store, provider, secrets: { get: async () => { throw new Error('Unexpected secret read'); }, put: async () => {}, delete: async () => {} },
+  const deps: ProvisionDeps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, provider, secrets: { get: async () => { throw new Error('Unexpected secret read'); }, put: async () => {}, delete: async () => {} },
     channel: { kind: 'telegram' } as ProvisionDeps['channel'], sleep: async () => {}, log: (event, detail) => { events.push({ event, detail }); } };
   const copies = createCopies({ ...deps, channel: deps.channel as never, providerFor: () => provider, trace: () => deps.log!, embedder: () => undefined,
     kickProvision: () => {}, forgetAgent: () => {}, logError: () => {}, withCoreFilesTurn: (_id, fn) => fn() });

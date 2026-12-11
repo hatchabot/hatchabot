@@ -1,21 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { operatorSection, OPERATOR_HEADING } from '../src/openclaw/workspace.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 const OWNER = 'user-o';
 const H = { 'x-hatchabot-owner': OWNER };
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 
 describe('operatorSection (managed AGENTS.md block)', () => {
   it('renders the content and strips markdown headings (so they cannot end the section)', () => {
@@ -37,15 +25,13 @@ describe('operatorSection (managed AGENTS.md block)', () => {
 
 describe('operator-profile endpoint', () => {
   async function world() {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
+    const { store, provider, f, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } as any }, env: {} });
     await provider.start(runtimeRef);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
-    const f = Fastify();
-    await registerRoutes(f, { store, secrets: new MemSecrets(), providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
+    await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any });
     return { store, f };
   }
 

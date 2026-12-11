@@ -1,17 +1,14 @@
+import { gate } from './support/patchWorld.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import * as runnerSetup from '../src/orchestrator/machines/runnerSetup.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
-import { MemSecrets, OWNER, as, seedRunningAgent, type World } from './support/world.js';
+import { OWNER, as, seedRunningAgent, type World } from './support/world.js';
 
 /**
  * The routes the 2026-09-25 use-case review found with no test at all
@@ -57,13 +54,10 @@ const fakeTelegram: typeof fetch = async (input) => {
 interface Ctx extends World { builds: string[]; dataDir: string }
 
 async function setup(opts: { authMode?: 'password' | 'accounts' | 'identity'; publicUrl?: string } = {}): Promise<Ctx> {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { store, secrets, provider, providers, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', 'sk-test');
-  const f = Fastify();
   const entries: Array<{ username: string; token: string; leasedTo?: string; ownerId?: string | null }> = [];
   const pool = {
     entries,
@@ -73,20 +67,19 @@ async function setup(opts: { authMode?: 'password' | 'accounts' | 'identity'; pu
     addToPool: async () => {}, removeFromPool: async () => {},
   };
   const channel = { kind: 'telegram', pool, release: async () => {}, discardPending: () => {} } as any;
-  const providers = new Map<string, MockProvider>([['mock', provider]]);
   const builds: string[] = [];
   const dataDir = mkdtempSync(join(tmpdir(), 'hb-gaps-'));
   process.env.HATCHABOT_DB = join(dataDir, 'hatchabot.sqlite');
-  await registerRoutes(f, {
-    store, secrets, providers, channel,
+  const routes = await register({
+    channel,
     webIndexPath: join(process.cwd(), 'web', 'index.html'),
     connectors: { slack: fakeSlack() },
     oauthFetch: fakeTelegram,
     authMode: opts.authMode,
     publicUrl: opts.publicUrl,
     buildImage: async (o: { name: string }) => { builds.push(o.name); return { ok: true }; },
-  } as never);
-  return { store, secrets, provider, providers, f, owner: OWNER, channel, builds, dataDir };
+  });
+  return { routes, store, secrets, provider, providers, f, owner: OWNER, channel, builds, dataDir };
 }
 
 const worlds: Ctx[] = [];
@@ -157,6 +150,22 @@ describe('copying the runtime image to a runner', () => {
     const local = await w.f.inject({ method: 'POST', url: '/v1/hosts/h1/install-image', headers: as() });
     expect(local.statusCode).toBe(400);
     expect(local.json().error).toMatch(/already has the image/);
+  });
+
+  it('drains a copy accepted with 202 through its final operation write', async () => {
+    const w = await world();
+    w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'Runner', settings: { dockerHost: 'ssh://runner.example' }, createdAt: 'now' });
+    const copy = gate();
+    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockImplementation(async () => { copy.reach(); await copy.held; return { ok: true }; });
+    try {
+      const r = await w.f.inject({ method: 'POST', url: '/v1/hosts/h2/install-image', headers: as(), payload: {} });
+      expect(r.statusCode).toBe(202);
+      await copy.reached;
+      const recorded = w.routes!.stop().then(() => w.store.listMachineOperations(['h2'], 1)[0]?.status);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      copy.open();
+      expect(await recorded).toBe('succeeded');
+    } finally { copy.open(); install.mockRestore(); }
   });
 
   it('two requests at once start one copy, not two (a double click; audit, 2026-10-22)', async () => {

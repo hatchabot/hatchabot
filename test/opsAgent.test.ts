@@ -1,41 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import http from 'node:http';
 import net from 'node:net';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
-import { createOpsServer, getOpsHandlers, OpsAuthError } from '../src/ops/opsServer.js';
+import { createOpsServer, OpsAuthError } from '../src/ops/opsServer.js';
 import { OPS_TOOLS_DENY, buildConfigCommands } from '../src/openclaw/configWriter.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 import { routeWorld } from './helpers/unjailedRoutes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { OPS_AGENT_SEARCHES } from '../src/orchestrator/settings/searchUsage.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /** The management agent: a propose-only key, a jail, locked-down tools. */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const OWNER = 'owner-a';
 const H = { 'x-hatchabot-owner': OWNER };
 
 async function world() {
-  const store = new Store(new Database(':memory:'));
-  const secrets = new MemSecrets();
-  const provider = new MockProvider();
+  const { store, secrets, provider, f, register } = testWorld();
   for (const o of [OWNER, 'owner-b']) {
     store.insertHost({ id: `h-${o}`, ownerId: o, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: `p-${o}`, ownerId: o, name: 'GPT', vendor: 'openai', kind: 'api_key', model: 'gpt-5', secretRef: `ai/${o}`, createdAt: 'now' });
     await secrets.put(`ai/${o}`, 'sk-test');
   }
-  const f = Fastify();
-  await registerRoutes(f, { store, secrets, providers: new Map([['mock', provider]]), channel: { pool: { availableCount: () => 0 } } as any, allowUnjailedOps: true });
-  return { store, secrets, provider, f };
+  const routes = await register({ allowUnjailedOps: true });
+  return { store, secrets, provider, f, routes };
 }
 const rpc = (method: string, params?: unknown, id: number | undefined = 1) => ({ jsonrpc: '2.0', id, method, params });
 
@@ -66,10 +54,10 @@ describe('creating the management agent', () => {
 
 describe('its runtime spec', () => {
   it('is isolated, proxied, locked down, and gets a fresh key each build', async () => {
-    const { store, secrets, provider, f } = await world();
+    const { store, secrets, provider, f, routes } = await world();
     await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: {} });
     const a = store.getOpsAgent(OWNER)!;
-    const deps = { store, secrets, provider, channel: {} as any };
+    const deps = { store, operations: quietOperations(store), secrets, provider, channel: {} as any, opsDoor: routes.opsDoor };
     // A fleet search key must NOT reach it: that makes OpenClaw fetch the Brave
     // plugin from npm at startup, which the jail refuses, and it never comes up
     // healthy (seen live on first real setup).
@@ -102,7 +90,7 @@ describe('its runtime spec', () => {
     const { store, secrets, provider } = await world();
     store.insertAgent({ id: 'n1', ownerId: OWNER, name: 'N', slug: 'n', state: 'RUNNING', aiProfileId: `p-${OWNER}`, hostId: `h-${OWNER}`, persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as any);
     await secrets.put('media/brave-api-key', 'BSA-fleet-key');
-    const spec = await buildRuntimeSpec({ store, secrets, provider, channel: {} as any }, 'n1');
+    const spec = await buildRuntimeSpec({ store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: {} as any }, 'n1');
     expect(spec.env.BRAVE_API_KEY).toBe('BSA-fleet-key');
     // And its setup is told it has one (never the key), so the Brave plugin is installed on a volume with none (HB-1597).
     expect(spec.workspace.configPatch.needsBrave).toBe(true);
@@ -124,7 +112,7 @@ describe('its door: reads run, changes only become proposals', () => {
     const a = w.store.getOpsAgent(OWNER)!;
     w.store.setAgentState(a.id, 'RUNNING');
     w.store.setOpsToken(a.id, OWNER, 'key-123');
-    return { ...w, door: getOpsHandlers()! };
+    return { ...w, door: w.routes.opsDoor.handlers };
   }
 
   it('refuses an unknown key', async () => {
@@ -195,7 +183,7 @@ describe('its door: reads run, changes only become proposals', () => {
     const a = w.store.getOpsAgent(OWNER)!;
     w.store.setAgentState(a.id, 'RUNNING');
     w.store.setOpsToken(a.id, OWNER, 'key-123');
-    const door = getOpsHandlers()!;
+    const door = w.routes.opsDoor.handlers;
     const now = Date.now();
     for (let i = 0; i < 19; i++) {
       w.store.putMgmtProposal({ id: `c_open${i}`, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup',
@@ -341,19 +329,11 @@ describe('setting up the management agent when its door cannot open', () => {
     // A fresh module graph: the ops server is started once per process, and
     // another test in this file has already opened one.
     vi.resetModules();
-    const { Store } = await import('../src/store/store.js');
-    const Database = (await import('better-sqlite3')).default;
-    const Fastify = (await import('fastify')).default;
-    const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const { registerRoutes } = await import('../src/api/routes.js');
-    const store = new Store(new Database(':memory:'));
-    store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+    const { testWorld: freshWorld } = await import('./helpers/testWorld.js');
+    const { store, secrets, f, register } = freshWorld({ localOwner: 'o' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
-    const f = Fastify();
-    await registerRoutes(f, {
-      store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-      providers: new Map([['mock', new MockProvider()]]), channel: { kind: 'telegram', pool: { owns: () => false } },
-    } as never);
+    await secrets.put('ai/p1', 'made-up-key');
+    await register();
     // TEST-NET-3 is never an address on this machine, so the door cannot open.
     process.env.HATCHABOT_OPS_BIND = '203.0.113.1';
     try {

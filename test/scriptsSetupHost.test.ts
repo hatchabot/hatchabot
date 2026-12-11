@@ -448,3 +448,72 @@ describe('scripts/setup-host.sh saves the CLI the listener the service has, as r
     expect(saved(setUp('PORT=8443\nHATCHABOT_BIND = 192.0.2.10\nHATCHABOT_TLS_CERT=/made/up/cert.pem\n', 'Darwin'))).toEqual(['HATCHABOT_URL=https://localhost:8443']);
   });
 });
+
+describe('scripts/setup-host.sh run again on an install goes to the Docker its service runs its agents on: the context its start wrote down (HB-1732 review)', () => {
+  /**
+   * Docker Engine (`default`) has this release's runtime image; Docker
+   * Desktop (`desktop-linux`, made the current context since) has none. The
+   * install was kept by uninstall.sh without --purge, its database and the
+   * record beside it with it.
+   */
+  function kept(record?: string) {
+    const h = host();
+    shim(h.bin, 'docker', `if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; else to=\${DOCKER_CONTEXT:-desktop-linux}; fi
+if [ "$1 $2" = 'context inspect' ]; then case "\${5:-$to}" in default|desktop-linux) echo "\${5:-$to}"; exit 0 ;; esac; echo "context \\"$5\\": context not found: fixture" >&2; exit 1; fi
+echo "docker on $to: $*" >> '${h.log}'
+[ ! -f '${h.app}/down-'"$to" ] || { echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1; }
+case "$1 $2" in
+  "image inspect") [ "$to" = default ] || exit 1; case "$*" in *--format*) echo 2026.9.8 ;; esac ;;
+esac
+exit 0`);
+    shim(join(h.app, 'scripts'), 'build-runtime-image.sh', `echo "build on \${DOCKER_HOST:-\${DOCKER_CONTEXT:-the current context}}" >> '${h.log}'`);
+    writeFileSync(join(h.app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n', { mode: 0o600 });
+    mkdirSync(join(h.app, 'data'));
+    if (record) writeFileSync(join(h.app, 'data', 'hatchabot.sqlite.docker-context'), `${record}\n`);
+    return h;
+  }
+
+  it('after Docker Desktop became the current context, the image is checked on Docker Engine, where it is, and nothing is fetched to Docker Desktop', () => {
+    const h = kept('default');
+    const r = h.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('Runtime image already present');
+    expect(h.calls().filter((c) => c.startsWith('docker on ') && !c.startsWith('docker on default'))).toEqual([]);
+    expect(h.calls().filter((c) => c.startsWith('build on '))).toEqual([]);
+  });
+
+  it('Docker Engine down: said by its context, and nothing set up on Docker Desktop', () => {
+    const h = kept('default');
+    writeFileSync(join(h.app, 'down-default'), '');
+    const r = h.run();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('The Docker of the docker context default, the one Hatchabot\'s service runs its agents on, is not answering');
+    expect(h.calls().filter((c) => !c.startsWith('docker on default'))).toEqual([]);
+  });
+
+  it('DOCKER_CONTEXT in .env is the Docker checked, over the record: Docker Engine down and Docker Desktop named there, setup goes on there; one set only in this shell is not the service\'s, and the record is (HB-1732 review 2)', () => {
+    const h = kept('default');
+    writeFileSync(join(h.app, 'down-default'), '');
+    writeFileSync(join(h.app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\nDOCKER_CONTEXT=desktop-linux\n', { mode: 0o600 });
+    const r = h.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(h.calls().filter((c) => c.startsWith('docker on ') && !c.startsWith('docker on desktop-linux'))).toEqual([]);
+    expect(h.calls()).toContain('build on desktop-linux');
+    const shell = kept('default');
+    const s2 = shell.run({ DOCKER_CONTEXT: 'desktop-linux' });
+    expect(s2.status, s2.stdout + s2.stderr).toBe(0);
+    expect(s2.stdout).toContain('Runtime image already present');
+    expect(shell.calls().filter((c) => c.startsWith('docker on ') && !c.startsWith('docker on default'))).toEqual([]);
+  });
+
+  it('no record (a first install), or DOCKER_HOST in .env: as before', () => {
+    const fresh = kept();
+    expect(fresh.run().status).toBe(0);
+    expect(fresh.calls()).toContain('build on the current context');
+    const tenant = kept('default');
+    writeFileSync(join(tenant.app, '.env'), `HATCHABOT_SECRET_KEY=made-up\nDOCKER_HOST=${TENANT}\n`, { mode: 0o600 });
+    expect(tenant.run().status).toBe(0);
+    expect(tenant.calls()).toContain(`build on ${TENANT}`);
+  });
+});
+

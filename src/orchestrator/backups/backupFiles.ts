@@ -1,3 +1,5 @@
+import { serviceEnvironment } from '../../config/liveSettings.js';
+import { currentShutdown } from '../../util/appShutdown.js';
 /**
  * Reads and manages the on-disk backup sets that scripts/backup-volumes.sh
  * writes — one dated directory per run, each holding the control-plane DB, the
@@ -18,8 +20,9 @@ import { DEFAULT_PREFIX, dockerNames } from '../../domain/dockerNames.js';
 import type { Store } from '../../store/store.js';
 import { moveCopyFolder } from '../../store/folderMark.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
+import { volumeFoundGone } from '../coordination/dockerHold.js';
 import { allowlistScrubScript, DROP_CHAT_ACCOUNTS_SCRIPT, inChannelConfigTurn, keepOnlyTelegramAccountScript, RESTORED_ACCESS_SCRIPT, revokedScrubTargets } from '../members/members.js';
-import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { queueRemovalsSince, removeQueuedOnVolume } from '../google/googleConnections.js';
 import { processAlive } from '../../domain/processAlive.js';
 
@@ -469,20 +472,57 @@ export const SCRIPT_KILL_GRACE_MS = 3 * 60_000;
  * that does not answer, kept the run "running" for good. Returns what calls
  * it off (the run ended by itself: its output closed).
  */
-export function scriptDeadline(child: ChildProcess, afterMs: number, graceMs: number, on: { term: () => void; stopped: () => void }): () => void {
+export function scriptDeadline(child: ChildProcess, afterMs: number, graceMs: number, on: { term: (reason: 'timeout' | 'shutdown') => void; stopped: () => void }): () => void {
   const signal = (sig: NodeJS.Signals) => {
     try { if (child.pid) process.kill(-child.pid, sig); else child.kill(sig); }
     catch { try { child.kill(sig); } catch { /* gone */ } }
   };
+  const owner = currentShutdown();
+  let finished: (() => void) | undefined;
+  if (owner) {
+    void owner.run(() => new Promise<void>((resolve) => { finished = resolve; }))
+      .catch((err) => owner.report('backup script', err));
+  }
   let hard: NodeJS.Timeout | undefined;
-  const soft = setTimeout(() => {
-    on.term();
+  let killAt: number | undefined;
+  let killed = false;
+  const term = (reason: 'timeout' | 'shutdown') => {
+    if (killAt !== undefined) return killAt;
+    killAt = performance.now() + graceMs;
+    on.term(reason);
     signal('SIGTERM');
-    hard = setTimeout(() => { signal('SIGKILL'); on.stopped(); }, graceMs);
-    hard.unref?.();
-  }, afterMs);
-  soft.unref?.();
-  return () => { clearTimeout(soft); if (hard) clearTimeout(hard); };
+    return killAt;
+  };
+  const kill = () => {
+    if (killed) return;
+    killed = true;
+    signal('SIGKILL');
+    // During shutdown the actual close/error callback records the outcome and
+    // releases the drain. A normal script timeout still settles a stuck run.
+    if (!owner?.stopping) on.stopped();
+  };
+  const soft = setTimeout(() => {
+    term('timeout');
+    hard = setTimeout(kill, graceMs).unref();
+  }, afterMs).unref();
+  const stop = () => {
+    clearTimeout(soft);
+    clearTimeout(hard);
+    const end = term('shutdown');
+    // Give the trap its remaining grace and reserve time to observe group exit.
+    const wait = Math.min(end - performance.now(), Math.floor(owner!.remainingMs() / 2));
+    if (wait <= 0) kill();
+    else hard = setTimeout(kill, wait).unref();
+  };
+  const unregister = owner && !owner.stopping ? owner.onStop('backup or drill script', stop) : undefined;
+  if (owner?.stopping) stop();
+  const callOff = () => {
+    clearTimeout(soft);
+    clearTimeout(hard);
+    unregister?.();
+    finished?.();
+  };
+  return callOff;
 }
 
 /** "Back up now" is stopped after this long: the app reads a run that says "running" this long as killed (RUN_STALE_MS). */
@@ -542,14 +582,14 @@ export function startBackup(
     // which the script saves even when .env's was changed since, with a
     // warning; a run by hand with a key that is not .env's is refused there
     // (HB-1065 review).
-    child = spawn('bash', [script], { stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...process.env, HATCHABOT_BACKUP_BY_APP: '1' } });
+    child = spawn('bash', [script], { stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...serviceEnvironment(), HATCHABOT_BACKUP_BY_APP: '1' } });
   } catch (err) {
     runState = { status: 'error', startedAt: runState.startedAt, summary: String((err as Error)?.message ?? err) };
     return runState;
   }
   const hours = Math.round(limits.killAfterMs / 3600_000);
   const callOff = scriptDeadline(child, limits.killAfterMs, limits.graceMs, {
-    term: () => { lines.push(`The backup took longer than ${hours >= 1 ? `${hours} hour${hours === 1 ? '' : 's'}` : 'its time limit'} and was stopped: Docker may not be answering. Check it (docker info), then back up again.`); },
+    term: (reason) => { lines.push(reason === 'shutdown' ? 'The backup was interrupted by a service restart.' : `The backup took longer than ${hours >= 1 ? `${hours} hour${hours === 1 ? '' : 's'}` : 'its time limit'} and was stopped: Docker may not be answering. Check it (docker info), then back up again.`); },
     stopped: () => { settle({ status: 'error', startedAt: now, summary: lines.slice(-15).join('\n') }); },
   });
   child.stdout?.on('data', capture);
@@ -577,8 +617,8 @@ export function startBackup(
 // ---- restore ONE agent from a backup set ---------------------------------
 
 export class RestoreError extends Error {
-  /** `code`: a refusal the owner can answer (other_key: confirm with `otherKey`). */
-  constructor(public userMessage: string, public code?: 'other_key') {
+  /** Coded preflight messages describe the backup or agent state the machine owner can act on. */
+  constructor(public userMessage: string, public code?: 'other_key' | 'agent_missing' | 'backup_running' | 'archive_unreadable' | 'no_runtime' | 'not_restorable_state') {
     super(userMessage);
     this.name = 'RestoreError';
   }
@@ -661,18 +701,19 @@ function dropSafetyCopy(file: string | undefined): void {
  * that folder, and on a NAS an unmounted or full share cancelled every move and
  * the copy crossed the network twice (HB-0388).
  */
-function moveCopyDir(): string {
+function moveCopyDir(dbPath = process.env.HATCHABOT_DB ?? defaultDbPath()): string {
   // Separate databases may share their parent folder. The basename is
   // stable when a release's data/ symlink changes its absolute spelling.
   // Named in one place, so the words for a shared folder name it too (HB-1151).
-  return moveCopyFolder(process.env.HATCHABOT_DB ?? defaultDbPath());
+  return moveCopyFolder(dbPath);
 }
 
 /** A new path for one move's copy (made by exportStateToFile), in a private folder. */
-export function newMoveCopy(): string {
-  const file = join(moveCopyDir(), `${randomUUID()}.tgz`);
+export function newMoveCopy(dbPath?: string): string {
+  const dir = moveCopyDir(dbPath);
+  const file = join(dir, `${randomUUID()}.tgz`);
   copiesUnderWay.add(file);
-  try { privateDir(moveCopyDir()); }
+  try { privateDir(dir); }
   catch (err) { copiesUnderWay.delete(file); throw err; }
   return file;
 }
@@ -694,8 +735,8 @@ export function dropMoveCopy(file: string | undefined): void {
  * alone. Legacy unmarked move-copies folders are left alone: their database
  * cannot be identified safely. Returns how many.
  */
-export function sweepMoveCopies(): number {
-  const dir = moveCopyDir();
+export function sweepMoveCopies(dbPath?: string): number {
+  const dir = moveCopyDir(dbPath);
   if (!existsSync(dir)) return 0;
   const names = readdirSync(dir);
   for (const n of names) rmSync(join(dir, n), { force: true, recursive: true });
@@ -730,6 +771,8 @@ export interface RestoreResult {
  */
 export interface RestoreDeps {
   store: Store; provider: RuntimeProvider; log?: (e: string, d: Record<string, unknown>) => void;
+  /** Who records the restore's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   /** Put this installation's current settings (bot, members, model) back over the restored config, as Import and Move do. */
   reapply?: (runtimeRef: string) => Promise<void>;
   /**
@@ -755,26 +798,26 @@ export async function restoreAgentFromBackup(
   if (!DATE_DIR.test(date)) throw new RestoreError('Not a backup date.');
 
   const agent = store.getAgent(agentId);
-  if (!agent?.runtimeRef) throw new RestoreError('This agent has no runtime to restore into yet.');
+  if (!agent?.runtimeRef) throw new RestoreError('This agent has no runtime yet. Finish provisioning the agent, then retry the restore.', 'no_runtime');
   // FAILED too: a restore that could not be undone leaves the agent FAILED
   // (below), and restoring a backup again is how it gets its memory back.
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED' && agent.state !== 'FAILED') {
-    throw new RestoreError(`Can't restore while the agent is ${agent.state}.`);
+    throw new RestoreError(`Can't restore while the agent is ${agent.state}. Retry when the agent is running, stopped or failed.`, 'not_restorable_state');
   }
 
   // Another install's set, or this one's under an earlier key: only on the owner's yes (HB-0540).
   if (!deps.otherKey && foreignSet(join(backupsDir(), date))) throw new RestoreError(RESTORE_ASKS(date), 'other_key');
   const file = join(backupsDir(), date, agentArchiveName(agent.runtimeRef));
   if (!existsSync(file)) {
-    throw new RestoreError(`The ${date} backup doesn't contain this agent.`);
+    throw new RestoreError(`The ${date} backup doesn't contain this agent. Choose another backup that includes it.`, 'agent_missing');
   }
   // Read as it goes into the volume, not into memory (HB-0066): asked here, so
   // one it cannot read is refused before the agent is stopped.
   try { accessSync(file, constants.R_OK); }
-  catch (err) { throw new RestoreError(`The ${date} backup of this agent could not be read (${short(err)}).`); }
+  catch { throw new RestoreError('Check that Hatchabot can read this archive, or choose another backup set.', 'archive_unreadable'); }
 
   // Its volume must not change under tonight's copy of it (HB-0385 review).
-  if (backupRunning()) throw new RestoreError(BACKUP_UNDER_WAY);
+  if (backupRunning()) throw new RestoreError(BACKUP_UNDER_WAY, 'backup_running');
 
   const wasRunning = agent.state === 'RUNNING';
   const runtimeRef = agent.runtimeRef;
@@ -787,7 +830,7 @@ export async function restoreAgentFromBackup(
   // was is on disk holds the agent stopped for its owner's choice, and the
   // copy is there to put back (resumeBackupRestore).
   const safetyFile = safetyCopyPath(runtimeRef);
-  const op = beginOperation(store, 'restore-backup', agentId, {
+  const op = beginOperation(deps.operations, 'restore-backup', agentId, {
     date, wasRunning, safetyFile, appliedCuratedSkillsBefore: agent.appliedCuratedSkills,
   }, { requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
@@ -862,7 +905,12 @@ async function restoreSteps(
     rethrowIfCrash(err);
     log('restore.safety_capture_failed', { agentId, error: String(err) });
     if (err instanceof VolumeGoneError) {
-      // Both make a new, empty volume; Rebuild refuses a FAILED agent, which has Retry.
+      // Held (HB-1733), or held now, its volume not on this Docker while it
+      // had one (HB-1739): its data is likely on another Docker, and Retry and
+      // Rebuild wait; its owner's way to a volume here is "Rebuild here, empty".
+      const held = volumeFoundGone(store, provider, agentId);
+      if (held) return nothingChanged(`${VOLUME_GONE} There is nothing to copy first, so the restore did not begin — nothing was changed. ${held} To restore this backup here instead, choose "Rebuild here, empty" first, which makes a new, empty volume, then restore this backup.`);
+      // A first setup's purge, or "Rebuild here, empty" chosen: both make its volume; Rebuild refuses a FAILED agent, which has Retry.
       const wayIn = store.getAgent(agentId)?.state === 'FAILED' ? 'Tap Retry on the agent' : 'Rebuild the agent';
       return nothingChanged(`${VOLUME_GONE} There is nothing to copy first, so the restore did not begin — nothing was changed. ${wayIn}, which makes a new, empty volume, then restore this backup.`);
     }
@@ -1206,7 +1254,7 @@ const RESTORE_CHOICES = {
  * before]. After that, only the restart was left: finished.
  */
 export async function resumeBackupRestore(deps: RestoreDeps, opId: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { date?: string; wasRunning?: boolean; safetyFile?: string; appliedCuratedSkillsBefore?: string[] };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
@@ -1247,7 +1295,7 @@ export async function resumeBackupRestore(deps: RestoreDeps, opId: string): Prom
 
 /** The owner's choice on a held restore: finish it from that night's copy, or put back the copy from before. */
 export async function recoverBackupRestore(deps: RestoreDeps, opId: string, action: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const p = row.params as { date?: string; wasRunning?: boolean; safetyFile?: string; appliedCuratedSkillsBefore?: string[] };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;

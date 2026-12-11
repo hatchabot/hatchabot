@@ -1,4 +1,5 @@
 import { basename } from 'node:path';
+import { maskSetupDescription } from '../../domain/templateParams.js';
 import { formatMemoryCap } from '../../domain/memoryCap.js';
 import { agentMemoryLimits, COMPRESSED_SWAP_FIX, defaultSwapAllowance } from '../../domain/swap.js';
 import type { Agent } from '../../domain/types.js';
@@ -7,6 +8,7 @@ import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import { peersCsv, type Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { publicOperation } from '../coordination/operations.js';
+import { dockerHoldOf } from '../coordination/dockerHold.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 
 /**
@@ -17,15 +19,8 @@ import { effectiveModel } from '../../domain/modelRefs.js';
  * `registerRoutes` (src/api/routes.ts). No state.
  */
 export interface AgentView {
-  /**
-   * The only shape an Agent leaves this process in. gatewayToken is a
-   * credential for full agent control (served on demand by /gateway), so
-   * stripping it belongs here rather than in each route's spread — four
-   * mutation routes previously leaked it by returning the raw row. A member
-   * of someone else's agent (`extra.role` not the owner's, or
-   * `extra.foreign`) gets what it can do, never where the owner's files live.
-   */
-  publicAgent(agent: Agent, extra?: Record<string, unknown>): Record<string, unknown>;
+  /** Project an agent for the requesting account, including on owner-only routes. */
+  publicAgent(agent: Agent, viewerId: string, extra?: AgentViewExtras): Record<string, unknown>;
   /**
    * Its peers are not the ones its last rebuild installed (the call-agent
    * tool): its card's "peers changed", and Start's judgement
@@ -43,6 +38,56 @@ export interface AgentView {
    * withheld and the fix.
    */
   swapViewOf(a: Agent, running?: RuntimeInfo): Promise<Record<string, unknown>>;
+}
+
+// A newly added row or roster field must be selected before it goes on the wire.
+const sharedFields = [
+  'id', 'ownerId', 'name', 'slug', 'state', 'aiProfileId', 'sharedMemory',
+  'icon', 'iconColor', 'ops', 'webOnly', 'hibernatedAt', 'createdAt', 'updatedAt',
+] as const satisfies readonly (keyof Agent)[];
+const ownerFields = [
+  'persona', 'stateReason', 'hostId', 'runtimeRef', 'allowKnocks', 'exportedAt', 'rebuildHookDue',
+  'rebuildOnStart', 'webOnlyIfNoBot', 'hibernate', 'wokenAt', 'hibernateMark',
+  'sharedPaths', 'migratedTo', 'image', 'memoryCap', 'swapAllowance', 'memoryCapBaseline',
+  'memoryCapBaselineStartedAt', 'memoryPeakSince', 'memoryPeakClearedAt', 'appliedProfileId',
+  'appliedModel', 'appliedProfilePrevId', 'appliedProfileAt', 'group', 'classId',
+  'attentionAck', 'sortOrder', 'parameters', 'paramValues', 'groupAccess', 'richMessages',
+  'filesMaxMb', 'cronTriggers', 'browser', 'embedMode', 'appliedEmbedMode', 'embedIndexedAt',
+  'embedIndexError', 'parentAgentId', 'gatewayPort',
+] as const satisfies readonly (keyof Agent)[];
+
+const sharedExtras = [
+  'foreign', 'webChat', 'hostUnreachable', 'deepLink', 'botUsername',
+  'lastActiveAt', 'lastActivityAt', 'queuedForRebuild', 'unread', 'openclawVersion',
+  'latestOpenclawVersion', 'updateAvailable', 'rebuiltAt', 'startedAt', 'restarts', 'lastExitCode',
+  'selfRestarts', 'memoryCapEffective', 'memoryPeakBytes', 'memoryCapHits', 'memoryKills',
+  'swapAllowanceEffective', 'swapInEffect', 'swapBytes', 'rebuild',
+] as const;
+const ownerExtras = [
+  'hostName', 'swapAllowanceDefault', 'swapWithheld', 'swapFix', 'diskOver', 'peersPending', 'className',
+  'imageTrial', 'telegramSkipped', 'contextReset', 'stuck', 'budget', 'budgetPaused',
+  'budgetSwitch', 'budgetCheaper', 'handoverCutOff', 'spendStep', 'spike', 'accessAlert',
+  'machineStep', 'machineBudget', 'botDisplayName', 'botPooled', 'botNamePending', 'botNamedAt',
+  'searchTrouble', 'modelWarm', 'imageIsDefault', 'progress',
+] as const;
+type AgentViewExtras = Partial<Record<(typeof sharedExtras)[number] | (typeof ownerExtras)[number], unknown>>
+  & { role?: 'owner' | 'admin' | 'user'; otherChannels?: { kind: string; deepLink?: string; displayName?: string }[] };
+
+function fieldsOf<T extends object>(value: T, fields: readonly (keyof T)[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of fields) {
+    if (Object.hasOwn(value, key)) out[String(key)] = value[key];
+  }
+  return out;
+}
+
+/** The stored description of an imported template can contain the owner's setup answers. */
+function memberPersona(agent: Agent): string {
+  const original = agent.memberPersona;
+  if (original === undefined && !agent.paramFiles && !agent.paramValues && !agent.parameters?.length) return agent.persona;
+  if (original == null) return 'Shared agent';
+  const preview = maskSetupDescription(original);
+  return Object.values(agent.paramValues ?? {}).some(value => value && preview.includes(value)) ? 'Shared agent' : preview;
 }
 
 export interface AgentViewDeps {
@@ -75,97 +120,65 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
   const peersNotInstalled = (agentId: string): boolean =>
     peersCsv(store.listAgentPeers(agentId)) !== store.appliedPeersCsv(agentId);
 
-  const publicAgent = (agent: Agent, extra: Record<string, unknown> = {}) => {
+  const publicAgent: AgentView['publicAgent'] = (agent, viewerId, extra = {}) => {
+    const owner = agent.ownerId === viewerId;
     const desired = store.getAIProfile(agent.aiProfileId);
-    // What this agent WILL run: its own override if any, else the profile
-    // default (local ignores the override — effectiveModel handles that).
     const desiredModel = desired ? effectiveModel(agent, desired) : undefined;
+    const sources = dataSourcesFor(agent);
+    const operation = publicOperation(store.activeOperationFor(agent.id), { recovery: owner });
+    const common = {
+      ...fieldsOf(agent, sharedFields),
+      model: agent.appliedModel ?? desiredModel,
+      movedAway: agent.migratedTo ? true : undefined,
+      otherChannels: extra.otherChannels?.map(({ kind, deepLink, displayName }) =>
+        owner ? { kind, deepLink, displayName } : { kind, deepLink }),
+      dataSummary: dataSummaryFor(sources),
+      busy: isBusy(agent.id),
+      archiving: deps.archivingNow(agent.id),
+      // A membership labelled owner still belongs to a different account.
+      role: !owner && extra.role === 'owner' ? 'user' : extra.role,
+      ...fieldsOf(extra, sharedExtras),
+    };
+    if (!owner) return {
+      ...common,
+      persona: memberPersona(agent),
+      envVars: [],
+      dataSources: sources.map(({ id, kind, access, mountName, legacy, mountAtHostPath, hostPath }) => ({
+        id: legacy ? `legacy:${mountName}` : id, kind, access, legacy,
+        mountName: mountAtHostPath ? basename(hostPath ?? '') || 'Shared folder' : mountName,
+      })),
+      operation: operation && { kind: operation.kind, kindLabel: operation.kindLabel, status: operation.status },
+      stateReason: agent.state === 'FAILED' && agent.stateReason ? 'Ask the agent’s owner for the failure details.' : undefined,
+      // The tile shows a pending step. Instructions and failure details can name the owner's files.
+      pendingAction: agent.pendingAction && !agent.pendingAction.received ? { type: agent.pendingAction.type } : undefined,
+    };
+    // Held while this machine's Docker has none of its agents (HB-1733), or by itself, its volume not there (`alone`, HB-1739): the page offers "Rebuild here, empty" in place of Start and Retry.
+    const held = dockerHoldOf(store, agent.id);
     const switched =
       (agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) ||
       (!!agent.appliedModel && !!desiredModel && agent.appliedModel !== desiredModel);
     return {
-      ...agent,
-      gatewayToken: undefined,
-      // Keep its logins (HB-0680): whether it does. Its profile's id and the
-      // sites are the owner's, from GET /v1/agents/:id/browser.
-      browserLogins: undefined,
-      browserSites: undefined,
-      // Saved/applied library choices are read only through the owner-scoped
-      // skills route, not the roster and detail views shared with members.
-      curatedSkills: undefined,
-      appliedCuratedSkills: undefined,
+      ...common,
+      ...fieldsOf(agent, ownerFields),
+      operation,
+      dataSources: sources,
+      envVars: store.listAgentEnv(agent.id).map(({ id, name, createdAt }) => ({ id, name, createdAt })),
       keepsLogins: agent.browser && agent.browserLogins ? true : undefined,
-      // An answered bot-token step is setup's to take up, not the owner's:
-      // shown as setting up, so no app or CLI reads it as asked again.
       pendingAction: agent.pendingAction?.received ? undefined : agent.pendingAction,
-      // The raw template layer is bulky file text — the app only needs to know
-      // the values are editable; the PUT /params route re-reads the real thing.
-      paramFiles: undefined,
       hasParamFiles: !!agent.paramFiles,
       hasGateway: !!(agent.gatewayPort && agent.gatewayToken),
-      /** What the runtime is actually running right now. */
-      model: agent.appliedModel ?? desiredModel,
-      /** What it WILL run after a rebuild, when that differs from now. */
       pendingModel: switched ? desiredModel : undefined,
-      /**
-       * That model waits for a rebuild it is owed (a source switch, one due
-       * at its next start, or the image its class's model needs:
-       * modelWaitingForImage), rather than for a runtime that refused it:
-       * the class list counts only the latter as "still on an old model".
-       */
       rebuildWaits: switched ? !!(agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) || !!agent.rebuildOnStart || (!!desiredModel && deps.modelWaitingForImage(agent.id) === desiredModel) : undefined,
-      /** True when the granted peer set differs from what was installed at the
-       *  last rebuild — the call-agent tool is (re)installed on rebuild, so this
-       *  agent needs one before it can consult its current peers. */
       peersPending: peersNotInstalled(agent.id),
-      /** The agent's class name (for display/filter), resolved from classId. */
       className: agent.classId ? store.getAgentClass(agent.classId)?.name : undefined,
-      /** The models this agent could switch to (its profile's menu), so the
-       *  app can offer a per-agent picker without another round-trip. */
       profileModels: desired && desired.vendor !== 'local'
         ? [desired.model, ...(desired.models ?? [])].filter((m, i, a) => a.indexOf(m) === i)
         : [],
       profileDefaultModel: desired?.model,
-      /** The raw per-agent override (undefined = follows the default), so the
-       *  picker can show which choice is currently in effect. */
       modelOverride: agent.model,
-      /** Everything this agent can access, unified: legacy read-only folders
-       *  plus richer DataSources. One list so the app can show "what data does
-       *  this agent have" at a glance. */
-      dataSources: dataSourcesFor(agent),
-      dataSummary: dataSummaryFor(agent),
-      /** Per-agent environment variables — names only; the secret values are
-       *  write-only and never leave the SecretStore. */
-      envVars: store.listAgentEnv(agent.id).map((e) => ({ id: e.id, name: e.name, createdAt: e.createdAt })),
-      /** Mid-operation (move, backup, export, adopt…): the state alone reads
-       *  as a lie — a move shows STOPPED for a minute — so the app can show
-       *  "working" instead of leaving the owner to think nothing is happening. */
-      busy: isBusy(agent.id),
-      /** Its long operation that is not over (operations.ts): running, interrupted
-       *  by a restart, or held for the owner's choice — with the choices. */
-      operation: publicOperation(store.activeOperationFor(agent.id)),
-      /** Being archived right now (saving its conversation, then stopping): the step and since when. */
-      archiving: deps.archivingNow(agent.id),
-      /** Asleep (hibernate.ts): stopped by the idle rule; a message, its console or an ask wakes it. */
-      hibernatedAt: agent.hibernatedAt,
-      /** A copy was downloaded while it stood stopped: deleting it does not park its bot (web: del). */
-      exportedAt: agent.exportedAt,
-      /** A change is waiting for its next start, which is a rebuild (HB-0411). */
-      rebuildOnStart: agent.rebuildOnStart,
-      hibernate: agent.hibernate,
-      /** The management agent's tool lockdown was loosened: key suspended. */
       opsDrift: agent.ops ? opsDriftOf(agent.id) : undefined,
-      ...extra,
-      // A member of someone else's agent gets what it can DO, never where the
-      // owner's files live, their env var names, or its gateway port (26th audit).
-      ...((extra.role !== undefined && extra.role !== 'owner') || extra.foreign === true
-        // A legacy folder's id IS its path: renamed for them too (night review).
-        ? { dataSources: dataSourcesFor(agent).map((d) => ({ ...d, hostPath: undefined, ...(d.legacy ? { id: `legacy:${d.mountName}` } : {}) })), envVars: [], gatewayPort: undefined, sharedPaths: undefined,
-          // Why a stopped one did not start names the owner's machines (Store.markNotStarted).
-          stateReason: agent.state === 'FAILED' ? agent.stateReason : undefined,
-          // Members see that it is busy with something, never what or the owner's choices.
-          operation: ((o) => o && { kind: o.kind, kindLabel: o.kindLabel, status: o.status })(publicOperation(store.activeOperationFor(agent.id), { recovery: false })) }
-        : {}),
+      dockerHold: held ? { ...(held.context ? { context: held.context } : {}), ...(held.here ? { emptyHere: true } : {}), ...(held.alone ? { alone: true } : {}) } : undefined,
+      ...fieldsOf(extra, ownerExtras),
     };
   };
 
@@ -177,6 +190,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       access: 'ro' as const,
       mountName: basename(p),
       hostPath: p,
+      mountAtHostPath: undefined,
       legacy: true,
     })),
     ...store.listDataSources(agent.id).map((d) => ({
@@ -198,8 +212,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
   ];
 
   /** One-line "reads 2 folders · 1 writable folder" for the card. */
-  const dataSummaryFor = (agent: Agent): string | undefined => {
-    const all = dataSourcesFor(agent);
+  const dataSummaryFor = (all: ReturnType<typeof dataSourcesFor>): string | undefined => {
     if (!all.length) return undefined;
     const ro = all.filter((d) => d.kind === 'folder' && d.access === 'ro').length;
     const rw = all.filter((d) => d.kind === 'folder' && d.access === 'rw').length;

@@ -2,9 +2,10 @@
 # scripts that start it, ask it, back it up or take it away: .env by the
 # rules of whatever runs the service (systemd_major, SYSTEMD_ENV_JS,
 # env_named), the port it listens on (service_port), the note a rollback
-# leaves beside its database (rolled_back_note, mark_rolled_back), and
-# whether a start is busy with its database (schema_work_live,
-# schema_work_going, schema_work_wait).
+# leaves beside its database (rolled_back_note, mark_rolled_back), whether
+# a start is busy with its database (schema_work_live, schema_work_going,
+# schema_work_wait), and the docker context its start pinned
+# (service_docker_context).
 # Definitions only, never run on its own: one copy, where restart.sh,
 # setup-host.sh, first-run-link.sh, upgrade-helpers.sh, backup-volumes.sh,
 # restore-drill.sh and uninstall.sh each kept their own and tests held them
@@ -22,6 +23,9 @@
 #    stops before it does anything that needs it and says so; the drill,
 #    which the app runs with the service's settings already in its
 #    environment, goes on without .env and says so.
+#  - with-docker.sh, from beside it, in a subshell, for its probe of Docker
+#    only (service_docker_context): not found, the probe asks the current
+#    context, as before.
 # The scripts of releases before this file keep their own copies, and never
 # read it.
 
@@ -383,6 +387,79 @@ schema_work_wait() {
   if [ "$WORK_SAID" = waiting ]; then
     echo "Hatchabot's start is no longer busy with its database: waiting for the rest of the start."
     WORK_SAID=done
+  fi
+  return 1
+}
+
+# The docker context Hatchabot's service runs its agents on (HB-1724), for
+# a script that runs docker on its behalf from a shell or a timer of its own
+# (HB-1728): the start writes the name as the first line of
+# <database>.docker-context, beside its database, and later starts stay on
+# it (src/providers/dockerContext.ts, pinDockerContext; HB-1732). Exported
+# as DOCKER_CONTEXT, so this script's docker calls go to the daemon the
+# service runs its agents on, not to the context the docker CLI's config
+# names now: Docker Desktop on Linux makes its own current when it opens,
+# and the nightly backup then found none of the agents' volumes. Left alone
+# when DOCKER_HOST or DOCKER_CONTEXT is set (in the environment, or from .env
+# read before), as the service's pin is. The file a service now stopped left
+# still names where its agents are. `docker context inspect` asks no daemon.
+# The start's one rule (HB-1732 review): only the client's own word that it
+# has no context by that name (CLI 23 on: `context "x": context not found`;
+# `context "x" not found`; 20.10: `context "x" does not exist`) moves the run
+# off it, to the current context, as a start of the service does while it is
+# missing; any other failure to confirm it (killed at the time limit, a
+# client that cannot run, another error) keeps it, said. A record it does
+# not use (that word; not a regular file of at most 4096 bytes, as the app
+# reads it: a FIFO would hold the read; no context name) is said, with $2
+# after it (by default: what the run and the service do instead), and it
+# returns 1, so a caller for whom that is not safe (uninstall.sh --purge)
+# can stop. The ask has $3 seconds (10 by default; with-docker.sh gives its
+# probe's 5, HB-1732 review 2), when timeout or gtimeout is there.
+# service_docker_context DB_PATH [WHAT_FOLLOWS] [SECONDS]
+service_docker_context() {
+  local rec="$1.docker-context" name="" why="" t size said rc host="${DOCKER_HOST:-}" ctx="${DOCKER_CONTEXT:-}"
+  local follows="${2:-}" gone="" limit="${3:-10}"
+  [ -z "${host//[[:space:]]/}" ] && [ -z "${ctx//[[:space:]]/}" ] || return 0
+  [ -e "$rec" ] || [ -L "$rec" ] || return 0
+  if [ -L "$rec" ] || [ ! -f "$rec" ]; then why="not a regular file"
+  else
+    size="$(wc -c < "$rec" | tr -d '[:space:]')"
+    if [ "${size:-0}" -gt 4096 ]; then why="larger than 4096 bytes"
+    else
+      IFS= read -r name < "$rec" || true
+      case "$name" in
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.+-]*) why="not a docker context name"; name="${name:0:120}" ;;
+        *)
+          t="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
+          rc=0; said="$(${t:+$t -k 2 $limit} docker context inspect --format '{{.Name}}' "$name" 2>&1)" || rc=$?
+          if [ "$rc" = 0 ] && [ "${said##*$'\n'}" = "$name" ]; then
+            export DOCKER_CONTEXT="$name"
+            return 0
+          fi
+          case "$rc" in
+            124|137) why="docker context inspect did not answer in $limit s" ;;
+            *) why="$(printf '%s' "$said" | tr '\n' ' ')"; why="${why% }"; [ "${#why}" -le 300 ] || why="${why: -300}" ;;
+          esac
+          case "$said" in
+            *"context \"$name\": context not found"*|*"context \"$name\" not found"*|*"context \"$name\" does not exist"*) gone=1 ;;
+            *)
+              export DOCKER_CONTEXT="$name"
+              echo "  ⚠ The docker client did not confirm the docker context \"$name\" Hatchabot's service runs its agents on ($rec) (${why:-it did not say why}): this run goes to it all the same, as the service does." >&2
+              return 0 ;;
+          esac ;;
+      esac
+    fi
+  fi
+  if [ -n "$gone" ]; then
+    [ -n "$follows" ] || follows="this run goes to the docker CLI's current context instead, as a start of the service does while it is missing; the record is kept, for when it is back. If it is gone for good, set DOCKER_CONTEXT=<the context to use> in .env, then restart Hatchabot."
+    echo "  ⚠ The docker context \"$name\" Hatchabot's service runs its agents on ($rec) is not in the docker client now ($why): $follows" >&2
+    return 1
+  fi
+  [ -n "$follows" ] || follows="this run goes to the docker CLI's current context instead, as the service's next start does, which writes down the context it pins in its place. Or set DOCKER_CONTEXT in .env."
+  if [ -n "$name" ]; then
+    echo "  ⚠ The record of the docker context Hatchabot's service runs its agents on ($rec) names \"$name\", which is no docker context name: $follows" >&2
+  else
+    echo "  ⚠ The record of the docker context Hatchabot's service runs its agents on ($rec) cannot be read (${why}): $follows" >&2
   fi
   return 1
 }

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { scryptSync } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { SecretNotFoundError } from '../src/secrets/secretStore.js';
@@ -91,6 +92,21 @@ describe('keyFromEnv', () => {
     const a = LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: 'my passphrase' } as any);
     const b = LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: 'my passphrase' } as any);
     expect(a).toEqual(b);
+  });
+
+  it('reads the current passphrase verbatim unless an environment is supplied', () => {
+    const phrase = '  Made-Up Passphrase  ';
+    const expected = scryptSync(phrase, 'agentclaw-secret-store-v1', 32);
+    try {
+      vi.stubEnv('HATCHABOT_SECRET_KEY', phrase);
+      expect(LocalSecretStore.keyFromEnv()).toEqual(expected);
+      expect(() => LocalSecretStore.keyFromEnv({})).toThrow(/HATCHABOT_SECRET_KEY is not set/);
+      expect(() => LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: '' })).toThrow(/HATCHABOT_SECRET_KEY is not set/);
+      const hex = 'AF'.repeat(32);
+      vi.stubEnv('HATCHABOT_SECRET_KEY', hex);
+      expect(LocalSecretStore.keyFromEnv()).toEqual(Buffer.from(hex, 'hex'));
+      expect(LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: phrase })).toEqual(expected);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('refuses to start without a key', () => {

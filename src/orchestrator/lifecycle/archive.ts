@@ -6,8 +6,9 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { whileBusy } from '../coordination/busy.js';
 import { canTransition } from '../../domain/stateMachine.js';
-import { beginOperation, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { dropAppPending } from '../apps/appPending.js';
+import { botMayAnswerElsewhere } from '../coordination/dockerHold.js';
 
 /**
  * Archive: a STOPPED agent that has handed its Telegram bot back.
@@ -29,6 +30,8 @@ import { dropAppPending } from '../apps/appPending.js';
  */
 export interface ArchiveDeps {
   store: Store;
+  /** Who records the archive's operation (its row, and the journal its lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   provider: RuntimeProvider;
   channel: Pick<CompositeTelegramProvisioner, 'pool' | 'release'> & Partial<Pick<CompositeTelegramProvisioner, 'discardPending'>>;
@@ -79,7 +82,7 @@ export const copyElsewhere = (agent: { exportedAt?: string; state: string }): bo
  * free but not reusable from the pool.
  */
 export interface ArchiveOutcome {
-  bot?: { username: string; outcome: 'pool' | 'left-to-copy' | 'not-parked' };
+  bot?: { username: string; outcome: 'pool' | 'left-to-copy' | 'left-to-other-docker' | 'not-parked' };
 }
 
 export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<ArchiveOutcome> {
@@ -98,7 +101,7 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
     // finished (resumeArchive) — the bot is gone, going back would need another.
     const row = store.getChannelForAgent(agentId);
     const wasRunning = agent.state === 'RUNNING';
-    const op = beginOperation(store, 'archive', agentId, { wasRunning, accountId: row?.accountId ?? null }, { requestedBy: deps.requestedBy });
+    const op = beginOperation(deps.operations, 'archive', agentId, { wasRunning, accountId: row?.accountId ?? null }, { requestedBy: deps.requestedBy });
     let bot: ArchiveOutcome['bot'];
     try {
       // Stop first, and only release the bot once the runtime is actually down.
@@ -117,13 +120,17 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
       }
       // Which way the bot goes is recorded with the stop: a bot left to a
       // copy cannot be taken back, so a restart part way finishes (HB-0233).
-      const toCopy = !!row && !agent.migratedTo && copyElsewhere(agent);
+      // Held while this machine's Docker had none of its agents (HB-1733):
+      // its container on the Docker that has its volume may still poll the
+      // bot, so it is left as to a copy (review 1 #5).
+      const heldElsewhere = !!row && !agent.migratedTo && botMayAnswerElsewhere(store, agentId);
+      const toCopy = !!row && !agent.migratedTo && (copyElsewhere(agent) || heldElsewhere);
       op.step('stopped', toCopy ? { leaveToCopy: true } : undefined);
 
       if (row && toCopy) {
-        log('bot.not_parked', { agentId, why: 'a copy was downloaded', exportedAt: agent.exportedAt });
+        log('bot.not_parked', heldElsewhere ? { agentId, why: 'held' } : { agentId, why: 'a copy was downloaded', exportedAt: agent.exportedAt });
         await leaveBotToCopy(channel, row.accountId, agentId, log);
-        bot = { username: row.accountId, outcome: 'left-to-copy' };
+        bot = { username: row.accountId, outcome: heldElsewhere ? 'left-to-other-docker' : 'left-to-copy' };
       } else if (row && !agent.migratedTo) {
         bot = { username: row.accountId, outcome: 'pool' };
         // A PASTED bot is parked in the pool first, exactly as delete does it —
@@ -215,7 +222,7 @@ async function finishArchive(deps: ArchiveDeps, op: OpHandle, agentId: string): 
  * it ran.
  */
 export async function resumeArchive(deps: ArchiveDeps, opId: string): Promise<void> {
-  const op = handleFor(deps.store, opId);
+  const op = handleFor(deps.operations, opId);
   const row = op.get();
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
   if (!agent || agent.state === 'DELETED') { op.fail('Interrupted by a restart; the agent is gone.'); return; }

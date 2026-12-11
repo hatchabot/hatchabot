@@ -1,10 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerRoutes } from '../src/api/routes.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * What the management cards' changes write that nothing else watched
@@ -14,30 +9,15 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * ledger's claim with it.
  */
 
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
 const A = { 'x-hatchabot-owner': 'owner-a' };
-
-async function server(db: Database.Database) {
-  const store = new Store(db);
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
-    channel: { pool: { availableCount: () => 0 } } as any,
-  });
-  return { store, f };
-}
 
 afterEach(() => { vi.useRealTimers(); });
 
 describe('management cards: what each change keeps', () => {
   it('the hourly sweep marks a card past its time expired', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const { store, f } = await server(new Database(':memory:'));
+    const { store, f, register } = testWorld();
+    await register();
     try {
       const at = Date.now();
       store.putMgmtProposal({
@@ -52,7 +32,8 @@ describe('management cards: what each change keeps', () => {
   });
 
   it("a quality guard's card a restart cut off, filed again: the ledger names the new card", async () => {
-    const { store, f } = await server(new Database(':memory:'));
+    const { store, f, register } = testWorld();
+    await register();
     try {
       const at = Date.now();
       store.addModelChange({

@@ -1,10 +1,15 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
 import type { Agent } from '../../domain/types.js';
+import type { OpsPush } from '../../ops/push.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import type { CronMarkStore } from '../../store/cronMarkStore.js';
+import type { Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
-import { CRON_QUICK_CHECK_MS, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron } from './crons.js';
+import type { Trace } from '../coordination/trace.js';
+import { CRON_QUICK_CHECK_MS, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron, type CronTargetStore } from './crons.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
-import type { SchedulesDeps } from './schedules.js';
 import { dueTaskNotes, taskNoteText } from './taskNotes.js';
 import { underWay } from '../../util/queues.js';
 
@@ -22,7 +27,37 @@ export interface TaskSweeps {
   stop(): void;
 }
 
-export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
+/**
+ * What the passes take of the store: the quiet marks and phone notes
+ * (`store.cronMarks`), and of Store the running agents, their machines, their
+ * chat apps and the owner's ids there (where a task's results go, and who
+ * its command owner is), and the adopts still waiting; nothing else of Store
+ * (test/cronMarkStore.test.ts holds the type).
+ */
+export type SweepsStore = {
+  cronMarks: Pick<CronMarkStore, 'quietedCrons' | 'addQuietedCron' | 'setQuietedCrons' | 'cronNotes' | 'agentsWithCronNotes' | 'forgetCronNote' | 'markCronNoted'>;
+} & Pick<Store, 'listAllActiveAgents' | 'getAgent' | 'getHost' | 'listAdoptPending'> & CronTargetStore;
+
+export interface TaskSweepsDeps {
+  shutdown?: AppShutdown;
+  store: SweepsStore;
+  providerFor: (hostId: string) => RuntimeProvider;
+  trace: Trace;
+  /** Sends task notes through the Hatchabot agent's bot with its own budget (TASK_NOTES_PER_HOUR). */
+  taskNotePush: Pick<OpsPush, 'waiting'>;
+  /** This Hatchabot's address for a link in the note, if available. */
+  appUrl: () => string | undefined;
+  /** The per-app file ceiling written to one of the agent's chat apps (the full pass backfills it). */
+  applyFilesCap: (a: Agent, kind: ChannelKindForFiles) => Promise<{ applied: number }>;
+  /** The quick pass first tries adopts still waiting for their agent's gateway. */
+  finishDeferredAdopts: () => Promise<void>;
+  /** A line to the server's log for a pass that failed. */
+  warn: (detail: Record<string, unknown>, msg: string) => void;
+  /** Start the sweeps' timers. Tests can leave them off. */
+  sweepsOn: boolean;
+}
+
+export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
   const { store, providerFor, trace, taskNotePush, applyFilesCap, finishDeferredAdopts, warn } = deps;
 
   /**
@@ -53,7 +88,7 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
   const retargetAgentCrons = async (a: Agent & { runtimeRef: string }, why: 'sweep' | 'quick') => {
     const context = cronReadContext(a);
     if (!context.current()) return;
-    const held = store.quietedCrons(a.id);
+    const held = store.cronMarks.quietedCrons(a.id);
     const target = cronTargetFor(store, a), attached = attachedApps(a.id);
     const destination = JSON.stringify([target, attached]);
     const current = () => context.current() && JSON.stringify([cronTargetFor(store, a), attachedApps(a.id)]) === destination;
@@ -61,10 +96,10 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
     // cut off after the write (the owner's first message changed where
     // results go, or a restart) used to forget it, and it stayed quiet.
     const marked: string[] = [];
-    const willQuiet = (jobId: string) => { marked.push(jobId); store.addQuietedCron(a.id, jobId, new Date().toISOString()); };
+    const willQuiet = (jobId: string) => { marked.push(jobId); store.cronMarks.addQuietedCron(a.id, jobId, new Date().toISOString()); };
     const r = await retargetImplicitCrons(context.provider, a.runtimeRef, a.slug, target, held, attached, current, willQuiet);
     if (!current()) return;
-    if (held.length || r.held.length || marked.length) store.setQuietedCrons(a.id, r.held, new Date().toISOString(), [...held, ...marked]);
+    if (held.length || r.held.length || marked.length) store.cronMarks.setQuietedCrons(a.id, r.held, new Date().toISOString(), [...held, ...marked]);
     if (r.changed || r.failed) trace(a.id)('cron.retargeted', { changed: r.changed, failed: r.failed, ...(r.held.length ? { waiting: r.held.length } : {}), ...(why === 'quick' ? { quick: true } : {}) });
   };
   /**
@@ -143,27 +178,32 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
    * Tell the owner, on their phone, of each finished run of a task they asked
    * about (HB-0537, taskNotes.ts), from the quick pass's read of the store.
    * Each run is marked told before the note goes, so a slow or failed send
-   * never tells it twice; the notes have their own hourly budget.
+   * never tells it twice; the notes have their own hourly budget. `readAt`:
+   * when the read of `jobs` began; a note turned on since is not forgotten
+   * for a task that read could not have held.
    */
-  const noteFinishedTasks = async (a: Agent, jobs: Cron[], current: () => boolean) => {
+  const noteFinishedTasks = async (a: Agent, jobs: Cron[], current: () => boolean, readAt: number) => {
     if (!current()) return;
-    const settings = store.cronNotes(a.id);
+    const settings = store.cronMarks.cronNotes(a.id);
     if (!settings.length) return;
     const { due, seen, gone } = dueTaskNotes(settings, jobs);
-    for (const id of gone) store.setCronNote(a.id, id, false, 0);
+    for (const id of gone) store.cronMarks.forgetCronNote(a.id, id, readAt);
     const dueIds = new Set(due.map((d) => d.jobId));
-    for (const s of seen) if (!dueIds.has(s.jobId)) store.markCronNoted(a.id, s.jobId, s.runMs);
+    const sinceOf = (jobId: string) => settings.find((s) => s.jobId === jobId)!.sinceMs;
+    for (const s of seen) if (!dueIds.has(s.jobId)) store.cronMarks.markCronNoted(a.id, s.jobId, s.runMs, sinceOf(s.jobId));
     const base = deps.appUrl();
     for (const d of due) {
       if (!current()) return;
-      const setting = settings.find((s) => s.jobId === d.jobId)!;
+      const sinceMs = sinceOf(d.jobId);
+      // The claim is one statement: it marks the run told only while the note
+      // is the one read here and no one has marked this run (or a later one).
+      // Once claimed, a second look only asks that the note is still that one.
       let claimed = false;
       const beforeSend = () => {
         if (!current()) return false;
-        const now = store.cronNotes(a.id).find((s) => s.jobId === d.jobId);
-        if (!now || now.sinceMs !== setting.sinceMs || (!claimed && (now.seenRunMs ?? now.sinceMs) >= d.runAtMs)) return false;
-        if (!claimed) { store.markCronNoted(a.id, d.jobId, d.runAtMs); claimed = true; }
-        return true;
+        if (claimed) return store.cronMarks.cronNotes(a.id).some((s) => s.jobId === d.jobId && s.sinceMs === sinceMs);
+        claimed = store.cronMarks.markCronNoted(a.id, d.jobId, d.runAtMs, sinceMs);
+        return claimed;
       };
       const { headline, tail } = taskNoteText({
         agent: a.name, task: d.name, status: d.status, runAtMs: d.runAtMs, now: Date.now(),
@@ -196,21 +236,22 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
       try { await finishDeferredAdopts(); } catch { /* next time */ }
       let agents: Agent[];
       let noting: Set<string>;
-      try { agents = store.listAllActiveAgents(); noting = store.agentsWithCronNotes(); }
+      try { agents = store.listAllActiveAgents(); noting = store.cronMarks.agentsWithCronNotes(); }
       catch (err) { warn({ err: String(err) }, 'cron.sweep_failed'); return; }
       for (const a of agents) {
         if (a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id)) { quickTried.delete(a.id); continue; }
         try {
           // One read of its task store serves both: the runs to tell, and the tasks to re-point.
           const context = cronReadContext(a);
+          const readAt = Date.now();
           const read = await readCronStore(context.provider, a.runtimeRef, a.slug);
           if (!context.current()) { quickTried.delete(a.id); continue; }
           if (read && noting.has(a.id)) {
-            try { await noteFinishedTasks(a, read.jobs, context.current); }
+            try { await noteFinishedTasks(a, read.jobs, context.current, readAt); }
             catch (err) { warn({ agent: a.id, err: String(err) }, 'cron.note_failed'); }
           }
           if (!context.current()) { quickTried.delete(a.id); continue; }
-          const due = read && retargetDue(read, cronTargetFor(store, a), store.quietedCrons(a.id), attachedApps(a.id));
+          const due = read && retargetDue(read, cronTargetFor(store, a), store.cronMarks.quietedCrons(a.id), attachedApps(a.id));
           if (!due?.ids.length) { quickTried.delete(a.id); continue; }
           if (quickTried.get(a.id) === due.sig) continue;
           quickTried.set(a.id, due.sig);
@@ -227,9 +268,9 @@ export function createTaskSweeps(deps: SchedulesDeps): TaskSweeps {
   const timeouts: ReturnType<typeof setTimeout>[] = [];
   const intervals: ReturnType<typeof setInterval>[] = [];
   if (deps.sweepsOn) {
-    timeouts.push(setTimeout(() => { void retargetCronSweep(); }, 3 * 60_000).unref());
-    intervals.push(setInterval(() => { void retargetCronSweep(); }, 24 * 3_600_000).unref());
-    intervals.push(setInterval(() => { void quickCronRetarget(); }, CRON_QUICK_CHECK_MS).unref());
+    timeouts.push(setTimeout(servicePass(deps.shutdown, () => retargetCronSweep()), 3 * 60_000).unref());
+    intervals.push(setInterval(servicePass(deps.shutdown, () => retargetCronSweep()), 24 * 3_600_000).unref());
+    intervals.push(setInterval(servicePass(deps.shutdown, () => quickCronRetarget()), CRON_QUICK_CHECK_MS).unref());
   }
 
   return {

@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 import { discordConnector } from '../src/channels/discord.js';
@@ -30,16 +26,12 @@ describe('token checks share the login throttle', () => {
   it('after the limit of refused tokens the routes answer 429 until the window passes; a good token before that still works', async () => {
     const prev = process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
     try {
-      const store = new Store(new Database(':memory:'));
+      const { store, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-      const f = Fastify();
-      const secrets = new Map<string, string>();
-      await registerRoutes(f, {
-        store, secrets: { put: async (r: string, v: string) => { secrets.set(r, v); }, get: async (r: string) => secrets.get(r)!, delete: async () => {} } as never,
-        providers: new Map([['mock', new MockProvider()]]),
+      await register({
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: { discord: connector },
-      } as never);
+      });
       const park = (token: string) => f.inject({ method: 'POST', url: '/v1/discord-bots', headers: H, payload: { token } });
       expect((await park('ok-bad')).statusCode).toBe(400);
       expect((await park('ok-worse')).statusCode).toBe(400);
@@ -58,13 +50,10 @@ describe('token checks share the login throttle', () => {
     const prev = process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
     _resetLoginThrottle();
     try {
-      const store = new Store(new Database(':memory:'));
+      const { store, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       let busy = true;
-      const f = Fastify();
-      await registerRoutes(f, {
-        store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-        providers: new Map([['mock', new MockProvider()]]),
+      await register({
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: {
           discord: {
@@ -75,7 +64,7 @@ describe('token checks share the login throttle', () => {
             },
           },
         },
-      } as never);
+      });
       const park = (token: string) => f.inject({ method: 'POST', url: '/v1/discord-bots', headers: H, payload: { token } });
       for (let i = 0; i < 4; i++) expect((await park('ok-good')).statusCode).toBe(400);
       busy = false;
@@ -97,7 +86,7 @@ describe('token checks share the login throttle', () => {
     const prev = process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
     _resetLoginThrottle();
     try {
-      const store = new Store(new Database(':memory:'));
+      const { store, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       // The real Discord connector, over a link that is down and then back.
       let down = true;
@@ -108,13 +97,10 @@ describe('token checks share the login throttle', () => {
           : [];
         return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
       };
-      const f = Fastify();
-      await registerRoutes(f, {
-        store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-        providers: new Map([['mock', new MockProvider()]]),
+      await register({
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: { discord: discordConnector(reach as never) },
-      } as never);
+      });
       // Made up, in the shape the connector checks first.
       const token = 'TESTtestTESTtestTESTtest.test00.not-a-real-token-not-a-real';
       const park = () => f.inject({ method: 'POST', url: '/v1/discord-bots', headers: H, payload: { token } });
@@ -136,7 +122,7 @@ describe('token checks share the login throttle', () => {
     const prev = process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
     _resetLoginThrottle();
     try {
-      const store = new Store(new Database(':memory:'));
+      const { store, f, register } = testWorld();
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       // The real Slack connector: a 429, then an outage page, then Slack back.
       let answer: 'limit' | 'down' | 'up' = 'limit';
@@ -150,13 +136,10 @@ describe('token checks share the login throttle', () => {
         return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
       };
       const { slackConnector } = await import('../src/channels/slack.js');
-      const f = Fastify();
-      await registerRoutes(f, {
-        store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } as never,
-        providers: new Map([['mock', new MockProvider()]]),
+      await register({
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: { slack: slackConnector(reach as never) },
-      } as never);
+      });
       // Made up, in the shapes the connector checks first.
       const park = () => f.inject({ method: 'POST', url: '/v1/slack-apps', headers: H, payload: { botToken: 'xoxb-test-not-a-real-token-0000', appToken: 'xapp-1-A0APPID123-test-not-a-real-token' } });
       for (const state of ['limit', 'down'] as const) {

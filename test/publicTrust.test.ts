@@ -23,7 +23,7 @@ afterEach(async () => { await h?.close(); h = undefined; });
 const ready = async (o: Parameters<typeof publicApp>[0] = {}) => {
   h = await publicApp(o);
   const owner = await h.addAccount('owner', { owner: true });
-  await h.app.publicAccess!.evaluate();
+  await h.sessions.publicAccess.evaluate();
   return { h, owner };
 };
 
@@ -208,7 +208,7 @@ describe('sign-in limits at the public address', () => {
       const store = app.store;
       await app.close();
       app = h = await publicApp({ env, store });
-      await app.app.publicAccess!.evaluate();
+      await app.sessions.publicAccess.evaluate();
     };
     const WINDOW = 15 * 60_000;
     const realNow = Date.now;
@@ -378,7 +378,7 @@ describe('who a public request acts as', () => {
     const seen: Array<{ url: string; pub: boolean }> = [];
     h = await publicApp({ fullRoutes: true, extra: (app) => { app.addHook('onRequest', async (req) => { if (/^\/v1\/(backups\/run|peers)$/.test(req.url)) seen.push({ url: req.url, pub: isPublic(req) }); }); } });
     const owner = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const now = Date.now();
     const card = (id: string, method: string, path: string) => h!.store.putMgmtProposal({
       id, ownerId: owner.id, chatId: 0, fromUserId: 0, messageId: 0, tool: 'x',
@@ -553,7 +553,7 @@ describe('sign-in limits cannot be used to fill memory', () => {
   it('a megabyte-long username is counted under a short key', async () => {
     h = await publicApp();
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     // (Under the pre-sign-in body limit, so the request itself is read.)
     const long = 'u'.repeat(200_000);
     expect((await h.pub('/v1/login', { body: { username: long, password: 'nope' } })).status).toBe(401);
@@ -575,7 +575,7 @@ describe('sign-in limits cannot be used to fill memory', () => {
     expect(addressBucket('::1')).toBe('0:0:0:0::/64');
     h = await publicApp({ env: { HATCHABOT_LOGIN_FAILS_PER_WINDOW: '3' } });
     await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     for (let i = 0; i < 3; i++) expect((await h.pub('/v1/login', { body: { username: `n${i}`, password: 'x' }, from: `2001:db8:1:2::${i + 1}` })).status).toBe(401);
     expect((await h.pub('/v1/login', { body: { username: 'n9', password: 'x' }, from: '2001:db8:1:2:ffff::9' })).status).toBe(429);
     expect((await h.pub('/v1/login', { body: { username: 'n9', password: 'x' }, from: '2001:db8:1:3::1' })).status).toBe(401);

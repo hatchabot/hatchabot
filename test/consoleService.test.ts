@@ -362,8 +362,8 @@ describe('the sign-in panels', () => {
     const opening = w.svc.panels.pendingPanelOpen('owner-1');
     const elsewhere = w.svc.panels.pendingPanelOpen('owner-2');
     w.svc.panels.signedOut('owner-1');
-    expect(opening.revoked()).toBe(true);
-    expect(elsewhere.revoked()).toBe(false);
+    expect(opening?.revoked()).toBe(true);
+    expect(elsewhere?.revoked()).toBe(false);
     expect(mine.ch.closed).toBe(true);
     expect(other.ch.closed).toBe(false);
     // A logout with no session in its cookie ends nothing.

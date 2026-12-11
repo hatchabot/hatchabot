@@ -138,7 +138,16 @@ async function restoreFromBackup(agentId, date, name) {
     }
     // Since v2.156.0 it goes on on the server (202); how it ended — and what
     // putting its current bot and members back undid — comes as a toast.
-    if (r?.operation?.id) {
+    if (r?.operation?.status === 'held') {
+      toast(r.operation.kind ? 'Restore is held. Choose how to recover it in Alerts.'
+        : 'Restore is held. The agent’s owner must choose how to recover it in Alerts.', 20000);
+      await refresh(true);
+      return false;
+    }
+    if (r?.operation?.id && !r.operation.kind) {
+      // Another account's restore acknowledges the start with only the operation ID and status.
+      toast(`Restore started for “${name}” from ${date}.`, 8000);
+    } else if (r?.operation?.id) {
       v2FollowOp(r.operation);
       toast(`Restoring “${name}” from ${date} — its tile shows each step.`, 8000);
     } else {

@@ -11,6 +11,10 @@ const NOW = Date.parse('2026-09-28T12:00:00.000Z');
 const H = 3_600_000, D = 24 * H;
 const RULES = { ratio: 3, minTokens: 20_000_000, newAgentTokens: 100_000_000 };
 
+function alertDeps(store: Store, tell: Parameters<typeof runUsageAlerts>[0]['tell']) {
+  return { store: store.usage, listActiveAgents: () => store.listAllActiveAgents(), tell, rules: RULES };
+}
+
 /** An agent whose counter rises `perDay[k]` on the k-th day back (k = 0 is the last 24 hours). */
 function world(agents: Array<{ id: string; name: string; perDay: number[]; createdDaysAgo?: number }>) {
   const store = new Store(new Database(':memory:'));
@@ -79,8 +83,8 @@ describe('usage spikes', () => {
     const store = world([{ id: 'sched', name: 'Scheduler', perDay: [100e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
     const told: string[] = [];
     const tell = async (ownerId: string, _a: unknown, text: string) => { told.push(`${ownerId}: ${text.slice(0, 30)}`); return false; };
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW);
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 10 * 60_000);
+    await runUsageAlerts(alertDeps(store, tell), NOW);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 10 * 60_000);
     expect(told).toEqual(['user-o: ⚠️ Hatchabot: "Scheduler" used']);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: OWNER })).toMatchObject([{ agentId: 'sched', tokens: 100e6, usual: 20e6, told: false }]);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: 'someone-else' })).toEqual([]);
@@ -90,13 +94,13 @@ describe('usage spikes', () => {
     const store = world([{ id: 'sched', name: 'Scheduler', perDay: [100e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
     let reach = false, tries = 0;
     const tell = async () => { tries++; return reach; };
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW);
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 10 * 60_000);
+    await runUsageAlerts(alertDeps(store, tell), NOW);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 10 * 60_000);
     expect(tries).toBe(1);                                  // not every pass
     reach = true;
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + H + 60_000);
+    await runUsageAlerts(alertDeps(store, tell), NOW + H + 60_000);
     expect(tries).toBe(2);
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 3 * H);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 3 * H);
     expect(tries).toBe(2);                                  // told now: once a day again
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: OWNER })).toMatchObject([{ agentId: 'sched', told: true }]);
   });
@@ -107,15 +111,15 @@ describe('usage spikes', () => {
     store.openTokenIncident({ id: 'loop1', agentId: 'sched', ownerId: OWNER, kind: 'tool-loop', key: 'k', openedAt: new Date(NOW - H).toISOString(), updatedAt: new Date(NOW - H).toISOString(), count: 9, text: 'Stuck' } as never);
     const told: string[] = [];
     const tell = async (_o: string, _a: unknown, text: string) => { told.push(text.slice(0, 30)); return true; };
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW);
+    await runUsageAlerts(alertDeps(store, tell), NOW);
     expect(told).toEqual([]);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { agentId: 'sched' })).toMatchObject([{ told: false, covered: 'loop1' }]);
     // While it is still to be told, it speaks for the spike.
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + H + 60_000);
+    await runUsageAlerts(alertDeps(store, tell), NOW + H + 60_000);
     expect(told).toEqual([]);
     // It stops before its message went out: the spike is told, under the hourly rule.
     store.clearTokenIncident('loop1', new Date(NOW + H + 2 * 60_000).toISOString());
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 2 * H);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 2 * H);
     expect(told).toEqual(['⚠️ Hatchabot: "Scheduler" used']);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { agentId: 'sched' })).toMatchObject([{ told: true }]);
   });
@@ -124,9 +128,9 @@ describe('usage spikes', () => {
     const store = world([{ id: 'sched', name: 'Scheduler', perDay: [150e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
     store.openTokenIncident({ id: 'loop1', agentId: 'sched', ownerId: OWNER, kind: 'tool-loop', key: 'k', openedAt: new Date(NOW - H).toISOString(), updatedAt: new Date(NOW - H).toISOString(), count: 9, text: 'Stuck' } as never);
     const tell = async () => true;
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW);
+    await runUsageAlerts(alertDeps(store, tell), NOW);
     store.clearTokenIncident('loop1', new Date(NOW + 60_000).toISOString());
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 2 * H);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 2 * H);
     // What Usage reads (its "told with its loop") and Recommended words.
     const [row] = store.usageAlertsSince(new Date(NOW - D).toISOString(), { agentId: 'sched' });
     expect(row).toMatchObject({ told: true });
@@ -139,9 +143,9 @@ describe('usage spikes', () => {
     const store = world([{ id: 'sched', name: 'Scheduler', perDay: [100e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
     const told: string[] = [];
     const tell = async (_o: string, _a: unknown, text: string) => { told.push(text.slice(0, 20)); return true; };
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW);
+    await runUsageAlerts(alertDeps(store, tell), NOW);
     store.dismissUsageAlerts(OWNER, new Date(NOW + 60_000).toISOString());
-    await runUsageAlerts({ store, tell, rules: RULES }, NOW + 10 * 60_000);
+    await runUsageAlerts(alertDeps(store, tell), NOW + 10 * 60_000);
     expect(told).toHaveLength(1);
   });
 });

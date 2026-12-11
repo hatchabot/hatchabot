@@ -7,10 +7,11 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { dropAppPending } from '../apps/appPending.js';
 import { archiveAgent, ArchiveError, copyElsewhere, leaveBotToCopy } from './archive.js';
+import { botMayAnswerElsewhere } from '../coordination/dockerHold.js';
 import { AgentBusyError, isBusy, markBusy } from '../coordination/busy.js';
 import { parkDiscordBot } from '../channels/discordPool.js';
 import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
-import { forgetFilesReplacing, handleFor, holdDeleteEnds } from '../coordination/operations.js';
+import { forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
 import { checkpointMemory } from '../memory/checkpoint.js';
 import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
 import { slugify } from '../../domain/slug.js';
@@ -86,6 +87,8 @@ export interface AgentRecords {
 
 export interface AgentRecordsDeps {
   store: Store;
+  /** Who records the operations a delete ends (their rows, and the journal their lines go to). */
+  operations: OperationRecorder;
   secrets: SecretStore;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
@@ -111,8 +114,8 @@ export interface AgentRecordsDeps {
   warn: (detail: Record<string, unknown>, msg: string) => void;
 }
 
-export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
-  const { store, secrets, providerFor, trace, kickProvision, provisionWhenFree, inFlight, connectorFor, dmChannelPeople, parkArchivedChannels } = deps;
+/** The queue, file service and records share the same archive and delete markers. */
+export function createRecordActivity() {
   /**
    * Archives under way, from the click to the state flip: the checkpoint turn
    * alone is ~20 s, and the tile used to look untouched all that time, as if
@@ -127,6 +130,18 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
    * (An underWay: the route asks `isDeleting` and turns a second away.)
    */
   const deletesRunning = underWay();
+  return {
+    archiving,
+    enterDelete: (id: string) => deletesRunning.enter(id),
+    isArchiving: (id: string) => archiving.has(id),
+    archivingNow: (id: string) => archiving.get(id),
+    isDeleting: (id: string) => deletesRunning.has(id),
+  };
+}
+
+export function createAgentRecords(deps: AgentRecordsDeps, activity = createRecordActivity()): AgentRecords {
+  const { store, secrets, providerFor, trace, kickProvision, provisionWhenFree, inFlight, connectorFor, dmChannelPeople, parkArchivedChannels } = deps;
+  const { archiving, isArchiving, archivingNow, isDeleting } = activity;
 
   const create: AgentRecords['create'] = (ownerId, data, guards) => {
     // Ownership, not mere existence: without this any authenticated caller
@@ -230,11 +245,11 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
       });
     }
     kickProvision(agent.id);
-    return { ok: true, agent };
+    return { ok: true, agent: store.getAgent(agent.id)! };
   };
 
   const progressOf = (a: Agent): { at: string; step: string } | undefined => {
-    const arch = archiving.get(a.id);
+    const arch = archivingNow(a.id);
     if (arch) return arch;
     if (a.state !== 'PROVISIONING' && a.state !== 'REBUILDING') return undefined;
     const last = store.listEvents([a.id], 1)[0];
@@ -273,7 +288,7 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
       let archived: Awaited<ReturnType<typeof archiveAgent>>;
       try {
         archived = await archiveAgent(
-          { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id), requestedBy: opts.requestedBy,
+          { store, operations: deps.operations, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id), requestedBy: opts.requestedBy,
             parkOtherChannels: parkArchivedChannels },
           agent.id,
         );
@@ -339,7 +354,7 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
   };
 
   const whileDeleting: AgentRecords['whileDeleting'] = async (agentId, fn) => {
-    const done = deletesRunning.enter(agentId);
+    const done = activity.enterDelete(agentId);
     try { return await fn(); } finally {
       done();
       // Refused before it began (another change held the agent): setup for an
@@ -381,7 +396,7 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
     // An adopt held on a torn copy ends here: the files it waited to put right
     // went with the volume (HB-0980). Only once the runtime is gone: a delete
     // that could not remove it leaves the hold, and Start still waits.
-    { const held = holdDeleteEnds(store, agent.id); if (held) handleFor(store, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
+    { const held = holdDeleteEnds(store, agent.id); if (held) handleFor(deps.operations, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
     // A management agent takes its jail with it: the doorman and the network.
     if (agent.ops) await providerFor(agent.hostId).opsJails?.removeOpsJail(agent.id).catch(() => {});
     // The runtime is gone; everything below is idempotent, so a retry after an
@@ -404,8 +419,12 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
         // bot as the copy (audit, 2026-10-23).
         // Nor freed, if it is a pool bot: freed, the next agent leased it and
         // polled it beside the copy (audit #099; leaveBotToCopy).
-        if (copyElsewhere(agent) && query.recycleBot !== '1') {
-          trace(agent.id)('bot.not_parked', { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
+        // Nor while it is held for its Docker having none of this machine's
+        // agents (HB-1733 review 1 #5): its container may still run on the
+        // Docker that has its volume, polling the bot.
+        const heldElsewhere = botMayAnswerElsewhere(store, agent.id);
+        if ((copyElsewhere(agent) || heldElsewhere) && query.recycleBot !== '1') {
+          trace(agent.id)('bot.not_parked', heldElsewhere ? { why: 'held' } : { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
           await leaveBotToCopy(deps.channel, channel.accountId, agent.id, (e, d) => trace(agent.id)(e, d));
         } else {
           if (query.recycleBot !== '0') {
@@ -496,12 +515,11 @@ export function createAgentRecords(deps: AgentRecordsDeps): AgentRecords {
 
   return {
     create,
-    isArchiving: (agentId) => archiving.has(agentId),
-    archivingNow: (agentId) => archiving.get(agentId),
+    isArchiving, archivingNow,
     progressOf,
     archive,
     restore,
-    isDeleting: (agentId) => deletesRunning.has(agentId),
+    isDeleting,
     whileDeleting,
     remove,
   };

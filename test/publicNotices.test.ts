@@ -15,7 +15,7 @@ describe('new-device notices and the security record', () => {
     h = await publicApp({ probes: { telegram: async (to, text) => { sent.push({ to, text }); return true; }, appUrl: () => `https://${PUBLIC_HOST}` } });
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
 
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'member', password: m.password }, jar, headers: { 'user-agent': CHROME }, from: '203.0.113.77' });
@@ -59,7 +59,7 @@ describe('new-device notices and the security record', () => {
     const sent: string[] = [];
     h = await publicApp({ probes: { telegram: async (to) => { sent.push(to); return true; } } });
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = new Jar();
     await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar });
     expect((await h.pub('/v1/agents', { jar })).status).toBe(401);
@@ -71,7 +71,7 @@ describe('new-device notices and the security record', () => {
     h = await publicApp({ fullRoutes: true });
     const o = await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member', { totp: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     const jar = await h.signIn('member', m.password, { totpSecret: m.totpSecret });
     expect((await h.pub('/v1/agents', { jar })).status).toBe(200);
     expect(h.store.listDevices(m.id)).toHaveLength(1);
@@ -132,8 +132,8 @@ describe('only invited people (Google sign-in)', () => {
     expect(s.statusCode).toBe(200);
     h.store.recordAccount('user-owner', 'owner@example.com');
     h.store.insertSecondFactor({ id: 'f', ownerId: 'user-owner', kind: 'totp', data: 'sealed' });
-    await h.app.publicAccess!.evaluate();
-    expect(h.app.publicAccess!.status().failing).toEqual([]);
+    await h.sessions.publicAccess.evaluate();
+    expect(h.sessions.publicAccess.status().failing).toEqual([]);
 
     const stranger = await h.pub('/v1/session', { body: { idToken: 'stranger' } });
     expect(stranger.status).toBe(403);
@@ -184,19 +184,19 @@ describe('the console\'s WebSocket at the public address', () => {
 
   it('is dropped without the public pass and the second factor, and for any path that is not a console', async () => {
     const reasons: Array<string | undefined> = [];
-    h = await publicApp({ extra: (app) => {
+    h = await publicApp({ extra: (app, _store, sessions) => {
       // Stands in for the console proxy's handler (routes.ts): it asks the gate exactly as that one does.
       app.server.on('upgrade', (req, socket) => {
-        const principal = app.principalFromCookieHeader!(req.headers.cookie, true);
+        const principal = sessions.principalFromCookieHeader(req.headers.cookie, true);
         if (!principal) { reasons.push('no session'); socket.destroy(); return; }
-        const why = app.publicAccess!.refuseSession(req, principal.ownerId);
+        const why = sessions.publicAccess.refuseSession(req, principal.ownerId);
         reasons.push(why);
         if (why) { socket.destroy(); return; }
         socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
       });
     } });
     const o = await h.addAccount('owner', { owner: true });
-    await h.app.publicAccess!.evaluate();
+    await h.sessions.publicAccess.evaluate();
     expect(await upgrade(h.port, '/v1/agents/a1/ui/', '')).toBe('closed');
     expect(await upgrade(h.port, '/v1/something-else', '')).toBe('closed');
     // A session from the private address: no pass.

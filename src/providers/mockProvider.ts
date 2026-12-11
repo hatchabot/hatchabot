@@ -17,22 +17,34 @@ import type {
   VolumeFiles,
 } from './provider.js';
 import { readFile, writeFile } from 'node:fs/promises';
+import { createGunzip, gzipSync } from 'node:zlib';
+import { dockerNames } from '../domain/dockerNames.js';
 import { createHash } from 'node:crypto';
-import { ProviderError, VOLUME_GONE, VolumeGoneError, type ImageFacts } from './provider.js';
+import { ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, type ImageFacts } from './provider.js';
 import type { CompressedSwap } from '../domain/swap.js';
 import { PassThrough, Readable } from 'node:stream';
 
+import { findShellOperation, type MockShellOperation, type MockWebChatTurn } from './mockShellOperations.js';
+export { importsTook } from './mockShellOperations.js';
+
 interface MockRuntime {
   spec: RuntimeSpec;
-  phase: 'stopped' | 'running';
+  phase: 'absent' | 'stopped' | 'running';
   purged: boolean;
 }
 
-/** What a batch of Google imports (materializeConnections) writes when each took: a line each. */
-export function importsTook(script: string): string {
-  const lines = [...script.matchAll(/echo "IMPORTED (\d+) \$rc"/g)].map((m) => `IMPORTED ${m[1]} 0`);
-  return lines.length ? `${lines.join('\n')}\n` : '';
-}
+// Operations whose callers can use an empty reply in a mock world. A test
+// that needs command output supplies it through execResponses.
+const EMPTY_REPLY_COMMANDS = [
+  'agent --agent', 'agents set-identity', 'config get', 'config set', 'config unset',
+  'cron add', 'cron disable', 'cron edit', 'cron enable', 'cron rm', 'cron run', 'cron runs',
+  'devices approve', 'devices list', 'doctor --lint', 'health', 'infer web search',
+  'gateway call config.get', 'gateway call config.patch', 'gateway call cron.update',
+  'gateway call sessions.create', 'gateway call sessions.list', 'gateway call sessions.patch',
+  'gateway call skills.status', 'gateway call talk.catalog', 'gateway call users.list', 'gateway call users.setRole',
+  'memory index', 'memory status', 'message send', 'models list', 'models set',
+  'pairing approve', 'pairing list', 'sessions compact', 'sessions list', 'skills check',
+].map((command) => command.split(' '));
 
 /**
  * In-memory provider used to exercise the full tap-+ → first-reply loop with
@@ -44,7 +56,9 @@ export class MockProvider implements RuntimeProvider {
   /** The default image; tests set another repository to see a fleet named otherwise. */
   image = 'hatchabot-runtime:latest';
   readonly runtimes = new Map<string, MockRuntime>();
-  /** Programmable responses for exec(), keyed by the joined argv prefix. */
+  /** OpenClaw argv prefixes and exact shell calls ('sh ', 'stdin ', or 'sh-volume '
+   * followed by the complete script). A legacy 'sh' or 'sh-volume' reply applies
+   * only after the script has matched a recording. */
   readonly execResponses = new Map<string, ExecResult>();
   readonly execLog: string[][] = [];
 
@@ -90,11 +104,12 @@ export class MockProvider implements RuntimeProvider {
 
   async provision(spec: RuntimeSpec): Promise<{ runtimeRef: string }> {
     this.lastSpec = spec;
+    const runtimeRef = spec.previousRef ?? this.runtimeRefFor(spec);
     if (spec.memory) {
       const b = (v: string | undefined) => { const m = /^(\d+(?:\.\d+)?)([mg])$/.exec(v ?? ''); return m ? Math.round(Number(m[1]) * (m[2] === 'g' ? 1024 ** 3 : 1024 ** 2)) : 0; };
       const mem = b(spec.memory), sw = spec.memorySwap && this.swapState.compressed ? Math.min(b(spec.memorySwap), mem) : 0;
-      this.dockerLimits.set(`mock://${spec.agentId}`, { memory: mem, memorySwap: mem + sw });
-      this.cgroupLimits.delete(`mock://${spec.agentId}`);
+      this.dockerLimits.set(runtimeRef, { memory: mem, memorySwap: mem + sw });
+      this.cgroupLimits.delete(runtimeRef);
     }
     if (this.opts.failOn === 'provision') {
       throw new ProviderError(
@@ -104,12 +119,7 @@ export class MockProvider implements RuntimeProvider {
     }
     // Idempotent: the ref is derived from the agent id, so a retry after a
     // partial failure reuses the same runtime instead of orphaning one.
-    const runtimeRef = `mock://${spec.agentId}`;
-    const existing = this.runtimes.get(runtimeRef);
-    if (existing && !existing.purged) {
-      existing.spec = spec;
-      return { runtimeRef };
-    }
+    if (this.goneVolumes.delete(runtimeRef)) this.#clearVolume(runtimeRef);
     this.runtimes.set(runtimeRef, { spec, phase: 'stopped', purged: false });
     return { runtimeRef };
   }
@@ -134,38 +144,76 @@ export class MockProvider implements RuntimeProvider {
   }
 
   async destroy(runtimeRef: string, opts?: { purge?: boolean }): Promise<void> {
+    if (!this.awake) throw new ProviderError('mock runner unreachable', "Its machine isn't answering.");
     const rt = this.runtimes.get(runtimeRef);
-    if (!rt) return; // destroy is idempotent — nothing to do
-    rt.phase = 'stopped';
-    if (opts?.purge) rt.purged = true;
+    if (rt) rt.phase = 'absent';
+    if (opts?.purge) {
+      if (rt) rt.purged = true;
+      this.#clearVolume(runtimeRef);
+    }
   }
 
+  #clearVolume(runtimeRef: string): void {
+    this.stateStore.delete(runtimeRef);
+    for (const key of this.workspaceStore.keys()) {
+      if (key.startsWith(runtimeRef + ':')) this.workspaceStore.delete(key);
+    }
+  }
+
+  /** Models a daemon whose inspection cannot say whether a container exists. */
+  statusUnavailable = false;
   async status(runtimeRef: string): Promise<RuntimeStatus> {
+    if (!this.awake || this.statusUnavailable) return { phase: 'unknown' };
     const rt = this.runtimes.get(runtimeRef);
-    if (!rt || rt.purged) return { phase: 'absent' };
+    if (!rt || rt.phase === 'absent') return { phase: 'absent' };
     if (rt.phase === 'stopped') return { phase: 'stopped' };
     const threshold = this.opts.healthyAfter ?? 0;
     const healthy = this.#healthChecks++ >= threshold;
     return { phase: 'running', healthy };
   }
 
+  /** The docker context a test says this Docker is on (a hold names it, HB-1739). */
+  context?: string;
+  dockerContext(): string | undefined { return this.context; }
+  /** As the Docker provider names it for a `docker://` ref (`dockerNames`); `<name>-vol` for its own. */
+  volumeName(runtimeRef: string): string {
+    return runtimeRef.startsWith('docker://') ? dockerNames(runtimeRef).volume : `${runtimeRef.replace(/^\w+:\/\//, '')}-vol`;
+  }
+
+  async volumesThere(runtimeRefs: string[]): Promise<Set<string>> {
+    if (!this.awake || this.statusUnavailable) throw new ProviderError('mock volume listing unavailable', "Couldn't ask Docker for its volumes.");
+    return new Set(runtimeRefs.filter((ref) => !this.#volumeMissing(ref)));
+  }
+
+  #execUnavailable(runtimeRef: string): ExecResult | undefined {
+    const phase = this.runtimes.get(runtimeRef)?.phase;
+    if (phase === 'running') return undefined;
+    return { code: 1, stdout: '', stderr: phase === 'stopped' ? 'container is not running' : 'No such container' };
+  }
+
   /** Per-call exec options seen, in order (tests assert the timeouts long turns ask for). */
   execOpts: Array<{ timeoutMs?: number } | undefined> = [];
   async exec(runtimeRef: string, openclawArgv: string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
     this.execOpts.push(opts);
-    this.#require(runtimeRef);
     this.execLog.push(openclawArgv);
+    const unavailable = this.#execUnavailable(runtimeRef);
+    if (unavailable) return unavailable;
     // Longest-prefix match lets tests program `pairing list` and
     // `pairing approve` independently.
     for (let n = openclawArgv.length; n > 0; n--) {
       const key = openclawArgv.slice(0, n).join(' ');
+      // These keys belong to execShell and execShellOnVolume.
+      if (/^(?:sh|stdin|sh-volume)(?: |$)/.test(key)) break;
       const canned = this.execResponses.get(key);
       if (canned) return canned;
     }
     // A gateway with no tasks answers an empty list, not nothing: a template
     // export refuses a task list it cannot read (#81).
     if (openclawArgv[0] === 'cron' && openclawArgv[1] === 'list') return { code: 0, stdout: '{"jobs":[]}', stderr: '' };
-    return { code: 0, stdout: '', stderr: '' };
+    if (EMPTY_REPLY_COMMANDS.some((command) => command.every((word, i) => openclawArgv[i] === word))) {
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    return { code: 1, stdout: '', stderr: 'Unknown OpenClaw command in MockProvider' };
   }
 
   /**
@@ -180,80 +228,63 @@ export class MockProvider implements RuntimeProvider {
    * print, raw (prefix and all). An ExecResult answers as-is (a failed read).
    */
   webChatSessions = new Map<string, unknown>();
-  #webChatRead(script: string): ExecResult | undefined {
-    if (!script.includes('/tmp/hatchabot-webchat-')) return undefined;
-    const key = /SKEY='([^']*)'/.exec(script)?.[1] ?? '';
-    this.execLog.push(['webchat-history', key]);
-    const v = this.webChatSessions.get(key);
-    if (v && typeof v === 'object' && 'code' in (v as object)) return v as ExecResult;
-    return { code: 0, stdout: JSON.stringify({ messages: v ?? [] }), stderr: '' };
-  }
   /**
    * Web chat turns (orchestrator/conversation/webChat.ts turnScript): each request as the
    * in-container client would get it, in order — and what it answers:
    * `webChatReply` (an ExecResult as-is, or a function of the request),
    * else the reply "ok".
    */
-  webChatTurns: Array<{ agentId: string; sessionKey: string; message: string; rights: string; scopes: string[]; timeoutMs: number }> = [];
+  webChatTurns: MockWebChatTurn[] = [];
   webChatReply: ExecResult | ((req: MockProvider['webChatTurns'][number]) => ExecResult | Promise<ExecResult>) | undefined;
   webChatTurnOpts: Array<{ timeoutMs?: number } | undefined> = [];
-  async #webChatTurn(script: string, opts?: { timeoutMs?: number }): Promise<ExecResult | undefined> {
-    if (!script.includes('/tmp/hatchabot-webturn-')) return undefined;
-    const r64 = /REQ='([A-Za-z0-9+/=]*)'/.exec(script)?.[1] ?? '';
-    const req = JSON.parse(Buffer.from(r64, 'base64').toString('utf8')) as MockProvider['webChatTurns'][number];
-    this.webChatTurns.push(req);
-    this.webChatTurnOpts.push(opts);
-    const r = this.webChatReply;
-    if (typeof r === 'function') return r(req);
-    return r ?? { code: 0, stdout: 'ok', stderr: '' };
-  }
   /** Scripts sent with `secret` (over stdin in the real provider), in order. */
   secretShells: string[] = [];
   async execShell(runtimeRef: string, script: string, opts?: { timeoutMs?: number; secret?: boolean }): Promise<ExecResult> {
-    this.#require(runtimeRef);
+    const unavailable = this.#execUnavailable(runtimeRef);
     if (opts?.secret) this.secretShells.push(script);
-    const chat = this.#webChatRead(script);
-    if (chat) return chat;
-    const turn = await this.#webChatTurn(script, opts);
-    if (turn) return turn;
-    if (script.startsWith('node -e "$(echo ') && script.includes('| base64 -d)"')) {
-      const u = this.usage.get(runtimeRef) ?? this.usage.get('*');
-      this.execLog.push(['usage-read', runtimeRef]);
-      if (u && typeof u === 'object' && 'code' in (u as object)) return u as ExecResult;
-      return { code: 0, stdout: JSON.stringify(u ?? { models: {}, sessions: 0, first: 0, last: 0 }), stderr: '' };
+    if (unavailable) {
+      this.execLog.push(['sh', script]);
+      return unavailable;
     }
-    this.execLog.push(['sh', script]);
-    // A batch of Google imports (materializeConnections) says how each went,
-    // a line each: unless a test says otherwise, each took.
-    if (!this.execResponses.has('sh') && script.includes('gog auth import')) {
-      const stdout = importsTook(script);
-      if (stdout) return { code: 0, stdout, stderr: '' };
+    return this.#shellAnswer(runtimeRef, script, 'container', opts);
+  }
+
+  /** An override for one recorded shell operation on this instance. */
+  readonly shellAnswers = new Map<MockShellOperation, ExecResult>();
+
+  #shellAnswer(ref: string, script: string, scope: 'container' | 'volume', opts?: { timeoutMs?: number; secret?: boolean }) {
+    const key = scope === 'volume' ? 'sh-volume' : 'sh';
+    const exact = this.execResponses.get((opts?.secret ? 'stdin' : key) + ' ' + script);
+    const op = findShellOperation(script, scope);
+    if (op?.recordsCall) {
+      return op.answer(this, script, ref, opts, exact ?? this.shellAnswers.get(op.name));
     }
-    return this.execResponses.get('sh') ?? { code: 0, stdout: '', stderr: '' };
+    this.execLog.push([key, script]);
+    if (exact) return exact;
+    if (!op) return { code: 1, stdout: '', stderr: `Unknown shell operation in MockProvider (${scope}). Register an exact script answer or add a recording.` };
+    return this.shellAnswers.get(op.name) ?? this.execResponses.get(key) ?? op.answer(this, script, ref, opts);
   }
 
   /** Refs whose volume is gone from the machine: every use of it says so (HB-0373). */
   readonly goneVolumes = new Set<string>();
+  #volumeMissing(runtimeRef: string): boolean {
+    const rt = this.runtimes.get(runtimeRef);
+    return this.goneVolumes.has(runtimeRef) || (!this.stateStore.has(runtimeRef) && (!rt || rt.purged));
+  }
   #gone(runtimeRef: string): ExecResult | undefined {
-    return this.goneVolumes.has(runtimeRef) ? { code: 1, stdout: '', stderr: VOLUME_GONE, volumeMissing: true } : undefined;
+    return this.#volumeMissing(runtimeRef) ? { code: 1, stdout: '', stderr: VOLUME_GONE, volumeMissing: true } : undefined;
   }
 
   async execShellOnVolume(runtimeRef: string, script: string, _opts?: { readOnly?: boolean }): Promise<ExecResult> {
-    this.#require(runtimeRef);
     const gone = this.#gone(runtimeRef);
     if (gone) return gone;
-    const chat = this.#webChatRead(script);
-    if (chat) return chat;
-    this.execLog.push(['sh-volume', script]);
-    // The archived-chat reader always answers a heading line: {} is "no conversation".
-    return this.execResponses.get('sh-volume') ?? { code: 0, stdout: script.includes('hatchabot-inspect-') ? '{}\n' : '', stderr: '' };
+    return this.#shellAnswer(runtimeRef, script, 'volume');
   }
 
   /** What a volume stream would carry (tests set it); the argv is logged like a shell. */
   streamBytes: Buffer | undefined = undefined;
   streamFromVolume(runtimeRef: string, argv: string[]) {
-    this.#require(runtimeRef);
-    if (this.goneVolumes.has(runtimeRef)) { const dead = new PassThrough(); queueMicrotask(() => dead.destroy(new VolumeGoneError('volume gone'))); return dead; }
+    if (this.#volumeMissing(runtimeRef)) { const dead = new PassThrough(); queueMicrotask(() => dead.destroy(new VolumeGoneError('volume gone'))); return dead; }
     this.execLog.push(['stream', argv.join(' ')]);
     return Readable.from(this.streamBytes ? [this.streamBytes] : []);
   }
@@ -262,7 +293,6 @@ export class MockProvider implements RuntimeProvider {
   written: Array<{ argv: string[]; bytes: Buffer }> = [];
   writeFails = 0;
   async writeToVolume(runtimeRef: string, argv: string[], input: Buffer) {
-    this.#require(runtimeRef);
     const gone = this.#gone(runtimeRef);
     if (gone) return gone;
     this.written.push({ argv, bytes: input });
@@ -296,7 +326,7 @@ export class MockProvider implements RuntimeProvider {
     const out = new Map<string, import('./provider.js').LiveMemoryLimits>();
     for (const ref of runtimeRefs) {
       const rt = this.runtimes.get(ref);
-      if (!rt || rt.purged) { opts.missing?.add(ref); continue; }
+      if (!rt || rt.phase === 'absent') { opts.missing?.add(ref); continue; }
       const d = this.dockerLimits.get(ref) ?? { memory: 3 * 1024 ** 3, memorySwap: 3 * 1024 ** 3 };
       const c = this.cgroupLimits.get(ref);
       out.set(ref, { running: rt.phase === 'running', dockerMemory: d.memory, dockerMemorySwap: d.memorySwap, ...(c ? { cgroup: c } : {}) });
@@ -546,10 +576,21 @@ export class MockProvider implements RuntimeProvider {
   /** In-memory "volumes" so transfer round-trips are testable. */
   readonly stateStore = new Map<string, Buffer>();
 
+  /**
+   * A volume on this Docker for an agent a test put in the store with its
+   * runtime already, as an earlier setup left it: empty, as a new one is. A
+   * setup's or rebuild's first look finds it, as the real Docker would
+   * (HB-1739); one never made here is missing.
+   */
+  seedVolume(runtimeRef: string): void {
+    this.goneVolumes.delete(runtimeRef);
+    if (!this.stateStore.has(runtimeRef)) this.stateStore.set(runtimeRef, gzipSync(Buffer.alloc(1024)));
+  }
+
   async exportState(runtimeRef: string): Promise<Buffer> {
-    this.#require(runtimeRef);
-    if (this.goneVolumes.has(runtimeRef)) throw new VolumeGoneError(`volume of ${runtimeRef} does not exist`);
-    return this.stateStore.get(runtimeRef) ?? Buffer.from('mock-state');
+    if (this.#volumeMissing(runtimeRef)) throw new VolumeGoneError(`volume of ${runtimeRef} does not exist`);
+    const saved = this.stateStore.get(runtimeRef);
+    return saved ? Buffer.from(saved) : gzipSync(Buffer.alloc(1024)); // an empty tar
   }
 
   /** Through exportState, so a test that replaces it decides this too. */
@@ -558,8 +599,23 @@ export class MockProvider implements RuntimeProvider {
   }
 
   async importState(runtimeRef: string, data: Buffer): Promise<void> {
-    this.#require(runtimeRef);
-    this.stateStore.set(runtimeRef, data);
+    // Existing mock callers also store opaque fixture bytes. For a gzip
+    // snapshot, consume the complete stream before replacing any state: its
+    // trailer is where a truncated transfer or checksum error is reported.
+    if (data[0] === 0x1f && data[1] === 0x8b && data[2] === 8) {
+      const unpack = createGunzip();
+      unpack.end(data);
+      try {
+        for await (const _chunk of unpack) { /* validate without retaining the expanded copy */ }
+      } catch {
+        throw new VolumeUntouchedError('invalid gzip archive', 'The archive is damaged. The previous state is intact.');
+      }
+    }
+    // Docker's restore mounts a named volume, creating it even before the agent container exists.
+    if (this.goneVolumes.delete(runtimeRef)) this.#clearVolume(runtimeRef);
+    const rt = this.runtimes.get(runtimeRef);
+    if (rt) rt.purged = false;
+    this.stateStore.set(runtimeRef, Buffer.from(data));
   }
 
   /** Through importState, likewise. What the last call said about its source (tests). */
@@ -572,14 +628,13 @@ export class MockProvider implements RuntimeProvider {
   readonly workspaceStore = new Map<string, Buffer>();
 
   async importWorkspace(runtimeRef: string, slug: string, data: Buffer): Promise<void> {
-    this.#require(runtimeRef);
-    if (this.goneVolumes.has(runtimeRef)) throw new VolumeGoneError(`volume of ${runtimeRef} does not exist`);
+    if (this.#volumeMissing(runtimeRef)) throw new VolumeGoneError(`volume of ${runtimeRef} does not exist`);
     this.workspaceStore.set(`${runtimeRef}:${slug}`, data);
   }
 
   #require(runtimeRef: string): MockRuntime {
     const rt = this.runtimes.get(runtimeRef);
-    if (!rt || rt.purged) {
+    if (!rt || rt.phase === 'absent') {
       throw new ProviderError(`unknown runtime ${runtimeRef}`, 'That agent is no longer available.');
     }
     return rt;

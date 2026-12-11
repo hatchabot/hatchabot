@@ -1,3 +1,4 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
 import { execFile } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -44,7 +45,7 @@ export const realProbes = (): AutoUpgradeProbes => ({
   platform: process.platform,
   systemctl: (args) => new Promise((resolve) => {
     // is-enabled / is-active exit non-zero for "disabled"/"inactive" and still print the word.
-    execFile('systemctl', ['--user', ...args], { timeout: 5000, encoding: 'utf8' }, (_err, stdout) => resolve(String(stdout ?? '').trim() || undefined));
+    execFile('systemctl', ['--user', ...args], { env: serviceEnvironment(), timeout: 5000, encoding: 'utf8' }, (_err, stdout) => resolve(String(stdout ?? '').trim() || undefined));
   }),
   readFile: (path) => readFile(path, 'utf8').catch(() => undefined),
   home: homedir(),
@@ -80,7 +81,7 @@ export async function autoUpgradeStatus(p: AutoUpgradeProbes = realProbes()): Pr
   // The same folder by any path to it (a link to the install is the install).
   const [theirs, mine] = await Promise.all([p.realpath(dir), p.realpath(p.installDir)]);
   if (!theirs || theirs !== (mine ?? p.installDir)) {
-    return { ok: false, channel, why: `The channel timer upgrades the install in ${dir}, not this one in ${p.installDir}: this install upgrades only when someone runs \`hatchabot upgrade\` in it.` };
+    return { ok: false, channel, why: theirs && mine ? 'The channel timer upgrades another install.' : 'The channel timer’s install could not be verified.' };
   }
   return { ok: true, channel };
 }

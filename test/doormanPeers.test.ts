@@ -1,11 +1,7 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import type { OpsJails } from '../src/providers/provider.js';
-import { Store } from '../src/store/store.js';
-import { registerRoutes } from '../src/api/routes.js';
-import { getOpsHandlers } from '../src/ops/opsServer.js';
+import { testWorld } from './helpers/testWorld.js';
 
 /**
  * Only a management agent's doorman may use the door — but a rebuild replaces
@@ -13,10 +9,7 @@ import { getOpsHandlers } from '../src/ops/opsServer.js';
  * cost a live agent its AI for half a minute (2026-09-19).
  */
 
-async function world(addresses: () => string[]) {
-  const store = new Store(new Database(':memory:'));
-  store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
-  store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
+async function world(addresses: () => string[], dockerEnv?: NodeJS.ProcessEnv) {
   const looks: string[] = [];
   // A real method, using `this` — the real provider's does (it reaches for
   // docker), and a detached call would throw instead of answering.
@@ -32,17 +25,15 @@ async function world(addresses: () => string[]) {
       return addresses();
     }
   }
-  const provider = new Probing();
-  const f = Fastify();
-  await registerRoutes(f, {
-    store, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} },
-    providers: new Map([['mock', provider]]), channel: { kind: 'telegram', pool: { owns: () => false } },
-  } as never);
+  const { store, f, register } = testWorld({ provider: new Probing(), secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
+  store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
+  store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
+  const routes = await register({ channel: { kind: 'telegram', pool: { owns: () => false } } as never, ...(dockerEnv ? { dockerEnv } : {}) });
   store.insertAgent({
     id: 'ops-1', ownerId: 'o', name: 'Hatchabot', slug: 'hatchabot', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
     runtimeRef: 'docker://ops-1', persona: '', sharedMemory: false, webOnly: true, ops: true, createdAt: 'now', updatedAt: 'now',
   } as never);
-  return { store, f, looks, peerOk: getOpsHandlers()!.peerOk! };
+  return { store, f, looks, peerOk: routes.opsDoor.handlers.peerOk!, door: routes.opsDoor };
 }
 
 describe('who the door lets in', () => {
@@ -97,14 +88,13 @@ describe('Docker Desktop: the door on loopback', () => {
   afterEach(() => { delete process.env.HATCHABOT_DOCKER_DESKTOP; });
 
   it('accepts a loopback peer when no Docker address could be bound, and still refuses container addresses that are not doormen', async () => {
-    const { ensureOpsServer, opsBoundHost, loopbackDoorman } = await import('../src/ops/opsServer.js');
     process.env.HATCHABOT_DOCKER_DESKTOP = '1';
-    const { peerOk } = await world(() => ['172.20.0.2']);
+    const { peerOk, door } = await world(() => ['172.20.0.2']);
     // Bind the way a Mac does: no docker address available, loopback taken.
-    await ensureOpsServer([undefined]);
-    expect(opsBoundHost()).toBe('127.0.0.1');
-    expect(loopbackDoorman('127.0.0.1')).toBe(true);
-    expect(loopbackDoorman('::1')).toBe(true);
+    await door.open(undefined);
+    expect(door.boundHost()).toBe('127.0.0.1');
+    expect(door.loopbackDoorman('127.0.0.1')).toBe(true);
+    expect(door.loopbackDoorman('::1')).toBe(true);
 
     // The doorman's connection arrives NAT'd, as loopback: let it in.
     expect(await peerOk('127.0.0.1')).toBe(true);
@@ -114,13 +104,22 @@ describe('Docker Desktop: the door on loopback', () => {
     expect(await peerOk('172.20.0.9')).toBe(false);
   }, 10_000);
 
-  it('on Linux a door that fell back to loopback lets no bare loopback peer in (HB-0019)', async () => {
-    const { ensureOpsServer, opsBoundHost, loopbackDoorman } = await import('../src/ops/opsServer.js');
+  it("reads Docker Desktop from the environment the boot hands the routes (ApiDeps.dockerEnv), not this process's", async () => {
+    // This process says Linux; the environment handed in says Docker Desktop (HB-1654).
     process.env.HATCHABOT_DOCKER_DESKTOP = '0';
-    const { peerOk } = await world(() => ['172.20.0.2']);
-    await ensureOpsServer([undefined]);
-    expect(opsBoundHost()).toBe('127.0.0.1');
-    expect(loopbackDoorman('127.0.0.1')).toBe(false);
+    const { peerOk, door } = await world(() => ['172.20.0.2'], { HATCHABOT_DOCKER_DESKTOP: '1' });
+    await door.open(undefined);
+    expect(door.boundHost()).toBe('127.0.0.1');
+    expect(await peerOk('127.0.0.1')).toBe(true);
+    expect(await peerOk('172.20.0.9')).toBe(false);
+  }, 10_000);
+
+  it('on Linux a door that fell back to loopback lets no bare loopback peer in (HB-0019)', async () => {
+    process.env.HATCHABOT_DOCKER_DESKTOP = '0';
+    const { peerOk, door } = await world(() => ['172.20.0.2']);
+    await door.open(undefined);
+    expect(door.boundHost()).toBe('127.0.0.1');
+    expect(door.loopbackDoorman('127.0.0.1')).toBe(false);
     expect(await peerOk('127.0.0.1')).toBe(false);
     expect(await peerOk('172.20.0.2')).toBe(true);
   }, 10_000);

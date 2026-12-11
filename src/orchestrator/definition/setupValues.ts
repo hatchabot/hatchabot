@@ -1,3 +1,4 @@
+import { templateFileHashes } from '../../domain/templateParams.js';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
 import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, INSTALL_HEADING, OPERATOR_HEADING, PEERS_HEADING, readSection, removeInstallSections, removeSectionEverywhere, replaceSection, SCHEDULED_RESULTS_HEADING, unsureSections, withInstallSection } from '../../openclaw/workspace.js';
@@ -133,16 +134,7 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
        * ends: a snapshot waiting on it took the new files with the old values
        * and layer (HB-0566).
        */
-      const recordApplied = (fresh: Agent, layer: NonNullable<Agent['paramFiles']>) => {
-        // Persist the freshly seeded layer on a master's first edit, a key at a
-        // time; imported copies already have theirs stored. Its description as
-        // it is now, not as read at the start: one changed during the writes
-        // went back to the old one (HB-0567).
-        if (!fresh.paramFiles) {
-          store.setAgentParamFile(agent.id, 'soul', layer.soul);
-          store.setAgentParamFile(agent.id, 'agents', layer.agents);
-          store.setAgentParamFile(agent.id, 'persona', store.getAgent(agent.id)?.persona || undefined);
-        }
+      const recordApplied = (layer: NonNullable<Agent['paramFiles']>) => {
         const personaLayer = store.getAgent(agent.id)?.paramFiles?.persona;
         // Checked above when it was the one read then. A newer one that these
         // values make too long is left as its owner set it, and said: answered
@@ -215,6 +207,15 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           // The description too: over the limit, the agent's own backup could not be imported (HB-0309).
           if (typeof paramFiles.persona === 'string') renderPersona(paramFiles.persona, resolved);
           await autoSnapshot(snapshotDeps(fresh), agent.id, 'pre-params');
+          if (!fresh.paramFiles) {
+            // Seal the original before a runtime write can land. A restart or
+            // failed write may leave the live files with a partially applied answer.
+            const original = store.getAgent(agent.id)?.persona || undefined;
+            store.setAgentParamState(agent.id, fresh.paramValues ?? null, {
+              ...paramFiles, persona: original,
+              originalHashes: fresh.templateFileHashes === undefined ? templateFileHashes(paramFiles) : {},
+            }, fresh.paramValues ? undefined : original);
+          }
           // All the files or none: a SOUL.md written and an AGENTS.md that
           // failed left the agent half on the new values while its stored
           // values said the old ones (audit #013). What was written goes back
@@ -255,7 +256,7 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
             }
             written.push([w.name, before]);
           }
-          recordApplied(fresh, paramFiles);
+          store.transact(() => recordApplied(paramFiles));
           return { code: 0, stdout: '', stderr: '', lost: [] as string[] };
         }));
         if (res.code !== 0) {

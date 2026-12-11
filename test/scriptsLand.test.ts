@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ghProjection } from './helpers/ghProjection.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
@@ -14,9 +15,8 @@ vi.setConfig({ testTimeout: 30_000 });
  * scripts/land.sh in a sandbox: a throwaway repo with a local bare "origin",
  * a temp HOME, hooks off, and a fake gh whose merge moves origin's main to
  * the pull request's branch (as a rebase merge would when main has not
- * moved). With `required`, main's rules require checks and GitHub's
- * auto-merge merges; without (the dev repo), land.sh merges once every check
- * passed.
+ * moved). The dev repo has no required-check rule. With `required`, GitHub
+ * requires a subset and may still be waiting for approval.
  */
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -27,7 +27,33 @@ type Gitleaks = 'clean' | 'commit-hit' | 'tree-hit' | 'broken';
 /** The gitleaks version CI's secrets job pins (the V= of its step), from the real workflow. */
 const CI_GITLEAKS = /name: gitleaks on the new commits[\s\S]*?\bV=([0-9][0-9.]*)/.exec(readFileSync('.github/workflows/ci.yml', 'utf8'))![1]!;
 
-function world(prState: 'merge' | 'fail' | 'kitfail' | 'close' | 'noauto' | 'green' | 'queued' | 'runsdown' | 'statusdown' | 'statusonly' | 'stuck' = 'merge', required = true, gitleaks?: Gitleaks, gitleaksVersion = CI_GITLEAKS) {
+// CI's privacy job runs only on the public repo. Omit each private job in
+// turn, including any new job declared in either workflow.
+function privateJobs(file: string, yaml = readFileSync(`.github/workflows/${file}`, 'utf8')) {
+  const blocks = yaml.split('\njobs:\n')[1]!.split(/^  (?=[\w-]+:)/m).slice(1);
+  return blocks.flatMap(block => {
+    const id = block.split(':', 1)[0]!;
+    if (file === 'ci.yml' && id === 'privacy') return [];
+    const name = /^    name: (.+)$/m.exec(block)?.[1]?.trim();
+    if (!name) return [id];
+    // ciShards.test.ts checks that the private matrix has one job.
+    if (name.startsWith('${{')) {
+      const single = /^\$\{\{ strategy\.job-total > 1 && format\(.+\) \|\| '([^']+)' \}\}$/.exec(name);
+      if (!single) throw new Error(`Check the private display name of ${file} / ${id}: ${name}`);
+      return [single[1]!];
+    }
+    return [name.replace(/^(['"])(.*)\1$/, '$2')];
+  });
+}
+const ciJobs = privateJobs('ci.yml');
+const kitJobs = privateJobs('kit-checks.yml');
+type PrState = 'merge' | 'fail' | 'kitfail' | 'close' | 'green' | 'queued' | 'runsdown'
+  | 'statusdown' | 'statusonly' | 'stuck' | 'missingkit' | 'missingjob' | 'skippedjob'
+  | 'neutraljob' | 'otherpr' | 'pushonly' | 'qualified' | 'changed' | 'approval'
+  | 'oldgreen' | 'oldfailure' | 'queued-green' | 'failchanged' | 'changed-on-close'
+  | 'changed-after-merge' | 'retargeted' | 'merged-elsewhere' | 'rebased';
+
+function world(prState: PrState = 'merge', required = true, gitleaks?: Gitleaks, gitleaksVersion = CI_GITLEAKS, omit = '') {
   const root = mkdtempSync(join(tmpdir(), 'hb-land-')); dirs.push(root);
   const bin = join(root, 'bin'); mkdirSync(bin);
   // Each call logged with where it ran and GITLEAKS_CONFIG; the config it was
@@ -49,48 +75,136 @@ case "${gitleaks}:$1" in
 esac
 : > "$out"
 `, { mode: 0o755 });
-  const origin = join(root, 'origin.git');
+  const work = join(root, 'work');
+  const repo = 'example-owner/example';
+  const origin = join(work, repo + '.git'); // A local URL with the same slug as the PR.
+  const url = `https://github.com/${repo}/pull/7`;
   const log = join(root, 'gh.log');
   const merged = join(root, 'merged');
   const closed = join(root, 'closed');
-  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+  const job = (name: string, conclusion = 'success') => ({ name, status: 'completed', conclusion });
+  const ci = ciJobs.filter(name => omit !== `ci.yml/${name}` && !(prState === 'missingjob' && name === 'ui'))
+    .map(name => job(name, name === 'ui' && prState === 'neutraljob' ? 'neutral'
+      : name === 'ui' && (prState === 'skippedjob' || prState === 'oldgreen') ? 'skipped' : 'success'));
+  ci.push(job('privacy', ['fail', 'stuck', 'failchanged', 'changed-on-close'].includes(prState) ? 'failure' : 'skipped'));
+  if (prState === 'missingkit') ci.push(job('kit-checks'));
+  const kit = kitJobs.filter(name => omit !== `kit-checks.yml/${name}`)
+    .map(name => job(name, prState === 'kitfail' ? 'failure' : 'success'));
+  // A workflow with no jobs is itself a failure. Keep a green unrelated
+  // job so omitting a required job only tests the required-job list.
+  kit.push(job('unrelated'));
+  const run = (id: number, file: string, number: number, status = 'completed') => ({
+    id, run_number: id, status, name: file, event: prState === 'pushonly' && id === 12 ? 'push' : 'pull_request',
+    pull_requests: [{ number }],
+    path: `.github/workflows/${file}${prState === 'qualified' ? '@refs/heads/main' : ''}`,
+  });
+  const runs = [run(11, 'ci.yml', 7, prState === 'queued' || prState === 'queued-green' ? 'queued' : 'completed')];
+  if (prState !== 'missingkit') runs.push(run(12, 'kit-checks.yml', prState === 'otherpr' ? 8 : 7));
+  if (prState === 'oldgreen' || prState === 'oldfailure') {
+    runs.push(run(9, 'ci.yml', 7));
+    writeFileSync(join(root, '9.json'), JSON.stringify({ jobs: [job('ui', prState === 'oldfailure' ? 'failure' : 'success')] }));
+  }
+  const statuses = prState === 'missingjob' ? [{ context: 'ui', state: 'success' }]
+    : [{ context: 'external', state: 'success' }];
+  writeFileSync(join(root, 'runs.json'), JSON.stringify({ workflow_runs: prState === 'statusonly' ? [] : runs }));
+  writeFileSync(join(root, '11.json'), JSON.stringify({ jobs: ci }));
+  writeFileSync(join(root, '12.json'), JSON.stringify({ jobs: kit }));
+  writeFileSync(join(root, 'status.json'), JSON.stringify({ statuses }));
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
+set -eu -o pipefail
 echo "$*" >> "${log}"
-land() { b=$(git --git-dir="${origin}" for-each-ref --format='%(refname:short)' 'refs/heads/land/*' | head -1)
-         [ -n "$b" ] && git --git-dir="${origin}" update-ref refs/heads/main "refs/heads/$b"; touch "${merged}"; }
+${ghProjection}
+remote() { git --git-dir="${origin}" "$@"; }
+branch() { remote for-each-ref --format='%(refname)' 'refs/heads/land/*'; }
+advance() {
+  ref=$(branch)
+  old=$(remote rev-parse "$ref")
+  new=$(echo Later | remote commit-tree "$old^{tree}" -p "$old")
+  remote update-ref "$ref" "$new" "$old"
+  echo "$new" > "${root}/later"
+}
 case "$1 $2" in
-  "api "*/rules/branches/main) ${required ? `echo 1` : `echo 0`} ;;
-  # The Actions API, already through --jq: runs as "id<TAB>status<TAB>name", jobs as "name<TAB>state".
-  "api "*/actions/runs/11/jobs*) case "${prState}" in
-      noauto|green|statusdown) printf 'test\tpass\nprivacy\tskipping\nkit-checks\tpass\n' ;;
-      fail|stuck) printf 'test\tpass\nprivacy\tfail\n' ;;
-      kitfail) printf 'test\tpass\nkit-checks\tfail\n' ;;
-      *) printf 'test\tpending\n' ;;
-    esac ;;
-  # A green commit status, or (statusdown) a status read that fails.
-  "api "*/status) case "${prState}" in
-      statusdown) exit 1 ;;
-      runsdown|statusonly) printf 'external\tpass\n' ;;
-    esac ;;
-  # (after the jobs: in a case pattern ? matches the / of runs/11/jobs too)
-  "api "*/actions/runs\?*) case "${prState}" in
-      queued) echo "11	queued	CI" ;;
-      runsdown) exit 1 ;;
-      statusonly) ;;
-      *) echo "11	completed	CI" ;;
-    esac ;;
-  "pr create") echo "https://github.com/example-owner/example/pull/7" ;;
-  # stuck: a failed check, and GitHub refuses both turning auto-merge off and closing (an outage).
-  "pr merge") case "$*" in *--auto*) ${required ? ':' : 'exit 1'} ;; *--disable-auto*) [ "${prState}" != stuck ] || exit 1 ;; *) land ;; esac ;;
-  "pr close") [ "${prState}" != stuck ] || exit 1; touch "${closed}" ;;
-  "pr view")
-    if [ -f "${merged}" ]; then echo 'MERGED noauto'; exit 0; fi
-    if [ -f "${closed}" ]; then echo 'CLOSED noauto'; exit 0; fi
+  "pr create"|"pr view"|"pr merge"|"pr close"|"pr reopen")
+    if [ "$2" != create ] && [ "$3" != "${url}" ]; then echo 'wrong PR' >&2; exit 1; fi
+    check_repo() {
+      while [ "$#" -gt 1 ]; do
+        if [ "$1" = --repo ]; then [ "$2" = "${repo}" ]; return; fi
+        shift
+      done
+      return 1
+    }
+    check_repo "$@" || { echo 'wrong repository' >&2; exit 1; } ;;
+esac
+case "$1 $2" in
+  "api "*/rules/branches/main) echo '${JSON.stringify(required ? [{ type: 'required_status_checks' }] : [])}' | project "$@" ;;
+  "api "*/actions/runs/11/jobs*) project "$@" < "${root}/11.json" ;;
+  "api "*/actions/runs/12/jobs*) project "$@" < "${root}/12.json" ;;
+  "api "*/actions/runs/9/jobs*) project "$@" < "${root}/9.json" ;;
+  "api "*/status)
+    [ "${prState}" != statusdown ] || exit 1
+    [[ "$2" == */commits/"$(cat "${root}/pushed")"/status ]] || exit 1
     case "${prState}" in
-      merge) land; echo 'MERGED auto' ;;
-      close) echo 'CLOSED noauto' ;;
-      noauto|green|queued|runsdown|statusdown|statusonly) echo 'OPEN noauto' ;;
-      *) echo 'OPEN auto' ;;
-    esac ;;
+      failchanged) advance ;;
+      retargeted) touch "${root}/release-base" ;;
+    esac
+    project "$@" < "${root}/status.json" ;;
+  "api "*/actions/runs\?*)
+    [ "${prState}" != runsdown ] || exit 1
+    ref=$(branch)
+    query="&\${2#*\\?}&"
+    [[ "$query" == *"&branch=\${ref#refs/heads/}&"* && "$query" == *"&head_sha=$(cat "${root}/pushed")&"* ]] || exit 1
+    project "$@" < "${root}/runs.json"
+    if [ "${prState}" = queued-green ]; then
+      jq '(.workflow_runs[] | select(.id == 11)).status = "completed"' "${root}/runs.json" > "${root}/next.json"
+      mv "${root}/next.json" "${root}/runs.json"
+    fi ;;
+  "pr create")
+    remote rev-parse "$(branch)" > "${root}/pushed"
+    echo "${url}" ;;
+  "pr merge")
+    pushed=$(cat "${root}/pushed")
+    [[ " $* " == *" --match-head-commit $pushed "* ]] || exit 1
+    if [[ " $* " == *" --auto "* ]]; then touch "${root}/auto"; exit 0; fi
+    case "${prState}" in changed|approval) advance ;; esac
+    [ "${prState}" != approval ] || { echo 'review required' >&2; exit 1; }
+    [ "$(remote rev-parse "$(branch)")" = "$pushed" ] || { echo 'head changed' >&2; exit 1; }
+    base=main
+    if [ -f "${root}/release-base" ] || [ "${prState}" = merged-elsewhere ]; then base=release; fi
+    result=$pushed
+    if [ "${prState}" = rebased ]; then
+      result=$(echo Rebased | remote commit-tree "$pushed^{tree}" -p "$pushed^")
+      tip=$(echo Next | remote commit-tree "$pushed^{tree}" -p "$result")
+    else tip=$pushed; fi
+    remote update-ref "refs/heads/$base" "$tip"
+    echo "$result" > "${merged}"
+    if [ "${prState}" = changed-after-merge ]; then advance; fi
+    if [[ " $* " == *" --delete-branch "* ]]; then remote update-ref -d "$(branch)"; fi ;;
+  "pr close")
+    [ "${prState}" != stuck ] || exit 1
+    if [ "${prState}" = changed-on-close ]; then advance; fi
+    [[ " $* " == *" --delete-branch "* ]] && remote update-ref -d "$(branch)"
+    touch "${closed}" ;;
+  "pr reopen") rm "${closed}" ;;
+  "pr view")
+    state=OPEN; auto=null
+    if [ -f "${root}/auto" ]; then
+      # Approval arrives after a new head. A queued auto-merge takes it.
+      [ "${prState}" != approval ] || advance
+      remote update-ref refs/heads/main "$(branch)"
+      touch "${merged}"; auto='{}'
+    fi
+    [ "${prState}" != stuck ] || auto='{}'
+    if [ -f "${merged}" ]; then state=MERGED
+    elif [ -f "${closed}" ] || [ "${prState}" = close ]; then state=CLOSED; fi
+    base=main; [ ! -f "${root}/release-base" ] || base=release
+    ref=$(branch)
+    if [ -n "$ref" ]; then head=$(remote rev-parse "$ref"); else head=$(cat "${root}/pushed"); fi
+    # GitHub keeps the PR's merged head even if the branch moves afterwards.
+    if [ "$state" = MERGED ]; then head=$(cat "${root}/pushed"); fi
+    jq -n --arg state "$state" --arg base "$base" --arg head "$head" --argjson auto "$auto" \
+      --arg oid "$(cat "${merged}" 2>/dev/null || true)" \
+      '{state:$state, baseRefName:$base, headRefOid:$head, autoMergeRequest:$auto, mergeCommit:(if $oid == "" then null else {oid:$oid} end)}' | project "$@" ;;
+  *) exit 1 ;;
 esac
 `, { mode: 0o755 });
   const env = scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`, {});
@@ -100,9 +214,10 @@ esac
     if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
     return r.stdout.trim();
   };
-  git(root, 'init', '-q', '--bare', '-b', 'main', origin);
-  const work = join(root, 'work'); mkdirSync(join(work, 'scripts'), { recursive: true });
+  mkdirSync(join(work, 'scripts'), { recursive: true });
   git(work, 'init', '-q', '-b', 'main');
+  writeFileSync(join(work, '.git/info/exclude'), '/example-owner/\n');
+  git(root, 'init', '-q', '--bare', '-b', 'main', origin);
   writeFileSync(join(work, 'scripts', 'land.sh'), readFileSync('scripts/land.sh'), { mode: 0o755 });
   writeFileSync(join(work, 'a.txt'), 'one\n');
   writeFileSync(join(work, '.gitleaks.toml'), '# the config on main\n');
@@ -110,17 +225,40 @@ esac
   mkdirSync(join(work, '.github', 'workflows'), { recursive: true });
   writeFileSync(join(work, '.github', 'workflows', 'ci.yml'), readFileSync('.github/workflows/ci.yml'));
   git(work, 'add', '.'); git(work, 'commit', '-q', '-m', 'start');
-  git(work, 'remote', 'add', 'origin', origin);
+  git(work, 'remote', 'add', 'origin', repo + '.git');
   git(work, 'push', '-q', 'origin', 'main');
-  const land = (...args: string[]) => spawnSync('bash', [join(work, 'scripts', 'land.sh'), ...args], {
-    cwd: work, encoding: 'utf8', env: { ...env, GITLEAKS_CONFIG: join(root, 'a-config-of-ones-own.toml'), HATCHABOT_LAND_POLL_SECS: '0', GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'user.name', GIT_CONFIG_VALUE_1: 'Test', GIT_CONFIG_KEY_2: 'user.email', GIT_CONFIG_VALUE_2: 'test@example.org' },
+  const land = (...args: string[]) => spawnSync('bash', [join(work, 'scripts', 'land.sh'), '--timeout', '1', ...args], {
+    cwd: work, timeout: 25_000, encoding: 'utf8', env: { ...env, GITLEAKS_CONFIG: join(root, 'a-config-of-ones-own.toml'), HATCHABOT_LAND_POLL_SECS: '0', GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'user.name', GIT_CONFIG_VALUE_1: 'Test', GIT_CONFIG_KEY_2: 'user.email', GIT_CONFIG_VALUE_2: 'test@example.org' },
   });
   const ghLog = () => { try { return readFileSync(log, 'utf8'); } catch { return ''; } };
   const kept = (f: string) => { try { return readFileSync(join(root, f), 'utf8'); } catch { return undefined; } };
-  return { work, origin, git, land, ghLog, glLog: () => kept('gitleaks.log') ?? '', kept };
+  const gh = (...args: string[]) => spawnSync('gh', args, { cwd: work, env, encoding: 'utf8' });
+  return { work, origin, git, gh, land, ghLog, glLog: () => kept('gitleaks.log') ?? '', kept };
 }
 
 describe('scripts/land.sh lands commits on main through a pull request', () => {
+  it('uses the displayed private job name, including names with spaces, and falls back to the job id', () => {
+    const yaml = 'name: CI\njobs:\n  ui:\n    name: Browser UI\n    steps:\n      - name: Start Chrome\n  lint:\n    runs-on: ubuntu-latest\n';
+    expect(privateJobs('ci.yml', yaml)).toEqual(['Browser UI', 'lint']);
+  });
+
+  it('the gh fixture rejects a different PR or repository for every PR operation after creation', () => {
+    const w = world('green', false);
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    expect(w.land('--no-wait').status).toBe(3);
+    const url = 'https://github.com/example-owner/example/pull/7';
+    for (const op of ['view', 'merge', 'close']) {
+      for (const [target, repo, why] of [
+        [url.replace('/7', '/8'), 'example-owner/example', 'wrong PR'],
+        [url, 'example-owner/other', 'wrong repository'],
+      ] as const) {
+        const r = w.gh('pr', op, target, '--repo', repo);
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(why);
+      }
+    }
+  });
+
   it('pushes a branch, opens the pull request, asks for a rebase merge, and brings main to what landed', () => {
     const w = world('merge');
     writeFileSync(join(w.work, 'b.txt'), 'two\n'); w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-q', '-m', 'Add b');
@@ -129,7 +267,8 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('✓ landed 1 commit(s): https://github.com/example-owner/example/pull/7');
     expect(w.ghLog()).toMatch(/pr create --repo .* --base main --head land\/\S+ --title Add b --body - Add b\s+Made by a test/);
-    expect(w.ghLog()).toMatch(/pr merge \S+ --repo \S+ --auto --rebase --delete-branch/);
+    expect(w.ghLog()).not.toContain('--auto');
+    expect(w.ghLog()).toContain(`--rebase --match-head-commit ${w.git(w.work, 'rev-parse', 'HEAD')}`);
     expect(w.git(w.work, 'rev-parse', 'HEAD')).toBe(w.git(w.origin, 'rev-parse', 'main'));
     expect(readFileSync(join(w.work, 'scratch.txt'), 'utf8')).toBe('not committed\n');
   });
@@ -142,20 +281,36 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).not.toContain('merging it (rebase) here');
     expect(r.stderr).toContain('Nothing will merge https://github.com/example-owner/example/pull/7 by itself');
-    expect(r.stderr).toMatch(/gh pr merge https:\/\/github\.com\/example-owner\/example\/pull\/7 --repo \S+ --rebase --delete-branch/);
+    expect(r.stderr).toMatch(/gh pr merge https:\/\/github\.com\/example-owner\/example\/pull\/7 --repo \S+ --rebase/);
     expect(r.stderr).toContain('git pull --rebase');
     expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
-    expect(w.ghLog()).not.toMatch(/pr merge \S+ --repo \S+ --rebase --delete-branch/);
+    expect(w.ghLog()).not.toMatch(/pr merge \S+ --repo \S+ --rebase/);
   });
 
-  it('--no-wait with GitHub\'s auto-merge on: it merges by itself, exit 0, and says so', () => {
-    const w = world('stuck', true);
-    writeFileSync(join(w.work, 'b.txt'), 'two\n'); w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-q', '-m', 'Add b');
+  it('--no-wait leaves an already green PR open and names the exact head to merge, even with required checks', () => {
+    const w = world('green', true);
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const sha = w.git(w.work, 'rev-parse', 'HEAD');
     const r = w.land('--no-wait');
-    expect(r.status, r.stdout + r.stderr).toBe(0);
-    expect(r.stdout).toContain('GitHub merges it (rebase) once its required checks pass');
-    expect(r.stdout).toContain('git pull --rebase');
-    expect(w.ghLog()).toMatch(/pr merge \S+ --repo \S+ --auto --rebase --delete-branch/);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain('Its checks passed: gh pr merge');
+    expect(r.stderr).toContain(`--match-head-commit ${sha}`);
+    expect(w.ghLog()).not.toContain('pr merge ');
+  });
+
+  it('--no-wait reports a failed required check, closes the PR and deletes its branch (exit 1)', () => {
+    const w = world('kitfail', true);
+    const help = w.land('--help');
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('Merge queues are unsupported');
+    expect(help.stdout.replace(/\s+/g, ' ')).toContain('A failed check closes the pull request and deletes its branch if the head still matches (exit 1)');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land('--no-wait');
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('Check(s) failed: kit-checks');
+    expect(r.stderr).toContain('the pull request is closed');
+    expect(w.git(w.origin, 'for-each-ref', '--format=%(refname)', 'refs/heads/land/')).toBe('');
+    expect(w.ghLog()).not.toContain('pr merge ');
   });
 
   it('nothing to land: says so and does nothing', () => {
@@ -166,6 +321,65 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(w.ghLog()).toBe('');
   });
 
+  it.each(['failchanged', 'changed-on-close'] as const)('keeps the newer head and its PR open on failure (%s)', state => {
+    const w = world(state);
+    const before = w.git(w.origin, 'rev-parse', 'main');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land();
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain('head changed');
+    expect(w.kept('closed')).toBeUndefined();
+    if (state === 'failchanged') expect(w.ghLog()).not.toContain('pr close ');
+    expect(w.git(w.origin, 'for-each-ref', '--format=%(objectname)', 'refs/heads/land/')).toBe(w.kept('later')!.trim());
+    expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
+  });
+
+  it('a branch updated after the merge survives cleanup of the checked head', () => {
+    const w = world('changed-after-merge');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land();
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('✓ landed');
+    expect(w.git(w.origin, 'for-each-ref', '--format=%(objectname)', 'refs/heads/land/')).toBe(w.kept('later')!.trim());
+  });
+
+  it('rechecks the base after inspecting jobs and leaves a retargeted PR open', () => {
+    const w = world('retargeted');
+    const before = w.git(w.origin, 'rev-parse', 'main');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land('--timeout', '0');
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain('targets release');
+    expect(r.stdout).not.toContain('✓ landed');
+    expect(w.ghLog()).not.toMatch(/pr (merge|close) /);
+    expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
+  });
+
+  it('a reported merge whose commit is absent from origin/main cannot be reported as landed', () => {
+    const w = world('merged-elsewhere');
+    const before = w.git(w.origin, 'rev-parse', 'main');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land();
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain('on origin/main');
+    expect(r.stdout).not.toContain('✓ landed');
+    expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
+  });
+
+  it('confirms a rebased merge at timeout zero even if main has already advanced', () => {
+    const w = world('rebased');
+    writeFileSync(join(w.work, 'b.txt'), 'two\n');
+    w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-qm', 'Candidate');
+    const head = w.git(w.work, 'rev-parse', 'HEAD');
+    const r = w.land('--timeout', '0');
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('✓ landed');
+    expect(w.kept('merged')!.trim()).not.toBe(head);
+    expect(w.git(w.origin, 'rev-parse', 'main^')).toBe(w.kept('merged')!.trim());
+    expect(w.git(w.work, 'rev-parse', 'HEAD')).toBe(w.git(w.origin, 'rev-parse', 'main'));
+    expect(w.ghLog().match(/^pr merge /gm)).toHaveLength(1);
+  });
+
   it('a failed check is named, exit 1, and the pull request is closed so nothing merges later', () => {
     const w = world('fail');
     writeFileSync(join(w.work, 'b.txt'), 'two\n'); w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-q', '-m', 'Add b');
@@ -173,8 +387,8 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('Check(s) failed: privacy');
     expect(r.stderr).toContain('the pull request is closed'); // GitHub said so
-    expect(w.ghLog()).toMatch(/pr merge \S+ --repo \S+ --disable-auto/);
-    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+ --delete-branch/);
+    expect(w.ghLog()).not.toContain('--auto');
+    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+/);
   });
 
   it('a failed check whose pull request GitHub does not close is said as still open, exit 3 (audit #046)', () => {
@@ -186,7 +400,7 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.stderr).not.toContain('the pull request is closed');
     expect(r.stderr).toContain('closing the pull request failed: https://github.com/example-owner/example/pull/7 is still open, with auto-merge on');
     expect(r.stderr).toContain('gh pr close https://github.com/example-owner/example/pull/7');
-    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+ --delete-branch/);
+    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+/);
   });
 
   it('the kit checks (kit-checks, its own workflow) count: a hit there is a failed check, never merged', () => {
@@ -196,7 +410,7 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('Check(s) failed: kit-checks');
     expect(w.ghLog()).not.toMatch(/pr merge \S+ --repo \S+ --rebase/);
-    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+ --delete-branch/);
+    expect(w.ghLog()).toMatch(/pr close \S+ --repo \S+/);
     expect(w.git(w.origin, 'rev-parse', 'main')).not.toBe(w.git(w.work, 'rev-parse', 'HEAD'));
   });
 
@@ -207,8 +421,32 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('merging it (rebase) here once every check has passed');
     expect(w.ghLog()).not.toContain('--auto');
-    expect(w.ghLog()).toMatch(/pr merge \S+ --repo \S+ --rebase --delete-branch/);
+    expect(w.ghLog()).toMatch(/pr merge \S+ --repo \S+ --rebase/);
     expect(w.git(w.work, 'rev-parse', 'HEAD')).toBe(w.git(w.origin, 'rev-parse', 'main'));
+  });
+
+  for (const [state, job] of [
+    ['otherpr', 'kit-checks'], ['pushonly', 'kit-checks'], ['missingkit', 'kit-checks'], ['missingjob', 'ui'], ['skippedjob', 'ui'], ['neutraljob', 'ui'],
+  ] as const) {
+    it(`${state}: names the required job and leaves origin/main in place`, () => {
+      const w = world(state, false);
+      w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+      const before = w.git(w.origin, 'rev-parse', 'main');
+      const r = w.land('--timeout', '0');
+      expect(r.status, r.stdout + r.stderr).toBe(3);
+      expect(r.stderr).toContain(`${job} (no successful job)`);
+      expect(w.ghLog()).not.toContain('pr merge ');
+      expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
+    });
+  }
+
+  it('--no-wait cannot hand the merge to GitHub while an expected workflow is absent', () => {
+    const w = world('missingkit', true);
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land('--no-wait');
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain('kit-checks');
+    expect(w.ghLog()).not.toContain('pr merge ');
   });
 
   it('a run not started yet keeps it waiting: never merged, exit 3 at the timeout', () => {
@@ -216,9 +454,56 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     writeFileSync(join(w.work, 'b.txt'), 'two\n'); w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-q', '-m', 'Add b');
     const r = w.land('--timeout', '0');
     expect(r.status, r.stdout + r.stderr).toBe(3);
-    expect(r.stderr).toContain('Still waiting');
-    expect(w.ghLog()).not.toMatch(/pr merge \S+ --repo \S+ --rebase/);
-    expect(w.ghLog()).toMatch(/api repos\/\S+\/actions\/runs\?branch=land\/\S+&head_sha=[0-9a-f]{40}/);
+    expect(r.stderr).toContain('CI / test (no successful job)');
+    expect(w.ghLog()).not.toContain('pr merge ');
+    expect(w.ghLog()).toContain(`&head_sha=${w.git(w.work, 'rev-parse', 'HEAD')}&`);
+  });
+
+  it('waits through a queued run and merges exactly once after the green poll', () => {
+    const w = world('queued-green', false);
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land();
+    expect(r.status, r.stderr).toBe(0);
+    const calls = w.ghLog().split('\n');
+    const polls = calls.flatMap((line, i) => line.includes('/actions/runs?') ? [i] : []);
+    const jobs = calls.findIndex(line => line.includes('/11/jobs'));
+    const merges = calls.flatMap((line, i) => line.startsWith('pr merge ') ? [i] : []);
+    expect(polls).toHaveLength(2);
+    expect(jobs).toBeGreaterThan(polls[1]!);
+    expect(merges).toHaveLength(1);
+    expect(merges[0]).toBeGreaterThan(jobs);
+  });
+
+  it.each(['oldgreen', 'oldfailure'] as const)('judges only the newest CI run on this PR and SHA (%s)', state => {
+    const w = world(state, false);
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = state === 'oldgreen' ? w.land('--timeout', '0') : w.land();
+    if (state === 'oldgreen') {
+      expect(r.status, r.stderr).toBe(3);
+      expect(r.stderr).toContain('ui (no successful job)');
+      expect(w.ghLog()).not.toContain('pr merge ');
+    } else {
+      expect(r.status, r.stderr).toBe(0);
+      expect(w.git(w.origin, 'rev-parse', 'main')).toBe(w.git(w.work, 'rev-parse', 'HEAD'));
+    }
+  });
+
+  for (const [workflow, jobs] of [['ci.yml', ciJobs], ['kit-checks.yml', kitJobs]] as const) {
+    it.each(jobs)(`requires ${workflow} / %s even when every other job passes`, name => {
+      const w = world('green', true, undefined, CI_GITLEAKS, `${workflow}/${name}`);
+      w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+      const r = w.land('--timeout', '0');
+      expect(r.status, r.stderr).toBe(3);
+      expect(r.stderr).toContain(`${name} (no successful job)`);
+      expect(w.ghLog()).not.toContain('pr merge ');
+    });
+  }
+
+  it('accepts a workflow path with a ref suffix', () => {
+    const w = world('qualified');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const r = w.land();
+    expect(r.status, r.stderr).toBe(0);
   });
 
   // A read that fails is pending, never nothing: the other source's green
@@ -239,12 +524,18 @@ describe('scripts/land.sh lands commits on main through a pull request', () => {
     });
   }
 
-  it('checks passed but GitHub turned auto-merge off (a rebase it refuses): says so at once, exit 1', () => {
-    const w = world('noauto');
-    writeFileSync(join(w.work, 'b.txt'), 'two\n'); w.git(w.work, 'add', 'b.txt'); w.git(w.work, 'commit', '-q', '-m', 'Add b');
+  it.each(['changed', 'approval'] as const)('keeps main in place if the checked head moves (%s)', state => {
+    const w = world(state, state === 'approval');
+    const before = w.git(w.origin, 'rev-parse', 'main');
+    w.git(w.work, 'commit', '--allow-empty', '-qm', 'Candidate');
+    const sha = w.git(w.work, 'rev-parse', 'HEAD');
     const r = w.land();
     expect(r.status, r.stderr).toBe(1);
-    expect(r.stderr).toContain('turned auto-merge off');
+    expect(r.stderr).toContain(state === 'approval' ? 'review required' : 'head changed');
+    expect(w.ghLog()).toContain(`--match-head-commit ${sha}`);
+    expect(w.ghLog()).not.toContain('--auto');
+    expect(w.git(w.origin, 'for-each-ref', '--format=%(objectname)', 'refs/heads/land/')).not.toBe(sha);
+    expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
   });
 
   it('more than 100 commits is refused before anything is pushed', () => {

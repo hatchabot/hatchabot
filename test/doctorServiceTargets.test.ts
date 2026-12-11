@@ -1,12 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { addressesOf, doctorTarget, envMap, probeControlPlane, serviceDockerEnv, servicePort, serviceUrl, zonedTarget } from '../src/doctor.js';
+import Database from 'better-sqlite3';
+import { addressesOf, dockerContextLines, doctorReport, doctorTarget, envMap, probeControlPlane, serviceDockerEnv, servicePort, serviceUrl, zonedTarget, type DoctorFacts } from '../src/doctor.js';
+import { withServiceSettings } from '../src/config/liveSettings.js';
+import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
+import { RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
+import { ENV_SETTINGS } from '../src/config/envCatalog.js';
 import { inlineComments } from '../src/config/envFile.js';
 
 /**
@@ -93,30 +98,27 @@ describe('a saved local URL does not hide a PORT or bind change in the .env', ()
     expect(await target('http://127.0.0.1:8090', 'https://hatchabot.example.org')).toBe('http://127.0.0.1:8090');
     expect(await target(undefined, undefined)).toBeUndefined();
   });
-  it('the port comes from one place', () => {
-    expect(servicePort({})).toBe(8080);
-    expect(servicePort({ PORT: '' })).toBe(8080);
-    expect(servicePort({ PORT: '9137' })).toBe(9137);
+  it('takes its fallback from the same port entry that documents the install', () => {
+    const entry = ENV_SETTINGS.find((setting) => setting.name === 'PORT')!;
+    const original = entry.default;
+    try {
+      entry.default = '9141';
+      expect(servicePort({})).toBe(9141);
+      expect(servicePort({ PORT: '0' })).toBe(9141);
+      expect(servicePort({ PORT: 'bad' })).toBe(9141);
+      expect(servicePort({ PORT: '9142' })).toBe(9142);
+    } finally { entry.default = original; }
   });
-  // An empty or 0 PORT bound a port at random, and one systemd read with its
-  // " # note" stopped the start, while doctor and the scripts asked 8080.
-  it('the service, and the CLI\'s links, read PORT as doctor does: 8080 when it is empty, 0 or no number (review of HB-1529)', () => {
-    const forms: string[] = [];
-    const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true })
-      .flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []);
-    for (const file of walk(join(import.meta.dirname, '..', 'src'))) {
-      // Any object's PORT: process.env's, a .env read (the CLI's dotenv, doctor's env).
-      for (const m of readFileSync(file, 'utf8').matchAll(/.{0,30}\.PORT\b.{0,30}/g)) forms.push(`${file.split('/src/')[1]}: ${m[0].trim()}`);
-    }
-    // index.ts, routes.ts, reachRoutes.ts, publicAccess.ts, runtimeSpec.ts, proxyListener.ts, doctor.ts; cli.ts asks servicePort.
-    expect(forms.length).toBeGreaterThanOrEqual(7);
-    for (const line of forms) expect(line, line).toMatch(/Number\((?:process\.env|env|dotenv)\.PORT(?: \?\? 8080)?\) \|\| 8080\b/);
-    // And what that reads, value by value, is doctor's port.
-    for (const v of [undefined, '', '0', '9137', ' 9137 ', '9137 # note', '0x23C1', 'not-a-port']) {
-      const env = { PORT: v } as NodeJS.ProcessEnv;
-      expect(Number(env.PORT) || 8080, String(v)).toBe(servicePort({ PORT: v }));
-      expect(Number(env.PORT ?? 8080) || 8080, String(v)).toBe(servicePort({ PORT: v }));
-    }
+  it('uses the supplied service environment even when the shell has a port', () => {
+    vi.stubEnv('PORT', '9123');
+    try {
+      const cases: Array<[string | undefined, number]> = [
+        [undefined, 8080], ['', 8080], ['0', 8080], ['  ', 8080], ['9137 # note', 8080],
+        [' 9137 ', 9137], ['0x23C1', 9153], ['-2', -2], ['1.5', 1.5], ['Infinity', Infinity],
+      ];
+      for (const [value, port] of cases) expect(servicePort({ PORT: value }), String(value)).toBe(port);
+      expect(serviceUrl({})).toBe('http://localhost:8080');
+    } finally { vi.unstubAllEnvs(); }
   });
 });
 
@@ -325,6 +327,329 @@ exit 0
     const hosts = readFileSync(log, 'utf8').split('\n').filter(Boolean);
     expect(hosts.length).toBeGreaterThan(0);
     expect(new Set(hosts)).toEqual(new Set(['unix:///made-up/map.sock']));
+  }, 90_000);
+});
+
+describe('the doctor asks the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+  let dir: string; let server: Server; let port = 0;
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-doctor-context-'));
+    server = createHttpServer((_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.8.7"</script></html>'); });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    port = (server.address() as { port: number }).port;
+  });
+  afterAll(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  /**
+   * Docker Engine (`default`) and Docker Desktop (`desktop-linux`) on one
+   * machine, picked as the docker CLI picks (DOCKER_HOST, then
+   * DOCKER_CONTEXT, then the current context, the file `current`); any other
+   * context is one the client does not have. `calls`: the daemon each went to.
+   */
+  function machine() {
+    const bin = mkdtempSync(join(dir, 'bin-')), work = mkdtempSync(join(dir, 'work-'));
+    const current = join(bin, 'current'), log = join(bin, 'calls');
+    writeFileSync(current, 'default\n');
+    writeFileSync(join(bin, 'docker'), `#!/bin/sh
+if [ -n "$DOCKER_HOST" ]; then to=$DOCKER_HOST
+elif [ -n "$DOCKER_CONTEXT" ]; then to=$DOCKER_CONTEXT
+else read -r to < ${JSON.stringify(current)}; fi
+printf '%s|%s\\n' "$to" "$*" >> ${JSON.stringify(log)}
+if [ "$1 $2" = 'context inspect' ]; then
+  shift 4; name=\${1:-$to}
+  case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
+  echo "context \\"$name\\": context not found: fixture" >&2; exit 1
+fi
+# A Docker that is not up: the client's words when its daemon does not answer.
+case "$to" in *://*) ;; *) if [ -f ${JSON.stringify(bin)}/down-"$to" ] && [ "$1" != --version ]; then echo "Cannot connect to the Docker daemon at unix:///made-up/$to.sock. Is the docker daemon running?" >&2; exit 1; fi ;; esac
+case "$1" in --version) printf 'Docker version 99.0\\n' ;; version) printf '99.0|arm64\\n' ;; esac
+# The volumes each Docker has (the file vols-<context>), with builtins: the client's PATH is its own folder.
+if [ "$1 $2" = 'volume ls' ] && [ -f ${JSON.stringify(bin)}/vols-"$to" ]; then while IFS= read -r v; do echo "$v"; done < ${JSON.stringify(bin)}/vols-"$to"; fi
+exit 0
+`, { mode: 0o755 });
+    const db = join(work, 'service.sqlite');
+    writeFileSync(join(work, '.env'), `PORT=${port}\nHATCHABOT_BIND=127.0.0.1\nHATCHABOT_DB=${db}\nHATCHABOT_BACKUP_DIR=${join(work, 'backups')}\n`);
+    const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) }));
+    return {
+      bin, work, db, calls,
+      switchTo: (name: string) => writeFileSync(current, `${name}\n`),
+      /** The Docker of that context stops answering. */
+      down: (name: string) => writeFileSync(join(bin, `down-${name}`), ''),
+      /** The volumes the Docker of that context has. */
+      volumes: (name: string, ...vols: string[]) => writeFileSync(join(bin, `vols-${name}`), vols.map((v) => `${v}\n`).join('')),
+      /** The service's start, as it pins: the same writer, on this machine's client. */
+      started: () => withServiceSettings(() => pinDockerContext({ PATH: bin, HOME: dir }, { info() {}, warn() {} }, { record: contextRecordPath(db) })),
+      clear: () => writeFileSync(log, ''),
+      facts: async (): Promise<DoctorFacts> => {
+        const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts()));`;
+        const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
+          cwd: resolve('.'), encoding: 'utf8', timeout: 60_000,
+          // The shell's own context is never the service's (HB-0550).
+          env: { HOME: dir, PATH: bin, DOCKER_CONTEXT: 'made-up-shell-context', HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+        }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
+        const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
+        expect(line, r.stderr).toBeDefined();
+        return JSON.parse(line!.slice('FACTS '.length)) as DoctorFacts;
+      },
+    };
+  }
+  const contextLines = (f: DoctorFacts) => doctorReport(f).filter((l) => /docker context/.test(l.text));
+
+  it('after the docker CLI\'s context was switched, every docker call goes to the one the service pinned, and the doctor says the service stays there, as no failure, and how to move it (HB-1732)', async () => {
+    const m = machine();
+    await m.started();
+    // Docker Desktop opens on this Linux machine, and makes its context the current one.
+    m.switchTo('desktop-linux');
+    m.clear();
+    const facts = await m.facts();
+    expect(facts.dockerDaemon).toMatchObject({ ok: true, version: '99.0' });
+    expect(facts.dockerContext).toEqual({ pinned: 'default', current: 'desktop-linux' });
+    // The record's context checked, and the current one read for the report: the client's config only.
+    const asked = m.calls().filter((c) => c.args.startsWith('context '));
+    expect(asked.map((c) => c.args)).toEqual(['context inspect --format {{.Name}} default', 'context inspect --format {{.Name}}']);
+    // Every call that asks a daemon went to the one pinned.
+    const daemon = m.calls().filter((c) => !c.args.startsWith('context '));
+    expect(daemon.filter((c) => c.to !== 'default')).toEqual([]);
+    expect(daemon.map((c) => c.args)).toEqual(expect.arrayContaining(['--version', 'version --format {{.Server.Version}}|{{.Server.Arch}}', 'ps -a --format {{.Names}}|{{.Networks}}|{{.State}}']));
+    expect(contextLines(facts)).toEqual([
+      { level: 'ok', text: 'Docker 99.0 (arm64) · docker context "default", the service\'s' },
+      { level: 'ok', text: 'Hatchabot\'s service stays on the docker context "default" across restarts too, and this report is on it; the docker CLI\'s current context is "desktop-linux"',
+        fix: 'To move Hatchabot to "desktop-linux": DOCKER_CONTEXT=desktop-linux in .env, then restart it (./scripts/restart.sh). Its agents\' containers and volumes stay on the Docker they were made on' },
+    ]);
+    // Not a failure, nor a warning: the doctor says all is well.
+    expect(doctorReport(facts).filter((l) => l.level !== 'ok' && /docker context/.test(l.text))).toEqual([]);
+    // The runtime image is looked for there, and its fix builds there: a build by hand would go to the current context (HB-1728 review).
+    expect(doctorReport(facts).find((l) => l.text.startsWith('Runtime image'))).toEqual({ level: 'fail', text: 'Runtime image hatchabot-runtime:latest is missing — agents cannot start',
+      fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
+    expect(m.calls().filter((c) => c.args.startsWith('image ')).map((c) => c.to)).toEqual(['default']);
+    // Not switched: nothing to say but where it is.
+    m.switchTo('default');
+    expect(contextLines(await m.facts())).toEqual([{ level: 'ok', text: 'Docker 99.0 (arm64) · docker context "default", the service\'s' }]);
+  }, 90_000);
+
+  it('a Docker that does not answer on the context the service is on is named, with both ways on: start it, or move Hatchabot with DOCKER_CONTEXT in .env (HB-1732)', async () => {
+    const m = machine();
+    await m.started();
+    m.switchTo('desktop-linux');
+    // Docker Engine, where the service and its agents are, stops; Docker Desktop answers.
+    m.down('default');
+    m.clear();
+    const facts = await m.facts();
+    expect(facts.dockerDaemon).toEqual({ ok: false, error: 'daemon not reachable' });
+    expect(facts.dockerContext).toEqual({ pinned: 'default', current: 'desktop-linux' });
+    // Docker Desktop was asked nothing: the report stays on the service's Docker.
+    expect(m.calls().filter((c) => !c.args.startsWith('context ')).filter((c) => c.to !== 'default')).toEqual([]);
+    const lines = doctorReport(facts);
+    expect(lines.find((l) => /^Docker/.test(l.text))).toEqual({ level: 'fail',
+      text: 'Docker does not answer on the docker context "default", the one Hatchabot\'s service runs its agents on (daemon not reachable)',
+      fix: 'Start that Docker: Hatchabot stays on "default", across restarts too, and carries on once it answers. Or, to move Hatchabot to another Docker: DOCKER_CONTEXT=desktop-linux in .env, then restart it (./scripts/restart.sh); its agents\' containers and volumes stay on the Docker they were made on. (On Linux, a docker group this user is not in reads the same: sudo usermod -aG docker $USER, then log out and in.)' });
+    expect(contextLines(facts).map((l) => l.level)).toEqual(['fail', 'ok']);
+    // No record: as before, Docker by no name.
+    rmSync(contextRecordPath(m.db));
+    m.switchTo('default');
+    const bare = await m.facts();
+    expect(doctorReport(bare).find((l) => /^Docker/.test(l.text))).toEqual({ level: 'fail', text: 'Docker is installed but not reachable (daemon not reachable)',
+      fix: 'Start Docker; on Linux add yourself to the docker group: sudo usermod -aG docker $USER, then log out and in' });
+  }, 90_000);
+
+  it.each([['DOCKER_CONTEXT=desktop-linux', 'desktop-linux'], ['DOCKER_HOST=unix:///made-up/engine.sock', 'unix:///made-up/engine.sock']] as const)(
+    '%s in .env wins over the record, as it does for the service', async (line, to) => {
+      const m = machine();
+      await m.started();
+      writeFileSync(join(m.work, '.env'), `${readFileSync(join(m.work, '.env'), 'utf8')}${line}\n`);
+      m.clear();
+      const facts = await m.facts();
+      expect(facts.dockerContext).toBeUndefined();
+      expect(new Set(m.calls().map((c) => c.to))).toEqual(new Set([to]));
+      expect(contextLines(facts)).toEqual([]);
+    }, 90_000);
+
+  it('a record naming a context the client lacks now leaves the doctor on the current one, as a start of the service is, and it says so, with what to do whether it comes back or not (HB-1732 review)', async () => {
+    const m = machine();
+    writeFileSync(contextRecordPath(m.db), 'made-up-gone\n');
+    m.switchTo('desktop-linux');
+    const facts = await m.facts();
+    const record = contextRecordPath(m.db);
+    expect(facts.dockerContext).toEqual({ unusable: { context: 'made-up-gone', why: 'context "made-up-gone": context not found: fixture', record, gone: true }, current: 'desktop-linux' });
+    expect(new Set(m.calls().map((c) => c.to))).toEqual(new Set(['desktop-linux']));
+    expect(facts.dockerDaemon.ok).toBe(true);
+    expect(doctorReport(facts).filter((l) => /docker context/.test(l.text))).toEqual([{ level: 'warn',
+      text: 'The docker context "made-up-gone" Hatchabot\'s service recorded for its agents is not in the docker client now (context "made-up-gone": context not found: fixture): a start of the service while it is missing runs on the docker CLI\'s current context "desktop-linux", and so does this report',
+      fix: `If "made-up-gone" comes back (a Docker app not started yet), restart Hatchabot (./scripts/restart.sh) once it is, and it goes back there. If it is gone for good: DOCKER_CONTEXT=desktop-linux in .env, then restart Hatchabot. The record: ${record}` }]);
+    // A FIFO at the record's path is said, never waited on (HB-1728 review).
+    rmSync(record);
+    execFileSync('mkfifo', [record]);
+    const fifo = await m.facts();
+    expect(fifo.dockerContext).toEqual({ unusable: { context: '', why: 'not a regular file', record } });
+    expect(doctorReport(fifo).filter((l) => /docker context/.test(l.text))).toEqual([{ level: 'warn',
+      text: 'The record of the docker context Hatchabot\'s service runs on cannot be read (not a regular file): this report is on the docker CLI\'s current context instead',
+      fix: `Restart Hatchabot (./scripts/restart.sh): its next start pins the docker CLI's current context and writes it down in place of this record. Or set DOCKER_CONTEXT in .env. The record: ${record}` }]);
+  }, 90_000);
+
+  it('the doctor looks for this machine\'s agents\' volumes on the context the service stays on: missing (the record and the current context both Docker Desktop\'s, the agents on Docker Engine), it warns how many and how to move; all there, it says so (HB-1732 review)', async () => {
+    const m = machine();
+    // Two live agents here, one deleted, one on a runner: the two are the ones looked for.
+    const db = new Database(m.db);
+    db.exec("CREATE TABLE hosts (id TEXT, settings TEXT); CREATE TABLE agents (id TEXT, runtime_ref TEXT, state TEXT, host_id TEXT)");
+    db.prepare('INSERT INTO hosts VALUES (?, ?)').run('host-local-default', '{}');
+    db.prepare('INSERT INTO hosts VALUES (?, ?)').run('host-runner', JSON.stringify({ dockerHost: 'ssh://made-up-runner' }));
+    for (const [id, ref, state, host] of [['a1', 'docker://hatchabot-kitchen-1', 'RUNNING', 'host-local-default'], ['a2', 'docker://hatchabot-garden-2', 'STOPPED', 'host-local-default'],
+      ['a3', 'docker://hatchabot-old-3', 'DELETED', 'host-local-default'], ['a4', 'docker://hatchabot-shed-4', 'RUNNING', 'host-runner']]) db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?)').run(id, ref, state, host);
+    db.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol');
+    m.volumes('desktop-linux', 'hatchabot-garden-2-vol');
+    // The first start of the release that ships the record ran while Docker Desktop's context was current: it wrote that down.
+    m.switchTo('desktop-linux');
+    await m.started();
+    const wrong = await m.facts();
+    expect(wrong.dockerContext).toEqual({ pinned: 'desktop-linux' });
+    // Some there, some not: the missing one named (its volume, with no name in this database), and each held by itself (HB-1739).
+    expect(wrong.agentVolumes).toEqual({ agents: 2, missing: 1, names: ['hatchabot-kitchen-1-vol'] });
+    expect(contextLines(wrong).slice(1)).toEqual([{ level: 'warn',
+      text: '1 of this machine\'s 2 agents have no volume on the docker context "desktop-linux", where Hatchabot\'s service stays across restarts: "hatchabot-kitchen-1-vol"',
+      fix: 'Their data is on another Docker: docker --context <name> volume ls, for each context docker context ls lists, finds the one with their volumes. Then DOCKER_CONTEXT=<a context that has them> in .env, then restart it (./scripts/restart.sh). Until then Hatchabot holds each of them: its Retry, Start and Rebuild are refused, saying its volume is not on "desktop-linux", as a Retry here would start it empty. "Rebuild here, empty" on its page is for one whose data is gone on purpose. The nightly backup goes to "desktop-linux" too' }]);
+    // The owner makes Docker Engine current again: a restart does not move Hatchabot, and the doctor still says the agents are missing.
+    m.switchTo('default');
+    const still = await m.facts();
+    expect(contextLines(still).slice(1).map((l) => [l.level, l.text])).toEqual([['warn', '1 of this machine\'s 2 agents have no volume on the docker context "desktop-linux", where Hatchabot\'s service stays across restarts; the docker CLI\'s current context is "default": "hatchabot-kitchen-1-vol"']]);
+    // The move: DOCKER_CONTEXT=default in .env, then a restart, which writes it down; with the line gone again, later starts stay there.
+    await withServiceSettings(() => pinDockerContext({ PATH: m.bin, HOME: dir, DOCKER_CONTEXT: 'default' }, { info() {}, warn() {} }, { record: contextRecordPath(m.db) }));
+    m.switchTo('desktop-linux');
+    const right = await m.facts();
+    expect(right.dockerContext).toEqual({ pinned: 'default', current: 'desktop-linux' });
+    expect(right.agentVolumes).toEqual({ agents: 2, missing: 0 });
+    expect(contextLines(right).slice(1)).toEqual([{ level: 'ok',
+      text: 'Hatchabot\'s service stays on the docker context "default", which has volumes by its 2 agents\' names, across restarts too, and this report is on it; the docker CLI\'s current context is "desktop-linux"',
+      fix: 'To move Hatchabot to "desktop-linux": DOCKER_CONTEXT=desktop-linux in .env, then restart it (./scripts/restart.sh). Its agents\' containers and volumes stay on the Docker they were made on' }]);
+    // The same context current: said all the same, as the agents were looked for.
+    m.switchTo('default');
+    expect(contextLines(await m.facts()).slice(1).map((l) => [l.level, l.text])).toEqual([['ok', 'Hatchabot\'s service stays on the docker context "default", which has volumes by its 2 agents\' names, across restarts too, and this report is on it']]);
+  }, 120_000);
+
+  it('an agent whose first setup failed (FAILED, its volume purged) is looked for only when its volume is there, as the nightly backup does; one reconcile found missing still is (HB-1732 review 2)', async () => {
+    const m = machine();
+    const db = new Database(m.db);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT)');
+    const add = (id: string, ref: string, state: string, reason: string | null = null) => db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?)').run(id, ref, state, reason);
+    add('a1', 'docker://hatchabot-kitchen-1', 'RUNNING');
+    add('a2', 'docker://hatchabot-garden-2', 'STOPPED');
+    add('a3', 'docker://hatchabot-porch-3', 'FAILED', 'Setup failed: the agent did not pass its health check');
+    db.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol');
+    // The record and the current context both default: 1 of 3 failed its first setup, and nothing is wrong.
+    await m.started();
+    const facts = await m.facts();
+    expect(facts.dockerContext).toEqual({ pinned: 'default' });
+    expect(facts.agentVolumes).toEqual({ agents: 2, missing: 0 });
+    expect(contextLines(facts).slice(1).map((l) => [l.level, l.text])).toEqual([['ok', 'Hatchabot\'s service stays on the docker context "default", which has volumes by its 2 agents\' names, across restarts too, and this report is on it']]);
+    // A failed agent's volume that is there counts, as the backup takes it.
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol', 'hatchabot-porch-3-vol');
+    expect((await m.facts()).agentVolumes).toEqual({ agents: 3, missing: 0 });
+    // Marked FAILED by reconcile, its runtime missing (every agent, on the wrong Docker): still looked for.
+    const again = new Database(m.db);
+    again.prepare('UPDATE agents SET state = ?, state_reason = ? WHERE id = ?').run('FAILED', RUNTIME_MISSING_REASON, 'a2');
+    again.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol');
+    const lost = await m.facts();
+    expect(lost.agentVolumes).toEqual({ agents: 2, missing: 1, names: ['hatchabot-garden-2-vol'] });
+    expect(contextLines(lost).slice(1).map((l) => [l.level, l.text])).toEqual([['warn', '1 of this machine\'s 2 agents have no volume on the docker context "default", where Hatchabot\'s service stays across restarts: "hatchabot-garden-2-vol"']]);
+  }, 90_000);
+
+  it('an agent held while the Docker had none of this machine\'s agents is looked for, FAILED or not, and the warning says Hatchabot holds them; with some there, it names the others and says each is held by itself, its Retry refused (HB-1733, HB-1739)', async () => {
+    const m = machine();
+    const db = new Database(m.db);
+    db.exec('CREATE TABLE agents (id TEXT, name TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT); CREATE TABLE agent_holds (agent_id TEXT, kind TEXT, value TEXT)');
+    const add = (id: string, ref: string, state: string, reason: string | null = null) => db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?, ?)').run(id, ref.includes('kitchen') ? 'Kitchen' : 'Garden', ref, state, reason);
+    // Held by reconcile on Docker Desktop: one was RUNNING, one FAILED; both show the hold's words.
+    add('a1', 'docker://hatchabot-kitchen-1', 'STOPPED', 'Held: …');
+    add('a2', 'docker://hatchabot-garden-2', 'FAILED', 'Held: …');
+    for (const id of ['a1', 'a2']) db.prepare('INSERT INTO agent_holds VALUES (?, ?, ?)').run(id, 'docker-elsewhere', '{"was":"RUNNING","at":"2026-12-10T03:00:00.000Z"}');
+    db.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol');
+    m.switchTo('desktop-linux');
+    await m.started();
+    const held = await m.facts();
+    expect(held.agentVolumes).toEqual({ agents: 2, missing: 2 });
+    expect(contextLines(held).slice(1)).toEqual([{ level: 'warn',
+      text: '2 of this machine\'s 2 agents have no volume on the docker context "desktop-linux", where Hatchabot\'s service stays across restarts',
+      fix: 'Their data is on another Docker: docker --context <name> volume ls, for each context docker context ls lists, finds the one with their volumes. Then DOCKER_CONTEXT=<a context that has them> in .env, then restart it (./scripts/restart.sh). Until then Hatchabot holds them: Retry, Start and Rebuild wait, so that no empty volume is made under their names here, and the nightly backup goes to "desktop-linux" too, counts their volumes missing and removes no older set' }]);
+    // One of them there (made by "Rebuild here, empty"): the other is still missing, named, and held by itself.
+    m.volumes('desktop-linux', 'hatchabot-kitchen-1-vol');
+    const some = await m.facts();
+    expect(some.agentVolumes).toEqual({ agents: 2, missing: 1, names: ['Garden'] });
+    const [line] = contextLines(some).slice(1);
+    expect(line?.text).toBe('1 of this machine\'s 2 agents have no volume on the docker context "desktop-linux", where Hatchabot\'s service stays across restarts: "Garden"');
+    expect(line?.fix).toMatch(/Until then Hatchabot holds each of them: its Retry, Start and Rebuild are refused, saying its volume is not on "desktop-linux", as a Retry here would start it empty\. "Rebuild here, empty" on its page is for one whose data is gone on purpose\./);
+    expect(line?.fix).not.toMatch(/a Retry makes an empty volume/);
+  }, 90_000);
+
+  it('names at most eight of the agents whose volumes are missing, then how many more (HB-1739)', () => {
+    const names = ['Kitchen', 'Garden', 'Porch', 'Attic', 'Shed', 'Cellar', 'Pantry', 'Study', 'Hall', 'Loft'];
+    const [line] = dockerContextLines({ pinned: 'default' }, { agents: 12, missing: 10, names });
+    expect(line?.text).toBe('10 of this machine\'s 12 agents have no volume on the docker context "default", where Hatchabot\'s service stays across restarts: "Kitchen", "Garden", "Porch", "Attic", "Shed", "Cellar", "Pantry", "Study" and 2 more');
+  });
+
+  it('an agent whose own failed first setup purged its volume is looked for only when its volume is there, through its Retry too (PROVISIONING, waiting for its bot) (HB-1733 review 1)', async () => {
+    const m = machine();
+    const db = new Database(m.db);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT); CREATE TABLE agent_holds (agent_id TEXT, kind TEXT, value TEXT)');
+    const add = (id: string, ref: string, state: string, reason: string | null = null) => db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?)').run(id, ref, state, reason);
+    add('a1', 'docker://hatchabot-kitchen-1', 'RUNNING');
+    add('a2', 'docker://hatchabot-porch-3', 'PROVISIONING', 'Waiting for its bot token');
+    db.prepare('INSERT INTO agent_holds VALUES (?, ?, ?)').run('a2', 'setup-purged', '2026-12-10T03:00:00.000Z');
+    db.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol');
+    await m.started();
+    expect((await m.facts()).agentVolumes).toEqual({ agents: 1, missing: 0 });
+    // Its volume made (the mark goes at the next sweep): counted, as the backup takes it.
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-porch-3-vol');
+    expect((await m.facts()).agentVolumes).toEqual({ agents: 2, missing: 0 });
+  }, 90_000);
+
+  it('with no record yet, a current context with none of this machine\'s agents is said: the service writes none down there, and holds them; with one of them there, nothing is said (HB-1733)', async () => {
+    const m = machine();
+    const db = new Database(m.db);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT)');
+    const add = (id: string, ref: string, state: string, reason: string | null = null) => db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?)').run(id, ref, state, reason);
+    add('a1', 'docker://hatchabot-kitchen-1', 'RUNNING');
+    add('a2', 'docker://hatchabot-garden-2', 'STOPPED');
+    add('a3', 'docker://hatchabot-porch-3', 'FAILED', 'Setup failed: the agent did not pass its health check');
+    db.close();
+    m.volumes('default', 'hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol');
+    // No start has written a record, and Docker Desktop's context is current.
+    m.switchTo('desktop-linux');
+    const facts = await m.facts();
+    expect(facts.dockerContext).toBeUndefined();
+    expect(facts.agentVolumes).toBeUndefined();
+    expect(facts.contextUnrecorded).toEqual({ agents: 2, current: 'desktop-linux' });
+    expect(doctorReport(facts).filter((l) => /written down/.test(l.text))).toEqual([{ level: 'warn',
+      text: 'None of this machine\'s 2 agents has a volume on the docker context "desktop-linux", the docker CLI\'s current one, where Hatchabot\'s service runs with no docker context written down: its start writes down none while that is so, and Hatchabot holds the agents',
+      fix: 'Their data is on another Docker: docker --context <name> volume ls, for each context docker context ls lists, finds the one with their volumes. Then DOCKER_CONTEXT=<that context> in .env, then restart Hatchabot (./scripts/restart.sh), which writes it down. Until then Retry, Start and Rebuild wait, so that no empty volume is made under their names here. "Rebuild here, empty" on an agent is for one whose data is gone on purpose' }]);
+    // On Docker Engine, which has them: nothing to say.
+    m.switchTo('default');
+    const right = await m.facts();
+    expect(right.contextUnrecorded).toBeUndefined();
+    expect(doctorReport(right).filter((l) => /written down/.test(l.text))).toEqual([]);
+    // DOCKER_CONTEXT in .env names where the service runs: not this case.
+    m.switchTo('desktop-linux');
+    writeFileSync(join(m.work, '.env'), `${readFileSync(join(m.work, '.env'), 'utf8')}DOCKER_CONTEXT=desktop-linux\n`);
+    expect((await m.facts()).contextUnrecorded).toBeUndefined();
+  }, 90_000);
+
+  it('a record\'s context the client does not confirm (a client killed at its time limit) is the one the doctor reports on, as the service is, and it says so (HB-1732 review)', async () => {
+    const m = machine();
+    writeFileSync(contextRecordPath(m.db), 'default\n');
+    m.switchTo('desktop-linux');
+    // The client's named ask fails with words that are not its word that the context is gone.
+    writeFileSync(join(m.bin, 'docker'), readFileSync(join(m.bin, 'docker'), 'utf8').replace("if [ \"$1 $2\" = 'context inspect' ]; then\n", "if [ \"$1 $2\" = 'context inspect' ] && [ $# -ge 5 ]; then echo 'made-up: config.json: resource temporarily unavailable' >&2; exit 1; fi\nif [ \"$1 $2\" = 'context inspect' ]; then\n"));
+    m.clear();
+    const facts = await m.facts();
+    const record = contextRecordPath(m.db);
+    expect(facts.dockerContext).toEqual({ pinned: 'default', current: 'desktop-linux', unchecked: { why: 'made-up: config.json: resource temporarily unavailable', record } });
+    expect(new Set(m.calls().filter((c) => !c.args.startsWith('context ')).map((c) => c.to))).toEqual(new Set(['default']));
+    expect(doctorReport(facts).find((l) => l.text.startsWith('The docker client did not confirm'))).toEqual({ level: 'warn',
+      text: 'The docker client did not confirm the docker context "default" Hatchabot\'s service runs on (made-up: config.json: resource temporarily unavailable): this report is on it all the same, as the service is',
+      fix: 'docker context ls, as the user Hatchabot runs as, says whether the client has it' });
   }, 90_000);
 });
 

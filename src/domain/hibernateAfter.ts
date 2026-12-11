@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 /**
  * How long an idle agent runs before it is put to sleep: read by the sleep
  * sweep and a start, and by the machine settings that show and set the
@@ -5,7 +6,7 @@
  */
 
 /** HATCHABOT_HIBERNATE_AFTER as milliseconds: 90m, 6h, 2d; 0 or unset = off. */
-export function hibernateAfterMs(raw = process.env.HATCHABOT_HIBERNATE_AFTER): number {
+export function hibernateAfterMs(raw = readSetting('HATCHABOT_HIBERNATE_AFTER')): number {
   const m = /^\s*(\d+(?:\.\d+)?)\s*(m|min|h|hr|d)?\s*$/i.exec(raw ?? '');
   if (!m) return 0;
   const n = Number(m[1]);

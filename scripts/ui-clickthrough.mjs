@@ -294,6 +294,16 @@ const runChrome = (args) => new Promise((resolve) => {
   child.on('close', done);
 });
 try {
+  // Only this scenario needs an HTTP origin. Its fixture and the browser
+  // share container loopback, so nothing listens on the machine running CI.
+  const cacheTest = !picked || picked.some(s => s.name === 'consoleLaunchAfterUpgrade');
+  if (cacheTest) {
+    const fixture = join(root, 'scripts', 'fixtures', 'console-upgrade');
+    const cacheRoot = join(work, 'console-cache');
+    cpSync(fixture, cacheRoot, { recursive: true });
+    chmodSync(join(cacheRoot, 'serve.sh'), 0o755);
+    chmodSync(join(cacheRoot, 'check.html'), 0o644);
+  }
   // Real renderer assets, served only from this throwaway fixture. Fonts remain local too.
   const mathAssets = join(work, 'math'), katexAssets = join(root, 'node_modules', 'katex', 'dist');
   mkdirSync(mathAssets, { mode: 0o755 });
@@ -339,7 +349,9 @@ try {
       // runner, and the page reported nothing (also seen 2026-10-09). A page
       // that still runs out names the scenario it was on (data-ui-running).
       dom = await runChrome([
-        'run', '--rm', '--shm-size=1g', '-v', `${work}:/w`, CHROME_IMAGE,
+        'run', '--rm', '--shm-size=1g', '-v', `${work}:/w`,
+        ...(cacheTest && suite === 'T' ? ['--network', 'none', '--entrypoint', '/bin/sh', CHROME_IMAGE, '-ec',
+          'busybox nc -ll -p 18765 -e /w/console-cache/serve.sh & exec "$(command -v chromium-browser || command -v chromium)" "$@"', 'sh'] : [CHROME_IMAGE]),
         '--no-sandbox', '--headless', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars',
         `--window-size=${size}`, '--virtual-time-budget=7200000', '--dump-dom', 'file:///w/page.html?ui=classic',
       ]);

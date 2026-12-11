@@ -8,8 +8,11 @@ import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { AgentState } from '../src/domain/types.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { makeWorld, seedRunningAgent } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
-async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 'absent') {
+/** `absent`: its container is gone, its volume kept; `gone`: both, as on a Docker that has none of this machine's agents (HB-1733). */
+async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 'absent' | 'gone') {
   const store = new Store(new Database(':memory:'));
   store.insertHost({
     id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box',
@@ -22,7 +25,7 @@ async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 
     env: {},
   });
   if (runtimePhase === 'running') await provider.start(runtimeRef);
-  if (runtimePhase === 'absent') await provider.destroy(runtimeRef, { purge: true });
+  if (runtimePhase === 'absent' || runtimePhase === 'gone') await provider.destroy(runtimeRef, { purge: runtimePhase === 'gone' });
 
   store.insertAgent({
     id: 'a1', ownerId: 'o', name: 'A', slug: 'a1', state: 'PROVISIONING',
@@ -64,10 +67,16 @@ describe('boot reconcile', () => {
     expect((await setup('RUNNING', 'stopped')).state).toBe('STOPPED');
   });
 
-  it('fails an agent whose runtime vanished', async () => {
+  it('fails an agent whose container vanished while its volume is there', async () => {
     const agent = await setup('RUNNING', 'absent');
     expect(agent.state).toBe('FAILED');
     expect(agent.stateReason).toMatch(/missing/);
+  });
+
+  it('holds an agent whose container and volume both vanished, the only one here: no Retry that would make an empty volume (HB-1733)', async () => {
+    const agent = await setup('RUNNING', 'gone');
+    expect(agent.state).toBe('STOPPED');
+    expect(agent.stateReason).toMatch(/^Held: .*none of this machine's agents.*DOCKER_CONTEXT=<the context that has them> in \.env.*"Rebuild here, empty"/);
   });
 
   it('completes a PROVISIONING agent whose runtime is actually up', async () => {
@@ -313,7 +322,7 @@ describe('a status from the host an agent left is not judged (#13)', () => {
 
     const channel = { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as any;
     const moved = await moveAgentToHost(
-      { store: w.store, secrets: w.secrets, channel, source: w.provider, target, sleep: async () => {} },
+      { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel, source: w.provider, target, sleep: async () => {} },
       id, 'h2',
     );
     expect(moved.hostId).toBe('h2');

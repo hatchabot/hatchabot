@@ -15,6 +15,9 @@ import { sameEndpoint } from '../src/orchestrator/machines/hosts.js';
 import { dockerNames } from '../src/domain/dockerNames.js';
 import type { Agent, Host } from '../src/domain/types.js';
 import { until } from './helpers/until.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { envSettings } from '../src/config/envCatalog.js';
+import { clearLiveSettings, setLiveSetting } from '../src/config/liveSettings.js';
 
 // Install image's copy, held by the test: nothing is saved or loaded.
 const copies = vi.hoisted(() => ({ calls: [] as string[], opts: [] as Array<Record<string, unknown>>, release: undefined as undefined | ((r: { ok: boolean; error?: string; pulled?: string; differs?: string }) => void) }));
@@ -169,7 +172,7 @@ function world(o: { defaultBase?: string } = {}): World {
   const data = mkdtempSync(join(tmpdir(), 'hb-machines-'));
   dirs.push(data);
   w.svc = createMachines({
-    store, providerFor,
+    store, operations: quietOperations(store), providerFor,
     trace: () => (event) => { w.traced.push(event); },
     disownPauseOnStop: (id) => { w.disowned.push(id); },
     beginRemoval: (id) => { if (w.removing.has(id)) return undefined; w.removing.add(id); return () => { w.removing.delete(id); }; },
@@ -319,7 +322,7 @@ describe('the machines', () => {
     const w = world();
     for (const id of ['a1', 'a2', 'a3']) {
       agent(w, id, { hostId: id === 'a3' ? 'h1' : 'h2', state: 'STOPPED' });
-      const op = beginOperation(w.store, 'adopt-workspace', id, {});
+      const op = beginOperation(quietOperations(w.store), 'adopt-workspace', id, {});
       oweStart(w.store, op.id);
       op.done('Adopted.');
       w.store.setAgentHold(id, 'download-stop', JSON.stringify({ runtimeRef: `mock://${id}` }));
@@ -345,7 +348,7 @@ describe('the machines', () => {
     expect(await w.svc.hosts.remove(host(w, 'h2'))).toEqual({ refused: { error: '1 agent still run on this host — move or delete them first.' } });
     const m = world();
     const mover = agent(m, 'a2', { hostId: 'h1' });
-    const op = beginOperation(m.store, 'move-host', mover.id, { from: 'h1', to: 'h2' });
+    const op = beginOperation(quietOperations(m.store), 'move-host', mover.id, { from: 'h1', to: 'h2' });
     const refused = await m.svc.hosts.remove(host(m, 'h2'));
     expect(refused).toMatchObject({ refused: { operation: op.id, error: expect.stringContaining('Agent a2') } });
     op.done('moved');
@@ -382,6 +385,41 @@ describe('the machines', () => {
     const r = await same.svc.hosts.remove(host(same, 'h2'));
     expect(r).toMatchObject({ ok: true, warning: expect.stringContaining('reports the same Docker as "This machine"') });
     expect(same.machines.h2!.stopped).toEqual([]);
+  });
+
+  it('what is left on a runner is named with HATCHABOT_PREFIX as it is at the removal; unset or empty, hatchabot; spaces kept (HB-1650)', async () => {
+    try {
+      for (const [raw, prefix] of [[undefined, 'hatchabot'], ['house', 'house'], ['', 'hatchabot'], [' house ', ' house ']] as const) {
+        const w = world();
+        w.machines.h2!.reachable = false;
+        // Set while the service runs, after it was made.
+        vi.stubEnv('HATCHABOT_PREFIX', raw);
+        const r = await w.svc.hosts.remove(host(w, 'h2'));
+        expect(r, JSON.stringify(raw)).toMatchObject({ ok: true, warning: expect.stringContaining(`remove the containers and volumes named ${prefix}-embed…`) });
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('the removal takes a missing prefix from the catalogue, and a live one over the inherited one (HB-1650)', async () => {
+    const was = envSettings.prefix.default;
+    const removedWith = async () => {
+      const w = world();
+      w.machines.h2!.reachable = false;
+      const r = await w.svc.hosts.remove(host(w, 'h2'));
+      return 'warning' in r ? r.warning : undefined;
+    };
+    try {
+      vi.stubEnv('HATCHABOT_PREFIX', undefined);
+      envSettings.prefix.default = 'example-default';
+      expect(await removedWith()).toContain('named example-default-embed…');
+      envSettings.prefix.default = was;
+      vi.stubEnv('HATCHABOT_PREFIX', 'inherited');
+      setLiveSetting('HATCHABOT_PREFIX', 'live');
+      expect(await removedWith()).toContain('named live-embed…');
+    } finally {
+      envSettings.prefix.default = was;
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -450,6 +488,37 @@ describe('Install image', () => {
     } finally { if (had === undefined) delete process.env.HATCHABOT_IMAGE; else process.env.HATCHABOT_IMAGE = had; }
   });
 
+  it('copies the fleet\'s default image as the service was made with it: a later HATCHABOT_IMAGE, inherited or live, is not followed (HB-1650)', async () => {
+    /** One copy to the laptop runner, let finish: the image it installed. */
+    const copied = async (w: World) => {
+      copies.calls.length = 0;
+      copies.opts.length = 0;
+      const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
+      await until('the copy to start', () => copies.calls.length > 0);
+      const image = copies.opts[0]?.image;
+      copies.release!({ ok: true });
+      await copy.finished;
+      return image;
+    };
+    try {
+      for (const base of [BASE, 'registry.example.org/house/runtime:2026.9.8']) {
+        clearLiveSettings();
+        vi.stubEnv('HATCHABOT_IMAGE', base);
+        const w = world({ defaultBase: base });
+        expect(await copied(w)).toBe(base);
+        // Changed while the service runs: the next copy still installs what it was made with.
+        vi.stubEnv('HATCHABOT_IMAGE', 'registry.example.org/later/runtime:latest');
+        expect(await copied(w)).toBe(base);
+        setLiveSetting('HATCHABOT_IMAGE', 'registry.example.org/live/runtime:latest');
+        expect(await copied(w)).toBe(base);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      copies.calls.length = 0;
+      copies.opts.length = 0;
+    }
+  });
+
   it('this machine\'s extra packages go with the image, for a runner on another CPU to build them on (HB-1062), and the image pulled is said after a restart (HB-1451)', async () => {
     const w = world();
     w.machines.h1!.tags = [{ tag: BASE, imageId: 'img1', size: '2GB', extraPackages: ['jq', 'ripgrep'] }];
@@ -462,7 +531,7 @@ describe('Install image', () => {
     expect(op.outcome).toBe("Laptop runner pulled the published image registry.example.org/runtime:2026.9.8, with this machine's extra packages (jq, ripgrep) built onto it.");
     // The image pulled is said after a restart too, as the job said it (HB-1451).
     expect(w.svc.installs.status('h2')).toMatchObject({ done: true, ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
-    const restarted = createImageInstalls({ store: w.store, providerFor: () => { throw new Error('nothing is asked'); }, trace: () => () => {} });
+    const restarted = createImageInstalls({ store: w.store, operations: quietOperations(w.store), providerFor: () => { throw new Error('nothing is asked'); }, trace: () => () => {}, defaultBase: BASE });
     expect(restarted.status('h2')).toMatchObject({ done: true, ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
     copies.calls.length = 0;
     copies.opts.length = 0;
@@ -481,7 +550,7 @@ describe('Install image', () => {
     const op = w.store.listMachineOperations(['h2'], 5).find((o) => o.kind === 'install-image')!;
     expect(op.outcome).toBe(`Laptop runner pulled the published image registry.example.org/runtime:2026.9.8, with this machine's extra packages (jq) built onto it. ${said}`);
     // After a restart the job in memory is gone, and the record says it too (HB-1189 review).
-    const restarted = createImageInstalls({ store: w.store, providerFor: () => { throw new Error('nothing is asked'); }, trace: () => () => {} });
+    const restarted = createImageInstalls({ store: w.store, operations: quietOperations(w.store), providerFor: () => { throw new Error('nothing is asked'); }, trace: () => () => {}, defaultBase: BASE });
     expect(restarted.status('h2')).toMatchObject({ done: true, ok: true, differs: said });
     copies.calls.length = 0;
     copies.opts.length = 0;
@@ -702,7 +771,7 @@ describe('the images', () => {
     store.upsertDerivedImage({ name: 'tools', tag: 'hatchabot-runtime:derived-tools', base: BASE, dockerfile: 'RUN true', createdBy: OWNER });
     expect(store.getDerivedImage('tools')!.status).toBe('BUILDING');
     createMachines({
-      store, providerFor: () => { throw new Error('unused'); }, trace: () => () => {}, disownPauseOnStop: () => {},
+      store, operations: quietOperations(store), providerFor: () => { throw new Error('unused'); }, trace: () => () => {}, disownPauseOnStop: () => {},
       beginRemoval: () => () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
       defaultBase: BASE, dataDir: tmpdir(), notify: async () => {}, log: { info: () => {}, error: () => {} },
     });
@@ -887,7 +956,7 @@ describe('the images', () => {
       newBootForTests();
       const inspectImage = async (ref: string) => { if (!ids[ref]) throw new Error('No such image'); return { id: ids[ref], user: 'node', layers: [], labels: {} }; };
       return createMachines({
-        store: w.store, providerFor: () => ({ images: { inspectImage } }) as never, trace: () => () => {}, disownPauseOnStop: () => {},
+        store: w.store, operations: quietOperations(w.store), providerFor: () => ({ images: { inspectImage } }) as never, trace: () => () => {}, disownPauseOnStop: () => {},
         beginRemoval: () => () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
         defaultBase: BASE, dataDir: tmpdir(), notify: async () => {}, log: { info: () => {}, error: () => {} },
       });

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { AIProfile } from '../../domain/types.js';
+import type { AiSourceStore } from '../../store/aiSourceStore.js';
 import type { Store } from '../../store/store.js';
 import { snapshotModels } from '../usage/modelLedger.js';
-import type { Ledger } from './aiSources.js';
+import { usesSource, type Ledger } from './aiSources.js';
 
 /**
  * An AI source's own changes (HB-1621): a source added with its key, its
@@ -38,11 +39,10 @@ export interface SourceChanges {
   /** One place up or down in `ownerId`'s order (a source shared by someone else is moved past, never moved): whether it moved, and the order now. */
   move(ownerId: string, id: string, dir: 'up' | 'down'): { moved: boolean; profiles: string[] };
   /**
-   * The source deleted, then its key. The row goes in the same tick as the
-   * call (before anything is awaited), so a caller that checked "in use" and
-   * the holds in that tick deletes nothing a switch has taken since (HB-0570).
+   * Delete an unused source, then its key. Returns false if it disappeared,
+   * changed owners or gained an agent after the route authorized deletion.
    */
-  remove(profile: AIProfile): Promise<void>;
+  remove(profile: AIProfile): Promise<boolean>;
 }
 
 /** What a new source is, as its route worked it out. */
@@ -65,9 +65,11 @@ export interface SourceEdit {
 }
 
 export interface SourceChangesDeps {
-  store: Store;
+  store: Pick<Store, 'transact' | 'afterCommit' | 'getAgent' | 'getAIProfile' | 'listAllActiveAgents' | 'clearStaleAgentModels' | 'listAIProfiles' | 'listAllAIProfiles'>
+    & { aiSources: Pick<AiSourceStore, 'insertAIProfile' | 'setAIProfileShared' | 'setAIProfileMgmtLlm'
+      | 'setAIProfileDefault' | 'moveAIProfile' | 'setAIProfileModel' | 'deleteAIProfile' | 'setAIProfileModels'> };
   /** The secret store, for a source's key: kept under `ai-profile/<id>`, and deleted with the source. */
-  keys: { put(ref: string, value: string): Promise<void>; delete(ref: string): Promise<void> };
+  keys: { putSync?(ref: string, value: string): void; put(ref: string, value: string): Promise<void>; delete(ref: string): Promise<void> };
   /** A source's menu to the agents on it now, where their runtime runs the model the source gives them (HB-0668). */
   pushModelList: (profileId: string) => Promise<void>;
 }
@@ -78,7 +80,6 @@ export function createSourceChanges(deps: SourceChangesDeps): SourceChanges {
     add: async (ownerId, s, key) => {
       const id = randomUUID();
       const secretRef = key !== undefined ? `ai-profile/${id}` : undefined;
-      if (secretRef) await keys.put(secretRef, key!);
       const profile: AIProfile = {
         id,
         ownerId,
@@ -91,28 +92,32 @@ export function createSourceChanges(deps: SourceChangesDeps): SourceChanges {
         secretRef,
         createdAt: new Date().toISOString(),
       };
-      store.insertAIProfile(profile);
+      const insert = () => store.aiSources.insertAIProfile(profile);
+      if (secretRef && key !== undefined && keys.putSync) {
+        const put = keys.putSync.bind(keys);
+        store.transact(() => {
+          put(secretRef, key);
+          insert();
+        }, 'immediate');
+      } else {
+        if (secretRef && key !== undefined) await keys.put(secretRef, key);
+        insert();
+      }
       return profile;
     },
-    edit: (profile, change, ownerId, ledger) => {
+    edit: (profile, change, ownerId, ledger) => store.transact(() => {
       // `models` given (an empty list included) replaces the list.
       const modelsSent = change.models !== undefined;
       // A new default (or a menu that drops a pin) moves every agent that
       // follows it, any account's: each such change goes in the ledger.
       const followers = (change.model !== undefined || modelsSent)
         ? snapshotModels(store, store.listAllActiveAgents().filter((a) => a.aiProfileId === profile.id).map((a) => a.id)) : undefined;
-      if (change.model !== undefined) store.setAIProfileModel(profile.id, change.model);
-      if (modelsSent) store.setAIProfileModels(profile.id, change.models);
+      if (change.model !== undefined) store.aiSources.setAIProfileModel(profile.id, change.model);
+      if (modelsSent) store.aiSources.setAIProfileModels(profile.id, change.models);
       if (followers) ledger('source-default', followers);
-      if (change.shared !== undefined) store.setAIProfileShared(profile.id, change.shared);
-      if (change.mgmtLlm !== undefined) {
-        if (change.mgmtLlm) store.setAIProfileMgmtLlm(ownerId, profile.id);
-        else if (profile.mgmtLlm) store.setAIProfileMgmtLlm(ownerId, null);
-      }
-      if (change.defaultSource !== undefined) {
-        if (change.defaultSource) store.setAIProfileDefault(profile.id);
-        else if (profile.defaultSource) store.setAIProfileDefault(null);
-      }
+      if (change.shared !== undefined) store.aiSources.setAIProfileShared(profile.id, change.shared);
+      if (change.mgmtLlm !== undefined) store.aiSources.setAIProfileMgmtLlm(ownerId, profile.id, change.mgmtLlm);
+      if (change.defaultSource !== undefined) store.aiSources.setAIProfileDefault(profile.id, change.defaultSource);
       // Editing the model or its switchable list can orphan a per-agent pin.
       // effectiveModel already refuses to run a stale pin; also clear it from
       // stored state so the app doesn't misreport what an agent runs.
@@ -124,16 +129,33 @@ export function createSourceChanges(deps: SourceChangesDeps): SourceChanges {
         store.clearStaleAgentModels(fresh.id, [fresh.model, ...(fresh.models ?? [])], ownerId);
       }
       // Off the request: one config write per agent, one agent at a time.
-      if (modelsSent) void deps.pushModelList(profile.id).catch(() => undefined);
+      if (modelsSent) store.afterCommit(() => { void deps.pushModelList(profile.id).catch(() => undefined); });
       return store.getAIProfile(profile.id)!;
-    },
+    }, 'immediate'),
     move: (ownerId, id, dir) => {
-      const moved = store.moveAIProfile(ownerId, id, dir);
+      const moved = store.aiSources.moveAIProfile(ownerId, id, dir);
       return { moved, profiles: store.listAIProfiles(ownerId).map((p) => p.id) };
     },
     remove: async (profile) => {
-      store.deleteAIProfile(profile.id);
-      if (profile.secretRef) await keys.delete(profile.secretRef).catch(() => {});
+      let cleanup: Promise<void> | undefined;
+      const removed = store.transact(() => {
+        if (store.listAllActiveAgents().some(agent => usesSource(agent, profile.id))) return false;
+        const current = store.getAIProfile(profile.id);
+        if (!current || current.ownerId !== profile.ownerId) return false;
+        const ref = current.secretRef;
+        store.aiSources.deleteAIProfile(profile.id);
+        if (ref) store.afterCommit(() => {
+          // A rolled-back deletion keeps its key. Older profiles can share a reference.
+          store.transact(() => {
+            if (!store.listAllAIProfiles().some(p => p.secretRef === ref)) {
+              cleanup = keys.delete(ref).catch(() => {}); // the boot sweep retries local keys
+            }
+          }, 'immediate');
+        });
+        return true;
+      }, 'immediate');
+      await cleanup;
+      return removed;
     },
   };
 }

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { LocalAccount } from '../../domain/types.js';
+import type { AccountStore } from '../../store/accountStore.js';
 import type { Store } from '../../store/store.js';
 
 /**
@@ -10,8 +11,7 @@ import type { Store } from '../../store/store.js';
  * the answer; each change of an account is an operation here, in the one
  * step that a check made before it needs (a compare-and-swap, a transaction).
  *
- * Built once by the sign-in (`registerAuth`, src/api/signIn/auth.ts), as part
- * of its accounts service (signInChanges.ts). No state and no timer. Nothing here
+ * Built once by `createSignIn` (signInChanges.ts) for the sign-in routes. No state and no timer. Nothing here
  * knows about HTTP.
  */
 export interface LocalAccounts {
@@ -77,13 +77,16 @@ const CLAIM_TTL_MS = 48 * 60 * 60 * 1000;
 /** How long the password chooser a sign-in link opens stays good. */
 const LINK_CLAIM_TTL_MS = 15 * 60_000;
 
-type LocalAccountsStore = Pick<Store,
-  'transact' | 'countLocalAccounts' | 'insertLocalAccount' | 'adoptLocalOwnerData' | 'recordAccount' | 'setLocalAccountRecovery'
-  | 'setLocalAccountClaim' | 'claimLocalAccount' | 'recoverLocalAccount' | 'setLocalAccountPassword' | 'deleteLocalAccount'
-  | 'listCliTokens' | 'revokeCliToken'>;
+type LocalAccountsStore = Pick<AccountStore,
+  'countLocalAccounts' | 'insertLocalAccount' | 'recordAccount' | 'setLocalAccountRecovery'
+  | 'setLocalAccountClaim' | 'claimLocalAccount' | 'recoverLocalAccount' | 'setLocalAccountPassword' | 'deleteLocalAccount'>;
 
-export function createLocalAccounts(deps: { store: LocalAccountsStore; warn: (detail: object, msg: string) => void }): LocalAccounts {
-  const { store } = deps;
+export function createLocalAccounts(deps: {
+  store: LocalAccountsStore;
+  support: Pick<Store, 'transact' | 'adoptLocalOwnerData' | 'listCliTokens' | 'revokeCliToken'>;
+  warn: (detail: object, msg: string) => void;
+}): LocalAccounts {
+  const { store, support } = deps;
   /**
    * A password changed or recovered takes the account's command-line tokens
    * with it: a 90-day token minted from a borrowed session outlived every
@@ -93,9 +96,9 @@ export function createLocalAccounts(deps: { store: LocalAccountsStore; warn: (de
    */
   const revokeCliTokensOf = (id: string): number => {
     let n = 0;
-    for (const t of store.listCliTokens(id)) {
+    for (const t of support.listCliTokens(id)) {
       if (t.scope === 'rehost') continue;
-      if (store.revokeCliToken(id, t.id)) n++;
+      if (support.revokeCliToken(id, t.id)) n++;
     }
     if (n) deps.warn({ account: id, revoked: n }, 'account.cli_tokens_revoked');
     return n;
@@ -104,7 +107,7 @@ export function createLocalAccounts(deps: { store: LocalAccountsStore; warn: (de
   return {
     createFirst: (a, recovery) => {
       const id = `acct-${randomUUID()}`;
-      const adopted = store.transact((): number | undefined => {
+      const adopted = support.transact((): number | undefined => {
         if (store.countLocalAccounts() > 0) return undefined;
         store.insertLocalAccount({
           id,
@@ -118,7 +121,7 @@ export function createLocalAccounts(deps: { store: LocalAccountsStore; warn: (de
         });
         // An install that ran in password mode has rows under the local owner;
         // account #1 adopts them, exactly as the first identity sign-in does.
-        const rows = store.adoptLocalOwnerData(id);
+        const rows = support.adoptLocalOwnerData(id);
         store.recordAccount(id, a.username.includes('@') ? a.username : undefined);
         store.setLocalAccountRecovery(id, recovery.hash, recovery.salt);
         return rows;

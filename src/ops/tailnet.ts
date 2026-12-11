@@ -1,6 +1,8 @@
+import { serviceEnvironment } from '../config/liveSettings.js';
+import { FUNNEL_PORTS, switchErrorCode } from './publicIntent.js';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
+import { multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
 
 /**
  * Is this machine on a tailnet, and is Hatchabot already served over HTTPS on
@@ -72,7 +74,7 @@ const APP_BUNDLES = [
 
 function run(bin: string, args: string[], timeoutMs = 4000): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout) =>
+    execFile(bin, args, { env: serviceEnvironment(), timeout: timeoutMs, encoding: 'utf8' }, (err, stdout) =>
       resolve(err ? undefined : String(stdout).trim()));
   });
 }
@@ -112,7 +114,7 @@ export async function enableServe(port: number): Promise<{ ok: boolean; error?: 
   if (!bin) return { ok: false, error: 'The tailscale command is not on this machine.' };
   const out = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
     // 127.0.0.1, not localhost: the proxy's listener is on IPv4 loopback only (src/api/proxyListener.ts).
-    execFile(bin, ['serve', '--bg', `http://127.0.0.1:${port}`], { timeout: 20_000, encoding: 'utf8' },
+    execFile(bin, ['serve', '--bg', `http://127.0.0.1:${port}`], { env: serviceEnvironment(), timeout: 20_000, encoding: 'utf8' },
       (err, stdout, stderr) => resolve(err
         ? { ok: false, error: (String(stderr || stdout || err.message).trim().split('\n').slice(0, 4).join(' ').slice(0, 400)) }
         : { ok: true }));
@@ -181,7 +183,7 @@ export async function writeEnvVar(
   value: string,
   replaceable: (current: string) => boolean,
   comment?: string,
-): Promise<{ ok: boolean; replaced?: boolean; error?: string }> {
+): Promise<{ ok: boolean; replaced?: boolean; error?: string; code?: string }> {
   return withEnvFileLock(envPath, () => writeEnvVarNow(envPath, key, value, replaceable, comment));
 }
 
@@ -191,11 +193,13 @@ async function writeEnvVarNow(
   value: string,
   replaceable: (current: string) => boolean,
   comment?: string,
-): Promise<{ ok: boolean; replaced?: boolean; error?: string }> {
+): Promise<{ ok: boolean; replaced?: boolean; error?: string; code?: string }> {
   const { readFile, stat } = await import('node:fs/promises');
   let body: string;
   try { body = await readFile(envPath, 'utf8'); }
   catch { return { ok: false, error: `No .env at ${envPath}` }; }
+  const refusal = settingsEditError(body, [key]);
+  if (refusal) return refusal;
   const line = `${key}=${value}`;
   const re = new RegExp(`^\\s*#?\\s*${key}\\s*=\\s*(.*)$`);
   let lines = body.split('\n');
@@ -243,9 +247,10 @@ export async function writePublicUrl(
 // ---- Tailscale Funnel: "Reach it from anywhere" (docs/public-access.md) -----
 
 /** Run one tailscale command and keep everything it said: Funnel's refusals carry the link that fixes them. */
-function runFull(bin: string, args: string[], timeoutMs = 20_000): Promise<{ ok: boolean; out: string }> {
+export const FUNNEL_COMMAND_TIMEOUT_MS = 20_000;
+function runFull(bin: string, args: string[], timeoutMs = FUNNEL_COMMAND_TIMEOUT_MS): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) =>
+    execFile(bin, args, { env: serviceEnvironment(), timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) =>
       resolve({ ok: !err, out: `${String(stdout ?? '')}\n${String(stderr ?? '')}`.trim() }));
   });
 }
@@ -258,7 +263,7 @@ export interface FunnelPreflight {
   missing: FunnelMissing[];
 }
 
-const FUNNEL_PORTS = [443, 8443, 10000];
+
 const FUNNEL_DOC = 'https://tailscale.com/kb/1223/funnel';
 
 /**
@@ -362,8 +367,12 @@ export interface FunnelResult { ok: boolean; error?: string; link?: string; url?
  * it only if that port, and no other, is what the internet reaches, and it
  * lands on the public listener. `tailscale serve` on 443 (the private tailnet
  * address) is a separate entry and is left alone.
+ *
+ * `beforeChange` runs once every check here has passed, just before the
+ * command: a refusal before it changed nothing, so the caller's cleanup
+ * leaves Funnel alone (HB-1707). If it throws, nothing is run.
  */
-export async function funnelOn(localPort: number, funnelPort: number, privatePort: number, proxyPort?: number): Promise<FunnelResult> {
+export async function funnelOn(localPort: number, funnelPort: number, privatePort: number, proxyPort?: number, beforeChange?: () => void): Promise<FunnelResult> {
   if (!FUNNEL_PORTS.includes(funnelPort)) return { ok: false, error: `Funnel listens on ${FUNNEL_PORTS.join(', ')} only.` };
   const command = `tailscale funnel --bg --https=${funnelPort} http://127.0.0.1:${localPort}`;
   if (changesRefusedInTests()) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command };
@@ -377,6 +386,7 @@ export async function funnelOn(localPort: number, funnelPort: number, privatePor
     const to = targetsPort(stray, privatePort) ? privatePort : proxyPort;
     return { ok: false, command, error: `Funnel already publishes ${stray.hostPort} to the private port ${to}. Turn that off first (tailscale funnel --https=${stray.port} off): internet traffic there is treated as this machine.` };
   }
+  beforeChange?.();
   const run1 = await runFull(bin, ['funnel', '--bg', `--https=${funnelPort}`, `http://127.0.0.1:${localPort}`]);
   if (!run1.ok) {
     return { ok: false, command, error: run1.out.split('\n').slice(0, 6).join(' ').slice(0, 500) || 'tailscale funnel failed.', link: /https:\/\/\S+/.exec(run1.out)?.[0] };
@@ -385,23 +395,27 @@ export async function funnelOn(localPort: number, funnelPort: number, privatePor
   const mine = after.entries.find((e) => e.port === funnelPort);
   const wrong = after.entries.find(onPrivate);
   if (!after.readable || !mine || !targetsPort(mine, localPort) || wrong) {
-    // Not what was asked for: take it back rather than leave something half-published.
-    await runFull(bin, ['funnel', `--https=${funnelPort}`, 'off']);
-    return { ok: false, command, error: !after.readable ? 'Funnel was turned on but its configuration could not be read back, so it was turned off again.' : 'Funnel did not end up pointing at the public listener, so it was turned off again.' };
+    // The caller first stops admission, then uses funnelOff to take the switch back.
+    return { ok: false, command, error: 'Verify Funnel (EIO)' };
   }
   const host = mine.hostPort.replace(/:\d+$/, '');
   return { ok: true, command, url: `https://${host}${funnelPort === 443 ? '' : `:${funnelPort}`}` };
 }
 
-/** Take the public address down, and confirm from Tailscale's own configuration that nothing reaches the public listener any more. */
-export async function funnelOff(localPort: number, funnelPort: number): Promise<FunnelResult> {
+/**
+ * Take the public address down, and confirm from Tailscale's own configuration that nothing reaches the public listener any more.
+ * `onlyTargeting`: for a target never handed to Funnel (HB-1707), turn off and verify only the ports whose
+ * entry lands on the public listener, never another service's entry at `funnelPort` that points elsewhere.
+ */
+export async function funnelOff(localPort: number, funnelPort: number, { onlyTargeting = false }: { onlyTargeting?: boolean } = {}): Promise<FunnelResult> {
+  const retry = 'hatchabot reach off';
   const command = `tailscale funnel --https=${funnelPort} off`;
-  if (changesRefusedInTests()) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command };
+  if (changesRefusedInTests()) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command: retry };
   const bin = await firstBin();
-  if (!bin) return { ok: false, error: 'The tailscale command is not on this machine.', command };
+  if (!bin) return { ok: false, error: 'The tailscale command is not on this machine.', command: retry };
   const before = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
   // Every published port that lands on the public listener, whichever port it was made on.
-  const ports = new Set<number>([funnelPort, ...before.entries.filter((e) => targetsPort(e, localPort)).map((e) => e.port)]);
+  const ports = new Set<number>([...(onlyTargeting ? [] : [funnelPort]), ...before.entries.filter((e) => targetsPort(e, localPort)).map((e) => e.port)]);
   let lastErr = '';
   for (const p of ports) {
     if (before.readable && !before.entries.some((e) => e.port === p)) continue; // nothing there to turn off
@@ -409,9 +423,12 @@ export async function funnelOff(localPort: number, funnelPort: number): Promise<
     if (!r.ok) lastErr = r.out.split('\n').slice(0, 4).join(' ').slice(0, 400);
   }
   const after = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
-  const left = after.entries.find((e) => e.port === funnelPort || targetsPort(e, localPort));
-  if (!after.readable) return { ok: false, command, error: lastErr || 'Funnel\'s configuration could not be read back.' };
-  if (left) return { ok: false, command, error: lastErr || `Funnel still publishes ${left.hostPort}.` };
+  const left = after.entries.filter((e) => (!onlyTargeting && e.port === funnelPort) || targetsPort(e, localPort));
+  if (!after.readable) return { ok: false, command: retry, error: lastErr || 'Funnel\'s configuration could not be read back.' };
+  if (left.length) {
+    const known = left.every(e => e.port === funnelPort);
+    return { ok: false, command: known ? command : retry, error: lastErr || 'Funnel removal is incomplete.' };
+  }
   return { ok: true, command };
 }
 
@@ -578,14 +595,44 @@ export async function repointServe(mainPort: number, listener: ProxyListenerStat
   return { moved, left: serveLeftOnMainPort(after.handlers, mainPort, proxyPort), ...(error ? { error } : {}) };
 }
 
+/** An export is one shell command. Deleting its line is safe only when the
+ * setting being edited is its sole assignment. Ignore quoted/escaped spaces
+ * in values and words after a shell comment. */
+function sharedExport(line: string, keys: string[]): boolean {
+  if (!/^[ \t]*export[ \t]/.test(line)) return false;
+  const words = line.match(/(?:\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"|[^ \t'"\\])+/g) ?? [];
+  let count = 0, targeted = false;
+  for (const word of words) {
+    if (word.startsWith('#')) break;
+    const equals = word.indexOf('=');
+    if (equals < 0) continue;
+    // Bash also accepts export "NAME=value" and quoted pieces of the name.
+    const name = word.slice(0, equals).replace(/['"\\]/g, '').replace(/\+$/, '');
+    count++;
+    if (keys.includes(name)) targeted = true;
+  }
+  return targeted && count > 1;
+}
+
+function settingsEditError(body: string, keys: string[]) {
+  const refuse = (error: string) => ({ ok: false, code: 'ENOTSUP', error });
+  if (/\r(?!\n)/.test(body)) return refuse('The settings file contains a bare carriage return. Use LF or CRLF line endings before saving.');
+
+  const span = multilineSetting(body);
+  if (span) return refuse(`Cannot edit settings while ${span.name} spans multiple lines. Put its value on one line first.`);
+  if (body.split(/\r?\n/).some(line => sharedExport(line, keys))) return refuse('An export sets multiple assignments on one line. Put each assignment on its own line before saving.');
+}
+
 /** Take a setting out of force in .env: its live lines become comments (the file's next tidy lists it with its default). */
-export function unsetEnvVar(envPath: string, key: string): Promise<{ ok: boolean; error?: string }> {
+export function unsetEnvVar(envPath: string, ...keys: string[]): Promise<{ ok: boolean; error?: string; code?: string }> {
   return withEnvFileLock(envPath, async () => {
     const { readFile, stat } = await import('node:fs/promises');
     let body: string;
     try { body = await readFile(envPath, 'utf8'); }
-    catch { return { ok: false, error: `No .env at ${envPath}` }; }
-    const re = new RegExp(`^\\s*${key}\\s*=`);
+    catch (err) { return { ok: false, error: 'Could not read the settings', code: switchErrorCode(err) }; }
+    const refusal = settingsEditError(body, keys);
+    if (refusal) return refusal;
+    const re = new RegExp(`^\\s*(?:export\\s+)?(?:${keys.join('|')})\\s*=`);
     const lines = body.split('\n').map((l) => (re.test(l) ? `# ${l.trim()}` : l));
     const mode = await stat(envPath).then((st) => st.mode & 0o777).catch(() => 0o600);
     await replaceEnvFile(envPath, lines.join('\n'), mode);

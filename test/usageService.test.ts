@@ -11,6 +11,7 @@ import { createUsageAndBudgets, type UsageAndBudgetsDeps } from '../src/orchestr
 import { NO_CHAT_NOTE } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { cappedModelOf } from '../src/orchestrator/memory/compaction.js';
 import { fakeUsage } from './helpers/usageFake.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 // The context cap's write, held by the test: what each call answers, and who was asked.
 const caps = { calls: [] as string[], answer: 'applied' as CapOutcome };
@@ -117,6 +118,23 @@ describe('the usage pass', () => {
     expect(reading.calls).toBe(2);
   });
 
+  it('the sampler delivers a measured spike to the agent owner and records the delivery', async () => {
+    const now = Date.parse('2026-10-02T12:00:00Z');
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    const tell = vi.fn<UsageAndBudgetsDeps['tell']>().mockResolvedValue(true);
+    const w = world({ tell });
+    const agent = w.agent('a1', 'Garden Notes');
+    w.store.addTokenSample(agent.id, 'key', iso(now - 2 * HOUR), 100);
+    w.store.addTokenSample(agent.id, 'key', iso(now - HOUR), 150_000_100);
+
+    await w.svc.sampler.sample();
+
+    expect(tell).toHaveBeenCalledWith(OWNER, expect.objectContaining({ id: agent.id }), expect.stringContaining('150M tokens'));
+    expect(w.store.usageAlertsSince(iso(now - HOUR), { ownerId: OWNER })).toMatchObject([
+      { agentId: agent.id, tokens: 150_000_000, told: true },
+    ]);
+  });
+
   it('a pass that fails is logged, never thrown, and the next can start', async () => {
     const w = world();
     const failing = Promise.reject(new Error('SQLITE_FULL: database or disk is full'));
@@ -194,7 +212,7 @@ describe('the budget pass', () => {
     const now = Date.now();
     w.store.setModelProfile('a1', spent(now, 30), iso(now));
     recordCostDays(w.store, machineTz(), now);
-    const r = await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause', why: 'too much this month' }, undefined, fromApp);
+    const r = await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause', why: 'too much this month' }, fromApp);
     expect(w.machine.stops).toEqual(['mock://a1']);
     expect(w.store.getAgent('a1')!.state).toBe('STOPPED');
     expect(w.store.getBudgetPause('a1', monthKey(now, machineTz()))?.kind).toBe('pause');
@@ -208,12 +226,12 @@ describe('the budget pass', () => {
     const w = world();
     const a = w.agent('a1', 'Garden Notes');
     const now = Date.now();
-    const op = beginOperation(w.store, 'adopt-workspace', 'a1', { from: '/made/up/workspace', wasRunning: true });
+    const op = beginOperation(quietOperations(w.store), 'adopt-workspace', 'a1', { from: '/made/up/workspace', wasRunning: true });
     oweStart(w.store, op.id);
     op.done('Adopted the workspace again.');
     w.store.setModelProfile('a1', spent(now, 30), iso(now));
     recordCostDays(w.store, machineTz(), now);
-    await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause' }, undefined, fromApp);
+    await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause' }, fromApp);
     expect(w.store.getAgent('a1')!.state).toBe('STOPPED');
     const after = w.store.getOperation(op.id)!;
     expect(startOwedIn(after)).toBeUndefined();
@@ -242,11 +260,11 @@ describe('the budget pass', () => {
     const now = Date.now();
     w.store.setModelProfile('a1', spent(now, 30), iso(now));
     recordCostDays(w.store, machineTz(), now);
-    await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause' }, undefined, fromApp);
+    await w.svc.budgets.setAgentBudget(a, { usd: 25, atLimit: 'pause' }, fromApp);
     w.svc.budgets.disownPauseOnStop('a1');
     expect(w.traced.map((t) => t.event)).toContain('budget.pause_disowned');
     // Raised: an owned pause would be ended and the agent started; this one is the person's.
-    await w.svc.budgets.setAgentBudget(w.store.getAgent('a1')!, { usd: 500, atLimit: 'pause' }, w.store.getBudget('a1'), fromApp);
+    await w.svc.budgets.setAgentBudget(w.store.getAgent('a1')!, { usd: 500, atLimit: 'pause' }, fromApp);
     expect(w.store.getAgent('a1')!.state).toBe('STOPPED');
   });
 

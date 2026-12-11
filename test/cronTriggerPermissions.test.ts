@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 describe('event-trigger permissions reach the runtime (HB-0690)', () => {
   afterEach(() => { vi.unstubAllEnvs(); });
@@ -125,7 +127,7 @@ describe('event-trigger permissions reach the runtime (HB-0690)', () => {
     try {
       const changing = Promise.resolve(w.f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: as(), payload: { cronTriggers: false, memoryCap: '4g' } }));
       await capReached;
-      rebuilding = rebuildAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, 'a1');
+      rebuilding = rebuildAgent({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, 'a1');
       await buildReached;
       releaseCap();
       const res = await changing;

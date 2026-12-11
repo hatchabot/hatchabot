@@ -1192,8 +1192,12 @@ async function del(id, name) {
   const a = agents.find(x => x.id === id);
   // A copy downloaded while it stood stopped may be answering elsewhere: its bot is not parked then.
   const copyElsewhere = !!a?.exportedAt && a.state !== 'RUNNING';
+  // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): its container may still run on the other one.
+  const heldElsewhere = !!a?.dockerHold;
   const botNote = a?.botUsername
-    ? copyElsewhere
+    ? heldElsewhere
+      ? `\n\nIts container may still run on the other Docker, so its Telegram bot @${a.botUsername} is NOT parked for reuse here — that container may still answer on it. Stop it there first (docker --context <it> stop <its container>).`
+      : copyElsewhere
       ? `\n\nA copy of it was downloaded, so its Telegram bot @${a.botUsername} is NOT parked for reuse here — the copy may be talking on it. (Settings → Messaging → Telegram → Add to pool parks it by hand if you want that.)`
       : `\n\nIts Telegram bot @${a.botUsername} is kept in the Bot pool for the next agent (remove it there if you don't want that). "Delete chat" on it in Telegram clears your old conversation view.`
     : '';
@@ -1207,7 +1211,8 @@ async function del(id, name) {
   // on purpose.
   try {
     await api(`/v1/agents/${id}`, { method: 'DELETE' });
-    if (a?.botUsername) toast(copyElsewhere ? `Deleted. Bot @${a.botUsername} was left to the downloaded copy, not parked.` : `Deleted. Bot @${a.botUsername} is parked in the Bot pool, ready for the next agent.`, 8000);
+    if (a?.botUsername) toast(heldElsewhere ? `Deleted. Bot @${a.botUsername} was not parked: its container may still answer on it from the other Docker.`
+      : copyElsewhere ? `Deleted. Bot @${a.botUsername} was left to the downloaded copy, not parked.` : `Deleted. Bot @${a.botUsername} is parked in the Bot pool, ready for the next agent.`, 8000);
     await refresh(false);
   }
   catch (e) { toast(e.message); }

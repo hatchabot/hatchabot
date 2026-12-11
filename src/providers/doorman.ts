@@ -79,7 +79,7 @@ export function doormanScript(): string {
  * always reached at Docker's host alias, which every platform maps to this
  * machine — so the door has to bind the address that alias points at (the
  * bridge gateway on Linux, the host's loopback on Docker Desktop). See
- * `ensureOpsServer`, which binds them in that order.
+ * the ops listener's `open` (src/ops/opsServer.ts `createOpsListener`), which binds them in that order.
  */
 export function doormanRoutes(opts: { opsPort: number; agentContainer: string; embedPort?: number }): DoormanRoute[] {
   return [

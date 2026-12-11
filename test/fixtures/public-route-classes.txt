@@ -50,6 +50,8 @@ signed-in DELETE /v1/agents/:id/browser/logins
 signed-in DELETE /v1/agents/:id/browser/panel/:panel
 signed-in DELETE /v1/agents/:id/channels/:kind
 signed-in DELETE /v1/agents/:id/connections/:email
+signed-in DELETE /v1/agents/:id/console-ui
+signed-in DELETE /v1/agents/:id/console-ui/*
 signed-in DELETE /v1/agents/:id/context-reset
 signed-in DELETE /v1/agents/:id/crons/:jobId
 signed-in DELETE /v1/agents/:id/members/:userId
@@ -76,6 +78,9 @@ signed-in GET /v1/agents/:id/browser/panel/:panel/stream
 signed-in GET /v1/agents/:id/channels
 signed-in GET /v1/agents/:id/chat
 signed-in GET /v1/agents/:id/connections
+signed-in GET /v1/agents/:id/console-ui
+signed-in GET /v1/agents/:id/console-ui/*
+signed-in GET /v1/agents/:id/console-ui/__hatchabot/guest-view.js
 signed-in GET /v1/agents/:id/console/access
 signed-in GET /v1/agents/:id/console/pending
 signed-in GET /v1/agents/:id/crons
@@ -106,7 +111,6 @@ signed-in GET /v1/agents/:id/snapshots/:snapId
 signed-in GET /v1/agents/:id/transcript
 signed-in GET /v1/agents/:id/ui
 signed-in GET /v1/agents/:id/ui/*
-signed-in GET /v1/agents/:id/ui/__hatchabot/guest-view.js
 signed-in GET /v1/agents/:id/usage
 signed-in GET /v1/agents/:id/voice
 signed-in GET /v1/agents/:id/web-chat/people
@@ -179,10 +183,14 @@ signed-in GET /v1/usage/spend
 signed-in GET /v1/users
 signed-in GET /v1/web-search
 signed-in GET /v1/web-search/usage
+signed-in OPTIONS /v1/agents/:id/console-ui
+signed-in OPTIONS /v1/agents/:id/console-ui/*
 signed-in OPTIONS /v1/agents/:id/ui
 signed-in OPTIONS /v1/agents/:id/ui/*
 signed-in PATCH /v1/account/prefs
 signed-in PATCH /v1/agents/:id
+signed-in PATCH /v1/agents/:id/console-ui
+signed-in PATCH /v1/agents/:id/console-ui/*
 signed-in PATCH /v1/agents/:id/crons/:jobId
 signed-in PATCH /v1/agents/:id/ui
 signed-in PATCH /v1/agents/:id/ui/*
@@ -205,6 +213,8 @@ signed-in POST /v1/agents/:id/clone
 signed-in POST /v1/agents/:id/compact
 signed-in POST /v1/agents/:id/connections/:email/test
 signed-in POST /v1/agents/:id/connections/detach
+signed-in POST /v1/agents/:id/console-ui
+signed-in POST /v1/agents/:id/console-ui/*
 signed-in POST /v1/agents/:id/console/approve
 signed-in POST /v1/agents/:id/crons
 signed-in POST /v1/agents/:id/crons/:jobId/run
@@ -222,6 +232,7 @@ signed-in POST /v1/agents/:id/pairing/deny
 signed-in POST /v1/agents/:id/proposals/:pid/resolve
 signed-in POST /v1/agents/:id/provision
 signed-in POST /v1/agents/:id/rebuild
+signed-in POST /v1/agents/:id/rebuild-empty
 signed-in POST /v1/agents/:id/recover-context
 signed-in POST /v1/agents/:id/resources/clear
 signed-in POST /v1/agents/:id/search-test
@@ -252,6 +263,8 @@ signed-in POST /v1/usage/alerts/dismiss
 signed-in POST /v1/web-search/check
 signed-in PUT /v1/agent-classes/:id
 signed-in PUT /v1/agents/:id/budget
+signed-in PUT /v1/agents/:id/console-ui
+signed-in PUT /v1/agents/:id/console-ui/*
 signed-in PUT /v1/agents/:id/context-cap
 signed-in PUT /v1/agents/:id/files/:name
 signed-in PUT /v1/agents/:id/params
@@ -262,8 +275,12 @@ signed-in PUT /v1/agents/:id/spend-alert
 signed-in PUT /v1/agents/:id/ui
 signed-in PUT /v1/agents/:id/ui/*
 signed-in PUT /v1/operator-profile
+signed-in QUERY /v1/agents/:id/console-ui
+signed-in QUERY /v1/agents/:id/console-ui/*
 signed-in QUERY /v1/agents/:id/ui
 signed-in QUERY /v1/agents/:id/ui/*
+signed-in TRACE /v1/agents/:id/console-ui
+signed-in TRACE /v1/agents/:id/console-ui/*
 signed-in TRACE /v1/agents/:id/ui
 signed-in TRACE /v1/agents/:id/ui/*
 step-up DELETE /v1/agents/:id

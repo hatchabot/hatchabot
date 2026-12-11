@@ -7,7 +7,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { _resetLoginThrottle, registerAuth } from '../src/api/signIn/auth.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
 import { principalOf } from '../src/api/principal.js';
 import { requestLogSerializer } from '../src/api/requestLog.js';
@@ -75,7 +76,7 @@ async function accountsApp(opts: { ownerPassword?: boolean } = {}) {
   };
   const ownerId = await mk('owner@example.com', true, opts.ownerPassword === false ? undefined : pw('owner'));
   const memberId = await mk('member@example.com', false, pw('member'));
-  await registerAuth(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
   f.get('/v1/whoami', async (req) => principalOf(req));
   return { f, store, ownerId, memberId, logs };
 }
@@ -264,7 +265,7 @@ describe('password mode', () => {
   async function passwordApp(password: string | undefined) {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'password', password, store });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'password', password, store });
     f.get('/v1/whoami', async (req) => principalOf(req));
     return f;
   }
@@ -286,7 +287,7 @@ describe('identity mode', () => {
     store.recordAccount('user-g-kid-2', 'kid@example.com');
     const verifier = { verify: async () => { throw new Error('not used'); } };
     const f = Fastify();
-    await registerAuth(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
     return { f, store };
   }

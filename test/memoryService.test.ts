@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { createAgentMemory, type AgentMemory } from '../src/orchestrator/memory/agentMemory.js';
+import type { AgentMemory } from '../src/orchestrator/memory/agentMemory.js';
+import { buildMemoryServices, createMemoryHistoryPort } from '../src/api/chat/memoryServices.js';
+import { AppShutdown } from '../src/util/appShutdown.js';
 import { createProposals } from '../src/orchestrator/memory/proposals.js';
 import { compactingNow } from '../src/orchestrator/coordination/compactionState.js';
-import { createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
+import type { Consults } from '../src/orchestrator/consult/consults.js';
 import { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { createSourceHolds } from '../src/orchestrator/lifecycle/sourceHolds.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -14,7 +16,7 @@ import type { ChangeMeta } from '../src/orchestrator/usage/modelLedger.js';
 import { buildTokenHealth } from '../src/orchestrator/usage/tokenHealth.js';
 import type { Agent } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
  * The memory service (HB-0808 step 13, part 2c), driven as
@@ -25,17 +27,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 const OWNER = 'user-owner';
 const META: ChangeMeta = { by: 'owner', via: 'app', source: 'test' };
 afterEach(() => { vi.useRealTimers(); });
-
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(ref: string, v: string) { this.map.set(ref, v); }
-  async get(ref: string) {
-    const v = this.map.get(ref);
-    if (v === undefined) throw new Error(`no secret ${ref}`);
-    return v;
-  }
-  async delete(ref: string) { this.map.delete(ref); }
-}
 
 interface World {
   store: Store; m: AgentMemory; consults: Consults;
@@ -107,17 +98,11 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
   };
   const secrets = new MemSecrets();
   const trace = (id?: string) => (event: string) => { w.traced.push(`${id ?? '-'} ${event}`); };
-  w.consults = createConsults({
-    store, secrets, providerFor: () => provider as never, trace, agentGone: () => false, warn: () => {},
-    ensureAwake: async (a) => a, forgetSessions: () => {}, unreadFor: async () => false,
+  const area = buildMemoryServices({
+    shutdown: new AppShutdown(() => {}), store, secrets, providerFor: () => provider as never, trace,
+    agentGone: () => false, warn: () => {}, unreadFor: async () => false,
     maxConcurrent: 8, perHour: 60, timeoutMs: 120_000,
-    // As routes.ts hands it in.
-    alsoAnswering: (id) => w.m.history.answering(id),
-  });
-  w.m = createAgentMemory({
-    store, secrets, providerFor: () => provider as never, trace,
-    turns: w.consults.turns,
-    ensureAwake: async (a) => store.setAgentState(a.id, 'RUNNING'),
+    ensureAwake: async (a) => a.state === 'RUNNING' ? a : store.setAgentState(a.id, 'RUNNING'),
     tell: async (_o, _a, text) => { w.told.push(text); return true; },
     forgetSessions: () => {},
     unreadNow: async () => w.unread,
@@ -129,7 +114,9 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
       return a as Agent & { runtimeRef: string };
     },
     askTimeoutMs: 280_000,
-  });
+  }, createMemoryHistoryPort());
+  w.consults = area.consults;
+  w.m = area.memory;
   w.agent = (id, o = {}) => {
     store.insertAgent({
       id, ownerId: OWNER, name: `Agent ${id}`, slug: id, state: 'PROVISIONING', aiProfileId: o.vendor === 'local' ? 'local' : 'p1', hostId: 'h1',
@@ -291,6 +278,9 @@ describe('Recover context', () => {
   it('is not started while an ask, a checkpoint or a consult is answering (HB-0887)', async () => {
     const w = world();
     const a = w.agent('a');
+    const answering = vi.spyOn(w.m.history, 'answering').mockReturnValueOnce(true);
+    expect(w.consults.turns.take('a')).toBeUndefined();
+    expect(answering).toHaveBeenCalledWith('a');
     const ask = w.consults.turns.take('a'); // an ask, say
     expect(ask).toBeTypeOf('function');
     expect(await w.m.history.recover(a, true)).toEqual({ ok: false, status: 429, error: 'It is already answering something — try again when that finishes.' });
@@ -350,6 +340,25 @@ describe('Recover context', () => {
     await v.m.history.recover(b, true);
     expect(v.consults.turns.inFlight('b')).toBe(false);
     v.m.stop();
+  });
+
+  it('settles the reserved recovery when its rebuild finishes during stop', async () => {
+    vi.useFakeTimers();
+    try {
+      const w = world();
+      w.agent('a');
+      let rebuilt!: () => void;
+      const done = new Promise<void>((resolve) => { rebuilt = resolve; });
+      w.m.history.afterRebuild('a', done);
+      w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
+      w.m.stop();
+      rebuilt();
+      await done;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.m.history.recovering('a')).toBe(false);
+      expect(w.shells).not.toContain('stage');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it('after a switch\'s rebuild, its recovery is not launched beside an ask that came meanwhile (HB-0887)', async () => {

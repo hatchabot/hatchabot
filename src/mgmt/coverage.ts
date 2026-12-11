@@ -20,6 +20,7 @@ export const COVERAGE: Record<string, string> = {
   'POST /v1/agents/:id/stop': 'stop_agent',
   'POST /v1/agents/:id/rebuild': 'rebuild_agent',
   'POST /v1/agents/:id/provision': 'app: later — retry a failed provision',
+  'POST /v1/agents/:id/rebuild-empty': 'app: fleet-wide/irreversible — an agent held while this machine\'s Docker has none of its agents is set up again here with a new, empty volume, what it knew not brought back; its owner confirms it in the app (HB-1733)',
   'POST /v1/agents/:id/archive': 'archive_agent',
   'POST /v1/apps/inspect': 'app: later — apps in agents (hatchabot app inspect)',
   'POST /v1/agents/:id/app': 'app: later — install an app from a repo (hatchabot app install; reads host folders and git login)',

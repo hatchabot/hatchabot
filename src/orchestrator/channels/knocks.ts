@@ -1,3 +1,4 @@
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
@@ -104,6 +105,7 @@ export type Knock = Awaited<ReturnType<typeof listPairingRequests>>[number] & { 
 
 /** What the knocks need from the process they run in. Functions only, so a test hands them fakes. */
 export interface KnocksDeps {
+  shutdown?: AppShutdown;
   store: Store;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -370,10 +372,10 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     }
   };
   const sweepFirst = deps.sweepEveryMs > 0
-    ? setTimeout(() => { void sweepPendingPairings().catch(() => {}); }, 60_000).unref()
+    ? setTimeout(servicePass(deps.shutdown, () => sweepPendingPairings().catch(() => {})), 60_000).unref()
     : undefined;
   const sweepEvery = deps.sweepEveryMs > 0
-    ? setInterval(() => { void sweepPendingPairings().catch(() => {}); }, deps.sweepEveryMs).unref()
+    ? setInterval(servicePass(deps.shutdown, () => sweepPendingPairings().catch(() => {})), deps.sweepEveryMs).unref()
     : undefined;
 
   /**

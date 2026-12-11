@@ -1,3 +1,4 @@
+import { readSetting } from '../config/liveSettings.js';
 /**
  * The memory cap on an agent's container: a ceiling, not a reservation.
  *
@@ -45,8 +46,8 @@ export function describeMemoryCap(bytes: number): string {
 }
 
 /** The fleet default, from the environment; a bad value falls back to 3g. */
-export function defaultMemoryCap(env: NodeJS.ProcessEnv = process.env): string {
-  const v = (env.HATCHABOT_AGENT_MEMORY ?? '').trim();
+export function defaultMemoryCap(env?: NodeJS.ProcessEnv): string {
+  const v = (readSetting('HATCHABOT_AGENT_MEMORY', env) ?? '').trim();
   return parseMemoryCap(v) ? formatMemoryCap(parseMemoryCap(v)!) : DEFAULT_MEMORY_CAP;
 }
 
@@ -60,7 +61,7 @@ export function memberMemoryMax(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** The cap an agent's container gets: its own, else its class's, else the fleet default. */
-export function effectiveMemoryCap(agent: Pick<Agent, 'memoryCap'>, cls: Pick<AgentClass, 'memoryCap'> | undefined, env: NodeJS.ProcessEnv = process.env): string {
+export function effectiveMemoryCap(agent: Pick<Agent, 'memoryCap'>, cls: Pick<AgentClass, 'memoryCap'> | undefined, env?: NodeJS.ProcessEnv): string {
   for (const v of [agent.memoryCap, cls?.memoryCap]) {
     const b = parseMemoryCap(v);
     if (b) return formatMemoryCap(b);

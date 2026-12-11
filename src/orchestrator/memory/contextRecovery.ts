@@ -1,3 +1,4 @@
+import { trackedWork } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -162,6 +163,7 @@ export function createContextRecovery(deps: ContextRecoveryDeps): ContextRecover
    *  in its workspace and have it save the durable parts to memory (background;
    *  it confirms in its own chat). */
   const recover: ContextRecovery['recover'] = async (agent, includeLive) => {
+    if (stopped) return refused(503, 'Hatchabot is stopping.');
     if (recovering.has(agent.id)) return refused(409, 'A recovery is already running for this agent — it will confirm in its chat when done.');
     // Its turn goes into the same conversation as an ask, a checkpoint or a
     // consult: not started while one of those is answering (HB-0887).
@@ -219,13 +221,15 @@ export function createContextRecovery(deps: ContextRecoveryDeps): ContextRecover
     // agent would never sleep again (HB-0887's idle sweep reads it). Looked
     // at before the claim, which would put aside a recovery holding the slot.
     const rebuild = done ?? inFlight(id);
-    if (!rebuild) return;
+    if (stopped || !rebuild) return;
     const since = Date.now();
     // Reserve the slot now so a manual click can't double up.
     const attempt = claim(id);
     // The source it was switched to: the recovery is for after that runs.
     const intended = store.getAgent(id)?.aiProfileId;
-    void rebuild.then(async () => {
+    void trackedWork(async () => {
+      await rebuild;
+      if (stopped) { release(id, attempt); return; }
       // Its own reservation, still: a slot freed meanwhile is not taken back.
       if (recovering.get(id) !== attempt) return;
       const fresh = store.getAgent(id);

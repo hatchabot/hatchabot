@@ -1,16 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import Database from 'better-sqlite3';
-import Fastify, { type FastifyInstance } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { Store } from '../src/store/store.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { registerAuth } from '../src/api/signIn/auth.js';
-import { registerRoutes } from '../src/api/routes.js';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { firstAccountAdoption } from '../src/api/signIn/firstAccount.js';
 import { adminAccounts } from '../src/api/safeguards.js';
 import type { IdentityVerifier } from '../src/api/signIn/identity.js';
-import type { SecretStore } from '../src/secrets/secretStore.js';
 
 /**
  * Who owns this machine has one answer (HB-1686): src/store/machineOwner.ts.
@@ -23,13 +20,6 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
  * can be in, and each place is asked about each account: they give one
  * answer. And no file outside the answer's own reads the facts it is made of.
  */
-class MemSecrets implements SecretStore {
-  map = new Map<string, string>();
-  async put(r: string, v: string) { this.map.set(r, v); }
-  async get(r: string) { const v = this.map.get(r); if (v === undefined) throw new Error('missing'); return v; }
-  async delete(r: string) { this.map.delete(r); }
-}
-
 type Mode = 'password' | 'accounts' | 'identity';
 const LOCAL = 'host-local-default';
 const OWNER_EMAIL = 'owner@example.com';
@@ -38,16 +28,15 @@ const open: FastifyInstance[] = [];
 afterEach(async () => { for (const app of open.splice(0)) await app.close(); delete process.env.HATCHABOT_LOCAL_ACCOUNTS; });
 
 /** An install started as src/index.ts starts one: the row for this machine, the sign-in, the routes. */
-async function install(mode: Mode, opts: { store?: Store; localAccounts?: boolean } = {}) {
-  const store = opts.store ?? new Store(new Database(':memory:'));
+async function install(mode: Mode, opts: { localAccounts?: boolean } = {}) {
+  const { store, f: app, register } = testWorld();
   if (!store.getHost(LOCAL)) {
     store.insertHost({ id: LOCAL, ownerId: store.installOwner(mode, 'dev-owner', OWNER_EMAIL), kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: new Date().toISOString() });
   }
   if (opts.localAccounts) process.env.HATCHABOT_LOCAL_ACCOUNTS = '1';
-  const app = Fastify();
   open.push(app);
   const adopt = firstAccountAdoption(store, log, Date.now, mode === 'identity' ? { identityOwner: () => store.identityInstallOwner(OWNER_EMAIL) } : {});
-  await registerAuth(app, {
+  const signIn = await registerInstallSignIn(app, {
     store, secret: Buffer.alloc(32, 7), mode,
     cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t),
     // A made-up Google: the token is the person's name.
@@ -57,8 +46,8 @@ async function install(mode: Mode, opts: { store?: Store; localAccounts?: boolea
       adopt(p);
     },
   });
-  await registerRoutes(app, {
-    store, secrets: new MemSecrets(), providers: new Map([['mock', new MockProvider()]]),
+  await register({
+    ...signIn,
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     authMode: mode,
   });
@@ -93,7 +82,7 @@ async function install(mode: Mode, opts: { store?: Store; localAccounts?: boolea
       accounts: roster.statusCode === 404 ? undefined : roster.statusCode === 200,
       ownAccount: mine.statusCode === 200 ? (mine.json() as { hostOwner: boolean }).hostOwner : undefined,
       // Who must hold a second factor at the public address; the same list, as `hatchabot doctor` reads it.
-      ownerRights: mode === 'password' ? undefined : app.publicAccess!.hasOwnerRights(id),
+      ownerRights: mode === 'password' ? undefined : signIn.sessions.publicAccess.hasOwnerRights(id),
       doctor: mode === 'password' ? undefined : adminAccounts(store.rawDb(), mode).some((a) => a.id === id),
     };
   };
@@ -170,21 +159,6 @@ describe('who owns this machine: one answer, in each state of an install', () =>
     expect((await w.app.inject({ method: 'DELETE', url: `/v1/local-accounts/${pat}`, headers: owner })).statusCode).toBe(400);
     expect((await w.app.inject({ method: 'DELETE', url: `/v1/local-accounts/${sam}`, headers: owner })).statusCode).toBe(200);
   });
-
-  it('accounts, on a database a Google account had set up: account #1 owns the machine it was made on', async () => {
-    const store = new Store(new Database(':memory:'));
-    store.insertHost({ id: LOCAL, ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'then' });
-    store.recordAccount('user-owner', OWNER_EMAIL);
-    const old = { authorization: `Bearer ${store.createCliToken('user-owner', 'from before').token}` };
-    const w = await install('accounts', { store });
-    // Made on the machine itself (or with its setup code): it managed the accounts and no machine route answered it.
-    const one = await firstAccount(w);
-    await w.expectOwner(one, w.token(one), true, 'account #1');
-    // The Google account can no longer sign in, nor can a token of its own from before. It is still
-    // named an owner, and what it made stays its own, out of reach: HB-1693.
-    expect((await w.app.inject({ url: '/v1/account', headers: old })).statusCode).toBe(401);
-    expect(w.store.machineOwners()).toEqual(['user-owner', one]);
-  });
 });
 
 describe('the facts that answer is made of are read in one place', () => {
@@ -192,9 +166,11 @@ describe('the facts that answer is made of are read in one place', () => {
   const FACTS = /\.hostOwner\b|host_owner|localHostOwnerId\(|owner_id FROM hosts WHERE kind = 'local'|kind === 'local'\)\?\.ownerId/;
   const MAY_READ: Record<string, string> = {
     'src/store/machineOwner.ts': 'the answer',
+    'src/store/accountStore.ts': 'maps and persists the host-owner flag on local account rows',
     'src/store/store.ts': 'the rows themselves, and the hand-over that makes an owner (installOwner, adoptLocalOwnerData, mayTakeOverInstall)',
     'src/orchestrator/accounts/familyAccounts.ts': 'knows the account its own switch made and never finished, by what that switch wrote',
     'src/cli.ts': '`accounts create --host-owner` makes the one local account that carries the flag: it asks whether one does already',
+    'src/store/ownerCleanup.ts': 'names the flag\'s column, no account\'s id, among what deleting an account decides (HB-1742); it reads nothing',
   };
   // A machine row's owner held against someone. Of a runner that is who added it; of this machine it
   // is the question itself, written the long way (`local.ownerId === ownerId`, a line under the find).

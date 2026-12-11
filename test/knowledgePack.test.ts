@@ -103,6 +103,13 @@ describe('docs/troubleshooting.md', () => {
     for (const f of files) expect(existsSync(f), `${f} is named by the index and missing`).toBe(true);
   });
 
+  it('invite troubleshooting attributes concurrent seat changes to an independent SQLite writer', () => {
+    const joins = entries.filter(e => e.includes('`redeemInvite`'));
+    const spent = joins.find(e => e.startsWith('A web chat invite was used'));
+    expect(spent).toMatch(/independent SQLite writer/i);
+    expect(joins.filter(e => /during an upgrade|overlap.{0,60}upgrade/i.test(e)).map(e => e.split('\n')[0])).toEqual([]);
+  });
+
   it('every entry says how to check, the cause, the fix, when it was fixed and where the code is', () => {
     const bad: string[] = [];
     for (const e of entries) {

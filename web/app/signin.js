@@ -319,22 +319,32 @@ async function sfRemove(btn) {
 }
 
 /** Settings → You → Reach it from anywhere (the machine's owner, at the private address). */
-async function loadReach(preflight) {
+let reachOffWarning = '';
+async function loadReach(preflight, offSucceeded = false) {
   const box = $('reachBox');
   if (!box) return;
   if (appConfig.managed || appConfig.publicAddress || (appConfig.authMode ?? 'password') === 'password') { box.hidden = true; return; }
   let r;
-  try { r = await api('/v1/public-access' + (preflight ? '?preflight=1' : '')); } catch { box.hidden = true; return; }
+  try { r = await api('/v1/public-access' + (preflight ? '?preflight=1' : '')); }
+  catch (e) {
+    box.hidden = !reachOffWarning || e.status === 401 || e.status === 403;
+    return;
+  }
+  // A plain Off status can also mean the failed Off could never write its note.
+  if (!r.on && !r.recovered?.warning && (offSucceeded || r.recovered?.rolledBack)) reachOffWarning = '';
   box.hidden = false;
   reachRender(r);
 }
 function reachRender(r) {
   // A leftover Funnel entry found on looking, and not removable from here: with the command (HB-0449).
   const left = r.recovered?.funnelError;
-  $('reachErr').textContent = left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : '';
-  $('reachStatus').innerHTML = r.on
+  const warning = r.recovered?.warning || reachOffWarning;
+  $('reachErr').textContent = warning || (left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : '');
+  $('reachStatus').innerHTML = warning
+    ? html`<b>Public cleanup is incomplete.</b> ${r.listening === false ? 'The public listener is closed.' : ''}`
+    : r.on
     ? (r.serving ? html`<b>On.</b> This Hatchabot's sign-in page is reachable from the internet.`
-        : html`<b style="color:var(--bad)">On, but refused.</b> A safeguard below is off, so the public address answers nothing until it is fixed.`)
+        : r.listening === false ? html`<b>The public listener is closed.</b>` : html`<b style="color:var(--bad)">On, but refused.</b> A safeguard below is off, so the public address answers nothing until it is fixed.`)
     : '<b>Off.</b> Reachable only on your network and your tailnet.';
   const addr = $('reachAddress');
   addr.hidden = !(r.on && r.url);
@@ -358,9 +368,10 @@ function reachRender(r) {
   ].filter(Boolean);
   $('reachNoFactor').innerHTML = html`${said.map((line, i) => html`${i ? html`<br>` : ''}${line}`)}`;
   $('reachOnBtn').hidden = !!(r.on && r.serving);
-  $('reachOnBtn').disabled = (r.failing || []).length > 0;
+  $('reachOnBtn').disabled = !!warning || (r.failing || []).length > 0;
   $('reachOnBtn').title = (r.failing || []).length ? 'Every safeguard above has to be in place first' : '';
-  $('reachOffBtn').hidden = !r.on;
+  $('reachOffBtn').hidden = !r.on && !warning;
+  $('reachOffBtn').textContent = warning ? 'Retry cleanup' : 'Turn off public access';
   $('reachOnBtn').dataset.confirm = r.confirmText || 'This makes your sign-in page reachable from the internet.';
 }
 async function reachSetInvitedOnly(cb) {
@@ -401,19 +412,23 @@ async function reachTurnOn(btn) {
 async function reachTurnOff(btn) {
   if (!await askConfirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.', { yes: 'Turn off', danger: true })) return;
   await withBusy(btn, async () => {
+    let offSucceeded = false;
     try {
-      const r = await api('/v1/public-access/off', { method: 'POST', body: {} });
-      if (r.warning) $('reachErr').textContent = r.warning;
+      await api('/v1/public-access/off', { method: 'POST', body: {} });
+      offSucceeded = true;
       toast('Public access is off');
-      void loadConfig(); // …and for the private one again
-      const keep = $('reachErr').textContent;
-      await loadReach();
-      if (keep) $('reachErr').textContent = keep;
-    } catch (e) { $('reachErr').textContent = e.message; }
+    } catch (e) {
+      if (e.status !== 409 || !e.data?.warning) { $('reachErr').textContent = e.message; return; }
+      reachOffWarning = e.data.warning;
+      reachRender({ ...e.data, listening: false });
+    }
+    await loadReach(false, offSucceeded);
+    void loadConfig();
   });
 }
 const REACH_KINDS = {
   'public.signin': 'Signed in', 'public.second_factor': 'Second factor given', 'public.failure_burst': 'Too many failed sign-ins',
+  'public.cleanup_incomplete': 'Public cleanup is incomplete',
   'public.signin_refused': 'Sign-in refused', 'public.on': 'Public access turned on', 'public.off': 'Public access turned off',
   'public.paused': 'Public access paused (a safeguard is off)', 'signed_out_everywhere': 'Signed out everywhere', 'second_factor.reset': 'Second factor reset',
   'second_factor.added': 'Second factor added', 'second_factor.removed': 'Second factor removed',

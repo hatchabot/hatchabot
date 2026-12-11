@@ -1,15 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import Database from 'better-sqlite3';
-import Fastify from 'fastify';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerRoutes } from '../src/api/routes.js';
+import { testWorld } from './helpers/testWorld.js';
 import { AdoptError, applyWorkspace } from '../src/orchestrator/transfer/adopt.js';
 import { AdmitError, denyPairing, grantChannelAccess, RevokeError, revokeMember } from '../src/orchestrator/members/members.js';
 import { readCoreFile, removeCoreFile, SnapshotError, writeCoreFile } from '../src/orchestrator/files/snapshots.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
-import { Store } from '../src/store/store.js';
+import { quietOperations } from './helpers/quietOperations.js';
 
 /**
  * Every use of a volume that is gone says so, instead of the try-again wording
@@ -17,8 +14,7 @@ import { Store } from '../src/store/store.js';
  * never makes the volume, is in localDockerProvider.test.ts.
  */
 async function goneAgent() {
-  const store = new Store(new Database(':memory:'));
-  const provider = new MockProvider();
+  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'made-up', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} });
@@ -26,7 +22,7 @@ async function goneAgent() {
   store.setAgentState('a1', 'RUNNING');
   store.setAgentState('a1', 'STOPPED');
   provider.goneVolumes.add(runtimeRef);
-  return { store, provider, runtimeRef };
+  return { store, provider, runtimeRef, f, register };
 }
 
 describe('a volume that is gone (HB-0373)', () => {
@@ -71,10 +67,8 @@ describe('a volume that is gone (HB-0373)', () => {
     const w = await goneAgent();
     w.store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-sonnet-5'], secretRef: 'ai/p1', createdAt: 'now' });
     w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'discord', accountId: 'kitchenbot', secretRef: 'chan/a1', deepLink: 'https://discord.example/x', createdAt: 'now' });
-    const f = Fastify();
-    const secrets = { put: async () => {}, get: async () => 'made-up', delete: async () => {} };
-    await registerRoutes(f, { store: w.store, secrets: secrets as never, providers: new Map([['mock', w.provider]]), channel: { pool: { availableCount: () => 0, owns: () => false }, release: async () => {} } as never });
-    return { ...w, f, H: { 'x-hatchabot-owner': 'o' } };
+    await w.register({ channel: { pool: { availableCount: () => 0, owns: () => false }, release: async () => {} } as never });
+    return { ...w, H: { 'x-hatchabot-owner': 'o' } };
   }
 
   it("changing a stopped agent's model says so, and never advises the rebuild that makes an empty volume", async () => {
@@ -101,7 +95,7 @@ describe('a volume that is gone (HB-0373)', () => {
     try {
       mkdirSync(join(dir, 'workspace'));
       writeFileSync(join(dir, 'workspace', 'SOUL.md'), '# made up');
-      const err = await applyWorkspace({ store, provider } as never, 'a1', join(dir, 'workspace')).catch((e) => e);
+      const err = await applyWorkspace({ store, operations: quietOperations(store), provider } as never, 'a1', join(dir, 'workspace')).catch((e) => e);
       expect(err).toBeInstanceOf(AdoptError);
       expect(err.userMessage).toMatch(/volume is gone/);
       expect(err.userMessage).not.toMatch(/Adopt again/);

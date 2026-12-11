@@ -16,10 +16,10 @@
  * to set for them.
  */
 
-const HOUR = 3_600_000;
+import { envSettings } from '../../config/envCatalog.js';
 
 /** The handler time limit Hatchabot gives every agent's chat-app messages (OPENCLAW_TELEGRAM_SPOOLED_HANDLER_TIMEOUT_MS). */
-export const CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS = 1_800_000;
+export { CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS } from '../../config/envCatalog.js';
 /** OpenClaw's own, before Hatchabot raised it (2026.9.6: DEFAULT_INGRESS_ADOPTION_STALL_MS). */
 export const OPENCLAW_HANDLER_TIMEOUT_MS = 300_000;
 /**
@@ -27,12 +27,9 @@ export const OPENCLAW_HANDLER_TIMEOUT_MS = 300_000;
  * (minutes are not accepted: milliseconds, as OpenClaw takes them). 0 or "off"
  * leaves OpenClaw's own 5 minutes.
  */
-export function channelHandlerTimeoutMs(raw = process.env.HATCHABOT_CHANNEL_HANDLER_TIMEOUT_MS): number | undefined {
-  const v = (raw ?? '').trim().toLowerCase();
-  if (!v) return CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS;
-  if (['off', '0', 'false', 'no'].includes(v)) return undefined;
-  const n = Number(v);
-  return Number.isFinite(n) && n >= 60_000 ? Math.min(Math.round(n), 6 * HOUR) : CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS;
+export function channelHandlerTimeoutMs(raw?: string): number | undefined {
+  const setting = envSettings.channelHandlerTimeoutMs;
+  return raw === undefined ? setting.read() : setting.parse(raw);
 }
 /**
  * The env Hatchabot puts in every agent's container for it. Telegram is the

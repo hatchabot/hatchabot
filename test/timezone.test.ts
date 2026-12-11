@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { agentTimeZone, machineTimeZone, validTimeZone, zoneIntlTakes } from '../src/orchestrator/schedules/timezone.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 
@@ -15,6 +15,28 @@ describe('agent time zone', () => {
     expect(validTimeZone('UTC')).toBe(true);
     expect(validTimeZone('Asia/Tokyo')).toBe(true);
     expect(validTimeZone('')).toBe(false);
+  });
+
+  it('reads the current override each time and uses a supplied environment on its own', () => {
+    try {
+      vi.stubEnv('HATCHABOT_TIMEZONE', '  Asia/Tokyo ');
+      expect(agentTimeZone()).toBe('Asia/Tokyo');
+      expect(agentTimeZone({})).toBe(machineTimeZone());
+      expect(agentTimeZone({ HATCHABOT_TIMEZONE: '  ' })).toBe(machineTimeZone());
+      vi.stubEnv('HATCHABOT_TIMEZONE', 'UTC');
+      expect(agentTimeZone()).toBe('UTC');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('uses the current machine zone on each call when the override is unset', () => {
+    const options = Intl.DateTimeFormat().resolvedOptions();
+    const machine = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions');
+    try {
+      for (const timeZone of ['Asia/Tokyo', 'America/Vancouver']) {
+        machine.mockReturnValue({ ...options, timeZone });
+        expect(agentTimeZone({})).toBe(timeZone);
+      }
+    } finally { machine.mockRestore(); }
   });
 
   it('takes a zone with digits in its name, and still no offset or path (audit, 2026-10-22)', () => {

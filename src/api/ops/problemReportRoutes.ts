@@ -1,3 +1,4 @@
+import { hostOf, publicConfig } from '../safeguards.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { boundInput, type ReportInput } from '../../orchestrator/diagnostics/problemReport.js';
@@ -23,6 +24,13 @@ const NewReport = z.object({
 }).nullish();
 /** PATCH /v1/problem-reports/:id (HB-0814): a person's edit of their draft; a field left out is kept. */
 const EditReport = z.object({ title: z.string().nullish(), body: z.string().nullish() }).nullish();
+
+export const reportVersion = (version: string): string => `v${String(version).replace(/^v/, '')}`;
+
+/** Addresses to mask in a report, including public access enabled since boot. */
+export function reportAddressHosts(publicUrl?: string): string[] {
+  return [publicUrl, publicConfig().url].map(hostOf).filter((host): host is string => !!host);
+}
 
 /**
  * Report a problem: the routes (HB-0808, docs/field-reports.md).
